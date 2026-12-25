@@ -1,0 +1,67 @@
+namespace carmine
+
+impl<S, M> ui.App<Event<M>> for Host<S, M> {
+    fn draw(h: Host<S, M>, mut v: ui.View<Event<M>>) {
+        h.paint(mut v)
+    }
+
+    fn on(mut h: Host<S, M>, event: Event<M>, mut cmds: ui.Cmds<Event<M>>) from {} {
+        let now = h.frame.now_ns
+        let _ = h.dispatch(now, event)
+        if h.frame.is_closed() { cmds.quit() }
+    }
+}
+
+/// The embedding host owns presentation, event translation and snapshot I/O.
+pub struct WebRunner<S, M> {
+    pub host: Host<S, M>
+    pub surface: ui.web.Surface<Event<M>>
+}
+
+pub fn WebRunner.open<S, M>(move h: Host<S, M>) -> WebRunner<S, M> fails { Error } {
+    if h.frame.is_closed() { fail .Closed }
+    if h.frame.options.platform == .Desktop { fail .WrongPlatform }
+    let reduced = !(h.frame.options.viewport.motion is .Full)
+    let surface = ui.web.Surface.open_with_capacity<Event<M>>(
+        h.frame.options.viewport.capacity, h.frame.window.w, h.frame.window.h, reduced,
+    )
+    WebRunner<S, M> { host: move h, surface: move surface }
+}
+
+/// Change application state outside a browser input callback.
+pub fn WebRunner.send<S, M>(mut r: WebRunner<S, M>, now_ns: u64, event: Event<M>) {
+    if r.host.dispatch(now_ns, event) { r.surface.win.invalidate() }
+}
+
+/// Feed one raw host event. A canceled quit becomes a tick on the live surface.
+pub fn WebRunner.step<S, M: std.Clone>(
+    mut r: WebRunner<S, M>, now_ns: u64, kind: u32, mods: u32 = 0, a: i32 = 0, b: i32 = 0,
+) -> ui.web.FrameHeader fails { Error } {
+    if r.host.frame.is_closed() { fail .Closed }
+    let code = kind
+    if code == ui.engine.EV_RESIZE {
+        let info = r.host.frame.window
+        info.w = a.to_f32() / 16.0
+        info.h = b.to_f32() / 16.0
+        if valid_dimension(info.w) && valid_dimension(info.h) {
+            r.send(now_ns, .Window(info))
+        } else {
+            code = ui.engine.EV_TICK
+        }
+    }
+    if code == ui.engine.EV_FOCUS || code == ui.engine.EV_BLUR {
+        let info = r.host.frame.window
+        info.focused = code == ui.engine.EV_FOCUS
+        r.send(now_ns, .Window(info))
+    }
+    if code == ui.engine.EV_QUIT {
+        r.send(now_ns, .Close)
+        if !r.host.frame.is_closed() { code = ui.engine.EV_TICK }
+    }
+    if r.host.tick(now_ns) { r.surface.win.invalidate() }
+    if r.host.frame.is_closed() { code = ui.engine.EV_QUIT }
+    let time = r.host.frame.now_ns
+    let header = r.surface.step(mut r.host, time, code, mods, a, b)
+    if header.quit { r.host.finish() }
+    header
+}

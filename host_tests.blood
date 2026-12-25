@@ -1,0 +1,218 @@
+namespace carmine
+
+priv struct Probe {
+    count: u64 = 0
+    paints: u64 = 0
+    veto: bool = false
+    trace: str = ""
+}
+
+priv fn restore(f: Frame) -> Result<Probe, Error> {
+    .Ok(Probe { count: f.storage.value<u64>("count") ?? 0, trace: "i" })
+}
+
+priv fn record(mut p: Probe, event: Event<u64>, mut f: Frame) {
+    match event {
+        .Repaint => {
+            p.paints += 1
+            p.trace.push("r")
+        }
+        .Message(x) => {
+            p.count += x
+            p.trace.push("m")
+        }
+        .Window(_) => p.trace.push("w")
+        .Theme(_) => p.trace.push("t")
+        .Close => {
+            p.trace.push("c")
+            if p.veto { f.cancel_close() }
+        }
+        .Save => {
+            p.trace.push("s")
+            f.storage.put_value("count", p.count)
+        }
+        .Exit => p.trace.push("x")
+        .Wake => {}
+    }
+}
+
+priv fn display(p: Probe, _f: Frame, mut v: ui.View<Event<u64>>) {
+    v.text("count", "Count: ${p.count}", ui.StyleId.none())
+}
+
+priv fn callbacks() -> App<Probe, u64> {
+    App<Probe, u64> { update: record, draw: display }
+}
+
+priv fn fixture() -> Options {
+    Options { title: "Fixture", platform: .Headless, save_interval_ns: 100 }
+}
+
+priv fn fresh() -> Host<Probe, u64> fails { Error } {
+    start(fixture(), Storage.new(), 10, callbacks(), restore)?
+}
+
+test "one creation and two scheduled frames preserve application state" {
+    let h = fresh()?
+    assert h.state.trace == "i"
+    assert h.tick(10)
+    assert h.dispatch(11, .Message(7))
+    h.frame.request_repaint(30)
+    h.frame.request_repaint(8)
+    h.frame.request_repaint(10)
+    assert h.frame.deadline() == .Some(19)
+    assert !h.tick(18)
+    assert h.tick(19)
+    assert !h.tick(19)
+    assert h.state.paints == 2
+    assert h.state.trace == "irmr"
+    assert h.state.count == 7
+    assert h.frame.deadline() == .Some(110)
+}
+
+test "veto leaves host alive, final save precedes exactly one exit" {
+    let h = fresh()?
+    h.state.veto = true
+    assert h.dispatch(11, .Close)
+    assert !h.frame.close_requested()
+    assert h.dispatch(12, .Message(9))
+    h.state.veto = false
+    assert !h.dispatch(13, .Close)
+    assert !h.dispatch(14, .Message(99))
+    h.finish()
+    h.save()
+    h.frame.request_repaint()
+    assert h.frame.deadline().is_none()
+    assert h.frame.is_closed()
+    assert h.state.trace == "icmcsx"
+    assert h.frame.storage.value<u64>("count")? == 9
+    assert h.frame.saves == 1
+}
+
+test "save deadlines coalesce missed intervals, clamp clocks and saturate" {
+    let h = fresh()?
+    assert h.tick(10)
+    assert !h.tick(300)
+    assert !h.tick(20)
+    assert h.frame.now_ns == 300
+    assert h.frame.saves == 1
+    assert h.frame.deadline() == .Some(400)
+    assert h.dispatch(400, .Message(3))
+    assert h.frame.storage.value<u64>("count")? == 3
+    assert !h.tick(std.u64.MAX - 1)
+    h.frame.request_repaint(80)
+    assert h.frame.deadline() == .Some(std.u64.MAX)
+    assert h.tick(std.u64.MAX)
+    assert h.frame.deadline().is_none()
+}
+
+test "disabled persistence ignores supplied data and never invokes save" {
+    let data = Storage.new()
+    data.put_value("count", 12u64)
+    let opts = fixture()
+    opts.persist = false
+    let h = start(move opts, move data, 0, callbacks(), restore)?
+    assert h.state.count == 0
+    assert h.tick(1000)
+    assert h.frame.deadline().is_none()
+    h.finish()
+    assert h.state.trace == "irx"
+}
+
+test "restore observes saved values and standard size; minimized sizes are ignored" {
+    let h = fresh()?
+    let _ = h.dispatch(10, .Message(13))
+    let _ = h.dispatch(11, .Window(ui.WindowInfo { w: 490.0, h: 330.0, focused: true }))
+    let _ = h.dispatch(12, .Window(ui.WindowInfo {}))
+    let _ = h.dispatch(13, .Theme(.Light))
+    assert h.frame.options.viewport.theme is .Light
+    h.finish()
+    let restored = start(fixture(), h.frame.storage.clone(), 20, callbacks(), restore)?
+    assert restored.state.count == 13
+    assert restored.frame.window.w == 490.0
+    assert restored.frame.window.h == 330.0
+    assert !restored.frame.window.focused
+}
+
+test "broken persisted geometry falls back as a pair" {
+    let data = Storage.new()
+    data.width = 9_999_999.0
+    data.height = 60.0
+    let h = start(fixture(), move data, 0, callbacks(), restore)?
+    assert h.frame.window.w == 800.0
+    assert h.frame.window.h == 600.0
+}
+
+priv fn reject(_f: Frame) -> Result<Probe, Error> { .Err(.Initialization("no model")) }
+
+test "factory failure propagates before first update" {
+    let result = try start(fixture(), Storage.new(), 0, callbacks(), reject)
+    assert result is .Err(.Initialization(_))
+}
+
+test "file startup propagates rejection without opening a window or writing state" {
+    provide { ui.WindowHost, std.sys.MemFs } {
+        let failed = try {
+            let _ = run_file("never.json", Options { title: "Rejected" }, callbacks(), reject)?
+            false
+        } catch {
+            Error.Initialization(_) => true
+            _ => ?
+        }
+        assert failed
+        assert !std.sys.Fs.exists("never.json")?
+    }
+}
+
+test "invalid requests fail before invoking the factory" {
+    let opts = fixture()
+    opts.renderer = .OpenGl
+    let bad_backend = try start(move opts, Storage.new(), 0, callbacks(), reject)
+    assert bad_backend is .Err(.UnsupportedRenderer)
+    let invalid = fixture()
+    invalid.viewport = ui.app.WindowSpec.standard(-1.0, 40.0)
+    let bad_size = try start(move invalid, Storage.new(), 0, callbacks(), reject)
+    assert bad_size is .Err(.InvalidViewport)
+}
+
+test "browser surface declares text, updates it, tracks resize and honors close veto" {
+    let r = WebRunner.open(fresh()?)?
+    let first = r.step(10, ui.engine.EV_TICK)?
+    assert first.text_bytes > 0
+    r.send(11, .Message(12345))
+    r.host.frame.request_repaint()
+    let second = r.step(12, ui.engine.EV_TICK)?
+    assert second.text_bytes > first.text_bytes
+    assert r.host.state.paints == 2
+    let _ = r.step(13, ui.engine.EV_RESIZE, 0, 6400, 3200)?
+    assert r.host.frame.window.w == 400.0
+    assert r.host.frame.window.h == 200.0
+    r.host.state.veto = true
+    let veto = r.step(14, ui.engine.EV_QUIT)?
+    assert !veto.quit
+    r.host.state.veto = false
+    let end = r.step(15, ui.engine.EV_QUIT)?
+    assert end.quit
+    assert r.host.frame.is_closed()
+    let after = try r.step(16, ui.engine.EV_TICK)
+    assert after is .Err(.Closed)
+}
+
+test "headless desktop runner opens, redraws and cleans up" {
+    provide { ui.WindowHost } {
+        let opts = fixture()
+        opts.save_interval_ns = 0
+        let h = start(move opts, Storage.new(), ui.WindowHost.now_ns(), callbacks(), restore)?
+        let runner = ui.app.Runner.open_headless<ui.app.Main, Event<u64>>()
+        defer runner.close()
+        assert next(mut runner, mut h)?
+        assert runner.is_open(ui.app.MAIN)
+        let _ = h.dispatch(ui.WindowHost.now_ns(), .Message(6))
+        h.frame.request_repaint()
+        assert next(mut runner, mut h)?
+        assert h.state.count == 6
+        assert h.state.paints == 2
+        h.finish()
+        assert !next(mut runner, mut h)?
+    }
+}
