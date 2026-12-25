@@ -1,0 +1,6 @@
+Package {
+    name: "tetramer.demo"
+    entry: "tetramer.demo.main"
+    caps: []
+    deps: [Dep { name: "tetramer", caps: [] }]
+}

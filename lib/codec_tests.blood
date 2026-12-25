@@ -1,0 +1,122 @@
+namespace tetramer
+
+test "encoding preserves leading zeros and covers every digit" {
+    let input = b"\x01\x23\x45\x67\x89\xab\xcd\xef"
+    assert encode(input) == "0123456789abcdef"
+    assert encode_upper(input) == "0123456789ABCDEF"
+}
+
+test "mixed case pairs decode from text and raw bytes" {
+    let expected = b"\xaf\xbe\xdc\x09"
+    assert std.bytes.eq(decode("aFbEDc09")?, expected)
+    assert std.bytes.eq(decode(b"AfBeDC09")?, expected)
+}
+
+test "binary data with embedded zeros survives both alphabets" {
+    let input = b"\xff\x00\x80\xc0\x00\xfe"
+    assert encode(input) == "ff0080c000fe"
+    assert std.bytes.eq(decode(encode(input))?, input)
+    assert std.bytes.eq(decode(encode_upper(input))?, input)
+}
+
+test "fixed arrays receive both alphabets and decoded bytes" {
+    let input = b"\x00\xfb\xac"
+    let digits: [u8; 6] = [0; 6]
+    encode_into(input, mut digits)?
+    assert std.bytes.eq(digits, "00fbac")
+    encode_upper_into(input, mut digits)?
+    assert std.bytes.eq(digits, "00FBAC")
+    let out: [u8; 3] = [1; 3]
+    decode_into(digits, mut out)?
+    assert std.bytes.eq(out, input)
+}
+
+test "all byte values agree across owned and buffer operations" {
+    let input: Vec<u8> = []
+    for i in 0..256 {
+        input.push(i.to_u8())
+    }
+    let digits: [u8; 512] = [0; 512]
+    encode_into(input, mut digits)?
+    assert std.bytes.eq(digits, encode(input))
+    assert std.bytes.eq(decode(digits)?, input)
+    encode_upper_into(input, mut digits)?
+    assert std.bytes.eq(digits, encode_upper(input))
+    let out: [u8; 256] = [0; 256]
+    decode_into(digits, mut out)?
+    assert std.bytes.eq(out, input)
+}
+
+test "empty input fits exactly an empty destination" {
+    assert encode("") == ""
+    assert encode_upper("") == ""
+    assert decode("")?.is_empty()
+    let out: Vec<u8> = []
+    encode_into("", mut out.view_of_mut())?
+    encode_upper_into("", mut out.view_of_mut())?
+    decode_into("", mut out.view_of_mut())?
+    assert out.is_empty()
+}
+
+test "encoding rejects short and oversized buffers before writing" {
+    let out = b"???"
+    let short = try encode_into("ab", mut out)
+    assert short.error()? == Error.InvalidLength
+    assert std.bytes.eq(out, "???")
+    let long = try encode_upper_into("a", mut out)
+    assert long.error()? == Error.InvalidLength
+    assert std.bytes.eq(out, "???")
+    let even = b"????"
+    let extra = try encode_into("a", mut even)
+    assert extra.error()? == Error.InvalidLength
+    assert std.bytes.eq(even, "????")
+}
+
+test "odd length takes precedence over size and invalid digits" {
+    let odd = try decode("!01")
+    assert odd.error()? == Error.OddLength
+    let out = b"??"
+    let mismatch = try decode_into("!", mut out)
+    assert mismatch.error()? == Error.OddLength
+    assert std.bytes.eq(out, "??")
+    let trailing = try decode_into("0123a", mut out)
+    assert trailing.error()? == Error.OddLength
+    assert std.bytes.eq(out, "??")
+}
+
+test "decoding requires exact size before inspecting the digits" {
+    let out = b"??"
+    let short = try decode_into("abcdzz", mut out)
+    assert short.error()? == Error.InvalidLength
+    assert std.bytes.eq(out, "??")
+    let long = try decode_into("00", mut out)
+    assert long.error()? == Error.InvalidLength
+    assert std.bytes.eq(out, "??")
+}
+
+test "prefixes spaces separators and non ASCII bytes identify the first bad byte" {
+    let prefix = try decode("0x01")
+    assert prefix.error()? == Error.InvalidCharacter { byte: 'x', at: 1 }
+    let space = try decode(" 0")
+    assert space.error()? == Error.InvalidCharacter { byte: ' ', at: 0 }
+    let separator = try decode("12:3")
+    assert separator.error()? == Error.InvalidCharacter { byte: ':', at: 2 }
+    let text = try decode("abé")
+    assert text.error()? == Error.InvalidCharacter { byte: 0xc3, at: 2 }
+    let raw = try decode(b"123\xff")
+    assert raw.error()? == Error.InvalidCharacter { byte: 0xff, at: 3 }
+}
+
+test "a bad high digit commits only preceding pairs" {
+    let out = b"????"
+    let result = try decode_into("35aBg!10", mut out)
+    assert result.error()? == Error.InvalidCharacter { byte: 'g', at: 4 }
+    assert std.bytes.eq(out, b"\x35\xab??")
+}
+
+test "a bad low digit leaves its entire destination byte untouched" {
+    let out = b"????"
+    let result = try decode_into("00fZab12", mut out)
+    assert result.error()? == Error.InvalidCharacter { byte: 'Z', at: 3 }
+    assert std.bytes.eq(out, b"\x00???")
+}

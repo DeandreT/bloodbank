@@ -1,0 +1,10 @@
+namespace tetramer.demo
+
+pub fn main() -> u8 fails { tetramer.Error } {
+    let packet = b"\x00\xab\xff"
+    assert tetramer.encode(packet) == "00abff"
+    let restored: [u8; 3] = [0; 3]
+    tetramer.decode_into("00AbFf", mut restored)?
+    assert std.bytes.eq(restored, packet)
+    0
+}
