@@ -1,0 +1,215 @@
+namespace porta
+
+/// An absolute URL. The serialization includes any credentials.
+@derive(Eq)
+pub struct Url {
+    priv value: std.url.Url
+}
+
+@derive(Eq)
+pub enum Host {
+    Domain(str),
+    Ipv4(std.sys.Ipv4Addr),
+    Ipv6(std.sys.Ipv6Addr),
+}
+
+@derive(Eq, Show, Copy)
+pub enum Error {
+    InvalidComponent,
+    InconsistentParts,
+    OpaquePath,
+    MissingHost,
+    MissingPort,
+    InvalidFilePath,
+    ReversedRange,
+}
+
+pub fn parse(input: str) -> Url fails { std.Malformed } {
+    Url { value: std.url.parse(input)? }
+}
+
+pub fn parse_bytes(input: [u8]) -> Url fails { std.Malformed } {
+    Url { value: std.url.parse_bytes(input)? }
+}
+
+/// Inspect original spelling under the stricter RFC 3986 slice grammar.
+pub fn parse_view(input: str) -> std.url.View from { input } fails { std.Malformed } {
+    std.url.parse_view(input)?
+}
+
+pub fn Url.join(u: Url, reference: str) -> Url fails { std.Malformed } {
+    Url { value: u.value.resolve(reference)? }
+}
+
+/// Export encoded fields including the canonical text and absent/empty distinctions.
+pub fn Url.parts(u: Url) -> std.url.Url { u.value.clone() }
+
+/// Validate even redundant fields before admitting a snapshot.
+pub fn from_parts(parts: std.url.Url) -> Url fails { Error } {
+    let parsed = checked(parts.text)?
+    if parsed.value != parts { fail .InconsistentParts }
+    parsed
+}
+
+pub fn Url.as_str(u: Url) -> view str from { u } { u.value.text }
+pub fn Url.into_string(move u: Url) -> str { move u.value.text }
+pub fn Url.scheme(u: Url) -> view str from { u } { u.value.scheme }
+pub fn Url.username(u: Url) -> view str from { u } { u.value.username() }
+pub fn Url.password(u: Url) -> Option<view str> from { u } {
+    if u.value.userinfo.contains(":") { .Some(u.value.password()) } else { .None }
+}
+pub fn Url.host_str(u: Url) -> view str from { u } { u.value.host }
+pub fn Url.has_host(u: Url) -> bool { !u.host_str().is_empty() }
+pub fn Url.port(u: Url) -> Option<u16> { u.value.port }
+pub fn Url.path(u: Url) -> view str from { u } { u.value.path }
+pub fn Url.query(u: Url) -> Option<str> { u.value.query.clone() }
+pub fn Url.fragment(u: Url) -> Option<str> { u.value.fragment.clone() }
+pub fn Url.origin(u: Url) -> str { u.value.origin() }
+
+pub fn Url.same_origin(u: Url, other: Url) -> bool {
+    let origin = u.origin()
+    origin != "null" && origin == other.origin()
+}
+
+pub fn Url.has_authority(u: Url) -> bool {
+    u.value.text[u.scheme().len() + 1..u.value.text.len()].starts_with("//")
+}
+
+pub fn Url.cannot_be_a_base(u: Url) -> bool {
+    !u.has_authority() && !u.path().starts_with("/")
+}
+
+priv fn default_port(scheme: str) -> Option<u16> {
+    if scheme == "https" || scheme == "wss" { return .Some(443) }
+    if scheme == "http" || scheme == "ws" { return .Some(80) }
+    if scheme == "ftp" { return .Some(21) }
+    .None
+}
+
+pub fn Url.is_special(u: Url) -> bool {
+    u.scheme() == "file" || default_port(u.scheme()).is_some()
+}
+
+pub fn Url.port_or_known_default(u: Url) -> Option<u16> {
+    if u.port().is_some() { u.port() } else { default_port(u.scheme()) }
+}
+
+pub fn Url.host(u: Url) -> Option<Host> {
+    let name = u.host_str()
+    if name.is_empty() { return .None }
+    if name.starts_with("[") {
+        let .Ok(ip) = try std.sys.Ipv6Addr.parse_bytes(name[1..name.len() - 1]) else { return .None }
+        return .Some(Host.Ipv6(ip))
+    }
+    if u.is_special() {
+        let address = try std.sys.IpAddr.parse_bytes(name)
+        if address is .Ok(.V4(ip)) { return .Some(Host.Ipv4(ip)) }
+    }
+    .Some(Host.Domain(name.clone()))
+}
+
+pub fn Url.domain(u: Url) -> Option<str> {
+    if u.host() is .Some(.Domain(name)) { return .Some(move name) }
+    .None
+}
+
+pub fn Url.unicode_host(u: Url) -> str fails { std.Malformed } {
+    if u.is_special() && u.domain().is_some() {
+        return std.url.domain_to_unicode(u.host_str())?
+    }
+    u.host_str().clone()
+}
+
+/// Use the provided resolver only for names. The fallback applies to unknown schemes.
+pub fn Url.socket_addrs(u: Url, fallback: Option<u16> = .None) -> Vec<std.sys.SocketAddr>
+    needs { std.sys.Dns } fails { Error, std.sys.DnsError, std.Malformed } {
+    let .Some(host) = u.host() else { fail .MissingHost }
+    let selected = if u.port_or_known_default().is_some() { u.port_or_known_default() } else { fallback }
+    let .Some(port) = selected else { fail .MissingPort }
+    let addresses: Vec<std.sys.SocketAddr> = []
+    match host {
+        .Ipv4(ip) => addresses.push(std.sys.SocketAddr.v4(ip, port)),
+        .Ipv6(ip) => addresses.push(std.sys.SocketAddr.v6(ip, port)),
+        .Domain(name) => {
+            let records = std.sys.Dns.resolve(name)?
+            for record in records {
+                addresses.push(std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse_bytes(record)?, port))
+            }
+        }
+    }
+    addresses
+}
+
+@derive(Eq, Show, Copy)
+pub enum Position {
+    BeforeScheme, AfterScheme, BeforeUsername, AfterUsername,
+    BeforePassword, AfterPassword, BeforeHost, AfterHost,
+    BeforePort, AfterPort, BeforePath, AfterPath,
+    BeforeQuery, AfterQuery, BeforeFragment, AfterFragment,
+}
+
+/// UTF-8 byte offset in the serialized URL. Absent components have zero width.
+pub fn Url.position(u: Url, boundary: Position) -> u64 {
+    let end = u.as_str().len()
+    let scheme = u.scheme().len()
+    let auth = scheme + 1 + (if u.has_authority() { 2u64 } else { 0u64 })
+    let user = auth + u.username().len()
+    let credentials = auth + u.value.userinfo.len()
+    let host = credentials + (if credentials > auth { 1u64 } else { 0u64 })
+    let hostname = host + u.host_str().len()
+    let fragment = if u.value.fragment is .Some(f) { end - f.len() - 1 } else { end }
+    let query = if u.value.query is .Some(q) { fragment - q.len() - 1 } else { fragment }
+    let path = query - u.path().len()
+    match boundary {
+        .BeforeScheme => 0,
+        .AfterScheme => scheme,
+        .BeforeUsername => auth,
+        .AfterUsername => user,
+        .BeforePassword => if credentials > user { user + 1 } else { user },
+        .AfterPassword => credentials,
+        .BeforeHost => host,
+        .AfterHost => hostname,
+        .BeforePort => if u.port().is_some() { hostname + 1 } else { hostname },
+        .AfterPort => if u.port().is_some() { path } else { hostname },
+        .BeforePath => path,
+        .AfterPath => query,
+        .BeforeQuery => if query < fragment { query + 1 } else { query },
+        .AfterQuery => fragment,
+        .BeforeFragment => if fragment < end { fragment + 1 } else { end },
+        .AfterFragment => end,
+    }
+}
+
+pub fn Url.slice(u: Url, first: Position, last: Position) -> view str from { u } fails { Error } {
+    let start = u.position(first)
+    let end = u.position(last)
+    if start > end { fail .ReversedRange }
+    u.value.text[start..end]
+}
+
+pub fn Url.authority(u: Url) -> view str from { u } {
+    u.value.text[u.position(.BeforeUsername)..u.position(.AfterPort)]
+}
+
+impl std.Json for Url {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.as_str())
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Url fails { std.json.Bad } {
+        Url.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Url fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let text = std.json.get_str(bytes, mut at)?
+        let .Ok(parsed) = try parse(text) else {
+            fail std.json.Bad { at: start, field: .None, expected: "absolute URL", found: .Other }
+        }
+        parsed
+    }
+
+    fn absent() -> Url fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "absolute URL", found: .Missing }
+    }
+}

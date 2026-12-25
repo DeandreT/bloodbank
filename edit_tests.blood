@@ -1,0 +1,64 @@
+namespace porta
+
+test "credential delimiters cannot create a second authority or path" {
+    let u = parse("https://lab.example:81/a?q#here")?
+    u.set_username("a@b:c")?
+    u.set_password(.Some("a/b?#:"))?
+    assert u.username() == "a%40b%3Ac"
+    assert u.password() == .Some("a%2Fb%3F%23%3A")
+    assert u.origin() == "https://lab.example:81"
+    u.set_username("")?
+    assert u.authority() == ":a%2Fb%3F%23%3A@lab.example:81"
+    u.set_password(.None)?
+    assert u.as_str() == "https://lab.example:81/a?q#here"
+}
+
+test "host port and scheme mutations renormalize and reject structural input atomically" {
+    let u = parse("https://lab.example:80/a")?
+    u.set_scheme("HTTP")?
+    assert u.port().is_none()
+    u.set_port(.Some(65535))?
+    u.set_host(.Some("bücher.example"))?
+    assert u.authority() == "xn--bcher-kva.example:65535"
+    u.set_ip_host(.V6(std.sys.Ipv6Addr.LOCALHOST))?
+    assert u.authority() == "[::1]:65535"
+    u.set_port(.Some(80))?
+    let before = u.as_str().clone()
+    let bad: Vec<str> = ["", "a/b", "a@b", "a:9", "[::1]:2", "a#b", "a?b", "a\nb"]
+    for name in bad {
+        assert (try u.set_host(.Some(name.clone()))).is_err()
+        assert u.as_str() == before
+    }
+    assert (try u.set_host(.None)).is_err()
+    assert (try u.set_scheme("urn")).is_err()
+    assert u.as_str() == before
+}
+
+test "non-special authority can be added or removed without changing path" {
+    let u = parse("demo:/a?b")?
+    u.set_host(.Some("Node"))?
+    u.set_username("operator")?
+    u.set_port(.Some(19))?
+    assert u.as_str() == "demo://operator@Node:19/a?b"
+    u.set_host(.None)?
+    assert u.as_str() == "demo:/a?b"
+}
+
+test "structural path edits and literal segments use distinct escaping" {
+    let u = parse("https://lab.example/?q#anchor")?
+    u.set_path("a/../b%2Fc/d?#/")?
+    assert u.path() == "/b%2Fc/d%3F%23/"
+    u.pop_if_empty()?
+    u.push_segment("p/%2F")?
+    u.push_segment("..")?
+    assert u.path() == "/b%2Fc/d%3F%23/p%2F%252F"
+    let segments = u.path_segments() ?? []
+    assert segments.len() == 3
+    assert decode(segments[2])? == "p/%2F"
+    u.pop_segment()?
+    u.set_query(.Some("x=one two#"))?
+    u.set_fragment(.Some("new #part"))?
+    assert u.as_str() == "https://lab.example/b%2Fc/d%3F%23?x=one%20two%23#new%20#part"
+    u.set_fragment(.None)?
+    assert u.fragment().is_none()
+}

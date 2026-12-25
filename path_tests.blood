@@ -1,0 +1,44 @@
+namespace porta
+
+test "relative references are checked against the target" {
+    let base = parse("https://lab.example/a/b/list?old#old")?
+    let page = base.join("../books/first?lang=fi#title")?
+    assert page.as_str() == "https://lab.example/a/books/first?lang=fi#title"
+    assert base.make_relative(page) == .Some("../books/first?lang=fi#title")
+    let refs: Vec<str> = ["", "#top", "?", "./", "/", "list", "./a:b", "../", "a//b", "?#"]
+    for reference in refs {
+        let target = base.join(reference)?
+        let relative = base.make_relative(target)
+        assert relative.is_some()
+        assert base.join(relative ?? "")? == target
+    }
+    assert base.make_relative(base.join("//other.example/")?).is_none()
+}
+
+test "file path text preserves literal separators percent signs and Unicode" {
+    let path = "/assets/a b/北%20?#.txt"
+    let u = from_file_path(path)?
+    assert u.as_str() == "file:///assets/a%20b/%E5%8C%97%2520%3F%23.txt"
+    assert u.to_file_path()? == path
+    let dir = from_directory_path("/assets")?
+    assert dir.join("note")?.to_file_path()? == "/assets/note"
+    assert parse("file://localhost/tmp/log")?.to_file_path()? == "/tmp/log"
+    assert (try from_file_path("assets")).is_err()
+    assert (try from_directory_path("")).is_err()
+    let invalid: Vec<str> = ["file://remote/share", "file:///a%2Fb", "file:///%00", "file:///%FF", "https://lab.example/"]
+    for input in invalid {
+        let bad = parse(input)?
+        assert (try bad.to_file_path()).is_err()
+    }
+}
+
+test "drive and UNC conversions keep share and drive boundaries" {
+    let drive = from_windows_path(r"D:\drafts\a b.txt")?
+    assert drive.as_str() == "file:///D:/drafts/a%20b.txt"
+    assert drive.to_windows_path()? == r"D:\drafts\a b.txt"
+    let share = from_windows_path(r"\\files.example\public\readme")?
+    assert share.as_str() == "file://files.example/public/readme"
+    assert share.to_windows_path()? == r"\\files.example\public\readme"
+    assert (try from_windows_path("D:relative")).is_err()
+    assert (try from_windows_path(r"\\files.example")).is_err()
+}
