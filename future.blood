@@ -10,7 +10,7 @@ pub fn Stream.first<S, T>(move input: Stream<S, T>) -> Future<S, T> {
     Future { input }
 }
 
-pub fn lazy<S, T>(move state: S, step: fn(mut S) -> Result<Poll<T>, Error>)
+pub fn lazy<S, T>(move state: S, step: fn(mut S) -> Result<Poll<T>, Error> from {})
     -> Future<Steps<S, T>, T> {
     unfold(move state, step).first()
 }
@@ -23,7 +23,7 @@ pub fn ready<T>(move x: T) -> Future<Items<T>, T> {
 
 pub fn Future.is_done<S, T>(f: Future<S, T>) -> bool { f.done }
 
-pub fn Future.poll<S: Source<T>, T>(mut f: Future<S, T>) -> Poll<T> fails { Error } {
+pub fn Future.poll<S: Source<T>, T>(mut f: Future<S, T>) -> Poll<T> from {} fails { Error } {
     if f.done { return .End }
     f.done = true
     let step = f.input.poll()?
@@ -33,7 +33,7 @@ pub fn Future.poll<S: Source<T>, T>(mut f: Future<S, T>) -> Poll<T> fails { Erro
 }
 
 pub fn Future.poll_until<S: Source<T>, T>(mut f: Future<S, T>, stop: std.tasks.CancelSource)
-    -> Poll<T> fails { Error } {
+    -> Poll<T> from {} fails { Error } {
     if f.done { return .End }
     if stop.is_cancelled() {
         f.done = true
@@ -43,19 +43,19 @@ pub fn Future.poll_until<S: Source<T>, T>(mut f: Future<S, T>, stop: std.tasks.C
 }
 
 impl<S: Source<T>, T> Source<T> for Future<S, T> {
-    fn pull(mut f: Self) -> Poll<T> fails { Error } { f.poll()? }
+    fn pull(mut f: Self) -> Poll<T> from {} fails { Error } { f.poll()? }
 }
 
 pub fn Future.into_stream<S: Source<T>, T>(move f: Future<S, T>) -> Stream<Future<S, T>, T> {
     stream(move f)
 }
 
-pub fn Future.map<S: Source<T>, T, U>(move f: Future<S, T>, apply: fn(T) -> U)
+pub fn Future.map<S: Source<T>, T, U>(move f: Future<S, T>, apply: fn(T) -> U from {})
     -> Future<Mapped<Future<S, T>, T, U>, U> {
     f.into_stream().map(apply).first()
 }
 
-pub fn Future.try_map<S: Source<T>, T, U>(move f: Future<S, T>, apply: fn(T) -> Result<U, Error>)
+pub fn Future.try_map<S: Source<T>, T, U>(move f: Future<S, T>, apply: fn(T) -> Result<U, Error> from {})
     -> Future<Checked<Future<S, T>, T, U>, U> {
     f.into_stream().try_map(apply).first()
 }
@@ -68,7 +68,7 @@ pub fn Future.boxed<S: Source<T>, T>(move f: Future<S, T>) -> Future<Boxed<S, T>
 }
 
 impl<S: Source<T>, T> Source<T> for Boxed<S, T> {
-    fn pull(mut s: Self) -> Poll<T> fails { Error } {
+    fn pull(mut s: Self) -> Poll<T> from {} fails { Error } {
         let slot = s.slot.view_of_mut()
         slot[0].poll()?
     }
@@ -76,14 +76,16 @@ impl<S: Source<T>, T> Source<T> for Boxed<S, T> {
 
 pub struct Then<S, T, R, U> {
     priv input: Stream<S, T>,
-    priv start: fn(T) -> Future<R, U>,
-    priv active: Option<Future<R, U>> = .None,
+    priv start: fn(T) -> Future<R, U> from {},
+    // At most one child. Popping moves callback-backed state out without a replacement.
+    priv active: Vec<Future<R, U>>,
 }
 
-impl<S: Source<T>, T, R: Source<U> + std.Storable, U: std.Storable> Source<U> for Then<S, T, R, U> {
-    fn pull(mut s: Self) -> Poll<U> fails { Error } {
+impl<S: Source<T>, T, R: Source<U>, U> Source<U> for Then<S, T, R, U> {
+    fn pull(mut s: Self) -> Poll<U> from {} fails { Error } {
         let start = s.start
-        let child = match s.active.take() {
+        let active = s.active.try_pop()
+        let child = match move active {
             .Some(f) => f,
             .None => match s.input.poll()? {
                 .Pending => return .Pending,
@@ -92,19 +94,19 @@ impl<S: Source<T>, T, R: Source<U> + std.Storable, U: std.Storable> Source<U> fo
             },
         }
         let result = child.poll()?
-        if result is .Pending { s.active = .Some(child) }
+        if result is .Pending { s.active.push(move child) }
         result
     }
 }
 
-pub fn Stream.then<S: Source<T>, T, R: Source<U> + std.Storable, U: std.Storable>(
-    move input: Stream<S, T>, start: fn(T) -> Future<R, U>
+pub fn Stream.then<S: Source<T>, T, R: Source<U>, U>(
+    move input: Stream<S, T>, start: fn(T) -> Future<R, U> from {}
 ) -> Stream<Then<S, T, R, U>, U> {
-    stream(Then { input, start })
+    stream(Then { input, start, active: [] })
 }
 
-pub fn Future.then<S: Source<T>, T, R: Source<U> + std.Storable, U: std.Storable>(
-    move f: Future<S, T>, start: fn(T) -> Future<R, U>
+pub fn Future.then<S: Source<T>, T, R: Source<U>, U>(
+    move f: Future<S, T>, start: fn(T) -> Future<R, U> from {}
 ) -> Future<Then<Future<S, T>, T, R, U>, U> {
     f.into_stream().then(start).first()
 }
@@ -114,7 +116,7 @@ pub enum Winner<T> { Left { value: T }, Right { value: T } }
 
 /// Prefer the left on ties. Both handles stay with the caller.
 pub fn select<A: Source<T>, B: Source<T>, T>(mut left: Future<A, T>, mut right: Future<B, T>)
-    -> Poll<Winner<T>> fails { Error } {
+    -> Poll<Winner<T>> from {} fails { Error } {
     if left.poll()? is .Item(x) { return .Item(.Left(x)) }
     if right.poll()? is .Item(y) { return .Item(.Right(y)) }
     if left.is_done() && right.is_done() { .End } else { .Pending }
@@ -172,12 +174,15 @@ priv fn advance<S: Source<T>, T>(move slot: Slot<S, T>) -> Slot<S, T> {
 }
 
 /// At most one poll per job. Rotate pending jobs for fairness in completion order.
-pub fn Window.poll<S: Source<T>, T>(mut w: Window<S, T>) -> Poll<T> fails { Error } {
+pub fn Window.poll<S: Source<T>, T>(mut w: Window<S, T>) -> Poll<T> from {} fails { Error } {
     let n = w.len()
     if n == 0 { return .End }
     for i in 0..n {
-        let .Some(slot) = w.slots.pop_front() else { fail .MissingValue }
-        let next = advance(move slot)
+        let front = w.slots.pop_front()
+        let next = match move front {
+            .Some(slot) => advance(move slot),
+            .None => fail .MissingValue,
+        }
         if w.order is .Completion || i == 0 {
             match move next {
                 .Finished(r) => return .Item(r?),
@@ -196,9 +201,10 @@ pub struct Buffered<A, S, T> {
 }
 
 impl<A: Source<Future<S, T>>, S: Source<T>, T> Source<T> for Buffered<A, S, T> {
-    fn pull(mut s: Self) -> Poll<T> fails { Error } {
+    fn pull(mut s: Self) -> Poll<T> from {} fails { Error } {
         while s.active.has_room() {
-            match s.input.poll()? {
+            let step = s.input.poll()?
+            match move step {
                 .End => break,
                 .Pending => break,
                 .Item(job) => { let _ = s.active.offer(move job) },

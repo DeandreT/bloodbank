@@ -18,11 +18,11 @@ pub fn prices() -> Vec<u64> fails { graft.Error } {
 }
 ```
 
-This finite input yields `[24, 27]`. `collect` appends to the caller's vector. `fold` updates a caller-owned accumulator through a callback returning `Result<(), graft.Error>`. Both return `true` at end and yield after at most 64 pulls. A failure preserves the accumulated prefix. `try_map` consumes a rejected item and lets the caller resume on the next item.
+This finite input yields `[24, 27]`. `collect` appends to the caller's vector. `fold` passes a mutable accumulator and an owned item to a callback with signature `(mut A, move T) -> Result<(), graft.Error> from {}`. Both return `true` at end and yield after at most 64 pulls. A failure preserves the accumulated prefix. `try_map` consumes a rejected item and lets the caller resume on the next item.
 
 `poll()` returns `.Item(value)`, `.Pending` or `.End`. A stream stays ended. `take(0)` never polls its input. `chain` waits for the left stream to end. `merge` alternates which side gets the first chance and checks the other side on pending. `then` holds one child future until completion.
 
-For external inputs, arrange notification before checking readiness and yield to the event loop on pending. Avoid spinning on an idle source. Reschedule promptly when an adapter yields for its work budget, including after 64 consecutive filter misses. Implement `graft.Source<T>` for custom state or pass `unfold` a state and a noncapturing step function. Stored functions return explicit `Result` values for fallible work.
+For external inputs, arrange notification before checking readiness and yield to the event loop on pending. Avoid spinning on an idle source. Reschedule promptly when an adapter yields for its work budget, including after 64 consecutive filter misses. Implement `graft.Source<T>` for custom state or pass `unfold` a state and a noncapturing step function. A `pull` result must own its data (`from {}`). Stored transforms and steps must also produce owned results. Use explicit `Result` values for fallible work.
 
 ## Drive several futures
 
@@ -36,8 +36,11 @@ priv fn countdown(mut n: u64) -> Result<graft.Poll<str>, graft.Error> {
 }
 
 pub fn harvest() -> Vec<str> fails { graft.Error } {
-    let jobs = graft.items([graft.lazy(2u64, countdown), graft.lazy(0u64, countdown)])
-    let stream = graft.buffered(move jobs, 2, .Completion)?
+    let jobs: Vec<graft.Future<graft.Steps<u64, str>, str>> = [
+        graft.lazy(2u64, countdown),
+        graft.lazy(0u64, countdown),
+    ]
+    let stream = graft.buffered(graft.items(move jobs), 2, .Completion)?
     let out: Vec<str> = []
     while !stream.collect(mut out)? {}
     out

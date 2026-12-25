@@ -40,19 +40,19 @@ test "a failed mapping consumes only the rejected item" {
 test "fold preserves partial work across pending and rejection" {
     let s = unfold(0u64, intermittent)
     let total: u64 = 0
-    let a = s.fold(mut total) { mut sum, x =>
+    let a = s.fold(mut total) { mut sum, move x =>
         sum += x
         .Ok(())
     }?
     assert !a
     assert total == 0
-    let b = s.fold(mut total) { mut sum, x =>
+    let b = s.fold(mut total) { mut sum, move x =>
         sum += x
         .Ok(())
     }?
     assert !b
     assert total == 2
-    let failed = try s.fold(mut total, { mut sum, x =>
+    let failed = try s.fold(mut total, { mut sum, move x =>
         if x == 4 { return .Err(.Rejected(x)) }
         sum += x
         .Ok(())

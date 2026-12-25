@@ -48,8 +48,8 @@ test "completion order releases the second job first" {
 }
 
 test "buffer bounds exclude an immediately ready third task" {
-    let jobs = items([delayed(1, 1), delayed(2, 1), delayed(3, 0)])
-    let s = buffered(move jobs, 2, .Completion)?
+    let jobs: Vec<Future<Steps<Delay, u64>, u64>> = [delayed(1, 1), delayed(2, 1), delayed(3, 0)]
+    let s = buffered(items(move jobs), 2, .Completion)?
     assert s.poll()? is .Pending
     assert s.poll()? == .Item(1)
     assert s.poll()? == .Item(2)
@@ -58,8 +58,8 @@ test "buffer bounds exclude an immediately ready third task" {
 }
 
 test "input order defers a completed failure without polling it twice" {
-    let jobs = items([delayed(1, 1), delayed(0, 0), delayed(3, 0)])
-    let s = buffered(move jobs, 2, .Input)?
+    let jobs: Vec<Future<Steps<Delay, u64>, u64>> = [delayed(1, 1), delayed(0, 0), delayed(3, 0)]
+    let s = buffered(items(move jobs), 2, .Input)?
     assert s.poll()? is .Pending
     assert s.poll()? == .Item(1)
     let bad = try s.poll()

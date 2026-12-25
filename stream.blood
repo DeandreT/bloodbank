@@ -16,9 +16,9 @@ pub enum Poll<T> {
     End,
 }
 
-/// Pending leaves the cursor live. End is permanent. An error consumes one step.
+/// Items own their data. Pending leaves the cursor live. End is permanent.
 pub trait Source<T> {
-    fn pull(mut s: Self) -> Poll<T> fails { Error };
+    fn pull(mut s: Self) -> Poll<T> from {} fails { Error };
 }
 
 pub struct Stream<S, T> {
@@ -39,7 +39,7 @@ pub fn Stream.take<S, T>(move s: Stream<S, T>, count: u64) -> Stream<S, T> {
     Stream { remaining: std.num.min(s.remaining, count), ..s }
 }
 
-pub fn Stream.poll<S: Source<T>, T>(mut s: Stream<S, T>) -> Poll<T> fails { Error } {
+pub fn Stream.poll<S: Source<T>, T>(mut s: Stream<S, T>) -> Poll<T> from {} fails { Error } {
     if s.is_done() { return .End }
     let step = Source.pull(mut s.source)?
     if step is .End { s.ended = true }
@@ -48,7 +48,7 @@ pub fn Stream.poll<S: Source<T>, T>(mut s: Stream<S, T>) -> Poll<T> fails { Erro
 }
 
 pub fn Stream.poll_until<S: Source<T>, T>(mut s: Stream<S, T>, stop: std.tasks.CancelSource)
-    -> Poll<T> fails { Error } {
+    -> Poll<T> from {} fails { Error } {
     if s.is_done() { return .End }
     if stop.is_cancelled() {
         s.ended = true
@@ -57,47 +57,47 @@ pub fn Stream.poll_until<S: Source<T>, T>(mut s: Stream<S, T>, stop: std.tasks.C
     s.poll()?
 }
 
-pub struct Items<T> { priv queue: std.VecDeque<T> }
+pub struct Items<T> { priv reversed: Vec<T> }
 
 impl<T> Source<T> for Items<T> {
-    fn pull(mut s: Self) -> Poll<T> fails { Error } {
-        match s.queue.pop_front() {
-            .Some(x) => .Item(x),
+    fn pull(mut s: Self) -> Poll<T> from {} fails { Error } {
+        let item = s.reversed.try_pop()
+        match move item {
+            .Some(x) => .Item(move x),
             .None => .End,
         }
     }
 }
 
 pub fn items<T>(move values: Vec<T>) -> Stream<Items<T>, T> {
-    let queue: std.VecDeque<T> = std.VecDeque.new()
-    for x in move values { queue.push_back(move x) }
-    stream(Items { queue })
+    values.reverse()
+    stream(Items { reversed: values })
 }
 
 pub struct Steps<S, T> {
     priv state: S,
-    priv next: fn(mut S) -> Result<Poll<T>, Error>,
+    priv next: fn(mut S) -> Result<Poll<T>, Error> from {},
 }
 
 impl<S, T> Source<T> for Steps<S, T> {
-    fn pull(mut s: Self) -> Poll<T> fails { Error } {
+    fn pull(mut s: Self) -> Poll<T> from {} fails { Error } {
         let next = s.next
         next(mut s.state)?
     }
 }
 
-pub fn unfold<S, T>(move state: S, next: fn(mut S) -> Result<Poll<T>, Error>)
+pub fn unfold<S, T>(move state: S, next: fn(mut S) -> Result<Poll<T>, Error> from {})
     -> Stream<Steps<S, T>, T> {
     stream(Steps { state, next })
 }
 
 pub struct Mapped<S, T, U> {
     priv input: Stream<S, T>,
-    priv apply: fn(T) -> U,
+    priv apply: fn(T) -> U from {},
 }
 
 impl<S: Source<T>, T, U> Source<U> for Mapped<S, T, U> {
-    fn pull(mut s: Self) -> Poll<U> fails { Error } {
+    fn pull(mut s: Self) -> Poll<U> from {} fails { Error } {
         let apply = s.apply
         match s.input.poll()? {
             .Pending => .Pending,
@@ -107,18 +107,18 @@ impl<S: Source<T>, T, U> Source<U> for Mapped<S, T, U> {
     }
 }
 
-pub fn Stream.map<S: Source<T>, T, U>(move s: Stream<S, T>, apply: fn(T) -> U)
+pub fn Stream.map<S: Source<T>, T, U>(move s: Stream<S, T>, apply: fn(T) -> U from {})
     -> Stream<Mapped<S, T, U>, U> {
     stream(Mapped { input: s, apply })
 }
 
 pub struct Checked<S, T, U> {
     priv input: Stream<S, T>,
-    priv apply: fn(T) -> Result<U, Error>,
+    priv apply: fn(T) -> Result<U, Error> from {},
 }
 
 impl<S: Source<T>, T, U> Source<U> for Checked<S, T, U> {
-    fn pull(mut s: Self) -> Poll<U> fails { Error } {
+    fn pull(mut s: Self) -> Poll<U> from {} fails { Error } {
         let apply = s.apply
         match s.input.poll()? {
             .Pending => .Pending,
@@ -128,7 +128,7 @@ impl<S: Source<T>, T, U> Source<U> for Checked<S, T, U> {
     }
 }
 
-pub fn Stream.try_map<S: Source<T>, T, U>(move s: Stream<S, T>, apply: fn(T) -> Result<U, Error>)
+pub fn Stream.try_map<S: Source<T>, T, U>(move s: Stream<S, T>, apply: fn(T) -> Result<U, Error> from {})
     -> Stream<Checked<S, T, U>, U> {
     stream(Checked { input: s, apply })
 }
@@ -139,7 +139,7 @@ pub struct Filtered<S, T> {
 }
 
 impl<S: Source<T>, T> Source<T> for Filtered<S, T> {
-    fn pull(mut s: Self) -> Poll<T> fails { Error } {
+    fn pull(mut s: Self) -> Poll<T> from {} fails { Error } {
         let keep = s.keep
         // Yield control even when an infinite input rejects every item.
         for i in 0..64 {
@@ -166,7 +166,7 @@ pub struct Pair<A, B, T> {
 }
 
 impl<A: Source<T>, B: Source<T>, T> Source<T> for Pair<A, B, T> {
-    fn pull(mut s: Self) -> Poll<T> fails { Error } {
+    fn pull(mut s: Self) -> Poll<T> from {} fails { Error } {
         if !s.alternate {
             let first = s.left.poll()?
             if first is .End { return s.right.poll()? }
@@ -194,12 +194,13 @@ pub fn Stream.merge<A: Source<T>, B: Source<T>, T>(move left: Stream<A, T>, move
 
 /// Accumulators live with the caller across pending steps and recoverable failures.
 pub fn Stream.fold<S: Source<T>, T, A>(mut s: Stream<S, T>, mut acc: A,
-    reduce: (mut A, T) -> Result<(), Error>) -> bool fails { Error } {
+    reduce: (mut A, move T) -> Result<(), Error> from {}) -> bool fails { Error } {
     for i in 0..64 {
-        match s.poll()? {
+        let step = s.poll()?
+        match move step {
             .End => return true,
             .Pending => return false,
-            .Item(x) => { reduce(mut acc, x)? },
+            .Item(x) => { reduce(mut acc, move x)? },
         }
     }
     s.is_done()
@@ -208,7 +209,8 @@ pub fn Stream.fold<S: Source<T>, T, A>(mut s: Stream<S, T>, mut acc: A,
 pub fn Stream.collect<S: Source<T>, T>(mut s: Stream<S, T>, mut out: Vec<T>)
     -> bool fails { Error } {
     for i in 0..64 {
-        match s.poll()? {
+        let step = s.poll()?
+        match move step {
             .End => return true,
             .Pending => return false,
             .Item(x) => out.push(move x),
