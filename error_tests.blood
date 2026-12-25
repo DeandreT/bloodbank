@@ -105,7 +105,7 @@ priv struct Mismatch<T: Show + Discard> {
 }
 
 impl<T: Show> pathotype.Error for Mismatch<T> {
-    fn report(x: Self) -> Report from {} {
+    fn report(x: Self) -> Report {
         let text = CheckMessage { value: std.text.show(x.value) }
         Report.new("Mismatch", display(text))
     }

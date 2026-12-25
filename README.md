@@ -75,7 +75,7 @@ pub struct Interval {
 }
 
 impl pathotype.Error for Interval {
-    fn report(x: Self) -> pathotype.Report from {} {
+    fn report(x: Self) -> pathotype.Report {
         let distance = if x.start > x.finish { x.start - x.finish } else { 0 }
         pathotype.Report.new("Interval", "start is $distance ticks late")
     }
@@ -155,7 +155,7 @@ pub struct OutOfRange<T: Show + Discard> {
 }
 
 impl<T: Show> pathotype.Error for OutOfRange<T> {
-    fn report(x: Self) -> pathotype.Report from {} {
+    fn report(x: Self) -> pathotype.Report {
         pathotype.Report.new("OutOfRange", "unexpected value: ${x.value}")
     }
 }
