@@ -20,7 +20,6 @@ pub enum AlphabetError {
     NonPrintable { at: u64, byte: u8 }
 }
 
-@derive(Copy)
 pub struct Alphabet {
     priv digits: [u8; 64]
     priv values: [u8; 256]
@@ -42,7 +41,7 @@ pub fn Alphabet.parse(symbols: str) -> Alphabet fails { AlphabetError } {
 
 pub fn Alphabet.to_str(a: Alphabet) -> str {
     let s = ""
-    for i in 0..64 { s.push_byte(a.digits[i]) }
+    for i in 0..64 { s.push_ascii(std.text.Ascii(a.digits[i])) }
     s
 }
 
@@ -80,7 +79,6 @@ pub fn Alphabet.bin_hex() -> Alphabet {
     known("!\"#\u{24}%&'()*+,-012345689@ABCDEFGHIJKLMNPQRSTUVXYZ[`abcdefhijklmpqr")
 }
 
-@derive(Copy)
 pub struct Engine { pub alphabet: Alphabet, pub config: Config }
 
 pub fn standard() -> Engine { Engine { alphabet: Alphabet.standard(), config: Config {} } }
@@ -139,7 +137,7 @@ pub fn Engine.append_encoded(e: Engine, src: [u8], mut text: str) {
     while pos < src.len {
         let end = pos + std.num.min(src.len - pos, 3)
         let n = pack(e, src[pos..end], mut block[0..4])
-        for i in 0..n { text.push_byte(block[i]) }
+        for i in 0..n { text.push_ascii(std.text.Ascii(block[i])) }
         pos = end
     }
 }

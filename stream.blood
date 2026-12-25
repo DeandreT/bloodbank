@@ -30,7 +30,7 @@ pub struct Writer {
 }
 
 pub fn Engine.writer(e: Engine) -> Writer {
-    Writer { engine: e, raw: [0; 3], encoded: [0; 4] }
+    Writer { engine: e.clone(), raw: [0; 3], encoded: [0; 4] }
 }
 
 priv fn queue(mut w: Writer) {

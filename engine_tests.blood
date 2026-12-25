@@ -47,6 +47,16 @@ test "custom tables accept space and preserve digit order" {
     assert reserved.err() == .Some(AlphabetError.Reserved { at: 63 })
     let control = try Alphabet.parse("${prefix}\n")
     assert control.err() == .Some(AlphabetError.NonPrintable { at: 63, byte: '\n' })
+    let upper = Alphabet.parse("${prefix}~")?
+    assert upper.to_str() == "${prefix}~"
+    let high = Engine { alphabet: upper, config: Config {} }
+    let ones: Vec<u8> = [255, 255, 255]
+    assert high.encode(ones) == "~~~~"
+    assert high.decode("~~~~")? == ones
+    let del = try Alphabet.parse("${prefix}\u{7f}")
+    assert del.err() == .Some(AlphabetError.NonPrintable { at: 63, byte: 127 })
+    let multi = try Alphabet.parse("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789é")
+    assert multi.err() == .Some(AlphabetError.NonPrintable { at: 62, byte: 195 })
 }
 
 test "all built-in alphabets round trip every octet" {

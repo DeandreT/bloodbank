@@ -28,6 +28,10 @@ excluding `=`. The first symbol represents zero. `to_str()` gives the ordered
 symbols back. `Alphabet` also provides `standard`, `url`, `imap`, `bin_hex`,
 `crypt` and `bcrypt` tables. These select only the symbol order.
 
+An engine owns its alphabet. Methods borrow the engine, so you can reuse it
+across calls. Each stream keeps its own snapshot. Use `a.clone()` when you
+need to place the same custom alphabet in two engines.
+
 ```blood
 test "accept shorter suffixes but emit canonical padding" {
     let a = globin.Alphabet.parse("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789~.")?

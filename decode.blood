@@ -17,7 +17,7 @@ pub struct Decoder {
     priv last: u8 = 0
 }
 
-pub fn Engine.decoder(e: Engine) -> Decoder { Decoder { engine: e } }
+pub fn Engine.decoder(e: Engine) -> Decoder { Decoder { engine: e.clone() } }
 
 priv fn accept(mut d: Decoder, b: u8) -> bool fails { DecodeError } {
     let count = d.symbols % 4
