@@ -1,0 +1,294 @@
+/// Owned, structured diagnostics.
+namespace venogram;
+
+pub enum Value {
+    Empty,
+    Text(str),
+    Signed(i64),
+    Unsigned(u64),
+    Float(f64),
+    Bool(bool),
+    Bytes(Vec<u8>),
+    Error(str),
+}
+
+pub struct Field { pub key: str, pub value: Value }
+
+pub fn field(key: str, move value: Value) -> Field {
+    Field { key: key.clone(), value: move value }
+}
+
+pub fn message(text: str) -> Field { field("message", .Text(text.clone())) }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Event, Span }
+
+pub struct Metadata {
+    pub level: std.log.Level,
+    pub target: str,
+    pub name: str,
+    pub module_path: str = "",
+    pub file: str = "",
+    pub line: u64 = 0,
+}
+
+pub fn site(level: std.log.Level, target: str, name: str) -> Metadata {
+    Metadata { level, target: target.clone(), name: name.clone() }
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub struct Id { priv raw: u64 }
+
+pub fn Id.number(id: Id) -> u64 { id.raw }
+
+@derive(Copy, Eq, Show)
+pub enum Parent { Current, Root, Explicit(Id) }
+
+@derive(Copy, Eq, Show)
+pub enum Action { Event, Open, Enter, Exit, Update, Follows(Id), Close }
+
+/// Updates carry only changed fields. Open and Close carry full snapshots.
+pub struct Record {
+    pub action: Action,
+    pub metadata: Metadata,
+    pub id: Option<Id>,
+    pub parent: Option<Id>,
+    pub fields: Vec<Field>,
+}
+
+pub fn Record.find(r: Record, key: str) -> Option<Value> {
+    for f in r.fields {
+        if f.key == key { return .Some(f.value.clone()) }
+    }
+    .None
+}
+
+/// The subscriber can be shared across tasks. Check interest at each site.
+pub shareable service Subscriber default Subscriber.Silent {
+    fn enabled(kind: Kind, metadata: Metadata) -> bool;
+    fn observe(record: Record);
+}
+
+pub layer Subscriber.Silent: Subscriber {
+    fn enabled(_kind: Kind, _metadata: Metadata) -> bool { false }
+    fn observe(_record: Record) {}
+}
+
+pub struct Rule {
+    pub target: str,
+    pub minimum: Option<std.log.Level>,
+    pub kind: Option<Kind> = .None,
+}
+
+pub struct Filter {
+    pub minimum: Option<std.log.Level>,
+    pub rules: Vec<Rule> = [],
+}
+
+/// The last matching exact target wins. A missing threshold disables the site.
+pub fn Filter.allows(filter: Filter, kind: Kind, metadata: Metadata) -> bool {
+    let minimum = filter.minimum
+    for rule in filter.rules {
+        if rule.target != metadata.target { continue }
+        if rule.kind is .Some(k) {
+            if k != kind { continue }
+        }
+        minimum = rule.minimum
+    }
+    let .Some(level) = minimum else { return false }
+    metadata.level.severity() >= level.severity()
+}
+
+pub layer Subscriber.Filtered(filter: Filter): Subscriber needs { Subscriber } {
+    fn enabled(kind: Kind, metadata: Metadata) -> bool {
+        filter.allows(kind, metadata) && Subscriber.enabled(kind, metadata)
+    }
+    ..
+}
+
+/// A live gate affects new spans and events. Already opened spans still close.
+pub layer Subscriber.Switch(active: Atomic<bool>): Subscriber needs { Subscriber } {
+    fn enabled(kind: Kind, metadata: Metadata) -> bool {
+        active.load(.Acquire) && Subscriber.enabled(kind, metadata)
+    }
+    ..
+}
+
+/// The recorder owns its snapshots and can be shared by independent scopes.
+pub struct Recorder {
+    priv buffer: std.sync.Shared<std.sync.Mutex<Vec<Record>>>,
+}
+
+pub fn Recorder.new() -> Recorder {
+    Recorder { buffer: std.sync.Shared.new_mutex<Vec<Record>>([]) }
+}
+
+pub fn Recorder.snapshot(r: Recorder) -> Vec<Record> {
+    std.sync.Shared.with_mutex<Vec<Record>, Vec<Record>>(r.buffer) { rows => rows.clone() }
+}
+
+pub fn Recorder.drain(r: Recorder) -> Vec<Record> {
+    std.sync.Shared.with_mutex<Vec<Record>, Vec<Record>>(r.buffer) { rows =>
+        std.mem.replace(mut rows, [])
+    }
+}
+
+pub fn Recorder.close(move r: Recorder) {
+    let Recorder { buffer } = move r
+    std.sync.Shared.release_mutex<Vec<Record>>(move buffer)
+}
+
+pub layer Subscriber.Recording(recorder: Recorder): Subscriber {
+    fn enabled(_kind: Kind, _metadata: Metadata) -> bool { true }
+    fn observe(record: Record) {
+        std.sync.Shared.with_mutex<Vec<Record>, ()>(recorder.buffer) { rows =>
+            rows.push(record.clone())
+        }
+    }
+}
+
+/// One execution context per task. Use current to capture a parent for another task.
+pub service Context {
+    fn current() -> Option<Id>;
+    fn replace(id: Option<Id>) -> Option<Id>;
+}
+
+pub layer Context.Local: Context {
+    let active: std.cell.Cell<Option<Id>> = std.cell.Cell.new<Option<Id>>(.None)
+    fn current() -> Option<Id> { active.get() }
+    fn replace(id: Option<Id>) -> Option<Id> { active.replace(id) }
+}
+
+priv fn resolve(parent: Parent) -> Option<Id> needs { Context } {
+    match parent {
+        .Root => .None,
+        .Explicit(id) => .Some(id),
+        .Current => Context.current(),
+    }
+}
+
+priv fn publish(metadata: Metadata, move fields: Vec<Field>, parent: Parent) needs { Subscriber, Context } {
+    Subscriber.observe(Record {
+        action: .Event, metadata: metadata.clone(), id: .None,
+        parent: resolve(parent), fields: move fields,
+    })
+}
+
+pub fn event(metadata: Metadata, move fields: Vec<Field>, parent: Parent = .Current) needs { Subscriber, Context } {
+    if Subscriber.enabled(.Event, metadata) { publish(metadata, move fields, parent) }
+}
+
+pub fn event_lazy(metadata: Metadata, parent: Parent, build: () -> Vec<Field> fails E) needs { Subscriber, Context } fails E {
+    if Subscriber.enabled(.Event, metadata) { publish(metadata, build()?, parent) }
+}
+
+pub linear struct Span {
+    priv id: Option<Id>,
+    priv parent: Option<Id>,
+    priv metadata: Metadata,
+    priv fields: Vec<Field>,
+}
+
+pub fn Span.id(s: Span) -> Option<Id> { s.id }
+pub fn Span.parent(s: Span) -> Option<Id> { s.parent }
+pub fn Span.metadata(s: Span) -> view Metadata { s.metadata }
+
+pub fn Span.or_current(s: Span) -> Option<Id> needs { Context } {
+    if s.id.is_some() { s.id } else { Context.current() }
+}
+
+priv fn notify(s: Span, action: Action, move fields: Vec<Field>) needs { Subscriber } {
+    Subscriber.observe(Record {
+        action, metadata: s.metadata.clone(), id: s.id, parent: s.parent, fields: move fields,
+    })
+}
+
+pub fn span(metadata: Metadata, move fields: Vec<Field>, parent: Parent = .Current) -> Span needs { Subscriber, Context } {
+    let id: Option<Id> = if Subscriber.enabled(.Span, metadata) {
+        .Some(Id { raw: std.sync.next_unique_id() })
+    } else { .None }
+    let s = Span { id, parent: resolve(parent), metadata: metadata.clone(), fields: move fields }
+    if id.is_some() { notify(s, .Open, s.fields.clone()) }
+    move s
+}
+
+/// A causal edge does not change the parent or active context.
+pub fn Span.follows(s: Span, cause: Id) needs { Subscriber } {
+    let .Some(id) = s.id else { return }
+    if cause != id { notify(s, .Follows(cause), []) }
+}
+
+pub struct Undeclared { pub key: str }
+
+/// Validate the whole batch before changing any value.
+pub fn Span.record_all(mut s: Span, move updates: Vec<Field>) needs { Subscriber } fails { Undeclared } {
+    if s.id.is_none() || updates.is_empty() { return }
+    for update in updates {
+        let found = false
+        for f in s.fields {
+            if f.key == update.key {
+                found = true
+                break
+            }
+        }
+        if !found { fail Undeclared { key: update.key.clone() } }
+    }
+    for update in updates {
+        for f in mut s.fields {
+            if f.key == update.key { f.value = update.value.clone() }
+        }
+    }
+    notify(s, .Update, move updates)
+}
+
+pub fn Span.record(mut s: Span, key: str, move value: Value) needs { Subscriber } fails { Undeclared } {
+    s.record_all([field(key, move value)])?
+}
+
+priv fn leave(s: Span, previous: Option<Id>) needs { Subscriber, Context } {
+    let _ = Context.replace(previous)
+    notify(s, .Exit, [])
+}
+
+/// Restore the previous span on normal return and on propagated failures.
+pub fn Span.in_scope<R>(s: Span, body: () -> R fails E) -> R needs { Subscriber, Context } fails E {
+    if s.id.is_none() { return body()? }
+    let previous = Context.replace(s.id)
+    defer leave(s, previous)
+    notify(s, .Enter, [])
+    body()?
+}
+
+pub fn Span.close(move s: Span) needs { Subscriber } {
+    let Span { id, parent, metadata, fields } = move s
+    if id.is_some() {
+        Subscriber.observe(Record { action: .Close, id, parent, metadata: move metadata, fields: move fields })
+    }
+}
+
+/// A task owns its span between polls, but only enters it while stepping.
+pub linear struct Instrumented<S> {
+    priv scope: Span,
+    priv state: S,
+}
+
+pub fn instrument<S>(move scope: Span, move state: S) -> Instrumented<S> {
+    Instrumented<S> { scope: move scope, state: move state }
+}
+
+pub fn Instrumented.id<S>(task: Instrumented<S>) -> Option<Id> { task.scope.id() }
+
+/// Return None to yield, Some to complete. Finish or cancel with close.
+pub fn Instrumented.poll<S, R>(mut task: Instrumented<S>, step: (mut S) -> Option<R> fails E) -> Option<R> needs { Subscriber, Context } fails E {
+    if task.scope.id.is_none() { return step(mut task.state)? }
+    let previous = Context.replace(task.scope.id)
+    defer leave(task.scope, previous)
+    notify(task.scope, .Enter, [])
+    step(mut task.state)?
+}
+
+pub fn Instrumented.close<S>(move task: Instrumented<S>) -> S needs { Subscriber } {
+    let Instrumented { scope, state } = move task
+    scope.close()
+    move state
+}

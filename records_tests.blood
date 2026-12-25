@@ -1,0 +1,290 @@
+namespace venogram;
+
+test "event snapshots preserve type, source and arbitrary keys" {
+    let recorder = Recorder.new()
+    defer recorder.close()
+    provide { Context.Local, Subscriber.Recording(recorder) } {
+        let meta = Metadata {
+            name: "sample", target: "sensor", level: .Warn,
+            module_path: "lab", file: "probe.blood", line: 27,
+        }
+        event(meta, [
+            field("sample.count", .Unsigned(std.u64.MAX)), field("bias", .Signed(-3)),
+            field("valid", .Bool(false)), field("°C", .Float(1.25)),
+            field("raw:data", .Bytes([0, 255])), field("failure", .Error("offline")),
+            message("north"),
+        ])
+        meta.name = "changed"
+    }
+    let rows = recorder.snapshot()
+    assert rows.len() == 1
+    assert rows[0].metadata.name == "sample"
+    assert rows[0].metadata.level == .Warn
+    assert rows[0].metadata.target == "sensor"
+    assert rows[0].metadata.line == 27
+    assert rows[0].parent.is_none()
+    assert rows[0].id.is_none()
+    assert rows[0].action == .Event
+    assert rows[0].find("missing").is_none()
+    if rows[0].find("sample.count") is .Some(.Unsigned(value)) {
+        assert value == std.u64.MAX
+    } else { assert false }
+    assert rows[0].find("valid") is .Some(.Bool(false))
+    assert rows[0].find("message") is .Some(.Text("north"))
+    assert rows[0].find("failure") is .Some(.Error("offline"))
+    if rows[0].find("raw:data") is .Some(.Bytes(bytes)) {
+        assert bytes.len() == 2
+        assert bytes[1] == 255
+    } else { assert false }
+    if rows[0].find("°C") is .Some(.Float(value)) {
+        assert value == 1.25
+    } else { assert false }
+    if rows[0].find("bias") is .Some(.Signed(value)) {
+        assert value == -3
+    } else { assert false }
+    assert recorder.drain().len() == 1
+    assert recorder.snapshot().is_empty()
+}
+
+priv struct Interrupted {}
+
+priv fn interrupted() -> u64 needs { Subscriber, Context } fails { Interrupted } {
+    event(site(.Warn, "mill", "halt"), [])
+    fail Interrupted {}
+}
+
+priv fn early() -> u64 needs { Subscriber, Context } {
+    if Context.current().is_some() {
+        event(site(.Info, "mill", "ready"), [])
+        return 7
+    }
+    0
+}
+
+test "nested calls restore the parent on early return and failure" {
+    let recorder = Recorder.new()
+    defer recorder.close()
+    provide { Context.Local, Subscriber.Recording(recorder) } {
+        let outer = span(site(.Info, "mill", "shift"), [])
+        let parent = outer.id()
+        outer.in_scope() {
+            assert Context.current() == parent
+            let inner = span(site(.Debug, "mill", "cut"), [])
+            assert inner.parent() == parent
+            let value = inner.in_scope() { early() }
+            assert value == 7
+            assert Context.current() == parent
+            let result = inner.in_scope() { interrupted()? } ?? 9
+            assert result == 9
+            assert Context.current() == parent
+            inner.close()
+        }
+        assert Context.current().is_none()
+        outer.close()
+    }
+    let rows = recorder.drain()
+    assert rows.len() == 12
+    assert rows[0].action == .Open
+    assert rows[1].action == .Enter
+    assert rows[2].parent == rows[0].id
+    assert rows[3].action == .Enter
+    assert rows[4].parent == rows[2].id
+    assert rows[5].action == .Exit
+    assert rows[6].action == .Enter
+    assert rows[7].parent == rows[2].id
+    assert rows[8].action == .Exit
+    assert rows[9].action == .Close
+    assert rows[10].action == .Exit
+    assert rows[11].action == .Close
+}
+
+test "a rejected batch leaves every declared value intact" {
+    let recorder = Recorder.new()
+    defer recorder.close()
+    provide { Context.Local, Subscriber.Recording(recorder) } {
+        let s = span(site(.Info, "index", "scan"), [field("total", .Empty), field("ok", .Bool(false))])
+        defer s.close()
+        s.record("total", .Unsigned(4))?
+        let result = try s.record_all([field("total", .Unsigned(5)), field("typo", .Bool(true))])
+        if result is .Err(e) { assert e.key == "typo" } else { assert false }
+        s.record_all([field("ok", .Bool(true)), field("ok", .Bool(false))])?
+    }
+    let rows = recorder.drain()
+    assert rows.len() == 4
+    assert rows[0].find("total") is .Some(.Empty)
+    assert rows[1].action == .Update
+    assert rows[1].fields.len() == 1
+    assert rows[3].find("total") is .Some(.Unsigned(4))
+    assert rows[3].find("ok") is .Some(.Bool(false))
+}
+
+test "root and explicit parents are independent of causal edges" {
+    let recorder = Recorder.new()
+    defer recorder.close()
+    provide { Context.Local, Subscriber.Recording(recorder) } {
+        let a = span(site(.Trace, "job", "first"), [])
+        if a.id() is .Some(id) {
+            a.follows(id)
+            a.in_scope() {
+                let b = span(site(.Trace, "job", "second"), [], .Root)
+                b.follows(id)
+                b.in_scope() {
+                    event(site(.Info, "job", "detached"), [], .Root)
+                    event(site(.Info, "job", "reply"), [], .Explicit(id))
+                    event(site(.Info, "job", "local"), [])
+                }
+                b.close()
+            }
+        }
+        a.close()
+    }
+    let rows = recorder.snapshot()
+    assert rows.len() == 12
+    assert rows[2].parent.is_none()
+    if rows[3].action is .Follows(cause) {
+        assert rows[0].id == .Some(cause)
+    } else { assert false }
+    assert rows[5].parent.is_none()
+    assert rows[6].parent == rows[0].id
+    assert rows[7].parent == rows[2].id
+}
+
+test "kind and exact target override severity; disabled scopes are transparent" {
+    let recorder = Recorder.new()
+    defer recorder.close()
+    let filter = Filter {
+        minimum: .Some(.Warn),
+        rules: [
+            Rule { target: "wire", minimum: .None },
+            Rule { target: "wire", minimum: .Some(.Debug), kind: .Some(.Event) },
+        ],
+    }
+    provide { Context.Local, Subscriber.Recording(recorder), Subscriber.Filtered(filter) } {
+        let a = span(site(.Warn, "host", "root"), [])
+        let parent = a.id()
+        a.in_scope() {
+            let b = span(site(.Error, "wire", "hidden"), [])
+            assert b.id().is_none()
+            assert b.or_current() == parent
+            b.in_scope() {
+                event(site(.Debug, "wire", "visible"), [])
+                event(site(.Info, "wire.extra", "hidden"), [])
+                event_lazy(site(.Trace, "wire", "skipped"), .Current) {
+                    assert false
+                    []
+                }
+            }
+            b.close()
+        }
+        a.close()
+    }
+    let rows = recorder.drain()
+    assert rows.len() == 5
+    assert rows[2].metadata.name == "visible"
+    assert rows[2].parent == rows[0].id
+}
+
+test "a scoped subscriber override restores the previous destination" {
+    let first = Recorder.new()
+    defer first.close()
+    let second = Recorder.new()
+    defer second.close()
+    provide { Context.Local, Subscriber.Recording(first) } {
+        event(site(.Info, "lane", "one"), [])
+        provide { Subscriber.Recording(second) } {
+            event(site(.Info, "lane", "two"), [])
+        }
+        provide { Subscriber.Silent } {
+            event(site(.Error, "lane", "discard"), [])
+        }
+        event(site(.Info, "lane", "three"), [])
+    }
+    let rows = first.drain()
+    assert rows.len() == 2
+    assert rows[1].metadata.name == "three"
+    assert second.drain()[0].metadata.name == "two"
+}
+
+priv fn advance(mut count: u64) -> Option<u64> needs { Subscriber, Context } {
+    count += 1
+    event(site(.Debug, "queue", "step"), [field("ordinal", .Unsigned(count))])
+    if count == 2 { .Some(count) } else { .None }
+}
+
+test "interleaved pending and ready polls always restore the scheduler" {
+    let recorder = Recorder.new()
+    defer recorder.close()
+    provide { Context.Local, Subscriber.Recording(recorder) } {
+        let a = instrument(span(site(.Info, "queue", "a"), []), 0u64)
+        let b = instrument(span(site(.Info, "queue", "b"), []), 0u64)
+        let left = a.id()
+        let right = b.id()
+        assert left != right
+        let first = a.poll { count => advance(mut count) }
+        assert first.is_none()
+        assert Context.current().is_none()
+        let second = b.poll { count => advance(mut count) }
+        assert second.is_none()
+        assert Context.current().is_none()
+        let third = a.poll { count => advance(mut count) }
+        let fourth = b.poll { count => advance(mut count) }
+        assert third == .Some(2)
+        assert fourth == .Some(2)
+        assert Context.current().is_none()
+        let rows = recorder.drain()
+        assert rows.len() == 14
+        assert rows[3].parent == left
+        assert rows[6].parent == right
+        assert rows[9].parent == left
+        assert rows[12].parent == right
+        for i in 0..4 {
+            assert rows[2 + 3 * i].action == .Enter
+            assert rows[4 + 3 * i].action == .Exit
+        }
+        let done_a = a.close()
+        let done_b = b.close()
+        assert done_a == 2
+        assert done_b == 2
+    }
+    assert recorder.drain().len() == 2
+}
+
+test "changing interest at a repeated site preserves open span lifetimes" {
+    let recorder = Recorder.new()
+    defer recorder.close()
+    let active = Atomic.new<bool>(true)
+    provide { Context.Local, Subscriber.Recording(recorder), Subscriber.Switch(active) } {
+        let meta = site(.Error, "pump", "pulse")
+        let s = span(meta, [])
+        for i in 0..4 {
+            active.store(i % 2 == 0, .Release)
+            event(meta, [field("tick", .Unsigned(i))])
+        }
+        s.close()
+    }
+    let rows = recorder.drain()
+    assert rows.len() == 4
+    assert rows[1].find("tick") is .Some(.Unsigned(0))
+    assert rows[2].find("tick") is .Some(.Unsigned(2))
+    assert rows[3].action == .Close
+}
+
+test "a failed poll exits before cancellation" {
+    let recorder = Recorder.new()
+    defer recorder.close()
+    provide { Context.Local, Subscriber.Recording(recorder) } {
+        let task = instrument(span(site(.Info, "queue", "cancel"), []), 1u64)
+        let result: Option<u64> = task.poll { value =>
+            value += 1
+            .Some(interrupted()?)
+        } ?? .None
+        assert result.is_none()
+        assert Context.current().is_none()
+        let state = task.close()
+        assert state == 2
+    }
+    let rows = recorder.drain()
+    assert rows.len() == 5
+    assert rows[3].action == .Exit
+    assert rows[4].action == .Close
+}
