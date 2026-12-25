@@ -1,0 +1,161 @@
+namespace citrate;
+
+@derive(std.Json)
+priv struct Reading {
+    pub station: str,
+    pub count: u64,
+    pub active: bool,
+}
+
+@derive(std.Json)
+priv struct Envelope {
+    @std.Json(raw: true)
+    pub payload: str,
+}
+
+test "typed strings bytes and dynamic values agree" {
+    let original = Reading { station: "wharf", count: 24, active: true }
+    let bytes = encode_bytes(original)
+    let copy = decode_bytes<Reading>(bytes)?
+    assert copy.station == "wharf"
+    assert copy.count == 24 && copy.active
+    let value = to_value(copy)?
+    assert value.get("active")?.as_bool() == .Some(true)
+    assert from_value<Reading>(value)?.count == 24
+    assert decode<Reading>(pretty(original))?.station == "wharf"
+}
+
+test "wrong type carries the field and original line" {
+    let result = try decode<Reading>("{\"station\":\"a\",\n\"count\":false,\"active\":true}")
+    match result {
+        .Ok(_) => { assert false },
+        .Err(err) => {
+            assert err.kind == .Data
+            assert err.line == 2 && err.column > 1
+            assert err.field == .Some("count")
+        },
+    }
+}
+
+test "exact raw subtree retains escapes whitespace duplicate names and numeric spelling" {
+    let inner = "{ \"k\":1.2300E+03, \"k\":\"\\u0041\" }"
+    assert raw(" \t$inner\n")? == inner
+    let text = "{\"payload\":$inner}"
+    let packet = decode<Envelope>(text)?
+    assert packet.payload == inner
+    assert encode(packet) == text
+    let doc = document(text, 2)?
+    let selected = select(doc.root(), "/payload")?
+    assert std.text.from_utf8_slice(selected.raw_bytes())? == inner
+}
+
+test "unicode pair and null byte decode as scalars" {
+    let pair = parse("\"\\uD83D\\uDE80\"")?
+    assert pair.as_str() == .Some("🚀")
+    assert decode<str>("\"\\u0000\"")?.len() == 1
+    assert parse(encode("a\n\t\\\""))?.as_str() == .Some("a\n\t\\\"")
+}
+
+test "reject isolated and reversed surrogates in keys and values" {
+    let invalid: Vec<str> = ["\"\\uDC00\"", "\"\\uD800\"", "\"\\uDC00\\uD800\"", "{\"\\uD800\":0}"]
+    for text in invalid {
+        let result = try parse("[\n  $text]")
+        match result {
+            .Ok(_) => { assert false },
+            .Err(err) => {
+                assert err.kind == .Syntax
+                assert err.line == 2 && err.column >= 3
+                assert err.offset >= 4
+            },
+        }
+    }
+    let bytes: Vec<u8> = [34, 192, 175, 34]
+    let malformed = try parse_bytes(bytes)
+    assert malformed.is_err()
+}
+
+test "lossless numbers until explicit conversion" {
+    let digits = "1573384028896007123456789"
+    let big = parse(digits)?
+    assert encode(big) == digits
+    assert big.as_u64().is_none()
+    assert parse("18446744073709551615")?.as_u64() == .Some(std.u64.MAX)
+    assert parse("-9223372036854775808")?.as_i64() == .Some(std.i64.MIN)
+    assert parse("1e400")?.as_f64().is_none()
+    let spelling = "[-0,0.00100,6E+09,1e400,$digits]"
+    assert encode(parse(spelling)?) == spelling
+}
+
+test "finite bit patterns including signed zero and subnormals survive" {
+    let patterns: Vec<u64> = [0, 1, 0x8000000000000000, 0x3ff0000000000001, 0x7fefffffffffffff]
+    for bits in patterns {
+        let value = std.f64.from_bits(bits)
+        assert decode<f64>(encode(value))?.to_bits() == bits
+        assert from_value<f64>(to_value(value)?)?.to_bits() == bits
+    }
+    assert encode(std.f64.INFINITY) == "null"
+}
+
+test "invalid tokens trailing input and bad punctuation" {
+    let invalid: Vec<str> = ["", " ", "01", "1.", "1e", "+1", "NaN", "true false", "[]{}", "[1,]", "{a:1}", "\"a\nb\"", "\"\\x00\""]
+    for text in invalid {
+        let result = try parse(text)
+        assert result.is_err()
+    }
+}
+
+test "escaped duplicate overwrites first slot recursively" {
+    let text = "{\"z\":0,\"a\":{\"y\":1,\"b\":2,\"y\":3},\"\\u007a\":4}"
+    assert encode(parse(text)?) == "{\"z\":4,\"a\":{\"y\":3,\"b\":2}}"
+    assert encode(parse_with(text, .Sorted)?) == "{\"a\":{\"b\":2,\"y\":3},\"z\":4}"
+}
+
+test "map edits preserve shifted order and distinguish null" {
+    let fields = as_map(parse("{\"a\":0,\"d\":null,\"c\":3}")?)?
+    assert fields.get("d")?.is_null()
+    assert fields.get_view("missing").is_none()
+    assert fields.shift_remove("a").is_some()
+    fields.insert("b", .Bool { value: false })
+    assert encode(object(fields)) == "{\"d\":null,\"c\":3,\"b\":false}"
+    let items: Vec<std.json.Value> = [.Null, .Bool { value: true }]
+    assert pretty(array(items)) == "[\n  null,\n  true\n]"
+}
+
+test "pointer roots empty names escaped slashes and canonical indices" {
+    let root = parse("{\"\":{\"a/b\":[{\"~1\":null}]}}")?
+    assert pointer(root, "")? == root
+    assert pointer(root, "//a~1b/0/~01")?.is_null()
+    let invalid: Vec<str> = ["bad", "/~2", "//a~1b/00", "//a~1b/+0", "//a~1b/-", "//a~1b/18446744073709551616", "//a~1b/"]
+    for path in invalid {
+        let result = try pointer(root, path)
+        assert result.is_err()
+    }
+}
+
+test "flat document accepts deep arrays under an explicit budget" {
+    let text = ""
+    let path = ""
+    for _ in 0..512 {
+        text.push("[")
+        path.push("/0")
+    }
+    text.push("7")
+    for _ in 0..512 { text.push("]") }
+    let bounded = try parse(text)
+    assert bounded.is_err()
+    let doc = document(text, 512)?
+    assert select(doc.root(), path)?.as_u64() == .Some(7)
+    assert raw(text)? == text
+}
+
+test "pointer edits preserve sibling order and roll back on missing paths" {
+    let root = parse("{\"a\":[1,2,3],\"b\":true}")?
+    let old = replace(mut root, "/a/0", .Null)?
+    assert old.as_u64() == .Some(1)
+    let missing = try replace(mut root, "/a/1/x", .Null)
+    assert missing.is_err()
+    assert encode(root) == "{\"a\":[null,2,3],\"b\":true}"
+    let prior = replace(mut root, "", move old)?
+    assert prior.is_object()
+    assert root.as_u64() == .Some(1)
+}

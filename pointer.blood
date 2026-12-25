@@ -1,0 +1,136 @@
+namespace citrate;
+
+priv fn tokens(path: str) -> Vec<str> fails { NotFound } {
+    if path.is_empty() { return [] }
+    if !path.starts_with("/") { fail NotFound {} }
+    let parts = path[1..path.len()].split("/")
+    let decoded: Vec<str> = []
+    for part in parts {
+        for i in 0..part.len() {
+            if part.byte(i) == '~' {
+                if i + 1 == part.len() { fail NotFound {} }
+                let c = part.byte(i + 1)
+                if c != '0' && c != '1' { fail NotFound {} }
+            }
+        }
+        decoded.push(part.replace("~1", "/").replace("~0", "~"))
+    }
+    decoded
+}
+
+priv fn index_of(token: str) -> u64 fails { NotFound } {
+    if token.is_empty() || (token.len() > 1 && token.starts_with("0")) { fail NotFound {} }
+    for i in 0..token.len() {
+        let c = token.byte(i)
+        if c < '0' || c > '9' { fail NotFound {} }
+    }
+    std.num.parse_u64(token) catch {
+        std.Malformed { .. } => fail NotFound {},
+        std.Overflow { .. } => fail NotFound {},
+    }
+}
+
+priv struct Parent {
+    priv keys: Option<buf<str>>,
+    priv values: buf<std.json.Value>,
+    priv index: u64,
+}
+
+priv fn parent(move value: std.json.Value, token: str) -> Parent fails { NotFound } {
+    match move value {
+        .List { items } => {
+            let index = index_of(token)?
+            if index >= items.len() { fail NotFound {} }
+            Parent { keys: .None, values: move items, index }
+        },
+        .Object { keys, values } => {
+            let i = std.num.min(keys.len(), values.len())
+            while i > 0 {
+                i -= 1
+                if keys.get(i) == token {
+                    return Parent { keys: .Some(move keys), values: move values, index: i }
+                }
+            }
+            fail NotFound {}
+        },
+        .Null | .Number { .. } | .Bool { .. } | .Str { .. } => fail NotFound {},
+    }
+}
+
+priv fn detach(mut p: Parent) -> std.json.Value {
+    let last = p.values.len() - 1
+    p.values.swap(p.index, last)
+    p.values.pop()
+}
+
+/// Follow an RFC 6901 path. A missing member or malformed path fails;
+/// a present JSON null succeeds.
+pub fn pointer(root: std.json.Value, path: str) -> std.json.Value fails { NotFound } {
+    let parts = tokens(path)?
+    let value = root.clone()
+    for part in parts {
+        let p = parent(move value, part)?
+        value = detach(mut p)
+    }
+    value
+}
+
+/// Replace an existing subtree, returning its previous value. A malformed
+/// or missing path leaves root unchanged. Pass .Null to take the subtree.
+pub fn replace(mut root: std.json.Value, path: str, move replacement: std.json.Value) -> std.json.Value fails { NotFound } {
+    let parts = tokens(path)?
+    let stack: Vec<Parent> = []
+    let old = root.clone()
+    for part in parts {
+        let p = parent(move old, part)?
+        old = detach(mut p)
+        stack.push(move p)
+    }
+    while !stack.is_empty() {
+        let p = stack.pop()?
+        let last = p.values.len()
+        p.values.push(move replacement)
+        p.values.swap(p.index, last)
+        replacement = match move p.keys {
+            .Some(keys) => .Object { keys: move keys, values: move p.values },
+            .None => .List { items: move p.values },
+        }
+    }
+    root = move replacement
+    old
+}
+
+/// Follow a path in a flat document without cloning any subtrees.
+pub fn select(root: std.json.DocNode, path: str) -> std.json.DocNode from { root } fails { NotFound } {
+    let node = root
+    let parts = tokens(path)?
+    for part in parts {
+        let next = if node.is_array() { node.at(index_of(part)?) } else { node.get(part) }
+        let .Some(child) = next else { fail NotFound {} }
+        node = child
+    }
+    node
+}
+
+/// Extract an insertion-ordered editable map. Use shift_remove to retain
+/// the relative order of remaining keys after deletion.
+pub fn as_map(value: std.json.Value) -> Map<str, std.json.Value> fails { NotFound } {
+    let .Object { keys, values } = value else { fail NotFound {} }
+    let result: Map<str, std.json.Value> = Map.new()
+    for i in 0..value.len() {
+        result.insert(keys.get(i).clone(), values.get(i).clone())
+    }
+    result
+}
+
+pub fn object(fields: Map<str, std.json.Value>) -> std.json.Value {
+    let builder = std.json.object()
+    fields.for_each { key, value => builder.push(key, value) }
+    builder.finish()
+}
+
+pub fn array(items: [std.json.Value]) -> std.json.Value {
+    let values = std.buf.new<std.json.Value>()
+    for item in items { values.push(item.clone()) }
+    .List { items: move values }
+}

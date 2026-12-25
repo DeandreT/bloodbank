@@ -1,0 +1,141 @@
+namespace citrate;
+
+@derive(Copy)
+priv struct Position {
+    priv offset: u64 = 0,
+    priv line: u64 = 1,
+    priv column: u64 = 1,
+}
+
+priv fn advance(pos: Position, bytes: [u8]) -> Position {
+    let next = pos
+    next.offset += bytes.len
+    for c in bytes {
+        if c == '\n' {
+            next.line += 1
+            next.column = 1
+        } else {
+            next.column += 1
+        }
+    }
+    next
+}
+
+pub struct Stream {
+    priv framer: std.json.Framer,
+    priv position: Position = Position {},
+    priv start: Position = Position {},
+    priv failed: Option<Error> = .None,
+}
+
+pub struct Step {
+    pub consumed: u64,
+    pub value: Option<std.json.Value>,
+}
+
+/// Limit applies to each value's wire bytes, excluding surrounding whitespace.
+pub fn Stream.new(limit: u64) -> Stream {
+    Stream { framer: std.json.Framer.with_options(std.json.FramerOptions {
+        max_value_bytes: .Some(limit),
+    }) }
+}
+
+pub fn Stream.offset(s: Stream) -> u64 { s.position.offset }
+
+/// Feed one chunk until a value completes or the chunk runs out. Re-submit
+/// the unconsumed suffix even when consumed is zero. Errors are terminal.
+pub fn Stream.feed(mut s: Stream, chunk: [u8], eof: bool) -> Step fails { Error } {
+    if s.failed is .Some(e) { fail e.clone() }
+    if s.framer.is_idle() {
+        let first = std.json.skip_ws(chunk, 0)
+        s.start = advance(s.position, chunk[0..first])
+    }
+    match s.framer.feed_eof(chunk, eof) {
+        .NeedMore | .Eof => {
+            s.position = advance(s.position, chunk)
+            Step { consumed: chunk.len, value: .None }
+        },
+        .Invalid { at, reason } => {
+            let pos = advance(s.position, chunk[0..at - s.position.offset])
+            let kind: Kind = match reason {
+                .Syntax => .Syntax,
+                .Truncated => .Eof,
+                .MaxDepth | .ValueTooLarge => .Limit,
+            }
+            let err = Error {
+                kind, offset: at, line: pos.line, column: pos.column, message: "$reason",
+            }
+            s.failed = .Some(err.clone())
+            fail err
+        },
+        .Value { span, consumed } => {
+            let bytes = s.framer.value(chunk, span)
+            let result = try parse_bytes(bytes)
+            match move result {
+                .Ok(value) => {
+                    s.position = advance(s.position, chunk[0..consumed])
+                    Step { consumed, value: .Some(move value) }
+                },
+                .Err(e) => {
+                    let err = Error {
+                        kind: e.kind, offset: s.start.offset + e.offset,
+                        line: s.start.line + e.line - 1,
+                        column: if e.line == 1 { s.start.column + e.column - 1 } else { e.column },
+                        message: e.message.clone(), field: e.field.clone(),
+                    }
+                    s.failed = .Some(err.clone())
+                    fail err
+                },
+            }
+        },
+    }
+}
+
+/// Convenience for a finite input. Stream.feed avoids collecting results.
+pub fn parse_many(src: [u8], limit: u64) -> Vec<std.json.Value> fails { Error } {
+    let values: Vec<std.json.Value> = []
+    let stream = Stream.new(limit)
+    let at: u64 = 0
+    while at < src.len {
+        let step = stream.feed(src[at..src.len], true)?
+        at += step.consumed
+        if step.value is .Some(value) { values.push(value.clone()) }
+    }
+    values
+}
+
+@derive(Copy, std.Show, std.Eq)
+pub enum Layout { Compact, Pretty }
+
+@derive(std.Show)
+pub struct WriteError {
+    pub written: u64 = 0,
+    pub message: str,
+}
+
+/// Return bytes accepted, or fail with the accepted prefix of this call.
+pub trait Sink {
+    fn write(mut sink: Self, bytes: [u8]) -> u64 fails { WriteError }
+}
+
+/// Serialize once and retry short writes. On failure written counts the
+/// cumulative prefix; the caller retains ownership of the destination.
+pub fn write<T: std.Json, S: Sink>(mut sink: S, value: T, layout: Layout) -> u64 fails { WriteError } {
+    let text = match layout {
+        .Compact => encode(value),
+        .Pretty => pretty(value),
+    }
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < bytes.len {
+        let rest = bytes[at..bytes.len]
+        let n = sink.write(rest) catch { e => {
+            fail WriteError { written: at + std.num.min(e.written, rest.len), message: e.message.clone() }
+        } }
+        if n == 0 || n > rest.len {
+            fail WriteError { written: at, message: "invalid write count" }
+        }
+        at += n
+    }
+    at
+}

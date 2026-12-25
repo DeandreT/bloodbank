@@ -1,0 +1,146 @@
+namespace citrate;
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Kind { Syntax, Eof, Data, Limit }
+
+/// Offset counts bytes from zero. Line and byte column start at one.
+@derive(std.Show)
+pub struct Error {
+    pub kind: Kind,
+    pub offset: u64,
+    pub line: u64,
+    pub column: u64,
+    pub message: str,
+    pub field: Option<str> = .None,
+}
+
+priv fn diagnostic(src: [u8], bad: std.json.Bad, kind: Kind) -> Error {
+    let pos = bad.location(src)
+    Error {
+        kind, offset: pos.offset, line: pos.line, column: pos.column,
+        message: bad.format(), field: bad.path(),
+    }
+}
+
+/// Strict flat document for borrowed access. Set depth to the input length
+/// to allow any nesting that fits in that input.
+pub fn document(src: [u8], depth: u64) -> std.json.Doc fails { Error } {
+    let options = std.json.ParseOptions { max_depth: depth, surrogates: .Reject }
+    std.json.Doc.parse_bytes_with(src, options) catch { bad => {
+        // Ask the incremental grammar to distinguish an incomplete token
+        // from a bad token; the document error retains the source position.
+        let f = std.json.Framer.with_options(std.json.FramerOptions { max_depth: depth })
+        let kind: Kind = match f.feed_eof(src, true) {
+            .Invalid { reason: .Truncated, .. } => .Eof,
+            .Invalid { reason: .MaxDepth, .. } => .Limit,
+            .Invalid { .. } | .Eof | .NeedMore | .Value { .. } => {
+                if std.json.skip_ws(src, 0) == src.len { .Eof } else { .Syntax }
+            },
+        }
+        fail diagnostic(src, bad, kind)
+    } }
+}
+
+/// Trim only the whitespace outside the validated value.
+pub fn raw(text: str) -> str fails { Error } {
+    let doc = document(text, text.len())?
+    std.text.from_utf8_slice(doc.raw()) ?? ""
+}
+
+pub fn decode_bytes<T: std.Json>(src: [u8]) -> T fails { Error } {
+    let _ = document(src, std.json.MAX_DEPTH)?
+    std.json.decode_bytes<T>(src) catch { bad => fail diagnostic(src, bad, .Data) }
+}
+
+pub fn decode<T: std.Json>(text: str) -> T fails { Error } {
+    decode_bytes<T>(text)?
+}
+
+pub fn encode<T: std.Json>(value: T) -> str {
+    std.json.encode(value)
+}
+
+pub fn pretty<T: std.Json>(value: T) -> str {
+    std.json.encode_pretty(value)
+}
+
+pub fn encode_bytes<T: std.Json>(value: T) -> Vec<u8> {
+    std.bytes.of_str(encode(value))
+}
+
+pub fn to_value<T: std.Json>(value: T) -> std.json.Value fails { Error } {
+    parse(encode(value))?
+}
+
+pub fn from_value<T: std.Json>(value: std.json.Value) -> T fails { Error } {
+    decode<T>(encode(value))?
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Order { Insertion, Sorted }
+
+pub fn parse(text: str) -> std.json.Value fails { Error } {
+    parse_bytes(text)?
+}
+
+pub fn parse_bytes(src: [u8]) -> std.json.Value fails { Error } {
+    parse_with(src, .Insertion)?
+}
+
+/// Resolve equal decoded keys at every level. The first occurrence
+/// determines the slot and the last supplies its value.
+pub fn parse_with(src: [u8], order: Order) -> std.json.Value fails { Error } {
+    let doc = document(src, std.json.MAX_DEPTH)?
+    materialize(doc.root(), order)
+}
+
+@derive(Copy)
+priv struct Slot { priv first: u64, priv last: u64 }
+
+// Sort indices, keeping user keys out of unseeded hash tables. Move each
+// winning subtree exactly once, even for wide objects with repeated keys.
+priv fn materialize(node: std.json.DocNode, order: Order) -> std.json.Value {
+    if node.is_array() {
+        let items = std.buf.new<std.json.Value>()
+        let it = node.elems()
+        while it.next(node) is .Some(child) {
+            items.push(materialize(child, order))
+        }
+        return .List { items: move items }
+    }
+    if node.is_number() {
+        let text = std.text.from_utf8_slice(node.raw_bytes()) ?? ""
+        return .Number { value: std.json.Number { text } }
+    }
+    if !node.is_object() { return node.to_value() }
+    let names: Vec<str> = []
+    let children: Vec<std.json.Value> = []
+    let indices: Vec<u64> = []
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        indices.push(names.len())
+        names.push(field.key_str())
+        children.push(materialize(field.value, order))
+    }
+    indices.sort_by { a, b =>
+        if names[a] == names[b] { a.cmp(b) } else { std.text.cmp(names[a], names[b]) }
+    }
+    let slots: Vec<Slot> = []
+    let i: u64 = 0
+    while i < indices.len() {
+        let first = indices[i]
+        i += 1
+        while i < indices.len() && names[indices[i]] == names[first] { i += 1 }
+        slots.push(Slot { first, last: indices[i - 1] })
+    }
+    if order == .Insertion {
+        slots.sort_by { a, b => a.first.cmp(b.first) }
+    }
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for slot in slots {
+        keys.push(names[slot.first].clone())
+        values.push(children.replace(slot.last, .Null) ?? .Null)
+    }
+    .Object { keys: move keys, values: move values }
+}
