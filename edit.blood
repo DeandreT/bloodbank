@@ -116,12 +116,12 @@ priv fn credentials(mut u: Url, user: str, pass: str) fails { Error } {
 }
 
 pub fn Url.set_username(mut u: Url, username: str) fails { Error } {
-    let pass = if u.password() is .Some(p) { p.clone() } else { "" }
+    let pass = if u.password() is .Some(p) { p.to_owned() } else { "" }
     credentials(mut u, protect(username, "/:;=@[\\]|?#"), pass)?
 }
 
 pub fn Url.set_password(mut u: Url, password: Option<str>) fails { Error } {
-    let user = u.username().clone()
+    let user = u.username().to_owned()
     let pass = if password is .Some(p) { protect(p, "/:;=@[\\]|?#") } else { "" }
     credentials(mut u, user, pass)?
 }
@@ -168,7 +168,7 @@ pub fn Url.path_segments(u: Url) -> Option<Vec<str>> {
 pub fn Url.push_segment(mut u: Url, segment: str) fails { Error } {
     if u.cannot_be_a_base() { fail .OpaquePath }
     if segment == "." || segment == ".." { return }
-    let path = u.path().clone()
+    let path = u.path().to_owned()
     if path != "/" { path.push("/") }
     path.push(protect(segment, "%/\\?#"))
     u.set_path(path)?

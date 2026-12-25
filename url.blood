@@ -105,7 +105,7 @@ pub fn Url.host(u: Url) -> Option<Host> {
         let address = try std.sys.IpAddr.parse_bytes(name)
         if address is .Ok(.V4(ip)) { return .Some(Host.Ipv4(ip)) }
     }
-    .Some(Host.Domain(name.clone()))
+    .Some(Host.Domain(name.to_owned()))
 }
 
 pub fn Url.domain(u: Url) -> Option<str> {
@@ -117,7 +117,7 @@ pub fn Url.unicode_host(u: Url) -> str fails { std.Malformed } {
     if u.is_special() && u.domain().is_some() {
         return std.url.domain_to_unicode(u.host_str())?
     }
-    u.host_str().clone()
+    u.host_str().to_owned()
 }
 
 /// Use the provided resolver only for names. The fallback applies to unknown schemes.

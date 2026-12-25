@@ -7,6 +7,11 @@ test "credential delimiters cannot create a second authority or path" {
     assert u.username() == "a%40b%3Ac"
     assert u.password() == .Some("a%2Fb%3F%23%3A")
     assert u.origin() == "https://lab.example:81"
+    u.set_username("next")?
+    assert u.authority() == "next:a%2Fb%3F%23%3A@lab.example:81"
+    u.set_password(.Some("new@value"))?
+    assert u.authority() == "next:new%40value@lab.example:81"
+    u.set_password(.Some("a/b?#:"))?
     u.set_username("")?
     assert u.authority() == ":a%2Fb%3F%23%3A@lab.example:81"
     u.set_password(.None)?
@@ -23,7 +28,7 @@ test "host port and scheme mutations renormalize and reject structural input ato
     u.set_ip_host(.V6(std.sys.Ipv6Addr.LOCALHOST))?
     assert u.authority() == "[::1]:65535"
     u.set_port(.Some(80))?
-    let before = u.as_str().clone()
+    let before = u.as_str().to_owned()
     let bad: Vec<str> = ["", "a/b", "a@b", "a:9", "[::1]:2", "a#b", "a?b", "a\nb"]
     for name in bad {
         assert (try u.set_host(.Some(name.clone()))).is_err()
