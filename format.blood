@@ -134,7 +134,7 @@ priv fn json_line(fmt: Format, event: Event) -> str {
 
 priv fn visible(text: str) -> str {
     let quoted = std.json.encode(text)
-    quoted[1..quoted.len() - 1].to_owned()
+    quoted[1..quoted.len() - 1].clone()
 }
 
 priv fn paint(level: std.log.Level) -> str {
