@@ -61,6 +61,7 @@ test "structural path edits and literal segments use distinct escaping" {
     assert segments.len() == 3
     assert decode(segments[2])? == "p/%2F"
     u.pop_segment()?
+    assert segments[2] == "p%2F%252F"
     u.set_query(.Some("x=one two#"))?
     u.set_fragment(.Some("new #part"))?
     assert u.as_str() == "https://lab.example/b%2Fc/d%3F%23?x=one%20two%23#new%20#part"

@@ -114,8 +114,8 @@ pub fn Url.domain(u: Url) -> Option<str> {
 }
 
 pub fn Url.unicode_host(u: Url) -> str fails { std.Malformed } {
-    if u.is_special() && u.domain().is_some() {
-        return std.url.domain_to_unicode(u.host_str())?
+    if u.is_special() {
+        if u.domain() is .Some(name) { return std.url.domain_to_unicode(name)? }
     }
     u.host_str().to_owned()
 }

@@ -1,5 +1,11 @@
 namespace porta
 
+/// Keep the leading empty field for absolute paths and the last one for directories.
+priv fn path_fields(u: Url) -> Vec<str> {
+    let path = u.path().to_owned()
+    path.split("/")
+}
+
 priv fn resolves_to(base: Url, reference: str, target: Url) -> bool {
     let .Ok(candidate) = try base.join(reference) else { return false }
     candidate == target
@@ -17,8 +23,8 @@ pub fn Url.make_relative(base: Url, target: Url) -> Option<str> {
         if resolves_to(base, fragment, target) { return .Some(move fragment) }
         if resolves_to(base, suffix, target) { return .Some(move suffix) }
     }
-    let source = base.path().split("/")
-    let dest = target.path().split("/")
+    let source = path_fields(base)
+    let dest = path_fields(target)
     let common: u64 = 0
     while common + 1 < source.len() && common + 1 < dest.len() && source[common] == dest[common] {
         common += 1
@@ -58,7 +64,7 @@ pub fn Url.to_file_path(u: Url) -> str fails { Error } {
         fail .InvalidFilePath
     }
     let out = ""
-    let segments = u.path().split("/")
+    let segments = path_fields(u)
     for i in 1..segments.len() {
         let .Ok(segment) = try decode(segments[i]) else { fail .InvalidFilePath }
         if segment.contains("/") || std.bytes.find_byte_opt(segment, 0).is_some() { fail .InvalidFilePath }
@@ -93,7 +99,7 @@ priv fn drive_absolute(path: str) -> bool {
 
 pub fn Url.to_windows_path(u: Url) -> str fails { Error } {
     if u.scheme() != "file" { fail .InvalidFilePath }
-    let fields = u.path().split("/")
+    let fields = path_fields(u)
     let path = ""
     for i in 1..fields.len() {
         let .Ok(segment) = try decode(fields[i]) else { fail .InvalidFilePath }

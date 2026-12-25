@@ -161,7 +161,8 @@ pub fn Url.path_segments(u: Url) -> Option<Vec<str>> {
     if u.cannot_be_a_base() { return .None }
     let path = u.path()
     if path.is_empty() { return .Some([]) }
-    .Some(path[1..path.len()].split("/"))
+    let tail: str = path[1..path.len()].clone()
+    .Some(tail.split("/"))
 }
 
 /// Append one literal segment. A final empty segment is significant.

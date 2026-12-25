@@ -28,6 +28,7 @@ test "borrowed syntax keeps original spelling alongside canonical parsing" {
 test "numeric hosts expose address values and retain brackets only in URL text" {
     let u = parse("https://[2001:0db8:0:0:0:0:0:7]:8443/x")?
     assert u.host_str() == "[2001:db8::7]"
+    assert u.unicode_host()? == "[2001:db8::7]"
     assert u.origin() == "https://[2001:db8::7]:8443"
     assert u.domain().is_none()
     let ip = std.sys.Ipv6Addr.parse("2001:db8::7")?
