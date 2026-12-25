@@ -1,0 +1,194 @@
+namespace auscult;
+
+@derive(Copy, Eq)
+pub enum Style { Human, Compact, Pretty, Json }
+
+@derive(Copy)
+pub struct Format {
+    pub style: Style = .Human,
+    pub ansi: bool = false,
+    pub timestamp: bool = true,
+    pub level: bool = true,
+    pub target: bool = true,
+    pub current: bool = true,
+    pub ancestors: bool = true,
+    pub flatten: bool = false,
+    pub ids: bool = false,
+    pub thread: bool = false,
+    pub lifecycle: bool = false,
+}
+
+pub fn Format.terminal() -> Format needs { std.sys.Env } {
+    let value = std.sys.Env.var("NO_COLOR") ?? ""
+    Format { ansi: value.is_empty() }
+}
+
+// Keep one canonical JSON literal per key, including exact integer digits.
+pub struct Attribute { pub key: str, priv json: str }
+pub fn Attribute.encoded(a: Attribute) -> str { a.json.clone() }
+
+priv fn merge_fields(mut dest: Vec<Attribute>, fields: [std.log.Field]) {
+    for field in fields {
+        let json = match field {
+            .Str(_, v) => std.json.encode(v),
+            .Int(_, v) => std.json.encode(v),
+            .Uint(_, v) => std.json.encode(v),
+            .Float(_, v) => std.json.encode(v),
+            .Bool(_, v) => std.json.encode(v),
+        }
+        let key = field.key()
+        let replaced = false
+        for attr in mut dest {
+            if attr.key == key {
+                attr.json = json.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced { dest.push(Attribute { key: key.to_owned(), json }) }
+    }
+}
+
+pub struct Frame {
+    pub context: std.log.SpanContext,
+    pub parent: Option<std.log.SpanContext>,
+    pub name: str,
+    pub target: str,
+    pub level: std.log.Level,
+    pub fields: Vec<Attribute>,
+}
+
+priv struct Event {
+    level: std.log.Level,
+    target: str,
+    message: str,
+    fields: Vec<Attribute>,
+    context: Option<std.log.SpanContext>,
+    scope: Vec<Frame>,
+    time: std.time.Timestamp,
+    lifecycle: bool,
+}
+
+priv fn member(mut out: str, key: str, value: str) {
+    if out.len() > 1 { out.push(",") }
+    out.push(std.json.encode(key))
+    out.push(":")
+    out.push(value)
+}
+
+priv fn reserved(key: str) -> bool {
+    key == "level" || key == "timestamp" || key == "target" || key == "span" ||
+        key == "spans" || key == "trace_id" || key == "span_id" || key == "thread_id"
+}
+
+priv fn attributes(mut out: str, fields: Vec<Attribute>, protected_key: str, flat: bool) {
+    for attr in fields {
+        if attr.key == protected_key || (flat && reserved(attr.key)) { continue }
+        member(mut out, attr.key, attr.json)
+    }
+}
+
+priv fn frame_json(frame: Frame) -> str {
+    let out = "{"
+    member(mut out, "name", std.json.encode(frame.name))
+    attributes(mut out, frame.fields, "name", false)
+    out.push("}")
+    out
+}
+
+priv fn json_line(fmt: Format, event: Event) -> str {
+    let out = "{"
+    if fmt.timestamp { member(mut out, "timestamp", std.json.encode(std.time.format_rfc3339(event.time))) }
+    if fmt.level { member(mut out, "level", std.json.encode(std.text.ascii_upper_str(event.level.as_str()))) }
+    if fmt.target { member(mut out, "target", std.json.encode(event.target)) }
+    if fmt.thread { member(mut out, "thread_id", std.json.encode(std.perf.thread_id())) }
+    if fmt.ids {
+        if event.context is .Some(ctx) {
+            member(mut out, "trace_id", std.json.encode(ctx.trace_id.to_hex()))
+            member(mut out, "span_id", std.json.encode(ctx.span_id.to_hex()))
+        }
+    }
+    if fmt.flatten {
+        member(mut out, "message", std.json.encode(event.message))
+        attributes(mut out, event.fields, "message", true)
+    } else {
+        let fields = "{"
+        member(mut fields, "message", std.json.encode(event.message))
+        attributes(mut fields, event.fields, "message", false)
+        fields.push("}")
+        member(mut out, "fields", fields)
+    }
+    if !event.scope.is_empty() {
+        if fmt.current { member(mut out, "span", frame_json(event.scope[event.scope.len() - 1])) }
+        if fmt.ancestors {
+            let frames = [frame_json(frame) for frame in event.scope]
+            let array = "["
+            array.push(std.text.join(frames, ","))
+            array.push("]")
+            member(mut out, "spans", array)
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn visible(text: str) -> str {
+    let quoted = std.json.encode(text)
+    quoted[1..quoted.len() - 1].to_owned()
+}
+
+priv fn paint(level: std.log.Level) -> str {
+    match level {
+        .Error => "\x1b[31m",
+        .Warn => "\x1b[33m",
+        .Info => "\x1b[32m",
+        .Debug => "\x1b[34m",
+        .Trace => "\x1b[35m",
+    }
+}
+
+priv fn human_fields(mut out: str, fields: Vec<Attribute>) {
+    for attr in fields {
+        out.push(" ")
+        out.push(visible(attr.key))
+        out.push("=")
+        out.push(attr.json)
+    }
+}
+
+priv fn line(fmt: Format, event: Event) -> str {
+    if fmt.style == .Json { return json_line(fmt, event) }
+    let out = ""
+    if fmt.timestamp {
+        out.push(std.time.format_rfc3339(event.time))
+        out.push(" ")
+    }
+    if fmt.level {
+        if fmt.ansi { out.push(paint(event.level)) }
+        out.push(std.text.ascii_upper_str(event.level.as_str()))
+        if fmt.ansi { out.push("\x1b[0m") }
+        out.push(" ")
+    }
+    if fmt.thread { out.push("thread=${std.perf.thread_id()} ") }
+    if fmt.ids {
+        if event.context is .Some(ctx) { out.push("${ctx.trace_id.to_hex()}/${ctx.span_id.to_hex()} ") }
+    }
+    for i in 0..event.scope.len() {
+        let .Some(frame) = event.scope.get_view(i) else { continue }
+        if !fmt.ancestors && !(fmt.current && i + 1 == event.scope.len()) { continue }
+        out.push(visible(frame.name))
+        if fmt.style != .Compact && !frame.fields.is_empty() {
+            out.push("{")
+            human_fields(mut out, frame.fields)
+            out.push("}")
+        }
+        out.push(if fmt.style == .Pretty { "\n  " } else { ":" })
+    }
+    if fmt.target && !event.target.is_empty() {
+        out.push(visible(event.target))
+        out.push(": ")
+    }
+    out.push(visible(event.message))
+    human_fields(mut out, event.fields)
+    out
+}

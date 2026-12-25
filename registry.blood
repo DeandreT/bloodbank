@@ -1,0 +1,291 @@
+namespace auscult;
+
+pub struct Output {
+    pub channel: str,
+    pub filter: Filter,
+    pub format: Format,
+}
+
+pub struct Config {
+    pub filter: Filter,
+    pub outputs: Vec<Output>,
+    pub max_spans: u64 = 1024,
+}
+
+pub fn Config.new() -> Config {
+    Config { filter: Filter.at(.Trace), outputs: [] }
+}
+
+pub fn Config.add(mut config: Config, channel: str, filter: Filter, format: Format) {
+    config.outputs.push(Output { channel: channel.clone(), filter: filter.clone(), format })
+}
+
+pub enum RegistrationError { AlreadyInstalled, Uninitialized }
+
+priv struct Entry { owner: u64, active: bool, children: u64, frame: Frame }
+priv struct State { installed: bool, config: Config, entries: Vec<Entry>, dropped: u64 }
+
+/// Share a single registry across application scopes. Release it after the last provider exits.
+pub struct Registry { priv cell: std.sync.Shared<std.sync.Mutex<State>> }
+
+pub fn Registry.new() -> Registry {
+    let state = State { installed: false, config: Config.new(), entries: [], dropped: 0 }
+    Registry { cell: std.sync.Shared.new_mutex<State>(move state) }
+}
+
+pub fn Registry.close(move registry: Registry) {
+    let Registry { cell } = move registry
+    std.sync.Shared.release_mutex<State>(move cell)
+}
+
+pub fn Registry.install(registry: Registry, config: Config) fails { RegistrationError } {
+    let installed = std.sync.Shared.with_mutex<State, bool>(registry.cell, |mut state: State| -> bool {
+        if state.installed { return false }
+        state.config = config.clone()
+        state.installed = true
+        true
+    })
+    if !installed { fail .AlreadyInstalled }
+}
+
+pub fn Registry.reload(registry: Registry, config: Config) fails { RegistrationError } {
+    let changed = std.sync.Shared.with_mutex<State, bool>(registry.cell, |mut state: State| -> bool {
+        if !state.installed { return false }
+        state.config = config.clone()
+        true
+    })
+    if !changed { fail .Uninitialized }
+}
+
+pub fn Registry.refilter(registry: Registry, text: str) fails { FilterError, RegistrationError } {
+    let filter = Filter.parse(text)?
+    let changed = std.sync.Shared.with_mutex<State, bool>(registry.cell, |mut state: State| -> bool {
+        if !state.installed { return false }
+        state.config.filter = filter.clone()
+        true
+    })
+    if !changed { fail .Uninitialized }
+}
+
+pub fn Registry.configuration(registry: Registry) -> Option<Config> {
+    std.sync.Shared.with_mutex<State, Option<Config>>(registry.cell, |mut state: State| -> Option<Config> {
+        if !state.installed { return .None }
+        .Some(state.config.clone())
+    })
+}
+
+pub fn Registry.dropped_spans(registry: Registry) -> u64 {
+    std.sync.Shared.with_mutex<State, u64>(registry.cell, |mut state: State| -> u64 { state.dropped })
+}
+
+priv fn owner() -> u64 {
+    let job = std.tasks.job_id()
+    if job == 0 { std.perf.thread_id() } else { job }
+}
+
+priv fn resolve(state: State, explicit: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> {
+    if explicit.is_some() { return explicit }
+    let id = owner()
+    let i = state.entries.len()
+    while i > 0 {
+        i -= 1
+        if state.entries[i].active && state.entries[i].owner == id { return .Some(state.entries[i].frame.context) }
+    }
+    .None
+}
+
+priv fn locate(state: State, ctx: std.log.SpanContext) -> Option<u64> {
+    let i = state.entries.len()
+    while i > 0 {
+        i -= 1
+        if state.entries[i].frame.context == ctx { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ancestry(state: State, context: Option<std.log.SpanContext>) -> Vec<Frame> {
+    let next = context
+    let indices: Vec<u64> = []
+    let i = state.entries.len()
+    while i > 0 {
+        let .Some(ctx) = next else { break }
+        i -= 1
+        if state.entries[i].frame.context == ctx {
+            indices.push(i)
+            next = state.entries[i].frame.parent
+        }
+    }
+    let frames: Vec<Frame> = []
+    let n = indices.len()
+    while n > 0 {
+        n -= 1
+        frames.push(state.entries[indices[n]].frame.clone())
+    }
+    frames
+}
+
+pub fn Registry.scope(registry: Registry, context: Option<std.log.SpanContext> = .None) -> Vec<Frame> {
+    std.sync.Shared.with_mutex<State, Vec<Frame>>(registry.cell, |mut state: State| -> Vec<Frame> {
+        ancestry(state, resolve(state, context))
+    })
+}
+
+pub fn Registry.lookup(registry: Registry, ctx: std.log.SpanContext) -> Option<Frame> {
+    std.sync.Shared.with_mutex<State, Option<Frame>>(registry.cell, |mut state: State| -> Option<Frame> {
+        let .Some(i) = locate(state, ctx) else { return .None }
+        .Some(state.entries[i].frame.clone())
+    })
+}
+
+pub fn Registry.record(registry: Registry, ctx: std.log.SpanContext, fields: [std.log.Field]) -> bool {
+    std.sync.Shared.with_mutex<State, bool>(registry.cell, |mut state: State| -> bool {
+        let .Some(i) = locate(state, ctx) else { return false }
+        if !state.entries[i].active { return false }
+        merge_fields(mut state.entries[i].frame.fields, fields)
+        true
+    })
+}
+
+priv fn interested(config: Config, level: std.log.Level, target: str) -> bool {
+    if !possible(config.filter, level, target) { return false }
+    for output in config.outputs {
+        if possible(output.filter, level, target) { return true }
+    }
+    false
+}
+
+pub struct Delivery { pub channel: str, pub text: str }
+
+priv fn render(config: Config, event: Event) -> Vec<Delivery> {
+    let result: Vec<Delivery> = []
+    if !accepts(config.filter, event.level, event.target, event.fields, event.scope) { return result }
+    for output in config.outputs {
+        if event.lifecycle && !output.format.lifecycle { continue }
+        if accepts(output.filter, event.level, event.target, event.fields, event.scope) {
+            // A verbose destination may have opened spans a quieter one excludes.
+            let visible = event.clone()
+            visible.scope.clear()
+            for frame in event.scope {
+                if accepts(config.filter, frame.level, frame.target, frame.fields, event.scope) &&
+                    accepts(output.filter, frame.level, frame.target, frame.fields, event.scope) {
+                    visible.scope.push(frame.clone())
+                }
+            }
+            result.push(Delivery { channel: output.channel.clone(), text: line(output.format, visible) })
+        }
+    }
+    result
+}
+
+priv fn lifecycle(state: State, frame: Frame, msg: str, time: std.time.Timestamp, fields: Vec<Attribute>) -> Vec<Delivery> {
+    let context: Option<std.log.SpanContext> = .Some(frame.context)
+    let event = Event {
+        level: frame.level, target: frame.target.clone(), message: msg.clone(),
+        fields: fields.clone(), context, scope: ancestry(state, context), time, lifecycle: true,
+    }
+    render(state.config, event)
+}
+
+priv struct Started { ctx: std.log.SpanContext, parent: Option<std.log.SpanId>, lines: Vec<Delivery> }
+
+priv fn begin(mut state: State, level: std.log.Level, target: str, parent: Option<std.log.SpanContext>,
+    name: str, fields: [std.log.Field], time: std.time.Timestamp) -> Option<Started> {
+    if !interested(state.config, level, target) { return .None }
+    if state.entries.len() >= state.config.max_spans {
+        state.dropped += 1
+        return .None
+    }
+    let actual = resolve(state, parent)
+    let raw = std.sync.next_unique_id()
+    let span_id = std.log.SpanId.from_u64(raw)?
+    let trace_id = std.log.TraceId.from_u64s(0, raw)?
+    let flags: u8 = 1
+    let parent_id: Option<std.log.SpanId> = .None
+    if actual is .Some(p) {
+        trace_id = p.trace_id
+        flags = p.flags
+        parent_id = .Some(p.span_id)
+        if locate(state, p) is .Some(i) { state.entries[i].children += 1 }
+    }
+    let ctx = std.log.SpanContext { trace_id, span_id, flags }
+    let frame = Frame { context: ctx, parent: actual, name: name.clone(), target: target.clone(), level, fields: [] }
+    merge_fields(mut frame.fields, fields)
+    state.entries.push(Entry { owner: owner(), active: true, children: 0, frame })
+    let lines = lifecycle(state, state.entries[state.entries.len() - 1].frame, "enter", time, [])
+    .Some(Started { ctx, parent: parent_id, lines })
+}
+
+// Parents can finish before their children. Keep them until the last dependent closes.
+priv fn retire(mut state: State, index: u64) {
+    state.entries[index].active = false
+    let i = index
+    while !state.entries[i].active && state.entries[i].children == 0 {
+        let parent = state.entries[i].frame.parent
+        let _ = state.entries.remove(i) catch { _ => return }
+        let .Some(ctx) = parent else { return }
+        let .Some(previous) = locate(state, ctx) else { return }
+        if state.entries[previous].children == 0 { return }
+        state.entries[previous].children -= 1
+        i = previous
+    }
+}
+
+priv fn finish(mut state: State, ctx: std.log.SpanContext, status: std.log.SpanStatus,
+    fields: [std.log.Field], time: std.time.Timestamp, elapsed: u64) -> Vec<Delivery> {
+    let .Some(i) = locate(state, ctx) else { return [] }
+    if !state.entries[i].active { return [] }
+    merge_fields(mut state.entries[i].frame.fields, fields)
+    let attrs: Vec<Attribute> = []
+    let outcome: str = match status { .Unset => "unset", .Ok => "ok", .Error => "error" }
+    merge_fields(mut attrs, [.Uint("duration_ns", elapsed), .Str("status", outcome)])
+    let lines = lifecycle(state, state.entries[i].frame, "close", time, attrs)
+    retire(mut state, i)
+    lines
+}
+
+priv fn deliver(lines: Vec<Delivery>) needs { Writer } {
+    for item in lines { Writer.write(item.channel, item.text) }
+}
+
+/// Writer callbacks run after releasing the registry mutex.
+pub layer Subscriber(registry: Registry): std.Log needs { Writer, std.sys.Clock } {
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        std.sync.Shared.with_mutex<State, bool>(registry.cell, |mut state: State| -> bool {
+            interested(state.config, level, target)
+        })
+    }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let time = std.sys.Clock.wall()
+        let lines = std.sync.Shared.with_mutex<State, Vec<Delivery>>(registry.cell, |mut state: State| -> Vec<Delivery> {
+            let context = resolve(state, ctx)
+            let event = Event {
+                level, target: target.clone(), message: msg.clone(), fields: [],
+                context, scope: ancestry(state, context), time, lifecycle: false,
+            }
+            merge_fields(mut event.fields, fields)
+            render(state.config, event)
+        })
+        deliver(lines)
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>,
+        name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        let time = std.sys.Clock.wall()
+        let start = std.sys.Clock.now()
+        let result = std.sync.Shared.with_mutex<State, Option<Started>>(registry.cell, |mut state: State| -> Option<Started> {
+            begin(mut state, level, target, parent, name, fields, time)
+        })
+        let .Some(opened) = result else { return .None }
+        deliver(opened.lines)
+        .Some(std.log.SpanOpen.new(opened.ctx, opened.parent, start))
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let (ctx, _, start) = std.log.SpanOpen.into_parts(move open)
+        let time = std.sys.Clock.wall()
+        let now = std.sys.Clock.now()
+        let elapsed = if now > start { now - start } else { 0u64 }
+        let lines = std.sync.Shared.with_mutex<State, Vec<Delivery>>(registry.cell, |mut state: State| -> Vec<Delivery> {
+            finish(mut state, ctx, status, fields, time, elapsed)
+        })
+        deliver(lines)
+    }
+}

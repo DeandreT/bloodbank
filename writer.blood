@@ -1,0 +1,63 @@
+namespace auscult;
+
+/// Each call receives one complete formatted record without a final newline.
+pub shareable service Writer {
+    fn write(channel: str, text: str);
+}
+
+pub layer Console: Writer needs { std.sys.Stdio } {
+    fn write(channel: str, text: str) {
+        if channel == "stdout" {
+            let record = text.clone()
+            record.push("\n")
+            std.sys.Stdio.write_out(record) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("auscult: stdout write failed"),
+            }
+        } else {
+            std.sys.Stdio.eprintln(text)
+        }
+    }
+}
+
+pub shareable service Records {
+    fn drain() -> Vec<Delivery>;
+    fn dropped() -> u64;
+}
+
+priv struct Buffer { items: Vec<Delivery>, lost: u64 }
+
+priv fn release_buffer(move cell: std.sync.Shared<std.sync.Mutex<Buffer>>) {
+    std.sync.Shared.release_mutex<Buffer>(move cell)
+}
+
+/// Retain the first `capacity` deliveries between drains. Count excess writes.
+pub layer Capture(capacity: u64): Writer, Records {
+    let cell = std.sync.Shared.new_mutex<Buffer>(Buffer { items: [], lost: 0 })
+    defer release_buffer(move cell)
+
+    fn write(channel: str, text: str) {
+        std.sync.Shared.with_mutex<Buffer, ()>(cell, |mut buf: Buffer| -> () {
+            if buf.items.len() < capacity {
+                buf.items.push(Delivery { channel: channel.clone(), text: text.clone() })
+            } else {
+                buf.lost += 1
+            }
+        })
+    }
+    fn drain() -> Vec<Delivery> {
+        std.sync.Shared.with_mutex<Buffer, Vec<Delivery>>(cell, |mut buf: Buffer| -> Vec<Delivery> {
+            std.mem.take(mut buf.items)
+        })
+    }
+    fn dropped() -> u64 {
+        std.sync.Shared.with_mutex<Buffer, u64>(cell, |mut buf: Buffer| -> u64 { buf.lost })
+    }
+}
+
+/// Mirror matching channels to another writer channel, preserving the original.
+pub layer Tee(source: str, destination: str): Writer needs { Writer } {
+    fn write(channel: str, text: str) {
+        Writer.write(channel, text)
+        if channel == source && source != destination { Writer.write(destination, text) }
+    }
+}

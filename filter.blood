@@ -1,0 +1,211 @@
+namespace auscult;
+
+pub enum FilterError { Invalid(str), Missing(str) }
+
+priv struct Predicate { key: str, expected: Option<str> }
+priv struct Rule {
+    prefix: str,
+    span: str,
+    checks: Vec<Predicate>,
+    threshold: u8,
+}
+
+pub struct Filter { priv rules: Vec<Rule> }
+
+priv fn threshold(s: str) -> Option<u8> {
+    let word = std.text.ascii_lower_str(s)
+    if word == "trace" || word == "5" { return .Some(1) }
+    if word == "debug" || word == "4" { return .Some(5) }
+    if word == "info" || word == "3" { return .Some(9) }
+    if word == "warn" || word == "2" { return .Some(13) }
+    if word == "error" || word == "1" { return .Some(17) }
+    if word == "off" || word == "0" { return .Some(255) }
+    .None
+}
+
+priv fn simple(prefix: str, minimum: u8) -> Rule {
+    Rule { prefix: prefix.clone(), span: "", checks: [], threshold: minimum }
+}
+
+pub fn Filter.at(level: std.log.Level) -> Filter {
+    Filter { rules: [simple("", level.severity())] }
+}
+
+pub fn Filter.off() -> Filter { Filter { rules: [] } }
+
+priv fn identifier(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { continue }
+        if b != '_' && b != ':' && b != '.' && b != '-' { return false }
+    }
+    true
+}
+
+// Only ASCII delimiters establish slice boundaries, even for UTF-8 values.
+priv fn parts(text: str, grouped: bool) -> Vec<str> {
+    let result: Vec<str> = []
+    let start: u64 = 0
+    let quoted = false
+    let bracket = false
+    let escaped = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if quoted && b == '\\' {
+            escaped = true
+            continue
+        }
+        if b == '"' { quoted = !quoted }
+        if quoted { continue }
+        if grouped && b == '[' { bracket = true }
+        if grouped && b == ']' { bracket = false }
+        if !bracket && b == ',' {
+            result.push(text[start..i].trim())
+            start = i + 1
+        }
+    }
+    result.push(text[start..text.len()].trim())
+    result
+}
+
+priv fn predicate(item: str) -> Option<Predicate> {
+    let pos = item.find("=") ?? item.len()
+    let key = item[0..pos].trim()
+    if key.is_empty() || !identifier(key) { return .None }
+    if pos == item.len() { return .Some(Predicate { key, expected: .None }) }
+    let raw = item[pos + 1..item.len()].trim()
+    if raw.is_empty() { return .None }
+    if raw.starts_with("\"") {
+        let decoded = std.json.decode<str>(raw) catch { _ => return .None }
+        return .Some(Predicate { key, expected: .Some(std.json.encode(decoded)) })
+    }
+    let number = try std.num.parse_f64(raw)
+    if raw == "true" || raw == "false" || number.is_ok() {
+        return .Some(Predicate { key, expected: .Some(raw) })
+    }
+    if !identifier(raw) { return .None }
+    .Some(Predicate { key, expected: .Some(std.json.encode(raw)) })
+}
+
+priv fn directive(text: str) -> Option<Rule> {
+    if threshold(text) is .Some(n) { return .Some(simple("", n)) }
+    let start = text.find("[") ?? text.len()
+    let rule = simple("", 1)
+    let end = start
+    if start < text.len() {
+        let close = text.find("]") ?? text.len()
+        if close <= start + 1 || close == text.len() { return .None }
+        let body = text[start + 1..close].trim()
+        let brace = body.find("{") ?? body.len()
+        rule.span = body[0..brace].trim()
+        if !identifier(rule.span) { return .None }
+        if brace < body.len() {
+            if !body.ends_with("}") { return .None }
+            let items = parts(body[brace + 1..body.len() - 1], false)
+            for item in items { rule.checks.push(predicate(item)?) }
+        } else if rule.span.is_empty() { return .None }
+        end = close + 1
+    } else {
+        end = text.find("=") ?? text.len()
+    }
+    rule.prefix = text[0..std.num.min(start, end)].trim()
+    if !identifier(rule.prefix) || (start == text.len() && rule.prefix.is_empty()) { return .None }
+    let suffix = text[end..text.len()].trim()
+    if !suffix.is_empty() {
+        if !suffix.starts_with("=") { return .None }
+        rule.threshold = threshold(suffix[1..suffix.len()].trim())?
+    }
+    .Some(rule)
+}
+
+pub fn Filter.add(mut f: Filter, text: str) fails { FilterError } {
+    let .Some(rule) = directive(text.trim()) else { fail .Invalid(text.clone()) }
+    f.rules.push(move rule)
+}
+
+pub fn Filter.parse(text: str) -> Filter fails { FilterError } {
+    let f = Filter.off()
+    let items = parts(text, true)
+    for item in items {
+        if !item.is_empty() { f.add(item)? }
+    }
+    if f.rules.is_empty() { return Filter.at(.Error) }
+    f
+}
+
+pub fn Filter.lossy(text: str, fallback: std.log.Level = .Error) -> Filter {
+    let f = Filter.off()
+    let items = parts(text, true)
+    for item in items {
+        if directive(item) is .Some(rule) { f.rules.push(move rule) }
+    }
+    if f.rules.is_empty() { return Filter.at(fallback) }
+    f
+}
+
+pub fn Filter.from_env(key: str = "AUSCULT_LOG") -> Filter needs { std.sys.Env } fails { FilterError } {
+    let .Some(text) = std.sys.Env.var(key) else { fail .Missing(key.clone()) }
+    Filter.parse(text)?
+}
+
+pub fn Filter.env_lossy(key: str = "AUSCULT_LOG") -> Filter needs { std.sys.Env } {
+    Filter.lossy(std.sys.Env.var(key) ?? "")
+}
+
+priv fn satisfies(checks: Vec<Predicate>, fields: Vec<Attribute>) -> bool {
+    for check in checks {
+        let found = false
+        for field in fields {
+            if field.key != check.key { continue }
+            if check.expected is .Some(value) {
+                if value != field.json { return false }
+            }
+            found = true
+            break
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn accepts(f: Filter, level: std.log.Level, target: str, fields: Vec<Attribute>, scope: Vec<Frame>) -> bool {
+    let minimum: u8 = 255
+    let longest: u64 = 0
+    let conditions: u64 = 0
+    for rule in f.rules {
+        let matches = rule.span.is_empty() && target.starts_with(rule.prefix) && satisfies(rule.checks, fields)
+        if !rule.span.is_empty() || !rule.checks.is_empty() {
+            for frame in scope {
+                if !frame.target.starts_with(rule.prefix) { continue }
+                if !rule.span.is_empty() && frame.name != rule.span { continue }
+                if satisfies(rule.checks, frame.fields) {
+                    matches = true
+                    break
+                }
+            }
+        }
+        if !matches { continue }
+        let weight = rule.checks.len() + (if rule.span.is_empty() { 0u64 } else { 1u64 })
+        if weight > conditions || (weight == conditions && rule.prefix.len() >= longest) {
+            longest = rule.prefix.len()
+            conditions = weight
+            minimum = rule.threshold
+        }
+    }
+    level.severity() >= minimum
+}
+
+pub fn Filter.enabled(f: Filter, level: std.log.Level, target: str) -> bool {
+    accepts(f, level, target, [], [])
+}
+
+priv fn possible(f: Filter, level: std.log.Level, target: str) -> bool {
+    for rule in f.rules {
+        if !rule.span.is_empty() || !rule.checks.is_empty() { return true }
+    }
+    f.enabled(level, target)
+}
