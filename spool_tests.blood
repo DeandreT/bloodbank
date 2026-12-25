@@ -4,7 +4,7 @@ test "spool overwrites in memory then crosses its limit with the cursor intact" 
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/work")?
         let s = Spool.new_in("/work", 4)
-        defer Spool.close_quiet(move s)
+        defer { let _ = Spool.close_quiet(move s) }
         s.write_all("abcd")?
         assert !s.rolled()
         s.seek(2)?
@@ -29,7 +29,7 @@ test "spool overwrites in memory then crosses its limit with the cursor intact" 
 test "spool preserves data and cursor on failed roll" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let s = Spool.new_in("/missing", 3)
-        defer Spool.close_quiet(move s)
+        defer { let _ = Spool.close_quiet(move s) }
         s.write_all("abc")?
         assert (try s.write_all("d")).is_err()
         assert !s.rolled()
@@ -45,7 +45,7 @@ test "sparse writes zero fill and an explicit roll is idempotent" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/work")?
         let s = Spool.new_in("/work", 8)
-        defer Spool.close_quiet(move s)
+        defer { let _ = Spool.close_quiet(move s) }
         s.seek(2)?
         s.write_all("z")?
         s.set_len(4)?
@@ -57,5 +57,21 @@ test "sparse writes zero fill and an explicit roll is idempotent" {
         assert buf.to_str()? == "\x00\x00z\x00"
         assert (try s.seek(std.u64.MAX)).is_err()
         assert s.position() == 4
+    }
+}
+
+test "quiet close reports success for memory and disk storage" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/work")?
+        let memory = Spool.new_in("/work", 8)
+        assert Spool.close_quiet(move memory).is_none()
+        let disk = Spool.new_in("/work", 0)
+        {
+            errdefer { let _ = Spool.close_quiet(move disk) }
+            disk.write_all("chunk")?
+        }
+        assert disk.rolled()
+        assert Spool.close_quiet(move disk).is_none()
+        assert std.sys.Fs.list("/work")?.is_empty()
     }
 }

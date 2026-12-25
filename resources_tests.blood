@@ -21,9 +21,9 @@ test "two exclusive names honor affixes inside a private host directory" {
         defer std.r#test.TempDir.close_quiet(move root)
         let o = Options { prefix: "frame-", suffix: ".bin", random_chars: 14 }
         let a = o.named_in(root.path())?
-        defer File.close_quiet(move a)
+        defer { let _ = File.close_quiet(move a) }
         let b = o.named_in(root.path())?
-        defer File.close_quiet(move b)
+        defer { let _ = File.close_quiet(move b) }
         assert a.path() != b.path()
         for name in [a.path(), b.path()] {
             assert name.starts_with(root.join("frame-")?)
@@ -50,7 +50,7 @@ test "directory cleanup removes descendants and leaves symlink targets intact" {
         let name = "/lab/run"
         {
             let d = fixed("run").directory_in("/lab")?
-            defer Directory.close_quiet(move d)
+            defer { let _ = Directory.close_quiet(move d) }
             assert d.path() == name
             std.sys.Fs.make_dir_all("/lab/run/deep/inside")?
             std.sys.write_text("/lab/run/deep/inside/data", "nested")?
@@ -82,7 +82,7 @@ test "fixed name and repeated entropy collisions never truncate existing entries
         std.sys.Fs.make_dir_all("/lab")?
         let o = Options {}
         let a = o.named_in("/lab")?
-        defer File.close_quiet(move a)
+        defer { let _ = File.close_quiet(move a) }
         a.write_all("original")?
         let result = try make_then_close(o, "/lab")
         assert result is .Err(std.sys.IoError { kind: .Exists, .. })
@@ -113,7 +113,7 @@ test "failed no-clobber publication leaves both files usable for retry" {
         std.sys.write_text("/lab/dest", "prior")?
         {
             let f = fixed("stage").named_in("/lab")?
-            defer File.close_quiet(move f)
+            defer { let _ = File.close_quiet(move f) }
             f.write_all("one")?
             let collision = try f.persist_new("/lab/dest")
             assert collision is .Err(std.sys.IoError { kind: .Exists, .. })
@@ -137,7 +137,7 @@ test "replace retains the open inode and old readers see their original bytes" {
         defer std.sys.Fs.close_quiet(move old)
         {
             let f = fixed("draft").named_in("/lab")?
-            defer File.close_quiet(move f)
+            defer { let _ = File.close_quiet(move f) }
             f.write_all("new")?
             assert (try f.persist("/lab/absent/file")).is_err()
             f.persist("/lab/result")?
@@ -152,9 +152,10 @@ test "replace retains the open inode and old readers see their original bytes" {
 test "independent offsets survive unlink and a replaced name is rejected" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/lab")?
+        let cleanup: Option<std.sys.IoError> = .None
         {
             let f = fixed("a").named_in("/lab")?
-            defer File.close_quiet(move f)
+            defer { cleanup = File.close_quiet(move f) }
             f.write_all("abc")?
             let second = f.reopen()?
             defer std.sys.Fs.close_quiet(move second)
@@ -166,6 +167,7 @@ test "independent offsets survive unlink and a replaced name is rejected" {
             assert (try f.persist("/lab/other")).is_err()
             assert f.read_exact_at(0, 4)? == std.bytes.of_str("Zbcd")
         }
+        assert cleanup is .Some(std.sys.IoError { kind: .Denied, .. })
         assert std.sys.Fs.read_text("/lab/a")? == "replacement"
     }
 }
@@ -175,7 +177,7 @@ test "split ownership permits publishing after descriptor close" {
         std.sys.Fs.make_dir_all("/lab")?
         let f = fixed("draft").named_in("/lab")?
         let (p, fd) = File.into_parts(move f)
-        defer Path.close_quiet(move p)
+        defer { let _ = Path.close_quiet(move p) }
         {
             defer std.sys.Fs.close_quiet(move fd)
             std.sys.Fs.write_all(fd, "ready")?
@@ -198,7 +200,7 @@ test "anonymous descriptor has no visible entry" {
 
 priv fn interrupted() needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let f = fixed("unfinished").named_in("/lab")?
-    defer File.close_quiet(move f)
+    defer { let _ = File.close_quiet(move f) }
     f.write_all("partial")?
     fail std.sys.io(.Denied, "/lab")
 }
@@ -211,17 +213,61 @@ test "cleanup runs on propagated errors and rejects a substituted directory" {
         let d = fixed("current").directory_in("/lab")?
         std.sys.Fs.rename("/lab/current", "/lab/original") catch {
             e => {
-                Directory.close_quiet(move d)
+                let _ = Directory.close_quiet(move d)
                 fail e
             },
         }
         {
-            errdefer Directory.close_quiet(move d)
+            errdefer { let _ = Directory.close_quiet(move d) }
             std.sys.Fs.make_dir_all("/lab/current")?
             std.sys.write_text("/lab/current/note", "foreign")?
         }
         let result = try Directory.close(move d)
         assert result is .Err(std.sys.IoError { kind: .Denied, .. })
         assert std.sys.Fs.read_text("/lab/current/note")? == "foreign"
+    }
+}
+
+priv fn interrupted_after_swap(mut cleanup: Option<std.sys.IoError>)
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let d = fixed("job").directory_in("/lab")?
+    defer { cleanup = Directory.close_quiet(move d) }
+    std.sys.Fs.rename("/lab/job", "/lab/moved")?
+    std.sys.Fs.symlink("/lab/moved", "/lab/job")?
+    fail std.sys.io(.UnexpectedEof, "/lab/input")
+}
+
+test "deferred cleanup reports a replaced directory without masking the primary failure" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let cleanup: Option<std.sys.IoError> = .None
+        let primary = try interrupted_after_swap(mut cleanup)
+        assert primary is .Err(std.sys.IoError { kind: .UnexpectedEof, .. })
+        assert cleanup == .Some(std.sys.io(.Denied, "/lab/job"))
+        assert std.sys.Fs.read_link("/lab/job")? == "/lab/moved"
+        assert std.sys.Fs.exists("/lab/moved")?
+    }
+}
+
+test "path cleanup reports substitution and accepts an already removed name" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        for name in ["missing", "replaced"] {
+            let f = fixed(name).named_in("/lab")?
+            let (p, fd) = File.into_parts(move f)
+            let cleanup: Option<std.sys.IoError> = .None
+            {
+                defer { cleanup = Path.close_quiet(move p) }
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.remove(p.path())?
+                if name == "replaced" { std.sys.write_text(p.path(), "new")? }
+            }
+            if name == "missing" {
+                assert cleanup.is_none()
+            } else {
+                assert cleanup == .Some(std.sys.io(.Denied, "/lab/replaced"))
+                assert std.sys.Fs.read_text("/lab/replaced")? == "new"
+            }
+        }
     }
 }

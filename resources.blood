@@ -24,8 +24,18 @@ priv fn identity(st: std.sys.Stat, kind: std.sys.FileKind, name: str) -> std.sys
     id
 }
 
+// A missing entry already satisfies cleanup. During construction rollback the
+// original acquisition failure takes precedence over a secondary removal error.
+priv fn remove_if_present(name: str) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    std.sys.Fs.remove(name) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        e => return .Some(e),
+    }
+    .None
+}
+
 priv fn own_directory(name: str) -> Directory needs { std.sys.Fs } fails { std.sys.IoError } {
-    errdefer { let _ = try std.sys.Fs.remove(name) }
+    errdefer { let _ = remove_if_present(name) }
     let id = identity(std.sys.Fs.stat(name)?, .Dir, name)?
     Directory { name: name.clone(), id }
 }
@@ -49,13 +59,14 @@ pub fn Directory.close(move d: Directory) needs { std.sys.Fs } fails { std.sys.I
     std.sys.Fs.remove_tree(name)?
 }
 
-pub fn Directory.close_quiet(move d: Directory) needs { std.sys.Fs } {
-    let _ = try Directory.close(move d)
+/// Return the cleanup error as data so a deferred close cannot mask a failure.
+pub fn Directory.close_quiet(move d: Directory) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    (try Directory.close(move d)).err()
 }
 
 priv fn own_file(name: str, move fd: std.os.Fd) -> File
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    errdefer { let _ = try std.sys.Fs.remove(name) }
+    errdefer { let _ = remove_if_present(name) }
     errdefer std.sys.Fs.close_quiet(move fd)
     let id = identity(std.sys.Fs.stat_fd(fd)?, .File, name)?
     let entry = Path { name: name.clone(), id, temporary: true }
@@ -86,8 +97,9 @@ pub fn Path.close(move p: Path) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
-pub fn Path.close_quiet(move p: Path) needs { std.sys.Fs } {
-    let _ = try Path.close(move p)
+/// Return any failure to remove the owned name without propagating it.
+pub fn Path.close_quiet(move p: Path) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    (try Path.close(move p)).err()
 }
 
 priv fn publishable(p: Path, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -172,7 +184,7 @@ pub fn File.into_fd(move f: File) -> std.os.Fd needs { std.sys.Fs } fails { std.
         } catch {
             e => {
                 std.sys.Fs.close_quiet(move fd)
-                Path.close_quiet(move entry)
+                let _ = Path.close_quiet(move entry)
                 fail e
             },
         }
@@ -185,13 +197,14 @@ pub fn File.close(move f: File) needs { std.sys.Fs } fails { std.sys.IoError } {
     let File { entry, fd } = f
     std.sys.Fs.close(move fd) catch {
         e => {
-            Path.close_quiet(move entry)
+            let _ = Path.close_quiet(move entry)
             fail e
         },
     }
     Path.close(move entry)?
 }
 
-pub fn File.close_quiet(move f: File) needs { std.sys.Fs } {
-    let _ = try File.close(move f)
+/// Return the descriptor or name cleanup error without propagating it.
+pub fn File.close_quiet(move f: File) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    (try File.close(move f)).err()
 }

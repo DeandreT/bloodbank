@@ -11,7 +11,7 @@ pub fn publish(parent: str, dest: str)
     needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let names = styptic.Options { prefix: "report-", suffix: ".txt" }
     let draft = names.named_in(parent)?
-    defer styptic.File.close_quiet(move draft)
+    defer { let _ = styptic.File.close_quiet(move draft) }
     draft.write_all("total: 42\n")?
     draft.persist(dest)?
 }
@@ -43,7 +43,7 @@ pub fn workspace() fails { std.sys.IoError } {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
         let names = styptic.Options {}
         let dir = names.directory()?
-        defer styptic.Directory.close_quiet(move dir)
+        defer { let _ = styptic.Directory.close_quiet(move dir) }
         let fd = names.anonymous_in(dir.path())?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd, "intermediate")?
@@ -71,8 +71,24 @@ the path. `File.into_fd` unlinks a temporary name and transfers the handle;
 a published name survives. `File.reopen` obtains an independent offset
 and verifies the opened file identity.
 
-`close_quiet` suppresses cleanup errors. Use `close` to observe failures
-such as denied removal or open-handle restrictions. Cleanup checks file
+`close` propagates failures such as denied removal or open-handle
+restrictions. `close_quiet` consumes the same owner and returns
+`Option<std.sys.IoError>`: `None` on success or `Some(error)` on failure.
+Use `let _ =` when cleanup is best effort. To retain a secondary error
+while an operation propagates its own failure, capture the deferred result:
+
+```blood
+pub fn stage(parent: str, mut cleanup: Option<std.sys.IoError>)
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    cleanup = .None
+    let names = styptic.Options {}
+    let file = names.named_in(parent)?
+    defer { cleanup = styptic.File.close_quiet(move file) }
+    file.write_all("scratch")?
+}
+```
+
+Cleanup checks file
 identity, but another process can change a path between operations.
 Use a provider with stable file IDs. Avoid directories subject to outside
 cleanup while working by name. A trap or abrupt termination skips deferred
@@ -86,7 +102,7 @@ open file can reject this operation.
 pub fn collect(parent: str) -> std.bytes.Bytes
     needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let data = styptic.Spool.new_in(parent, 4)
-    defer styptic.Spool.close_quiet(move data)
+    defer { let _ = styptic.Spool.close_quiet(move data) }
     data.write_all("abc")?
     data.write_all("def")?
     data.seek(1)?
