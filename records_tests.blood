@@ -237,29 +237,37 @@ test "interleaved pending and ready polls always restore the scheduler" {
         assert rows[6].parent == right
         assert rows[9].parent == left
         assert rows[12].parent == right
-        for i in 0..4 {
-            assert rows[2 + 3 * i].action == .Enter
-            assert rows[4 + 3 * i].action == .Exit
-        }
         let done_a = a.close()
         let done_b = b.close()
         assert done_a == 2
         assert done_b == 2
+        for i in 0..4 {
+            assert rows[2 + 3 * i].action == .Enter
+            assert rows[4 + 3 * i].action == .Exit
+        }
     }
     assert recorder.drain().len() == 2
+}
+
+priv fn emit_pulses(active: view Atomic<bool>, meta: Metadata) needs { Subscriber, Context } {
+    for i in 0..4 {
+        active.store(i % 2 == 0, .Release)
+        event(meta, [field("tick", .Unsigned(i))])
+    }
+}
+
+priv fn record_pulses(active: view Atomic<bool>) needs { Subscriber, Context } {
+    let meta = site(.Error, "pump", "pulse")
+    let s = span(meta, [])
+    defer s.close()
+    emit_pulses(active, meta)
 }
 
 priv fn capture_pulses(active: view Atomic<bool>) -> Vec<Record> {
     let recorder = Recorder.new()
     defer recorder.close()
     provide { Context.Local, Subscriber.Recording(recorder), Subscriber.Switch(active) } {
-        let meta = site(.Error, "pump", "pulse")
-        let s = span(meta, [])
-        for i in 0..4 {
-            active.store(i % 2 == 0, .Release)
-            event(meta, [field("tick", .Unsigned(i))])
-        }
-        s.close()
+        record_pulses(active)
     }
     recorder.drain()
 }
@@ -269,9 +277,13 @@ test "changing interest at a repeated site preserves open span lifetimes" {
     let rows = capture_pulses(active)
     assert !active.load(.Acquire)
     assert rows.len() == 4
+    assert rows[0].action == .Open
+    assert rows[1].action == .Event
     assert rows[1].find("tick") is .Some(.Unsigned(0))
+    assert rows[2].action == .Event
     assert rows[2].find("tick") is .Some(.Unsigned(2))
     assert rows[3].action == .Close
+    assert rows[3].id == rows[0].id
 }
 
 test "a failed poll exits before cancellation" {
