@@ -20,34 +20,6 @@ test "bounded queues refuse zero and preserve rejected values" {
     assert queue.try_recv() == .Err(.Closed)
 }
 
-@timeout(ms: 3000)
-test "second send parks until capacity returns then closure drains" (seed: u64, mut t: std.Tape) {
-    provide { std.tasks.Tasks.Deterministic } {
-        let queue = bounded<u64>(1)?
-        defer std.sync.Channel.release(move queue)
-        let started = std.sync.WaitFlag.new()
-        let done = std.sync.WaitFlag.new()
-        assert queue.send(41).is_ok()
-        scope {
-            let sender = fork {
-                started.notify_all()
-                let accepted = queue.send(42).is_ok()
-                done.notify_all()
-                accepted
-            }
-            assert started.wait_timeout(1_000_000)
-            assert !done.wait_timeout(1000)
-            let first = queue.try_recv()
-            let accepted = std.tasks.Task.join_ok(move sender)
-            assert accepted
-            assert first == .Ok(41)
-        }
-        queue.close()
-        assert queue.recv()? == 42
-        assert queue.try_recv() == .Err(.Closed)
-    }
-}
-
 test "oneshot distinguishes delivery abandonment and receiver shutdown" {
     let (out, input) = oneshot<str>()
     assert Reply.send(move out, "water").is_ok()

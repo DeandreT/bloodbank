@@ -34,11 +34,29 @@ job must never depend on an index still waiting for a worker.
 `run { group => ... }` runs its root callback on the current thread under
 the supplied `Tasks` provider. For a single-threaded readiness loop, use
 `Selector.drive`; it dispatches one handler at a time on the calling thread.
-`PoolTasks` runs scoped children on native workers. `blocking(input, work)`
-takes a noncapturing function and borrows its input until the blocking pool
-joins it. Wrap that call in `fork` to keep the caller available. Jobs can run
-inline under resource pressure. A running blocking operation must finish or
-cooperate with shutdown.
+`PoolTasks` runs scoped children on native workers. `blocking(move input, work)`
+transfers an owned input and a noncapturing function to a dedicated OS thread.
+It joins before returning, yielding the waiting pool carrier's slot. Use `fork`
+around the call to overlap it with other work. Limit simultaneous launches:
+each call starts a fresh thread and creation failures propagate as
+`std.sys.IoError`. A running operation must finish or cooperate with shutdown.
+
+```blood
+namespace example
+
+priv fn count_bytes(text: str) -> u64 { text.len() }
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Threads.Live } {
+        let sample = "sand"
+        assert perfusion.blocking<str, u64>(move sample, count_bytes)? == 4
+    }
+}
+```
+
+`Threads.Live` requires scheduler authority and is provided separately from
+`std.sys.Host`. The work function borrows its input on the child thread and
+returns an owned result. Use a `Result` value for application errors.
 
 ## Messages and shutdown
 
@@ -154,7 +172,17 @@ the host. Scheduler fairness follows the selected provider; rotation applies
 to ready sources only. There is no detached executor or forced preemption.
 On Wasm, workers may execute inline with width one. Avoid any wait that needs
 a later fork to run. Native sockets, process pipes and signal handling require
-host support. A blocking task pool cannot supply parallelism there.
+host support. `blocking` requires native thread support; the VM and Wasm return
+an unsupported-operation error.
+
+## Run the test suites
+
+From the package root, select the files for each engine explicitly:
+
+```sh
+blood test channel_tests.blood host_tests.blood net_tests.blood tasks_tests.blood time_tests.blood topic_tests.blood --engine native
+blood test fibers_tests.blood --engine vm
+```
 
 For deterministic tests use `std.tasks.Tasks.Deterministic` with
 `std.tasks.SimClock` on VM fibers. Native deterministic forks run inline and

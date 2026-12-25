@@ -64,14 +64,23 @@ pub fn cancel_on(stop: std.tasks.CancelSource, group: std.tasks.CancelToken)
     }
 }
 
-/// Run an independent job on the native blocking pool. Use inside a fork to
-/// overlap it with other work. The borrowed input stays live through the join.
-pub fn blocking<I: std.Shareable, O: std.Portable>(input: I, work: fn(I) -> O) -> O {
-    provide { std.rt.OffPoolTasks } {
-        scope {
-            let job = fork { work(input) }
-            std.tasks.Task.join_ok(move job)
-        }
+priv struct BlockingJob<I, O> {
+    priv input: I,
+    priv work: fn(I) -> O,
+}
+
+/// Transfer the input and function together so the thread entry captures
+/// nothing. Joining a dedicated thread lends the waiting pool worker's slot.
+pub fn blocking<I: std.Portable, O: std.Portable>(move input: I, work: fn(I) -> O) -> O
+    needs { std.sys.Threads } fails { std.sys.IoError } {
+    let job: BlockingJob<I, O> = BlockingJob { input: move input, work }
+    let started = std.sys.Thread.spawn<BlockingJob<I, O>, O>(move job) { move request =>
+        let execute = request.work
+        execute(request.input)
+    }
+    match move started {
+        .Ok(thread) => std.sys.Thread.join(move thread),
+        .Err(reason) => fail reason.error,
     }
 }
 

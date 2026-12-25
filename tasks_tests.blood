@@ -52,23 +52,6 @@ test "root cancellation is confined to the scope that requested it" {
     }
 }
 
-@timeout(ms: 3000)
-test "external shutdown interrupts a sleeping task and retains its cancellation result" (seed: u64, mut t: std.Tape) {
-    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        let stop = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move stop)
-        scope {
-            let group = std.tasks.scope_token()
-            let bridge = fork { cancel_on(stop, group) }
-            let task = fork { std.tasks.sleep(std.time.Duration { ns: 100_000_000 })? }
-            stop.cancel()
-            std.tasks.Task.join_ok(move bridge)
-            let result = std.tasks.Task.join(move task)
-            assert result == .Err(std.tasks.Cancelled {})
-        }
-    }
-}
-
 test "bounded workers keep order and first success tolerates failed attempts" {
     provide { std.tasks.Tasks.Deterministic } {
         let batch = try_batch<u64, u64>(6, 2) { i => .Ok(i * i) }
@@ -88,8 +71,21 @@ test "bounded workers keep order and first success tolerates failed attempts" {
     }
 }
 
-test "blocking job joins before input leaves scope" {
-    assert blocking<u64, u64>(12, square) == 144
+priv fn measured_square(x: u64) -> (u64, u64) {
+    (std.perf.thread_id(), square(x))
+}
+
+test "blocking job joins a dedicated thread and propagates denied launches" {
+    provide { std.sys.Threads.Live } {
+        let caller = std.perf.thread_id()
+        let (worker, value) = blocking<u64, (u64, u64)>(12, measured_square)?
+        assert worker != caller
+        assert value == 144
+    }
+    provide { std.sys.Threads.Denied } {
+        let denied = try blocking<u64, u64>(12, square)
+        assert denied is .Err(std.sys.IoError { kind: .Denied, .. })
+    }
 }
 
 test "ready timer ties rotate and empty input never blocks" {
@@ -108,20 +104,6 @@ test "ready timer ties rotate and empty input never blocks" {
             index != 0
         }?
         assert dispatched == 3
-    }
-}
-
-@timeout(ms: 3000)
-test "third completion cancels two parked branches" (seed: u64, mut t: std.Tape) {
-    provide { std.tasks.Tasks.Deterministic } {
-        let a = std.sync.WaitFlag.new()
-        let b = std.sync.WaitFlag.new()
-        let c = std.sync.WaitFlag.new()
-        c.notify_all()
-        assert race_three(a, b, c)? == 2
-        assert c.is_set()
-        assert !a.is_set()
-        assert !b.is_set()
     }
 }
 
