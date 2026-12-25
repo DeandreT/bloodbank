@@ -1,29 +1,40 @@
 namespace aliquot
 
-/// A copy bookmarks the current position and read limit.
-@derive(Copy)
+/// An owned snapshot. The split point and local position index data;
+/// base preserves absolute positions for nested windows.
 pub struct Cursor {
-    priv left: [u8],
-    priv right: [u8],
+    priv data: Vec<u8>,
+    priv cut: u64,
+    priv base: u64,
     priv pos: u64,
-    priv end: u64,
+}
+
+pub fn Cursor.from_vec(move data: Vec<u8>) -> Cursor {
+    let cut = data.len()
+    Cursor { data: move data, cut, base: 0, pos: 0 }
 }
 
 pub fn Cursor.new(src: [u8]) -> Cursor {
-    Cursor { left: src, right: src[..0], pos: 0, end: src.len() }
+    Cursor.from_vec(copy_range(src))
 }
 
-pub fn Cursor.chain(left: [u8], right: [u8]) -> Cursor from { left, right } {
-    Cursor { left, right, pos: 0, end: left.len() + right.len() }
+pub fn Cursor.chain(left: [u8], right: [u8]) -> Cursor {
+    let data = Vec.with_capacity_u8(left.len() + right.len())
+    data.push_bytes(left)
+    data.push_bytes(right)
+    Cursor { data: move data, cut: left.len(), base: 0, pos: 0 }
 }
 
-pub fn Cursor.position(c: Cursor) -> u64 { c.pos }
-pub fn Cursor.remaining(c: Cursor) -> u64 { c.end - c.pos }
-pub fn Cursor.has_remaining(c: Cursor) -> bool { c.pos < c.end }
+pub fn Cursor.position(c: Cursor) -> u64 { c.base + c.pos }
+pub fn Cursor.remaining(c: Cursor) -> u64 { c.data.len() - c.pos }
+pub fn Cursor.has_remaining(c: Cursor) -> bool { c.pos < c.data.len() }
 
-/// Restrict this cursor to at most n further octets.
+/// Copy at most n remaining octets into an independent cursor.
 pub fn Cursor.take(c: Cursor, n: u64) -> Cursor {
-    Cursor { left: c.left, right: c.right, pos: c.pos, end: c.pos + std.num.min(n, c.remaining()) }
+    let count = std.num.min(n, c.remaining())
+    let cut = if c.pos < c.cut { std.num.min(count, c.cut - c.pos) } else { count }
+    let data = copy_range(c.data.view_range(c.pos, c.pos + count))
+    Cursor { data: move data, cut, base: c.position(), pos: 0 }
 }
 
 pub fn Cursor.advance(mut c: Cursor, n: u64) fails { Error } {
@@ -33,22 +44,18 @@ pub fn Cursor.advance(mut c: Cursor, n: u64) fails { Error } {
 
 /// The first contiguous run, empty only at the end.
 pub fn Cursor.chunk(c: Cursor) -> [u8] {
-    let cut = c.left.len()
-    if c.pos < cut {
-        c.left[c.pos..std.num.min(cut, c.end)]
-    } else {
-        c.right[c.pos - cut..c.end - cut]
-    }
+    let end = if c.pos < c.cut { c.cut } else { c.data.len() }
+    c.data.view_range(c.pos, end)
 }
 
 /// The rest of the visible input after chunk().
 pub fn Cursor.second_chunk(c: Cursor) -> [u8] {
-    let cut = c.left.len()
-    if c.pos < cut && c.end > cut { c.right[..c.end - cut] } else { c.right[..0] }
+    let start = if c.pos < c.cut { c.cut } else { c.data.len() }
+    c.data.view_range(start, c.data.len())
 }
 
 priv fn byte_at(c: Cursor, at: u64) -> u8 {
-    if at < c.left.len() { c.left[at] } else { c.right[at - c.left.len()] }
+    c.data[at]
 }
 
 pub fn Cursor.peek(c: Cursor, offset: u64) -> Option<u8> {
@@ -81,10 +88,7 @@ pub fn Cursor.read(mut c: Cursor, mut dst: [u8]) -> u64 {
 
 pub fn Cursor.copy_to_frozen(mut c: Cursor, n: u64) -> Frozen fails { Error } {
     check_read(n, c.remaining())?
-    let out = Vec.with_capacity_u8(n)
-    let window = c.take(n)
-    out.push_bytes(window.chunk())
-    out.push_bytes(window.second_chunk())
+    let out = copy_range(c.data.view_range(c.pos, c.pos + n))
     c.pos += n
     Frozen.from_vec(move out)
 }

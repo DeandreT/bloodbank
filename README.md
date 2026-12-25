@@ -33,11 +33,15 @@ pub fn payload(left: [u8], right: [u8]) -> aliquot.Frozen fails { aliquot.Error 
 }
 ```
 
-Use `Cursor.new(src)` for a single slice or `packet.cursor()` for an owner.
-Each cursor borrows its input and tracks its own position. Copying one saves
-a bookmark. `take(n)` creates a cursor limited to the next `n` octets or the
-remaining input, whichever is shorter. `chunk()` and `second_chunk()` expose
-the two visible runs in order. Use `next()` on a local cursor to advance its
+`Cursor.new(src)`, `packet.cursor()` and `Cursor.chain(left, right)` copy the
+input into an owned snapshot. The original can change or go out of scope.
+`Cursor.from_vec(move data)` takes ownership of an existing vector.
+`input.clone()` duplicates the full snapshot and its position. `take(n)`
+copies only the next `n` octets or the remaining input, whichever is shorter.
+The new cursor advances independently and reports positions relative to the
+original snapshot, even for nested windows. `chunk()` and `second_chunk()`
+borrow the two visible runs in order and preserve the original split point.
+Finish using these slices before advancing. Use `next()` on a local cursor to advance its
 position. It returns `.None` each time after the end. This example sums up
 to three octets without advancing the source:
 
