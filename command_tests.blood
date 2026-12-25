@@ -188,7 +188,7 @@ test "info actions return through the typed channel even before a required argum
     assert c.complete(.Zsh).contains("chart")
 }
 
-@derive(cli.Value)
+@derive(Copy, cli.Value)
 priv enum Grain {
     Fine,
     @cli.Value(alias: "rough")

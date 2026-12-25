@@ -79,7 +79,7 @@ one-based argument positions before delimiter expansion.
 ```blood
 namespace app
 
-@derive(cli.Value)
+@derive(Copy, cli.Value)
 pub enum Finish { Matte, Gloss }
 
 @derive(cli.Command)
