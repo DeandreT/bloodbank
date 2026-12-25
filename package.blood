@@ -1,0 +1,12 @@
+Package {
+    name: "cannula"
+    toolchain: "0.0.23"
+    src: "."
+    ffi: Ffi {
+        symbols: ["cannula_*"]
+        linux: Link {
+            c_sources: ["native.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+}

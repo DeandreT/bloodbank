@@ -1,0 +1,176 @@
+namespace cannula
+
+@target(os: "linux")
+test "empty nonblocking pipe reports EAGAIN then readable partial data" {
+    provide { Native, std.os.Libc } {
+        let (reader, writer) = pipe2(O_NONBLOCK | O_CLOEXEC)?
+        defer std.os.close_quiet(move reader)
+        defer std.os.close_quiet(move writer)
+        assert (descriptor_flags(reader)? & FD_CLOEXEC) != 0
+        assert (descriptor_flags(writer)? & FD_CLOEXEC) != 0
+        assert (status_flags(reader)? & O_NONBLOCK) != 0
+        assert (status_flags(writer)? & O_ACCMODE) == O_WRONLY
+        assert fstat(reader)?.file_type() == S_IFIFO
+        assert poll(reader, POLLIN, 0)? == 0
+        let storage = std.bytes.Bytes.new()
+        storage.push_str("..")
+        let dst = storage.slice_mut(0, 2)
+        let error = try {
+            read(reader, mut dst)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert error == EWOULDBLOCK
+        assert EWOULDBLOCK == EAGAIN
+        assert write(writer, "xyz")? == 3
+        assert (poll(reader, POLLIN, 0)? & POLLIN) != 0
+        assert available(reader)? == 3
+        assert read(reader, mut dst)? == 2
+        assert dst[0] == 120 && dst[1] == 121
+        assert available(reader)? == 1
+        assert read(reader, mut dst)? == 1
+        assert dst[0] == 122 && dst[1] == 121
+        assert poll(reader, POLLIN, 0)? == 0
+    }
+}
+
+@target(os: "linux")
+test "duplication shares nonblocking status and isolates descriptor flags" {
+    provide { Native, std.os.Libc } {
+        let (reader, writer) = pipe2(O_CLOEXEC)?
+        defer std.os.close_quiet(move reader)
+        defer std.os.close_quiet(move writer)
+        let other = duplicate(reader, 0)?
+        defer std.os.close_quiet(move other)
+        assert (descriptor_flags(other)? & FD_CLOEXEC) != 0
+        set_cloexec(other, false)?
+        assert (descriptor_flags(reader)? & FD_CLOEXEC) != 0
+        assert (descriptor_flags(other)? & FD_CLOEXEC) == 0
+        set_cloexec(other, true)?
+        set_nonblocking(other, true)?
+        assert (status_flags(reader)? & O_NONBLOCK) != 0
+        assert (status_flags(writer)? & O_NONBLOCK) == 0
+        set_nonblocking(reader, false)?
+        assert (status_flags(other)? & O_NONBLOCK) == 0
+        assert (descriptor_flags(other)? & FD_CLOEXEC) != 0
+    }
+}
+
+@target(os: "linux")
+test "hangup leaves buffered pipe data readable before EOF" {
+    provide { Native, std.os.Libc } {
+        let (reader, writer) = pipe2(O_CLOEXEC | O_NONBLOCK)?
+        defer std.os.close_quiet(move reader)
+        {
+            defer std.os.close_quiet(move writer)
+            assert write(writer, "a")? == 1
+        }
+        let flags = poll(reader, POLLIN, 0)?
+        assert (flags & POLLHUP) != 0
+        assert (flags & POLLIN) != 0
+        let storage = std.bytes.Bytes.new()
+        storage.push_byte(0)
+        let dst = storage.slice_mut(0, 1)
+        assert read(reader, mut dst)? == 1
+        assert dst[0] == 97
+        assert read(reader, mut dst)? == 0
+    }
+}
+
+@target(os: "linux")
+test "poll bounds and ignored negative entries" {
+    provide { std.os.Libc } {
+        let batch = std.os.poll_batch(-1, POLLIN)
+        batch.items[0].revents = POLLERR
+        assert poll_many(mut batch, 1, 0)? == 0
+        assert batch.items[0].revents == 0
+        assert poll_many(mut batch, 0, 0)? == 0
+        let bad = try {
+            poll_many(mut batch, std.u64.MAX, 0)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert bad == EINVAL
+    }
+}
+
+@target(os: "linux")
+test "invalid pipe flags fail without handing out descriptors" {
+    provide { Native, std.os.Libc } {
+        let bad = try {
+            let (a, b) = pipe2(O_TRUNC)?
+            std.os.close_quiet(move a)
+            std.os.close_quiet(move b)
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert bad == EINVAL
+    }
+}
+
+@target(os: "linux")
+test "path checks reject NUL before opening the prefix" {
+    provide { Native, std.os.Libc } {
+        let name: Vec<u8> = [97, 0, 98]
+        let bad = try {
+            metadata(name, false)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert bad == EINVAL
+        let empty = try {
+            let fd = open("", O_RDONLY, 0)?
+            std.os.close_quiet(move fd)
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert empty == ENOENT
+    }
+}
+
+priv fn map_error(fd: std.os.Fd, offset: u64, size: u64) -> i32 needs { std.os.Libc } {
+    try {
+        let m = map_read(fd, offset, size)?
+        m.close()?
+        0i32
+    } catch { std.os.Errno { code } => code }
+}
+
+@target(os: "linux")
+test "anonymous file mapping checks range and preserves the file cursor" {
+    provide { Native, std.os.Libc } {
+        let fd = memory_file()?
+        defer std.os.close_quiet(move fd)
+        assert write(fd, "mint")? == 4
+        let st = fstat(fd)?
+        assert st.file_type() == S_IFREG
+        assert st.st_size == 4
+        assert map_error(fd, 0, 0) == EINVAL
+        assert map_error(fd, 1, 2) == EINVAL
+        assert map_error(fd, 0, std.u64.MAX) == EINVAL
+        let m = map_read(fd, 0, 4)?
+        assert m.len() == 4
+        assert m.view_of()[0] == 109
+        assert m.view_of()[3] == 116
+        m.close()?
+        assert fd.lseek(0, SEEK_CUR)? == 4
+    }
+}
+
+@target(os: "linux")
+test "local stream sockets support half close and reverse traffic" {
+    provide { std.os.Libc } {
+        let (a, b) = socket_pair(true)?
+        defer std.os.close_quiet(move a)
+        defer std.os.close_quiet(move b)
+        assert std.os.get_option(a, SOL_SOCKET, SO_TYPE)? == SOCK_STREAM
+        assert (status_flags(a)? & O_NONBLOCK) != 0
+        assert (descriptor_flags(b)? & FD_CLOEXEC) != 0
+        assert std.os.send(a, "x")? == 1
+        shutdown(a, SHUT_WR)?
+        let storage = std.bytes.Bytes.new()
+        storage.push_byte(0)
+        let dst = storage.slice_mut(0, 1)
+        assert std.os.recv(b, mut dst)? == 1
+        assert dst[0] == 120
+        assert std.os.recv(b, mut dst)? == 0
+        assert std.os.send(b, "y")? == 1
+        assert std.os.recv(a, mut dst)? == 1
+        assert dst[0] == 121
+    }
+}

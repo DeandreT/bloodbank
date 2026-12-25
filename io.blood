@@ -1,0 +1,99 @@
+namespace cannula
+
+/// Always close on exec. Reject a NUL before native path conversion.
+pub fn open(path: str, flags: i32, mode: u32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    require_linux()?
+    std.os.open_bytes(path, flags, mode)?
+}
+
+/// Inspect a path without opening the target for data access, even for FIFOs.
+pub fn metadata(path: [u8], follow: bool) -> Stat needs { Native, std.os.Libc } fails { std.os.Errno } {
+    require_linux()?
+    let flags = if follow { O_PATH } else { O_PATH | O_NOFOLLOW }
+    let fd = std.os.open_bytes(path, flags, 0)?
+    defer std.os.close_quiet(move fd)
+    fstat(fd)?
+}
+
+/// One read. Preserves EINTR, EAGAIN, short counts and zero at EOF.
+pub fn read(fd: std.os.Fd, mut bytes: [u8]) -> i64 needs { std.os.Libc } fails { std.os.Errno } {
+    require_linux()?
+    std.os.Libc.read(fd.borrow().raw_fd(), mut bytes)?
+}
+
+/// One write. The process's SIGPIPE disposition applies.
+pub fn write(fd: std.os.Fd, bytes: [u8]) -> i64 needs { std.os.Libc } fails { std.os.Errno } {
+    require_linux()?
+    std.os.Libc.write(fd.borrow().raw_fd(), bytes)?
+}
+
+/// Only integer commands are reachable here. Pointer commands need a different ABI.
+priv fn control(fd: std.os.Fd, command: i32, arg: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    require_linux()?
+    std.os.Libc.fcntl(fd.borrow().raw_fd(), command, arg)?
+}
+
+pub fn descriptor_flags(fd: std.os.Fd) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    control(fd, F_GETFD, 0)?
+}
+
+pub fn status_flags(fd: std.os.Fd) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    control(fd, F_GETFL, 0)?
+}
+
+pub fn set_cloexec(fd: std.os.Fd, enabled: bool) needs { std.os.Libc } fails { std.os.Errno } {
+    let old = descriptor_flags(fd)?
+    let flags = if enabled { old | FD_CLOEXEC } else { old - (old & FD_CLOEXEC) }
+    if flags != old {
+        control(fd, F_SETFD, flags)?
+        ()
+    }
+}
+
+/// Affects every duplicate of this open file description.
+pub fn set_nonblocking(fd: std.os.Fd, enabled: bool) needs { std.os.Libc } fails { std.os.Errno } {
+    require_linux()?
+    std.os.fcntl_nonblocking(fd.borrow().raw_fd(), enabled)?
+}
+
+pub fn duplicate(fd: std.os.Fd, minimum: i32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.from_raw(control(fd, F_DUPFD_CLOEXEC, minimum)?)
+}
+
+/// A timeout is zero. Error and hangup bits may accompany readable data.
+pub fn poll(fd: std.os.Fd, events: i16, timeout_ms: i32) -> i16 needs { std.os.Libc } fails { std.os.Errno } {
+    require_linux()?
+    let batch = std.os.poll_batch_fd(fd.borrow(), events)
+    std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)?
+    batch.items[0].revents
+}
+
+/// Poll up to sixteen entries. The first `count` entries receive revents.
+pub fn poll_many(mut batch: std.os.PollBatch, count: u64, timeout_ms: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    require_linux()?
+    if count > 16 { fail std.os.Errno { code: EINVAL } }
+    std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(count), timeout_ms)?
+}
+
+/// Keep the underlying file stable until the returned mapping closes.
+pub fn map_read(fd: std.os.Fd, offset: u64, length: u64) -> std.ReadMap needs { std.os.Libc } fails { std.os.Errno } {
+    require_linux()?
+    if length == 0 || offset % 4096 != 0 { fail std.os.Errno { code: EINVAL } }
+    fd.borrow().mmap_ro_fd_at(offset, length)?
+}
+
+pub fn socket(domain: i32, kind: i32, protocol: i32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    require_linux()?
+    std.os.from_raw(std.os.Libc.socket(domain, kind | SOCK_CLOEXEC, protocol)?)
+}
+
+pub fn socket_pair(nonblocking: bool) -> (std.os.Fd, std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    require_linux()?
+    if nonblocking { std.os.unix_pair_nonblocking()? } else { std.os.unix_pair()? }
+}
+
+pub fn shutdown(fd: std.os.Fd, how: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    require_linux()?
+    std.os.Libc.shutdown(fd.borrow().raw_fd(), how)?
+    ()
+}
