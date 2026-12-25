@@ -1,0 +1,227 @@
+namespace hilum
+
+priv fn chart() -> Command {
+    let c = Command.new(cli.Header { name: "chart", version: "2.5", about: "Draw survey lines" })
+    c.arg(cli.ROOT_CMD, Arg { id: "verbose", short: "v", action: .Count })
+    c.arg(cli.ROOT_CMD, Arg { id: "quiet", short: "q", action: .SetTrue, conflicts: ["verbose"] })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "scale", short: "s", aliases: ["zoom"], env: "CHART_SCALE", fallback: .Some("3"),
+        parser: .Unsigned { low: 1, high: 50 }, help: "Distance per cell",
+    })
+    c.arg(cli.ROOT_CMD, Arg { id: "paths", positional: true, action: .Append })
+    c
+}
+
+priv fn stop(c: Command, args: Vec<str>) -> cli.Usage {
+    try {
+        let _ = c.parse(args)?
+        cli.refuse("unexpected success")
+    } catch {
+        u => u,
+    }
+}
+
+test "an explicit value shadows even a malformed environment value" {
+    let c = chart()
+    let m = c.parse_with(["--zoom=8"], [cli.EnvVal { name: "CHART_SCALE", value: "bad" }])?
+    assert m.read<u64>(cli.ROOT_CMD, "scale")? == 8
+    assert m.source(cli.ROOT_CMD, "scale") is .Some(.CommandLine)
+    let e = c.parse_with([], [cli.EnvVal { name: "CHART_SCALE", value: "12" }])?
+    assert e.read<u8>(cli.ROOT_CMD, "scale")? == 12
+    assert e.source(cli.ROOT_CMD, "scale") is .Some(.Environment)
+    assert e.occurrences(cli.ROOT_CMD, "scale") == 0
+    let d = c.parse([])?
+    assert d.read<u64>(cli.ROOT_CMD, "scale")? == 3
+    assert d.source(cli.ROOT_CMD, "scale") is .Some(.Default)
+    assert !d.present(cli.ROOT_CMD, "scale")
+}
+
+test "short clusters take an attached value and the terminator protects operands" {
+    let m = chart().parse(["-vvs7", "δ", "--", "-q", "--", "two words"])?
+    assert m.read<u8>(cli.ROOT_CMD, "verbose")? == 2
+    assert m.read<u64>(cli.ROOT_CMD, "scale")? == 7
+    assert !m.read<bool>(cli.ROOT_CMD, "quiet")?
+    assert m.values(cli.ROOT_CMD, "paths") == ["δ", "-q", "--", "two words"]
+}
+
+test "an empty environment value is validated instead of using the fallback" {
+    let c = chart()
+    let rejected = try {
+        let _ = c.parse_with([], [cli.EnvVal { name: "CHART_SCALE", value: "" }])?
+        false
+    } catch {
+        u => u.kind is .Error { err: .InvalidValue { .. } },
+    }
+    assert rejected
+}
+
+test "the counter saturates while the occurrence count stays exact" {
+    let words: Vec<str> = []
+    for _ in 0..260 { words.push("-v") }
+    let m = chart().parse(words)?
+    assert m.read<u8>(cli.ROOT_CMD, "verbose")? == 255
+    assert m.occurrences(cli.ROOT_CMD, "verbose") == 260
+}
+
+test "flags conflict in either order and repeated scalars are distinct diagnostics" {
+    let c = chart()
+    assert stop(c, ["-qv"]).kind is .Error { err: .Conflict { .. } }
+    assert stop(c, ["-v", "--quiet"]).kind is .Error { err: .Conflict { .. } }
+    assert stop(c, ["-qq"]).kind is .Error { err: .Duplicate { .. } }
+    assert stop(c, ["-s", "4", "--zoom=9"]).kind is .Error { err: .Duplicate { .. } }
+}
+
+test "unknown flags, incomplete values and numeric errors have separate causes" {
+    let c = chart()
+    assert stop(c, ["--quie"]).kind is .Error { err: .UnknownFlag { .. } }
+    assert stop(c, ["--scale"]).kind is .Error { err: .MissingValue { .. } }
+    assert stop(c, ["--quiet=yes"]).kind is .Error { err: .UnexpectedValue { .. } }
+    let bad: Vec<str> = ["0", "51", "", "ten", "18446744073709551616"]
+    for text in bad {
+        let u = stop(c, ["--scale=$text"])
+        assert u.code == 2
+        assert u.kind is .Error { err: .InvalidValue { .. } }
+        assert u.usage.contains("chart")
+    }
+}
+
+test "group membership counts distinct explicit fields and ignores defaults" {
+    let c = Command.new(cli.Header { name: "prism" })
+    c.arg(cli.ROOT_CMD, Arg { id: "light", action: .SetTrue })
+    c.arg(cli.ROOT_CMD, Arg { id: "ink", action: .SetTrue })
+    c.group(cli.ROOT_CMD, Group { members: ["light", "ink"], required: true })
+    assert stop(c, []).kind is .Error { err: .MissingRequired { .. } }
+    assert stop(c, ["--light", "--ink"]).kind is .Error { err: .Conflict { .. } }
+    assert c.parse(["--ink"])?.present(cli.ROOT_CMD, "ink")
+    assert c.usage(cli.ROOT_CMD).contains("light | ink")
+    assert stop(c, ["--help"]).message.contains("exactly one")
+}
+
+test "required dependencies accept environment values and reject defaults" {
+    let c = Command.new(cli.Header { name: "pulse" })
+    c.arg(cli.ROOT_CMD, Arg { id: "send", action: .SetTrue, dependencies: ["site"] })
+    c.arg(cli.ROOT_CMD, Arg { id: "site", env: "SITE", fallback: .Some("east") })
+    assert stop(c, ["--send"]).kind is .Error { err: .MissingDependency { .. } }
+    let m = c.parse_with(["--send"], [cli.EnvVal { name: "SITE", value: "west" }])?
+    assert m.values(cli.ROOT_CMD, "site") == ["west"]
+}
+
+test "multiple group members may satisfy one requirement together" {
+    let c = Command.new(cli.Header { name: "palette" })
+    c.arg(cli.ROOT_CMD, Arg { id: "red", action: .SetTrue })
+    c.arg(cli.ROOT_CMD, Arg { id: "blue", action: .SetTrue })
+    c.group(cli.ROOT_CMD, Group { members: ["red", "blue"], multiple: true, required: true })
+    let m = c.parse(["--red", "--blue"])?
+    assert m.present(cli.ROOT_CMD, "red")
+    assert m.present(cli.ROOT_CMD, "blue")
+    assert stop(c, []).kind is .Error { err: .MissingRequired { .. } }
+}
+
+test "an unnamed action leaves the child absent and skips the named branch" {
+    let c = Command.new(cli.Header { name: "glade" })
+    let rate = c.sub(cli.ROOT_CMD, "rate", [], "Rate the site")
+    c.arg(rate, Arg { id: "grade", required: true })
+    let _ = c.optional_sub(cli.ROOT_CMD)
+    assert c.parse([])?.child(cli.ROOT_CMD).is_none()
+    assert stop(c, ["rate"]).kind is .Error { err: .MissingRequired { .. } }
+}
+
+test "a subcommand alias selects its canonical scope and validates only that branch" {
+    let c = Command.new(cli.Header { name: "pond" })
+    let seed = c.sub(cli.ROOT_CMD, "seed", ["sow"], "Plant reeds")
+    let list = c.sub(cli.ROOT_CMD, "list", [], "List beds")
+    c.arg(seed, Arg { id: "rows", parser: .Unsigned { low: 1 }, required: true })
+    let m = c.parse(["sow", "--rows", "14"])?
+    assert m.child(cli.ROOT_CMD) == Option.Some(seed)
+    assert m.read<u16>(seed, "rows")? == 14
+    assert c.parse(["list"])?.child(cli.ROOT_CMD) == Option.Some(list)
+    assert stop(c, []).kind is .Error { err: .MissingSubcommand { .. } }
+    assert stop(c, ["seed"]).kind is .Error { err: .MissingRequired { .. } }
+    assert stop(c, ["sow", "--rows=0"]).kind is .Error { err: .InvalidValue { .. } }
+    let u = stop(c, ["seed", "--help"])
+    assert u.code == 0
+    assert u.kind is .Help { .. }
+    assert u.message.contains("--rows")
+}
+
+test "split each occurrence and fallback before validating values" {
+    let c = Command.new(cli.Header { name: "loom" })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "thread", short: "t", action: .Append, delimiter: ",", fallback: .Some("red,blue"),
+        parser: .Choices { names: ["blue", "red"], ignore_case: true },
+    })
+    let m = c.parse(["-t", "BLUE,red", "--thread=Red"])?
+    assert m.values(cli.ROOT_CMD, "thread") == ["blue", "red", "red"]
+    assert m.occurrences(cli.ROOT_CMD, "thread") == 2
+    assert c.parse([])?.values(cli.ROOT_CMD, "thread") == ["red", "blue"]
+    assert stop(c, ["-t", "red,,blue"]).kind is .Error { err: .InvalidValue { .. } }
+}
+
+test "fixed width pairs and last occurrence selection" {
+    let c = Command.new(cli.Header { name: "mesh" })
+    c.arg(cli.ROOT_CMD, Arg { id: "point", arity: 2, last_wins: true, parser: .Signed {} })
+    let m = c.parse(["--point", "1", "2", "--point", "3", "4"])?
+    assert m.read<Vec<i64>>(cli.ROOT_CMD, "point")? == [3, 4]
+    assert stop(c, ["--point", "1"]).kind is .Error { err: .MissingValue { .. } }
+}
+
+test "inverted switch, bare optional value and hidden help" {
+    let c = Command.new(cli.Header { name: "shade" })
+    c.arg(cli.ROOT_CMD, Arg { id: "plain", action: .SetFalse, hidden: true })
+    c.arg(cli.ROOT_CMD, Arg { id: "tone", default_missing: "warm" })
+    assert c.parse([])?.read<bool>(cli.ROOT_CMD, "plain")?
+    let m = c.parse(["--plain", "--tone"])?
+    assert !m.read<bool>(cli.ROOT_CMD, "plain")?
+    assert m.values(cli.ROOT_CMD, "tone") == ["warm"]
+    assert !c.help(cli.ROOT_CMD, .Long).contains("--plain")
+    assert c.help(cli.ROOT_CMD, .All).contains("--plain")
+}
+
+test "info actions return through the typed channel even before a required argument" {
+    let c = chart()
+    c.arg(cli.ROOT_CMD, Arg { id: "manual", action: .HelpLong })
+    c.arg(cli.ROOT_CMD, Arg { id: "title", required: true })
+    assert stop(c, ["--manual"]).kind is .Help { level: .Long }
+    assert stop(c, ["--version"]).kind is .Version
+    assert stop(c, ["--completions", "fish"]).kind is .Completion { shell: .Fish }
+    assert c.complete(.Bash).contains("chart")
+    assert c.complete(.Zsh).contains("chart")
+}
+
+@derive(cli.Value)
+priv enum Grain {
+    Fine,
+    @cli.Value(alias: "rough")
+    Coarse,
+}
+
+@derive(cli.Command)
+priv struct Sample {
+    @cli.Command(short: "g")
+    grain: Grain,
+    @cli.Command(positional: true)
+    place: str,
+}
+
+test "annotated records and value aliases decode without process arguments" {
+    let sample = parse<Sample>(["-g", "rough", "cliff"])?
+    assert sample.grain is .Coarse
+    assert sample.place == "cliff"
+}
+
+@derive(cli.Command)
+priv struct Input {
+    @cli.Command(positional: true)
+    path: cli.RawOperand,
+}
+
+test "raw operand retains its exact bytes after the delimiter" {
+    let end = std.bytes.Bytes.new()
+    end.push_str("--")
+    let path = std.bytes.Bytes.new()
+    path.push_byte(255)
+    let words: Vec<std.bytes.Bytes> = [end, path]
+    let input = parse_bytes<Input>(words.view_of())?
+    assert input.path.after_double_dash
+    assert input.path.path.eq_bytes(words[1].view_of())
+}

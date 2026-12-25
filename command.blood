@@ -1,0 +1,177 @@
+/// Command declarations for parsing argument vectors without exiting.
+namespace hilum
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Action {
+    Set,
+    Append,
+    SetTrue,
+    SetFalse,
+    Count,
+    Help,
+    HelpLong,
+    Version,
+}
+
+/// Inclusive numeric bounds. Choices use their canonical spelling in results.
+pub enum Parser {
+    Text,
+    NonEmpty,
+    Boolean,
+    Unsigned { low: u64 = 0, high: u64 = std.u64.MAX },
+    Signed { low: i64 = std.i64.MIN, high: i64 = std.i64.MAX },
+    Choices { names: Vec<str>, ignore_case: bool = false },
+}
+
+/// Spellings omit the dashes. Without a long spelling the field name supplies it.
+pub struct Arg {
+    pub id: str,
+    pub short: str = "",
+    pub long: str = "",
+    pub aliases: Vec<str> = [],
+    pub positional: bool = false,
+    pub action: Action = .Set,
+    pub parser: Parser = .Text,
+    pub arity: u8 = 1,
+    pub delimiter: str = "",
+    pub fallback: Option<str> = .None,
+    pub env: str = "",
+    pub default_missing: str = "",
+    pub required: bool = false,
+    pub conflicts: Vec<str> = [],
+    pub dependencies: Vec<str> = [],
+    pub last_wins: bool = false,
+    pub allow_hyphens: bool = false,
+    pub trailing: bool = false,
+    pub help: str = "",
+    pub section: str = "",
+    pub hidden: bool = false,
+    pub value_name: str = "",
+    pub complete: str = "",
+}
+
+/// A required exclusive group selects exactly one member. Defaults do not select.
+pub struct Group {
+    pub members: Vec<str>,
+    pub required: bool = false,
+    pub multiple: bool = false,
+    pub conflicts: Vec<str> = [],
+    pub dependencies: Vec<str> = [],
+}
+
+priv struct Field {
+    priv scope: cli.CmdId,
+    priv arg: Arg,
+    priv key: cli.ArgId,
+}
+
+priv struct Selection {
+    priv scope: cli.CmdId,
+    priv group: Group,
+}
+
+pub struct Command {
+    priv spec: cli.Spec,
+    priv fields: Vec<Field> = [],
+    priv groups: Vec<Selection> = [],
+}
+
+pub fn Command.new(header: cli.Header) -> Command {
+    let spec = cli.root(header.name.clone(), header.about.clone())
+    spec = cli.with_version(move spec, header.version)
+    spec = cli.with_after_help(move spec, header.after_help)
+    Command { spec }
+}
+
+/// The returned handle belongs to this command tree.
+pub fn Command.sub(mut c: Command, parent: cli.CmdId, move name: str, move aliases: Vec<str>, move about: str) -> cli.CmdId {
+    cli.sub_aliased(mut c.spec, parent, move name, move aliases, move about)
+}
+
+/// Permit a parent to run without a named child.
+pub fn Command.optional_sub(mut c: Command, parent: cli.CmdId) -> cli.CmdId {
+    cli.default_sub(mut c.spec, parent, "")
+}
+
+pub fn Command.group(mut c: Command, scope: cli.CmdId, move group: Group) {
+    c.groups.push(Selection { scope, group })
+}
+
+priv fn takes_text(a: Arg) -> bool {
+    a.action is .Set || a.action is .Append
+}
+
+priv fn kind(a: Arg) -> cli.Kind {
+    if !takes_text(a) { return .Flag }
+    if a.action is .Append { return .Many }
+    if a.required && a.env.is_empty() && a.fallback.is_none() && a.conflicts.is_empty() {
+        return .One
+    }
+    .Maybe
+}
+
+priv fn role(a: Arg) -> cli.ArgRole {
+    if a.positional {
+        return .Positional { value_name: a.value_name.clone(), default: a.fallback.clone() }
+    }
+    let short = a.short.clone()
+    let long = a.long.clone()
+    let aliases = a.aliases.clone()
+    if a.action is .Count { return .Count { short, long, aliases } }
+    if !takes_text(a) {
+        return .Flag { short, long, aliases, default: a.fallback.clone() }
+    }
+    .Option {
+        short, long, aliases, arity: a.arity, last_wins: a.last_wins,
+        value_name: a.value_name.clone(), default: a.fallback.clone(),
+    }
+}
+
+/// Declare fields in positional order, with a repeating positional last.
+pub fn Command.arg(mut c: Command, scope: cli.CmdId, move a: Arg) {
+    let choices: Vec<str> = match a.parser {
+        .Choices { names, .. } => names.clone(),
+        _ => [],
+    }
+    let info = a.action is .Help || a.action is .HelpLong || a.action is .Version
+    let attrs = cli.Attrs {
+        role: role(a), help: a.help.clone(), section: a.section.clone(),
+        hidden: a.hidden, complete: a.complete.clone(), choices,
+        opts: cli.ArgOptions {
+            env: a.env.clone(), default_missing: a.default_missing.clone(),
+            allow_hyphen_values: a.allow_hyphens, trailing_var_arg: a.trailing,
+            early_exit: info,
+        },
+    }
+    let key = cli.arg(mut c.spec, scope, a.id.clone(), kind(a), move attrs)
+    c.fields.push(Field { scope, arg: a, key })
+}
+
+pub fn Command.help(c: Command, scope: cli.CmdId, level: cli.HelpLevel) -> str {
+    let page = cli.help(c.spec, scope, level)
+    page.push(group_notes(c, scope))
+    page
+}
+
+pub fn Command.usage(c: Command, scope: cli.CmdId) -> str {
+    let line = cli.usage(c.spec, scope)
+    line.push(group_notes(c, scope))
+    line
+}
+
+priv fn group_notes(c: Command, scope: cli.CmdId) -> str {
+    let notes = ""
+    for item in c.groups {
+        if item.scope != scope { continue }
+        let g = item.group
+        let rule = if g.multiple { "at least one" } else if g.required { "exactly one" } else { "at most one" }
+        if g.multiple && !g.required { continue }
+        let names = std.text.join(g.members, " | ")
+        notes.push("\n  $rule of <$names>\n")
+    }
+    notes
+}
+
+pub fn Command.complete(c: Command, shell: cli.Shell) -> str {
+    cli.complete(c.spec, shell)
+}

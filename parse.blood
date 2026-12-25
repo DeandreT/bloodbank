@@ -1,0 +1,168 @@
+namespace hilum
+
+priv fn diagnostic(spec: cli.Spec, move err: cli.ParseError) -> cli.Usage {
+    let message = cli.render_error(spec, err, spec.error_style)
+    let usage = cli.usage(spec, err.cmd())
+    cli.Usage { message, usage, code: 2, kind: .Error { err } }
+}
+
+priv fn field_key(m: Matches, scope: cli.CmdId, id: str) -> cli.ArgId fails { cli.Usage } {
+    let .Some(key) = m.raw.spec.find_arg(scope, id) else {
+        fail cli.refuse("unknown field '$id' in argument rule")
+    }
+    key
+}
+
+priv fn reject_pair(m: Matches, scope: cli.CmdId, left: str, right: str) fails { cli.Usage } {
+    let first = field_key(m, scope, left)?
+    let second = field_key(m, scope, right)?
+    fail diagnostic(m.raw.spec, .Conflict {
+        cmd: scope, first, second, first_flag: left.clone(), second_flag: right.clone(),
+    })
+}
+
+priv fn relations(m: Matches, scope: cli.CmdId, id: str, conflicts: Vec<str>, dependencies: Vec<str>) fails { cli.Usage } {
+    let arg = field_key(m, scope, id)?
+    for other in conflicts {
+        if m.present(scope, other) {
+            reject_pair(m, scope, id, other)?
+        }
+    }
+    for other in dependencies {
+        if !m.present(scope, other) {
+            let required = field_key(m, scope, other)?
+            fail diagnostic(m.raw.spec, .MissingDependency { cmd: scope, arg, flag: id.clone(), required })
+        }
+    }
+}
+
+priv fn check_group(m: Matches, scope: cli.CmdId, g: Group) fails { cli.Usage } {
+    if g.members.is_empty() { fail cli.refuse("empty argument group") }
+    let selected: Option<str> = .None
+    let keys: Vec<cli.ArgId> = []
+    for id in g.members {
+        keys.push(field_key(m, scope, id)?)
+        if !m.present(scope, id) { continue }
+        if selected is .Some(first) && !g.multiple {
+            reject_pair(m, scope, first, id)?
+        }
+        selected = .Some(id.clone())
+    }
+    if selected is .Some(id) {
+        relations(m, scope, id, g.conflicts, g.dependencies)?
+    } else if g.required {
+        for other in g.conflicts {
+            if m.present(scope, other) { return }
+        }
+        let error = diagnostic(m.raw.spec, .MissingRequired { cmd: scope, args: keys })
+        let names = std.text.join(g.members, ", ")
+        error.message = "expected one of: $names\n${error.usage}"
+        fail error
+    }
+}
+
+priv fn check_scope(c: Command, m: Matches, scope: cli.CmdId) fails { cli.Usage } {
+    let missing: Vec<cli.ArgId> = []
+    for f in c.fields {
+        if f.scope != scope { continue }
+        let a = f.arg
+        if m.present(scope, a.id) {
+            relations(m, scope, a.id, a.conflicts, a.dependencies)?
+        } else if a.required && a.fallback.is_none() {
+            let waived = false
+            for other in a.conflicts {
+                if m.present(scope, other) { waived = true }
+            }
+            if !waived { missing.push(f.key) }
+        }
+    }
+    for item in c.groups {
+        if item.scope == scope { check_group(m, scope, item.group)? }
+    }
+    if !missing.is_empty() {
+        fail diagnostic(m.raw.spec, .MissingRequired { cmd: scope, args: missing })
+    }
+}
+
+priv fn information(c: Command, raw: cli.Matches) fails { cli.Usage } {
+    for hit in raw.hits {
+        for f in c.fields {
+            if f.key != hit.arg { continue }
+            let action = f.arg.action
+            if action is .Version {
+                fail cli.Usage {
+                    message: c.spec.version.clone(), usage: c.usage(f.scope), code: 0, kind: .Version,
+                }
+            }
+            if action is .Help || action is .HelpLong {
+                let level: cli.HelpLevel = if action is .Help { .Short } else { .Long }
+                fail cli.Usage {
+                    message: c.help(f.scope, level), usage: c.usage(f.scope), code: 0,
+                    kind: .Help { level },
+                }
+            }
+        }
+    }
+}
+
+/// Parse tokens after the executable name, with an explicit environment snapshot.
+pub fn Command.parse_with(c: Command, args: Vec<str>, env: Vec<cli.EnvVal>) -> Matches fails { cli.Usage } {
+    let raw = try { cli.matches(c.spec.clone(), args)? } catch {
+        u => {
+            if u.kind is .Help { .. } {
+                for item in c.groups {
+                    if u.usage == cli.usage(c.spec, item.scope) {
+                        let notes = group_notes(c, item.scope)
+                        u.message.push(notes)
+                        u.usage.push(notes)
+                        break
+                    }
+                }
+            }
+            fail u
+        },
+    }
+    information(c, raw)?
+    let m = Matches { raw }
+    let scope = cli.ROOT_CMD
+    loop {
+        for f in c.fields {
+            if f.scope == scope { collect(mut m, f, env)? }
+        }
+        check_scope(c, m, scope)?
+        let child = cli.chosen(m.raw, scope)
+        if child == scope { break }
+        scope = child
+    }
+    m
+}
+
+/// Pure parsing with no environment.
+pub fn Command.parse(c: Command, args: Vec<str>) -> Matches fails { cli.Usage } {
+    c.parse_with(args, [])?
+}
+
+/// Read only variables named by this command tree.
+pub fn Command.parse_env(c: Command, args: Vec<str>) -> Matches needs { std.sys.Env } fails { cli.Usage } {
+    let env: Vec<cli.EnvVal> = []
+    let seen: Set<str> = Set.new()
+    for f in c.fields {
+        let name = f.arg.env
+        if !name.is_empty() && seen.insert(name.clone()) {
+            if std.sys.Env.var(name) is .Some(v) {
+                env.push(cli.EnvVal { name: name.clone(), value: v.clone() })
+            }
+        }
+    }
+    c.parse_with(args, env)?
+}
+
+/// Decode an annotated record or subcommand enum from UTF-8 arguments.
+pub fn parse<T: cli.Command>(args: Vec<str>) -> T fails { cli.Usage } {
+    cli.parse<T>(args)?
+}
+
+/// Use OsPath or RawOperand fields to retain arbitrary POSIX operand bytes.
+pub fn parse_bytes<T: cli.Command>(args: [std.bytes.Bytes]) -> T fails { cli.Usage } {
+    cli.parse_bytes<T>(args)?
+}

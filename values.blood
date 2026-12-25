@@ -1,0 +1,161 @@
+namespace hilum
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Source { CommandLine, Environment, Default }
+
+priv struct Entry {
+    priv scope: cli.CmdId,
+    priv id: str,
+    priv source: Source,
+    priv values: Vec<str>,
+}
+
+pub struct Matches {
+    priv raw: cli.Matches,
+    priv entries: Vec<Entry> = [],
+}
+
+/// Immediate child, or none when the command ran its own action.
+pub fn Matches.child(m: Matches, scope: cli.CmdId) -> Option<cli.CmdId> {
+    let next = cli.chosen(m.raw, scope)
+    if next == scope || m.raw.spec.command_name(next).is_empty() { .None } else { .Some(next) }
+}
+
+pub fn Matches.source(m: Matches, scope: cli.CmdId, id: str) -> Option<Source> {
+    for e in m.entries {
+        if e.scope == scope && e.id == id { return .Some(e.source) }
+    }
+    .None
+}
+
+/// Explicit arguments and environment values participate in relations.
+pub fn Matches.present(m: Matches, scope: cli.CmdId, id: str) -> bool {
+    if m.source(scope, id) is .Some(s) { return s != Source.Default }
+    false
+}
+
+pub fn Matches.values(m: Matches, scope: cli.CmdId, id: str) -> Vec<str> {
+    for e in m.entries {
+        if e.scope == scope && e.id == id { return e.values.clone() }
+    }
+    []
+}
+
+pub fn Matches.occurrences(m: Matches, scope: cli.CmdId, id: str) -> u64 {
+    cli.count_hits(m.raw, scope, id)
+}
+
+pub fn Matches.indices(m: Matches, scope: cli.CmdId, id: str) -> Vec<u64> {
+    cli.hit_arg_nos(m.raw, scope, id)
+}
+
+priv fn decode<T: cli.Value>(m: cli.Matches, scope: cli.CmdId, id: str, move words: Vec<str>) -> T fails { cli.Usage } {
+    try { T.read(move words)? } catch {
+        cli.ValueError { text, expected, detail } => fail cli.invalid(m, scope, id, text, expected, detail),
+    }
+}
+
+/// Read scalars, optional values, lists, pairs or a custom cli.Value.
+pub fn Matches.read<T: cli.Value>(m: Matches, scope: cli.CmdId, id: str) -> T fails { cli.Usage } {
+    let .Some(key) = m.raw.spec.find_arg(scope, id) else { fail cli.refuse("unknown field '$id'") }
+    let words = m.values(scope, id)
+    if words.is_empty() && T.kind() is .One {
+        fail diagnostic(m.raw.spec, .MissingRequired { cmd: scope, args: [key] })
+    }
+    decode<T>(m.raw, scope, id, move words)?
+}
+
+priv fn normalize(m: cli.Matches, f: Field, text: str) -> str fails { cli.Usage } {
+    let id = f.arg.id
+    let scope = f.scope
+    match f.arg.parser {
+        .Text => (),
+        .NonEmpty => {
+            if text.is_empty() { fail cli.invalid(m, scope, id, text, "nonempty text", "") }
+        },
+        .Boolean => {
+            if text != "true" && text != "false" {
+                fail cli.invalid(m, scope, id, text, "true or false", "")
+            }
+        },
+        .Unsigned { low, high } => {
+            let n = decode<u64>(m, scope, id, [text.clone()])?
+            if n < low || n > high { fail cli.invalid(m, scope, id, text, "$low..=$high", "") }
+        },
+        .Signed { low, high } => {
+            let n = decode<i64>(m, scope, id, [text.clone()])?
+            if n < low || n > high { fail cli.invalid(m, scope, id, text, "$low..=$high", "") }
+        },
+        .Choices { names, ignore_case } => {
+            for name in names {
+                if name == text || (ignore_case && std.text.eq_ignore_ascii_case(name, text)) {
+                    return name.clone()
+                }
+            }
+            fail cli.invalid(m, scope, id, text, std.text.join(names, ", "), "")
+        },
+    }
+    text.clone()
+}
+
+priv fn resolved(m: cli.Matches, f: Field, source: Source, move words: Vec<str>) -> Vec<str> fails { cli.Usage } {
+    let a = f.arg
+    if a.action is .Count {
+        if source == Source.CommandLine {
+            let n = std.num.min(words.len(), 255u64)
+            return ["$n"]
+        }
+        if words.is_empty() { return ["0"] }
+        let n = decode<u8>(m, f.scope, a.id, move words)?
+        return ["$n"]
+    }
+    if a.action is .SetTrue || a.action is .SetFalse {
+        let positive = a.action is .SetTrue
+        if source == Source.CommandLine { return [if positive { "true" } else { "false" }] }
+        if words.is_empty() { return [if positive { "false" } else { "true" }] }
+        let enabled = decode<bool>(m, f.scope, a.id, move words)?
+        return [if enabled { "true" } else { "false" }]
+    }
+    let out: Vec<str> = []
+    let width = a.arity.to_u64()
+    let start = if a.last_wins && words.len() > width { words.len() - width } else { 0 }
+    for i in start..words.len() {
+        if a.delimiter.is_empty() {
+            out.push(normalize(m, f, words[i])?)
+        } else {
+            for part in words[i].split(a.delimiter) {
+                out.push(normalize(m, f, part)?)
+            }
+        }
+    }
+    out
+}
+
+priv fn collect(mut m: Matches, f: Field, env: Vec<cli.EnvVal>) fails { cli.Usage } {
+    let a = f.arg
+    let count = cli.count_hits(m.raw, f.scope, a.id)
+    if count > 1 && !a.last_wins && !(a.action is .Count || a.action is .Append) {
+        fail diagnostic(m.raw.spec, .Duplicate { cmd: f.scope, arg: f.key, flag: a.id.clone() })
+    }
+    let source = Source.Default
+    let words: Vec<str> = []
+    if count > 0 {
+        source = Source.CommandLine
+        words = cli.texts(m.raw, f.scope, a.id)
+    } else {
+        if !a.env.is_empty() {
+            for pair in env {
+                if pair.name == a.env {
+                    source = Source.Environment
+                    words.push(pair.value.clone())
+                    break
+                }
+            }
+        }
+        if a.fallback is .Some(v) && words.is_empty() { words.push(v.clone()) }
+    }
+    let values = resolved(m.raw, f, source, move words)?
+    if !values.is_empty() {
+        m.entries.push(Entry { scope: f.scope, id: a.id.clone(), source, values })
+    }
+}
