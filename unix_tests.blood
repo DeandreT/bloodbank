@@ -1,0 +1,66 @@
+namespace intima
+
+priv layer Short: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        Vec.filled(n / 2, 0)
+    }
+}
+
+test "random fills complete chunks and the tail without touching guards" {
+    provide { std.sys.Random.Fixed } {
+        let dest: [u8; 515] = [99; 515]
+        random_fill(mut dest[1..514])?
+        let sample = std.sys.Random.bytes(256)?
+        for i in 0..513 { assert dest[1 + i] == sample[i % 256] }
+        assert dest[0] == 99
+        assert dest[514] == 99
+    }
+}
+
+test "short entropy responses fail before copying missing bytes" {
+    provide { Short } {
+        let dest: [u8; 3] = [42; 3]
+        random_fill(mut dest[0..0])?
+        let got = try random_fill(mut dest)
+        assert got is .Err(e) && e.code == std.os.EIO
+        assert dest[0] == 42
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "invalid relative time is rejected before opening a connection" {
+    provide { std.os.Libc } {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0)
+        let bad = std.os.Timespec { sec: 0, nsec: 1000000000 }
+        let result = try connect(addr, .Some(bad))
+        let code = match move result {
+            .Ok(fd) => {
+                std.os.close_quiet(move fd)
+                0
+            },
+            .Err(e) => e.code,
+        }
+        assert code == std.os.EINVAL
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "query process identity and descriptor limits without mutation" {
+    provide { Unix } {
+        let me = identity()
+        assert me.pid == std.os.current_pid()
+        assert me.pid > 0
+        assert me.effective_uid.is_some()
+        assert me.effective_gid.is_some()
+        let before = thread_id()
+        yield_now()?
+        assert thread_id() == before
+        let files = limits(.Descriptors)?
+        if files.hard is .Some(maximum) {
+            assert files.soft is .Some(current) && current <= maximum
+        }
+        assert finite(0) is .Some(n) && n == 0
+        let infinity = if std.os.linux() { std.u64.MAX } else { std.u64.MAX >> 1 }
+        assert finite(infinity).is_none()
+    }
+}

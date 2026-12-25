@@ -1,0 +1,10 @@
+Package {
+    name: "intima"
+    toolchain: "0.0.23"
+    src: "."
+    caps: [.Clock, .Random]
+    test_caps: [.Env, .Fs]
+    ffi: Ffi {
+        symbols: ["getrlimit", "getppid", "pthread_self", "sched_yield", "mkfifoat"]
+    }
+}

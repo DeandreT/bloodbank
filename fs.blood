@@ -1,0 +1,177 @@
+namespace intima
+
+@derive(Copy)
+pub enum Access { Read, Write, ReadWrite }
+
+@derive(Copy)
+pub enum Creation { Existing, Create, Exclusive }
+
+@derive(Copy)
+pub enum Follow { No, Yes }
+
+/// Permission bits apply only to new files, subject to the caller's umask.
+@derive(Copy)
+pub struct Open {
+    pub access: Access = .Read
+    pub creation: Creation = .Existing
+    pub mode: u32 = 384
+    pub follow: Follow = .No
+    pub append: bool = false
+    pub truncate: bool = false
+    pub nonblocking: bool = false
+    pub directory: bool = false
+}
+
+priv fn invalid() -> std.os.Errno {
+    std.os.Errno { code: std.os.EINVAL }
+}
+
+priv fn check_mode(mode: u32) fails { std.os.Errno } {
+    if mode > 4095 { fail invalid() }
+}
+
+/// Exactly one entry. This keeps intermediate symlinks out of relative operations.
+priv fn check_name(name: [u8]) fails { std.os.Errno } {
+    std.os.validate_single_leaf_bytes_in(false, name)?
+}
+
+pub fn Open.flags(o: Open) -> i32 fails { std.os.Errno } {
+    check_mode(o.mode)?
+    if o.access is .Read {
+        if o.append || o.truncate { fail invalid() }
+    } else if o.directory {
+        fail invalid()
+    }
+    if o.directory && !(o.creation is .Existing) { fail invalid() }
+    let flags = match o.access {
+        .Read => std.os.O_RDONLY,
+        .Write => std.os.O_WRONLY,
+        .ReadWrite => std.os.O_RDWR,
+    }
+    flags |= std.os.O_CLOEXEC
+    match o.creation {
+        .Existing => (),
+        .Create => { flags |= std.os.O_CREAT },
+        .Exclusive => { flags |= std.os.O_CREAT | std.os.O_EXCL },
+    }
+    if o.append { flags |= std.os.O_APPEND }
+    if o.truncate { flags |= std.os.O_TRUNC }
+    if o.nonblocking { flags |= std.os.O_NONBLOCK }
+    if o.directory { flags |= std.os.o_directory() }
+    if o.follow is .No { flags |= std.os.o_nofollow() }
+    flags
+}
+
+/// The initial path is resolved by the OS, including intermediate symlinks.
+pub fn directory(path: [u8], follow: Follow) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    match follow {
+        .No => std.os.DirFd.open_dir_nofollow_bytes(path)?,
+        .Yes => std.os.DirFd.open_dir_bytes(path)?,
+    }
+}
+
+pub fn directory_at(parent: std.os.DirFd, name: [u8], follow: Follow) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno } {
+    check_name(name)?
+    match follow {
+        .No => parent.open_dir_at_nofollow_bytes(name)?,
+        .Yes => parent.open_dir_at_bytes(name)?,
+    }
+}
+
+/// Reopen "." for an independent directory cursor on every call. Keep raw names.
+pub fn names(parent: std.os.DirFd) -> Vec<Vec<u8>> needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = parent.open_dir_at(".")?
+    defer std.os.DirFd.close_quiet(move dir)
+    let entries: Vec<Vec<u8>> = []
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.zeroed(32768)
+    while cursor.next(dir, mut buf, 32768)? is .Some(entry) {
+        let name: Vec<u8> = Vec.with_capacity(entry.name_len)
+        name.push_bytes(buf.view_range(entry.name_off, entry.name_off + entry.name_len))
+        entries.push(move name)
+    }
+    entries
+}
+
+pub fn open(path: [u8], options: Open) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.open_bytes(path, options.flags()?, options.mode)?
+}
+
+pub fn open_at(parent: std.os.DirFd, name: [u8], options: Open) -> std.os.Fd
+    needs { std.os.Libc } fails { std.os.Errno } {
+    check_name(name)?
+    parent.open_at_bytes(name, options.flags()?, options.mode)?
+}
+
+@derive(Copy)
+pub enum Kind { Regular, Directory, Symlink, Fifo, Socket, Block, Character, Unknown }
+
+@derive(Copy)
+pub struct Metadata {
+    pub kind: Kind
+    pub len: i64
+    pub mode: u16
+    pub uid: u32
+    pub gid: u32
+    pub device: u64
+    pub inode: u64
+    pub links: u64
+    pub modified: std.os.Timespec
+    pub accessed: std.os.Timespec
+    pub changed: std.os.Timespec
+}
+
+priv fn decode(st: std.sys.CStat) -> Metadata {
+    let mode = std.sys.stat_mode(st)
+    let kind: Kind = match mode & 0xf000 {
+        0x8000 => .Regular,
+        0x4000 => .Directory,
+        0xa000 => .Symlink,
+        0x1000 => .Fifo,
+        0xc000 => .Socket,
+        0x6000 => .Block,
+        0x2000 => .Character,
+        _ => .Unknown,
+    }
+    Metadata {
+        kind, len: std.sys.stat_size(st), mode,
+        uid: std.sys.stat_uid(st), gid: std.sys.stat_gid(st),
+        device: std.sys.stat_dev(st), inode: std.sys.stat_ino(st),
+        links: std.sys.stat_nlink(st), modified: std.sys.stat_mtime(st),
+        accessed: std.sys.stat_atime(st), changed: std.sys.stat_ctime(st),
+    }
+}
+
+pub fn metadata(fd: std.os.BorrowedFd) -> Metadata needs { std.os.Libc } fails { std.os.Errno } {
+    decode(fd.fstat()?)
+}
+
+pub fn metadata_at(parent: std.os.DirFd, name: [u8], follow: Follow) -> Metadata
+    needs { std.os.Libc } fails { std.os.Errno } {
+    check_name(name)?
+    let flags = if follow is .No { std.os.AT_SYMLINK_NOFOLLOW } else { 0 }
+    decode(parent.fstatat_bytes(name, flags)?)
+}
+
+pub fn mkdir_at(parent: std.os.DirFd, name: [u8], mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    check_name(name)?
+    check_mode(mode)?
+    parent.mkdir_at_bytes(name, mode)?
+}
+
+pub fn rename_at(src: std.os.DirFd, old: [u8], dst: std.os.DirFd, new_name: [u8])
+    needs { std.os.Libc } fails { std.os.Errno } {
+    check_name(old)?
+    check_name(new_name)?
+    src.rename_at_bytes(old, dst, new_name)?
+}
+
+@derive(Copy)
+pub enum Remove { Entry, EmptyDirectory }
+
+pub fn unlink_at(parent: std.os.DirFd, name: [u8], what: Remove) needs { std.os.Libc } fails { std.os.Errno } {
+    check_name(name)?
+    let flags = if what is .EmptyDirectory { std.os.AT_REMOVEDIR } else { 0 }
+    parent.unlink_at_bytes(name, flags)?
+}
