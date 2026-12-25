@@ -18,7 +18,7 @@ priv fn delayed(value: u64, wait: u64) -> Future<Steps<Delay, u64>, u64> {
     lazy(Delay { value, wait }, tick)
 }
 
-priv fn later(x: u64) -> Future<Steps<Delay, u64>, u64> { delayed(x + 1, 1) }
+priv fn later(move x: u64) -> Future<Steps<Delay, u64>, u64> { delayed(x + 1, 1) }
 
 priv fn two_jobs(order: Order) -> Window<Steps<Delay, u64>, u64> fails { Error } {
     let w: Window<Steps<Delay, u64>, u64> = Window.new(2, order)?

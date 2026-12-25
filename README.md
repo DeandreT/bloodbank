@@ -22,7 +22,9 @@ This finite input yields `[24, 27]`. `collect` appends to the caller's vector. `
 
 `poll()` returns `.Item(value)`, `.Pending` or `.End`. A stream stays ended. `take(0)` never polls its input. `chain` waits for the left stream to end. `merge` alternates which side gets the first chance and checks the other side on pending. `then` holds one child future until completion.
 
-For external inputs, arrange notification before checking readiness and yield to the event loop on pending. Avoid spinning on an idle source. Reschedule promptly when an adapter yields for its work budget, including after 64 consecutive filter misses. Implement `graft.Source<T>` for custom state or pass `unfold` a state and a noncapturing step function. A `pull` result must own its data (`from {}`). Stored transforms and steps must also produce owned results. Use explicit `Result` values for fallible work.
+For external inputs, arrange notification before checking readiness and yield to the event loop on pending. Avoid spinning on an idle source. Reschedule promptly when an adapter yields for its work budget, including after 64 consecutive filter misses. Implement `graft.Source<T>` for custom state or pass `unfold` a state and a noncapturing step function. The trait declares `from {}` on `pull`; implementations inherit that promise.
+
+`lazy`, `unfold`, `map`, `try_map` and buffered polling require `std.Storable` output values. Strings and owned vectors qualify. Keep function pointers in the job state. To queue jobs, pass a vector of futures to `items`. A `then` callback takes ownership of its input (`move`) so its child can keep that value across polls.
 
 ## Drive several futures
 

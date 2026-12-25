@@ -60,7 +60,7 @@ pub fn Stream.poll_until<S: Source<T>, T>(mut s: Stream<S, T>, stop: std.tasks.C
 pub struct Items<T> { priv reversed: Vec<T> }
 
 impl<T> Source<T> for Items<T> {
-    fn pull(mut s: Self) -> Poll<T> from {} fails { Error } {
+    fn pull(mut s: Self) -> Poll<T> fails { Error } {
         let item = s.reversed.try_pop()
         match move item {
             .Some(x) => .Item(move x),
@@ -76,28 +76,28 @@ pub fn items<T>(move values: Vec<T>) -> Stream<Items<T>, T> {
 
 pub struct Steps<S, T> {
     priv state: S,
-    priv next: fn(mut S) -> Result<Poll<T>, Error> from {},
+    priv next: fn(mut S) -> Result<Poll<T>, Error>,
 }
 
-impl<S, T> Source<T> for Steps<S, T> {
-    fn pull(mut s: Self) -> Poll<T> from {} fails { Error } {
+impl<S, T: std.Storable> Source<T> for Steps<S, T> {
+    fn pull(mut s: Self) -> Poll<T> fails { Error } {
         let next = s.next
         next(mut s.state)?
     }
 }
 
-pub fn unfold<S, T>(move state: S, next: fn(mut S) -> Result<Poll<T>, Error> from {})
+pub fn unfold<S, T: std.Storable>(move state: S, next: fn(mut S) -> Result<Poll<T>, Error>)
     -> Stream<Steps<S, T>, T> {
     stream(Steps { state, next })
 }
 
 pub struct Mapped<S, T, U> {
     priv input: Stream<S, T>,
-    priv apply: fn(T) -> U from {},
+    priv apply: fn(T) -> U,
 }
 
-impl<S: Source<T>, T, U> Source<U> for Mapped<S, T, U> {
-    fn pull(mut s: Self) -> Poll<U> from {} fails { Error } {
+impl<S: Source<T>, T, U: std.Storable> Source<U> for Mapped<S, T, U> {
+    fn pull(mut s: Self) -> Poll<U> fails { Error } {
         let apply = s.apply
         match s.input.poll()? {
             .Pending => .Pending,
@@ -107,18 +107,18 @@ impl<S: Source<T>, T, U> Source<U> for Mapped<S, T, U> {
     }
 }
 
-pub fn Stream.map<S: Source<T>, T, U>(move s: Stream<S, T>, apply: fn(T) -> U from {})
+pub fn Stream.map<S: Source<T>, T, U: std.Storable>(move s: Stream<S, T>, apply: fn(T) -> U)
     -> Stream<Mapped<S, T, U>, U> {
     stream(Mapped { input: s, apply })
 }
 
 pub struct Checked<S, T, U> {
     priv input: Stream<S, T>,
-    priv apply: fn(T) -> Result<U, Error> from {},
+    priv apply: fn(T) -> Result<U, Error>,
 }
 
-impl<S: Source<T>, T, U> Source<U> for Checked<S, T, U> {
-    fn pull(mut s: Self) -> Poll<U> from {} fails { Error } {
+impl<S: Source<T>, T, U: std.Storable> Source<U> for Checked<S, T, U> {
+    fn pull(mut s: Self) -> Poll<U> fails { Error } {
         let apply = s.apply
         match s.input.poll()? {
             .Pending => .Pending,
@@ -128,7 +128,7 @@ impl<S: Source<T>, T, U> Source<U> for Checked<S, T, U> {
     }
 }
 
-pub fn Stream.try_map<S: Source<T>, T, U>(move s: Stream<S, T>, apply: fn(T) -> Result<U, Error> from {})
+pub fn Stream.try_map<S: Source<T>, T, U: std.Storable>(move s: Stream<S, T>, apply: fn(T) -> Result<U, Error>)
     -> Stream<Checked<S, T, U>, U> {
     stream(Checked { input: s, apply })
 }
@@ -139,7 +139,7 @@ pub struct Filtered<S, T> {
 }
 
 impl<S: Source<T>, T> Source<T> for Filtered<S, T> {
-    fn pull(mut s: Self) -> Poll<T> from {} fails { Error } {
+    fn pull(mut s: Self) -> Poll<T> fails { Error } {
         let keep = s.keep
         // Yield control even when an infinite input rejects every item.
         for i in 0..64 {
@@ -166,7 +166,7 @@ pub struct Pair<A, B, T> {
 }
 
 impl<A: Source<T>, B: Source<T>, T> Source<T> for Pair<A, B, T> {
-    fn pull(mut s: Self) -> Poll<T> from {} fails { Error } {
+    fn pull(mut s: Self) -> Poll<T> fails { Error } {
         if !s.alternate {
             let first = s.left.poll()?
             if first is .End { return s.right.poll()? }
