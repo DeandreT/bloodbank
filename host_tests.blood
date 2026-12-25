@@ -1,0 +1,75 @@
+namespace perfusion
+
+test "concurrent reads preserve per-file failures and submission order" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("tiny", "ab")?
+        std.sys.write_text("large", "abcdef")?
+        let names: Vec<str> = ["large", "tiny", "missing"]
+        let reads = read_files(names, 2, 3)
+        assert reads.len() == 3
+        assert reads[0].is_err()
+        assert reads[1].is_ok()
+        assert reads[2].is_err()
+        assert section("large", 2, 3)?.to_str()? == "cde"
+        let short = try section("tiny", 1, 2)
+        assert short.is_err()
+    }
+}
+
+test "over-limit stdin leaves the destination unchanged" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("sample", "stable")?
+        std.sys.Stdio.Capture.feed_text("extra")
+        let overflow = try save_input("sample", 4)
+        assert overflow.is_err()
+        assert std.sys.Fs.read_text("sample")? == "stable"
+        std.sys.Stdio.Capture.feed_text("next")
+        assert save_input("sample", 4)? == 4
+        assert print_file("sample")? == 4
+        assert std.sys.Stdio.Capture.stdout_text()? == "next"
+    }
+}
+
+test "expired process deadline refuses a new command" {
+    provide { std.sys.Process.Test, std.sys.Clock.Test } {
+        let end = Deadline.after(9)?
+        let result = run_until(std.sys.command("synthetic"), end)?
+        assert result.stdout.is_empty()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 9 })
+        let expired = try {
+            let _ = run_until(std.sys.command(""), end)?
+            false
+        } catch {
+            std.tasks.Timeout {} => true,
+            std.sys.IoError { .. } => false,
+        }
+        assert expired
+        let denied = try spawn_piped(std.sys.command("synthetic"))
+        match move denied {
+            .Err(_) => (),
+            .Ok(child) => {
+                std.sys.IoChild.abort(move child)
+                assert false
+            },
+        }
+    }
+}
+
+test "shutdown ignores unrelated signals and releases watcher registrations" {
+    provide { std.sys.Signals.Test } {
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let event = try {
+            let watcher = watch_shutdown()?
+            defer std.sys.Signals.close(move watcher)?
+            std.sys.Signals.Test.inject(.Usr1)
+            assert shutdown_within(watcher, stop, 0)?.is_none()
+            assert !stop.is_cancelled()
+            std.sys.Signals.Test.inject(.Term)
+            shutdown_within(watcher, stop, 0)?
+        }
+        assert event? == .Some(.Term)
+        assert stop.is_cancelled()
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}

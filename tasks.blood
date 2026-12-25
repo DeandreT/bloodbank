@@ -1,0 +1,134 @@
+namespace perfusion
+
+/// Run the root callback on the calling thread, under the caller's scheduler.
+/// Child scopes inherit this token and drain before the root returns.
+pub fn run<T>(body: std.tasks.CancelToken -> T from {} fails E) -> T
+    needs { std.tasks.Tasks } fails E {
+    scope {
+        body(std.tasks.scope_token())?
+    }
+}
+
+priv fn wait_branch(flag: std.sync.WaitFlag, index: u64) -> u64 fails { std.tasks.Cancelled } {
+    if !flag.wait_cancel(.None) { fail std.tasks.Cancelled {} }
+    index
+}
+
+/// Race three sticky completion events. Observing a flag never consumes it.
+pub fn race_three(a: std.sync.WaitFlag, b: std.sync.WaitFlag, c: std.sync.WaitFlag) -> u64
+    needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    race {
+        wait_branch(a, 0)?,
+        wait_branch(b, 1)?,
+        wait_branch(c, 2)?,
+    }
+}
+
+/// Keep both outcomes, including failures. The caller creates the two handles
+/// in one lexical scope and transfers ownership here.
+pub fn join_pair<A, B, E, F>(
+    move left: std.tasks.Task<A, E>,
+    move right: std.tasks.Task<B, F>,
+) -> (Result<A, E>, Result<B, F>) needs { std.tasks.Tasks } {
+    let a = std.tasks.Task.join(move left)
+    let b = std.tasks.Task.join(move right)
+    (move a, move b)
+}
+
+/// Collect in submission order. Every handle is joined even after an error.
+pub fn join_all<T, E>(move handles: Vec<std.tasks.Task<T, E>>) -> Vec<Result<T, E>>
+    needs { std.tasks.Tasks } {
+    let out: Vec<Result<T, E>> = []
+    for handle in move handles {
+        out.push(std.tasks.Task.join(move handle))
+    }
+    out
+}
+
+/// Check both an independently owned shutdown source and inherited cancellation.
+pub fn checkpoint(stop: std.tasks.CancelSource) fails { std.tasks.Cancelled } {
+    if stop.is_cancelled() || std.tasks.scope_cancelled() {
+        fail std.tasks.Cancelled {}
+    }
+}
+
+/// Use in a worker to turn an external stop request into scope cancellation.
+/// The owner signals stop before joining. Closing the source comes after join.
+pub fn cancel_on(stop: std.tasks.CancelSource, group: std.tasks.CancelToken)
+    needs { std.tasks.Tasks } {
+    while !group.is_cancelled() && !std.tasks.scope_cancelled() {
+        if stop.token().wait_timeout(10_000_000) {
+            group.cancel()
+            return
+        }
+    }
+}
+
+/// Run an independent job on the native blocking pool. Use inside a fork to
+/// overlap it with other work. The borrowed input stays live through the join.
+pub fn blocking<I: std.Shareable, O: std.Portable>(input: I, work: fn(I) -> O) -> O {
+    provide { std.rt.OffPoolTasks } {
+        scope {
+            let job = fork { work(input) }
+            std.tasks.Task.join_ok(move job)
+        }
+    }
+}
+
+/// Fail fast and cancel outstanding jobs. Do not wait on a later index from
+/// within a job: the worker bound can be smaller than the number of indices.
+pub fn try_batch<T: std.Portable, E: std.Portable>(
+    count: u64, limit: u64, work: u64 -> Result<T, E> from {},
+) -> Result<Vec<T>, E> needs { std.tasks.Tasks } requires limit > 0 {
+    std.tasks.all_n<T, E>(count, limit, work)
+}
+
+/// Return the first success; if all attempts fail, keep the lowest-index error.
+pub fn first_success<T: std.Portable, E: std.Portable>(
+    count: u64, limit: u64, work: u64 -> Result<T, E> from {},
+) -> Result<T, E> needs { std.tasks.Tasks } requires count > 0 && limit > 0 {
+    std.tasks.race_n_ok<T, E>(count, limit, work)
+}
+
+/// A rotating start index prevents a permanently ready first source from
+/// starving other ready sources across successive waits.
+pub struct Selector { priv start: u64 }
+
+pub fn Selector.new() -> Selector { Selector { start: 0 } }
+
+/// Return the index in the caller's original slice. Keep registrations alive
+/// across calls; read a selected channel through IoSlot.chan_recv.
+pub fn Selector.wait(
+    mut selector: Selector, mut slot: std.sync.IoSlot,
+    sources: [std.sync.WaitSource], deadline_ns: Option<u64>,
+) -> Option<u64> needs { std.sys.Poll } fails { std.sys.IoError, std.tasks.Cancelled } {
+    let n = sources.len()
+    if n == 0 { return .None }
+    let start = selector.start % n
+    let order: Vec<std.sync.WaitSource> = Vec.with_capacity(n)
+    for i in 0..n {
+        order.push(sources[(start + i) % n])
+    }
+    let ready = std.sync.wait_any(mut slot, order, deadline_ns)?
+    let .Some(index) = ready else { return .None }
+    let chosen = (start + index.to_u64()) % n
+    selector.start = (chosen + 1) % n
+    .Some(chosen)
+}
+
+/// Dispatch readiness on the calling thread. Return false from the handler
+/// to stop; consume or rearm a level-triggered source before continuing.
+pub fn Selector.drive(
+    mut selector: Selector, mut slot: std.sync.IoSlot, sources: [std.sync.WaitSource],
+    deadline_ns: Option<u64>, dispatch: (mut std.sync.IoSlot, u64) -> bool,
+) -> u64 needs { std.sys.Poll } fails { std.sys.IoError, std.tasks.Cancelled } {
+    let count: u64 = 0
+    loop {
+        if deadline_ns is .Some(end) && std.sync.wait_clock_ns() >= end { break }
+        let ready = selector.wait(mut slot, sources, deadline_ns)?
+        let .Some(index) = ready else { break }
+        count += 1
+        if !dispatch(mut slot, index) { break }
+    }
+    count
+}

@@ -1,0 +1,43 @@
+namespace perfusion
+
+test "readers advance independently and recover at the oldest retained value" {
+    let feed = Topic.new<u64>(2, 2)?
+    defer Topic.release(move feed)
+    assert feed.latest().is_none()
+    assert feed.try_read(0)? is .Pending
+    feed.publish(10)?
+    assert feed.read(0)? is .Value { value: 10 }
+    feed.publish(20)?
+    feed.publish(30)?
+    assert feed.read(1)? is .Lagged { skipped: 1 }
+    assert feed.read(1)? is .Value { value: 20 }
+    assert feed.read(0)? is .Value { value: 20 }
+    assert feed.latest() == .Some(30)
+    feed.close()
+    assert feed.read(1)? is .Value { value: 30 }
+    assert feed.read(1)? is .Closed
+    let rejected = try feed.try_read(2)
+    assert rejected.is_err()
+}
+
+test "watch retains the latest owned value across overwrites and closure" {
+    let feed = Topic.new<str>(1, 1)?
+    defer Topic.release(move feed)
+    feed.publish("cold")?
+    feed.publish("warm")?
+    feed.publish("ready")?
+    assert feed.latest() == .Some("ready")
+    feed.close()
+    assert feed.read(0)? is .Lagged { skipped: 2 }
+    assert feed.read(0)? is .Value { value: "ready" }
+    assert feed.read(0)? is .Closed
+    let rejected = try {
+        feed.publish("late")?
+        false
+    } catch {
+        std.sync.ChannelClosed {} => true,
+        std.Overflow {} => false,
+    }
+    assert rejected
+    assert feed.latest() == .Some("ready")
+}

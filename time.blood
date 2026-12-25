@@ -1,0 +1,111 @@
+namespace perfusion
+
+@derive(Copy, std.Eq)
+pub struct Deadline { pub ns: u64 }
+
+pub fn Deadline.after(delay_ns: u64) -> Deadline needs { std.sys.Clock } fails { std.Overflow } {
+    let now = std.sys.Clock.now()
+    if delay_ns > std.u64.MAX - now { fail std.Overflow {} }
+    Deadline { ns: now + delay_ns }
+}
+
+pub fn Deadline.remaining(end: Deadline) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < end.ns { end.ns - now } else { 0 }
+}
+
+/// A duration accepted by with_timeout. Refuse unrepresentable delays.
+pub fn Deadline.timeout(end: Deadline) -> std.time.Duration needs { std.sys.Clock } fails { std.Overflow } {
+    let ns = end.remaining()
+    if ns > std.i64.MAX.to_u64() { fail std.Overflow {} }
+    std.time.Duration { ns: ns.to_i64() }
+}
+
+/// Pair the task clock with the monotonic provider (SimClock with VM fibers).
+pub fn sleep_until(end: Deadline) needs { std.sys.Clock, std.tasks.Tasks }
+    fails { std.Overflow, std.tasks.Cancelled } {
+    std.tasks.sleep(end.timeout()?)?
+}
+
+pub fn wait_until(flag: std.sync.WaitFlag, end: Deadline)
+    needs { std.sys.Clock } fails { std.tasks.Cancelled, std.tasks.Timeout } {
+    if flag.wait_cancel(.Some(end.remaining())) { return }
+    if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+    fail std.tasks.Timeout {}
+}
+
+/// A ready value can be taken even at the deadline. An expired empty channel
+/// returns Timeout. Cancellation only wins when there is nothing to deliver.
+pub fn receive_until<T: std.Portable>(ch: std.sync.Channel<T>, end: Deadline) -> T
+    needs { std.sys.Clock } fails { std.tasks.Timeout, std.tasks.Cancelled, std.sync.ChannelClosed } {
+    match ch.recv_timeout(end.remaining()) {
+        .Ok(value) => value,
+        .Err(reason) => {
+            if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+            if reason is .Timeout { fail std.tasks.Timeout {} }
+            fail std.sync.ChannelClosed {}
+        },
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum Missed { Burst, Delay, Skip }
+
+@derive(Copy, std.Eq)
+pub struct InvalidPeriod {}
+
+pub struct Interval {
+    priv period: u64,
+    priv next: Option<u64>,
+    pub missed: Missed,
+}
+
+pub fn Interval.at(start: Deadline, period_ns: u64, missed: Missed) -> Interval fails { InvalidPeriod } {
+    if period_ns == 0 { fail InvalidPeriod {} }
+    Interval { period: period_ns, next: .Some(start.ns), missed }
+}
+
+/// The first tick is immediately ready.
+pub fn Interval.new(period_ns: u64) -> Interval needs { std.sys.Clock } fails { InvalidPeriod } {
+    Interval.at(Deadline { ns: std.sys.Clock.now() }, period_ns, .Burst)?
+}
+
+pub fn Interval.reset_at(mut timer: Interval, start: Deadline) {
+    timer.next = .Some(start.ns)
+}
+
+pub fn Interval.reset(mut timer: Interval) needs { std.sys.Clock } fails { std.Overflow } {
+    let start = Deadline.after(timer.period)?
+    timer.reset_at(start)
+}
+
+pub fn Interval.deadline(timer: Interval) -> Deadline fails { std.Overflow } {
+    let .Some(ns) = timer.next else { fail std.Overflow {} }
+    Deadline { ns }
+}
+
+/// Return the scheduled instant. A missed tick only changes subsequent ticks.
+pub fn Interval.try_tick(mut timer: Interval) -> Option<Deadline> needs { std.sys.Clock }
+    fails { std.Overflow } {
+    let due = timer.deadline()?
+    let now = std.sys.Clock.now()
+    if now < due.ns { return .None }
+    let base = match timer.missed {
+        .Burst => due.ns,
+        .Delay => now,
+        .Skip => now - ((now - due.ns) % timer.period),
+    }
+    timer.next = if timer.period > std.u64.MAX - base { .None } else { .Some(base + timer.period) }
+    .Some(due)
+}
+
+/// Cancellation during sleep leaves the pending tick intact.
+pub fn Interval.tick(mut timer: Interval) -> Deadline needs { std.tasks.Tasks, std.sys.Clock }
+    fails { std.tasks.Cancelled, std.Overflow } {
+    loop {
+        if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+        let ready = timer.try_tick()?
+        if ready is .Some(due) { return due }
+        sleep_until(timer.deadline()?)?
+    }
+}

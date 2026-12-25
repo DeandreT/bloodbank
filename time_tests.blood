@@ -1,0 +1,96 @@
+namespace perfusion
+
+test "advancing a paused clock distinguishes burst delay and skip" {
+    provide { std.sys.Clock.Test } {
+        let burst = Interval.new(10)?
+        let delay = Interval.at(Deadline { ns: 0 }, 10, .Delay)?
+        let skip = Interval.at(Deadline { ns: 0 }, 10, .Skip)?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 37 })
+        assert burst.try_tick()? == .Some(Deadline { ns: 0 })
+        assert delay.try_tick()? == .Some(Deadline { ns: 0 })
+        assert skip.try_tick()? == .Some(Deadline { ns: 0 })
+        assert burst.deadline()?.ns == 10
+        assert delay.deadline()?.ns == 47
+        assert skip.deadline()?.ns == 40
+        assert skip.try_tick()?.is_none()
+        burst.reset()?
+        assert burst.deadline()?.ns == 47
+        burst.reset_at(Deadline { ns: 37 })
+        assert burst.try_tick()? == .Some(Deadline { ns: 37 })
+    }
+}
+
+test "invalid periods fail and the final representable instant fires once" {
+    provide { std.sys.Clock.Test } {
+        let invalid = try Interval.new(0)
+        assert invalid.is_err()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: std.i64.MAX })
+        std.sys.Clock.Test.advance(std.time.Duration { ns: std.i64.MAX })
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
+        let too_far = try Deadline.after(1)
+        assert too_far.is_err()
+        let timer = Interval.new(1)?
+        assert timer.try_tick()? == .Some(Deadline { ns: std.u64.MAX })
+        let exhausted = try timer.try_tick()
+        assert exhausted.is_err()
+    }
+}
+
+test "expired receive still drains a ready message before reporting closure" {
+    provide { std.sys.Clock.Test } {
+        let ch = bounded<u64>(1)?
+        defer std.sync.Channel.release(move ch)
+        let due = Deadline.after(8)?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10 })
+        assert due.remaining() == 0
+        assert ch.try_send(9).is_ok()
+        ch.close()
+        assert receive_until(ch, due)? == 9
+        let closed = receive_until(ch, due) catch {
+            std.sync.ChannelClosed {} => 1,
+            std.tasks.Timeout {} => 2,
+            std.tasks.Cancelled {} => 3,
+        }
+        assert closed == 1
+    }
+}
+
+@timeout(ms: 3000)
+test "pending receive times out at its virtual deadline and stays usable" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let ch = bounded<u64>(1)?
+        defer std.sync.Channel.release(move ch)
+        let end = Deadline.after(2_000_000)?
+        let outcome = receive_until(ch, end) catch {
+            std.tasks.Timeout {} => 1,
+            std.tasks.Cancelled {} => 2,
+            std.sync.ChannelClosed {} => 3,
+        }
+        assert outcome == 1
+        assert std.sys.Clock.now() == end.ns
+        assert ch.try_send(5).is_ok()
+        assert receive_until(ch, end)? == 5
+    }
+}
+
+@timeout(ms: 3000)
+test "interval sleeps until the scheduled instant on virtual time" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let timer = Interval.new(2000)?
+        let first = timer.tick()?
+        let second = timer.tick()?
+        assert second.ns == first.ns + 2000
+        assert std.sys.Clock.now() == second.ns
+        let never = std.sync.WaitFlag.new()
+        let end = Deadline.after(1000)?
+        let timed = try {
+            wait_until(never, end)?
+            false
+        } catch {
+            std.tasks.Timeout {} => true,
+            std.tasks.Cancelled {} => false,
+        }
+        assert timed
+        assert std.sys.Clock.now() == end.ns
+    }
+}

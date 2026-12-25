@@ -1,0 +1,84 @@
+namespace perfusion
+
+@derive(Copy, std.Eq)
+pub struct EmptyCapacity {}
+
+/// Zero is reserved for explicitly unbounded channels in std.sync.
+pub fn bounded<T: std.Portable>(capacity: u64) -> std.sync.Channel<T> fails { EmptyCapacity } {
+    if capacity == 0 { fail EmptyCapacity {} }
+    std.sync.Channel.new<T>(capacity)
+}
+
+pub linear struct Reply<T> { priv sender: std.sync.Sink<T> }
+pub linear struct Answer<T> { priv queue: std.sync.Channel<T> }
+
+/// Only the Reply endpoint can publish, and sending consumes it.
+pub fn oneshot<T: std.Portable>() -> (Reply<T>, Answer<T>) {
+    let queue = std.sync.Channel.new<T>(1)
+    let sender = queue.sink()
+    (Reply { sender: move sender }, Answer { queue: move queue })
+}
+
+pub fn Reply.send<T: std.Portable>(move reply: Reply<T>, move value: T) -> Result<(), std.sync.SendError<T>> {
+    let Reply { sender } = move reply
+    defer std.sync.Sink.release(move sender)
+    sender.try_send(move value)
+}
+
+pub fn Reply.abandon<T: std.Portable>(move reply: Reply<T>) {
+    let Reply { sender } = move reply
+    std.sync.Sink.release(move sender)
+}
+
+pub fn Answer.close<T: std.Portable>(move answer: Answer<T>) {
+    let Answer { queue } = move answer
+    queue.close()
+    std.sync.Channel.release(move queue)
+}
+
+pub fn Answer.receive<T: std.Portable>(move answer: Answer<T>) -> T
+    fails { std.sync.ChannelClosed, std.tasks.Cancelled } {
+    let Answer { queue } = move answer
+    defer std.sync.Channel.release(move queue)
+    defer queue.close()
+    queue.recv() catch {
+        std.sync.ChannelClosed {} => {
+            if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+            fail std.sync.ChannelClosed {}
+        },
+    }
+}
+
+/// One parked waiter or one stored permit. Multiple early calls coalesce.
+pub linear struct Notify { priv permit: std.sync.Channel<()> }
+
+pub fn Notify.new() -> Notify { Notify { permit: std.sync.Channel.new<()>(1) } }
+
+pub fn Notify.notify_one(n: Notify) -> bool { n.permit.try_send(()).is_ok() }
+
+pub fn Notify.try_wait(n: Notify) -> bool { n.permit.try_recv().is_ok() }
+
+pub fn Notify.wait(n: Notify) fails { std.tasks.Cancelled, std.sync.ChannelClosed } {
+    n.permit.recv() catch {
+        std.sync.ChannelClosed {} => {
+            if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+            fail std.sync.ChannelClosed {}
+        },
+    }
+}
+
+pub fn Notify.close(n: Notify) { n.permit.close() }
+
+pub fn Notify.release(move n: Notify) {
+    let Notify { permit } = move n
+    std.sync.Channel.release(move permit)
+}
+
+/// Acquire several permits with a finite budget, releasing them on every
+/// structured exit, including a typed failure from the callback.
+pub fn with_permits<R>(gate: view std.sync.Semaphore, count: u64, budget: std.time.Duration,
+    body: () -> R from { body } fails E) -> Option<R> fails E {
+    if !gate.acquire_timeout(count, budget) { return .None }
+    defer gate.release(count)
+    .Some(body()?)
+}

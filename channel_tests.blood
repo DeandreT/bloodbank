@@ -1,0 +1,98 @@
+namespace perfusion
+
+test "bounded queues refuse zero and preserve rejected values" {
+    let zero = try bounded<u64>(0)
+    match move zero {
+        .Err(_) => (),
+        .Ok(ch) => {
+            std.sync.Channel.release(move ch)
+            assert false
+        },
+    }
+    let queue = bounded<u64>(1)?
+    defer std.sync.Channel.release(move queue)
+    assert queue.try_send(10).is_ok()
+    let full = queue.try_send(11)
+    assert full is .Err(.Full { item: 11 })
+    queue.close()
+    assert queue.try_send(12) is .Err(.Closed { item: 12 })
+    assert queue.recv()? == 10
+    assert queue.try_recv() == .Err(.Closed)
+}
+
+@timeout(ms: 3000)
+test "second send parks until capacity returns then closure drains" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let queue = bounded<u64>(1)?
+        defer std.sync.Channel.release(move queue)
+        let started = std.sync.WaitFlag.new()
+        let done = std.sync.WaitFlag.new()
+        assert queue.send(41).is_ok()
+        scope {
+            let sender = fork {
+                started.notify_all()
+                let accepted = queue.send(42).is_ok()
+                done.notify_all()
+                accepted
+            }
+            assert started.wait_timeout(1_000_000)
+            assert !done.wait_timeout(1000)
+            let first = queue.try_recv()
+            let accepted = std.tasks.Task.join_ok(move sender)
+            assert accepted
+            assert first == .Ok(41)
+        }
+        queue.close()
+        assert queue.recv()? == 42
+        assert queue.try_recv() == .Err(.Closed)
+    }
+}
+
+test "oneshot distinguishes delivery abandonment and receiver shutdown" {
+    let (out, input) = oneshot<str>()
+    assert Reply.send(move out, "water").is_ok()
+    assert Answer.receive(move input)? == "water"
+
+    let (cancel, waiting) = oneshot<u64>()
+    Reply.abandon(move cancel)
+    let abandoned = Answer.receive(move waiting) catch {
+        std.tasks.Cancelled {} => 1,
+        std.sync.ChannelClosed {} => 2,
+    }
+    assert abandoned == 2
+
+    let (unused, gone) = oneshot<u64>()
+    Answer.close(move gone)
+    assert Reply.send(move unused, 23) is .Err(.Closed { item: 23 })
+}
+
+test "a stored notification coalesces and survives close" {
+    let n = Notify.new()
+    defer Notify.release(move n)
+    assert !n.try_wait()
+    assert n.notify_one()
+    assert !n.notify_one()
+    assert n.try_wait()
+    assert !n.try_wait()
+    assert n.notify_one()
+    n.close()
+    n.wait()?
+    assert !n.notify_one()
+}
+
+test "semaphore budget expires without running the callback and restores on failure" {
+    let gate = std.sync.Semaphore.new(2)
+    let immediate = std.time.Duration { ns: 0 }
+    let rejected = with_permits<u64>(gate, 3, immediate) { 99 }
+    assert rejected.is_none()
+    let accepted = with_permits<u64>(gate, 2, immediate) { gate.available_permits() }
+    assert accepted == .Some(0)
+    let failed = try {
+        let _ = with_permits<u64>(gate, 2, immediate) { fail EmptyCapacity {} }?
+        false
+    } catch {
+        EmptyCapacity {} => true,
+    }
+    assert failed
+    assert gate.available_permits() == 2
+}

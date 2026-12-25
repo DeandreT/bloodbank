@@ -1,0 +1,167 @@
+# Perfusion
+
+Perfusion coordinates scoped Blood tasks, deadlines, channels and streaming I/O.
+It uses the Blood **0.0.23** standard library. Applications choose the service
+providers at their entry points. No external package or background singleton is
+required.
+
+## Start and join work
+
+```blood
+namespace example
+
+pub fn main() {
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let left = fork { 6u64 * 7 }
+            let right = fork { 8u64 * 9 }
+            let (a, b) = perfusion.join_pair(move left, move right)
+            assert a == .Ok(42)
+            assert b == .Ok(72)
+        }
+    }
+}
+```
+
+Keep the linear `std.tasks.Task` handles from `fork`. `join_pair` preserves
+unlike value and error types; `join_all` consumes a linear vector in submission
+order. To propagate the first failure and cancel siblings, use `all { ... }`
+or `try_batch(count, limit) { i => ... }` with a `Result` per index.
+`first_success` keeps trying until a job succeeds. If all fail, the error at
+the lowest index wins. The worker bound limits concurrent attempts; a pending
+job must never depend on an index still waiting for a worker.
+
+`run { group => ... }` runs its root callback on the current thread under
+the supplied `Tasks` provider. For a single-threaded readiness loop, use
+`Selector.drive`; it dispatches one handler at a time on the calling thread.
+`PoolTasks` runs scoped children on native workers. `blocking(input, work)`
+takes a noncapturing function and borrows its input until the blocking pool
+joins it. Wrap that call in `fork` to keep the caller available. Jobs can run
+inline under resource pressure. A running blocking operation must finish or
+cooperate with shutdown.
+
+## Messages and shutdown
+
+```blood
+namespace example
+
+pub fn send_sample() -> u64 needs { std.tasks.Tasks }
+    fails { perfusion.EmptyCapacity, std.sync.ChannelClosed } {
+    let queue = perfusion.bounded<u64>(1)?
+    defer std.sync.Channel.release(move queue)
+    scope {
+        let producer = fork {
+            let sent = queue.send(17).is_ok()
+            queue.close()
+            sent
+        }
+        let accepted = std.tasks.Task.join_ok(move producer)
+        assert accepted
+        queue.recv()?
+    }
+}
+```
+
+* `bounded` rejects zero. Use `std.sync.Channel.unbounded<T>()` explicitly for
+  unbounded storage. `try_send` returns the rejected item on full or closed.
+  `send` waits for capacity. Consume queued items before expecting closure;
+  drain or close full outputs before joining blocked producers. A `sink()`
+  gives a producer handle; releasing the final sink closes sending.
+* `oneshot<T>()` returns a linear `Reply` and `Answer`. Consume the reply with
+  `send` or `abandon`; consume the answer with `receive` or `close`. Move
+  linear endpoints between workers through a channel. A fork cannot take an
+  outer linear local by move.
+* `Notify` retains a single permit. `notify_one` returns false when a permit
+  already exists or the channel is closed. Use `std.sync.WaitFlag.notify_all`
+  for a sticky broadcast. `race_three` waits for three such flags and returns
+  the winning zero-based index. `race { ... }` accepts arbitrary operations;
+  losing arms are cancelled and joined, and any prior side effects remain.
+* `Topic.new<T>(readers, retention)` fixes reader IDs at construction. Assign
+  one consumer per ID. A lagging reader first receives `.Lagged { skipped }`,
+  then the oldest retained value. `latest()` borrows the topic and clones the
+  newest value without changing any cursor. Close before joining readers,
+  then release. Use retention one for a watch.
+* Guard shared state with `std.sync.Mutex.with`; use `std.sync.Barrier.wait`
+  for a reusable rendezvous. `with_permits` returns `.None` on acquisition
+  timeout and releases acquired permits on typed failures. A semaphore wait
+  observes its time budget; a barrier needs all its participants.
+
+`checkpoint(stop)` checks an owned `std.tasks.CancelSource` and the active
+scope. `cancel_on(stop, group)` bridges an external shutdown into a group;
+cancel the source **before** joining that bridge. Closing the source only
+releases ownership. Use a nested scope for independent cancellation. Calling
+`Task.cancel` consumes a handle and signals its scope. To observe cancellation
+as a typed result, signal the token and join a task that propagates
+`std.tasks.Cancelled`.
+
+## Deadlines and readiness
+
+```blood
+namespace example
+
+pub fn next_sample(queue: std.sync.Channel<u64>) -> u64
+    needs { std.sys.Clock }
+    fails { std.Overflow, std.tasks.Timeout, std.tasks.Cancelled, std.sync.ChannelClosed } {
+    let end = perfusion.Deadline.after(5_000_000)?
+    perfusion.receive_until(queue, end)?
+}
+```
+
+Deadlines use absolute monotonic nanoseconds. A zero-budget receive can still
+drain ready data. `wait_until` observes a sticky flag. For general scoped
+work use `let budget = end.timeout()?` and `with_timeout(budget) { ... }`;
+a nonpositive budget skips the body. Timeout cancels and joins work, so
+uninterruptible calls can delay the return.
+
+`Interval.new(period_ns)` ticks immediately. `Interval.at` accepts a first
+deadline and policy. After a late tick, `Burst` advances one period, `Skip`
+picks the next grid point strictly after now, and `Delay` starts a fresh
+period from now. `try_tick` uses only `Clock`. `tick` and `sleep_until`
+require task sleep and clock readings to advance together.
+
+`Selector.wait` rotates the priority of ready sources and returns an index
+into the original slice. Register descriptors, channel receivers, inboxes
+and timers in a `std.sync.IoSlot`; deadlines use `std.sync.wait_clock_ns()`.
+Read selected channel data with `slot.chan_recv`. Before closing the slot,
+call `remove_chan` for every channel registration and handle any returned
+item. `drive` stops on timeout, empty input or a false handler result.
+
+## Host services
+
+| Service | Operations |
+| --- | --- |
+| `std.sys.Net` | `listen`, `connect`, `serve_one`, `read_exact`, `PendingWrite`, `relay`, `receive_packet`, `reply_to` |
+| `std.sys.Net` + `Tasks` | `duplex` relays both directions with independent half-close; `read_until` also needs `Clock` |
+| `std.sys.Unix` + `Net` | `local_request` writes a request, half-closes, and reads a fixed reply |
+| `std.sys.Fs` | `section` uses positional reads; `read_files` adds bounded parallelism via `Tasks` |
+| `std.sys.Stdio` + `Fs` | `save_input` caps stdin before atomic replacement; `print_file` streams chunks |
+| `std.sys.Process` | `spawn_piped` returns an owned `IoChild`; `run_until` applies a `Clock` budget and preserves exit status |
+| `std.sys.Signals` | `watch_shutdown` and `shutdown_within` request cooperative stop on interrupt or termination |
+
+Use `defer std.sys.Net.close_quiet(move fd)` for owned sockets. `serve_one`
+closes the accepted peer itself. For nonblocking writes, keep one
+`PendingWrite` across retries; wait for writability after backpressure.
+`read_exact` leaves a partial prefix in the buffer. `read_until` consumes
+any partial frame on timeout. Use blocking sockets for `relay` and `duplex`.
+Use `std.sys.bind_udp` for datagrams. Drain piped child output before waiting
+if it could fill a pipe; close or abort each child. Install signal watchers
+before starting workers and close on the owning thread.
+
+## Execution boundaries
+
+Native scheduling, poll backends, signal masks and child processes depend on
+the host. Scheduler fairness follows the selected provider; rotation applies
+to ready sources only. There is no detached executor or forced preemption.
+On Wasm, workers may execute inline with width one. Avoid any wait that needs
+a later fork to run. Native sockets, process pipes and signal handling require
+host support. A blocking task pool cannot supply parallelism there.
+
+For deterministic tests use `std.tasks.Tasks.Deterministic` with
+`std.tasks.SimClock` on VM fibers. Native deterministic forks run inline and
+the simulation clock does not advance there. The timing and parking tests
+use tape parameters for VM execution. The native worker test uses
+`std.tasks.PoolTasks`. Other fixtures use `Clock.Test`, in-memory files,
+captured standard I/O, test signals and process services, and simulated
+sockets with injected short writes and backpressure.
+
+MIT licensed. See [LICENSE](LICENSE).
