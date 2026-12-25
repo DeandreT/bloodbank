@@ -1,0 +1,179 @@
+namespace aliquot
+
+/// A copy bookmarks the current position and read limit.
+@derive(Copy)
+pub struct Cursor {
+    priv left: [u8],
+    priv right: [u8],
+    priv pos: u64,
+    priv end: u64,
+}
+
+pub fn Cursor.new(src: [u8]) -> Cursor {
+    Cursor { left: src, right: src[..0], pos: 0, end: src.len() }
+}
+
+pub fn Cursor.chain(left: [u8], right: [u8]) -> Cursor from { left, right } {
+    Cursor { left, right, pos: 0, end: left.len() + right.len() }
+}
+
+pub fn Cursor.position(c: Cursor) -> u64 { c.pos }
+pub fn Cursor.remaining(c: Cursor) -> u64 { c.end - c.pos }
+pub fn Cursor.has_remaining(c: Cursor) -> bool { c.pos < c.end }
+
+/// Restrict this cursor to at most n further octets.
+pub fn Cursor.take(c: Cursor, n: u64) -> Cursor {
+    Cursor { left: c.left, right: c.right, pos: c.pos, end: c.pos + std.num.min(n, c.remaining()) }
+}
+
+pub fn Cursor.advance(mut c: Cursor, n: u64) fails { Error } {
+    check_read(n, c.remaining())?
+    c.pos += n
+}
+
+/// The first contiguous run, empty only at the end.
+pub fn Cursor.chunk(c: Cursor) -> [u8] {
+    let cut = c.left.len()
+    if c.pos < cut {
+        c.left[c.pos..std.num.min(cut, c.end)]
+    } else {
+        c.right[c.pos - cut..c.end - cut]
+    }
+}
+
+/// The rest of the visible input after chunk().
+pub fn Cursor.second_chunk(c: Cursor) -> [u8] {
+    let cut = c.left.len()
+    if c.pos < cut && c.end > cut { c.right[..c.end - cut] } else { c.right[..0] }
+}
+
+priv fn byte_at(c: Cursor, at: u64) -> u8 {
+    if at < c.left.len() { c.left[at] } else { c.right[at - c.left.len()] }
+}
+
+pub fn Cursor.peek(c: Cursor, offset: u64) -> Option<u8> {
+    if offset >= c.remaining() { return .None }
+    .Some(byte_at(c, c.pos + offset))
+}
+
+impl std.Iter<u8> for Cursor {
+    fn next(mut c: Self) -> Option<u8> {
+        if !c.has_remaining() { return .None }
+        let value = byte_at(c, c.pos)
+        c.pos += 1
+        .Some(value)
+    }
+}
+
+/// Copy exactly the destination length or leave both sides untouched.
+pub fn Cursor.copy_to_slice(mut c: Cursor, mut dst: [u8]) fails { Error } {
+    check_read(dst.len(), c.remaining())?
+    for i in 0..dst.len() { dst[i] = byte_at(c, c.pos + i) }
+    c.pos += dst.len()
+}
+
+pub fn Cursor.read(mut c: Cursor, mut dst: [u8]) -> u64 {
+    let n = std.num.min(c.remaining(), dst.len())
+    for i in 0..n { dst[i] = byte_at(c, c.pos + i) }
+    c.pos += n
+    n
+}
+
+pub fn Cursor.copy_to_frozen(mut c: Cursor, n: u64) -> Frozen fails { Error } {
+    check_read(n, c.remaining())?
+    let out = Vec.with_capacity_u8(n)
+    let window = c.take(n)
+    out.push_bytes(window.chunk())
+    out.push_bytes(window.second_chunk())
+    c.pos += n
+    Frozen.from_vec(move out)
+}
+
+pub fn Buffer.put(mut b: Buffer, mut src: Cursor) fails { Error } {
+    let n = src.remaining()
+    prepare(mut b, n)?
+    b.data.push_bytes(src.chunk())
+    b.data.push_bytes(src.second_chunk())
+    src.advance(n)?
+}
+
+@derive(Copy)
+pub enum Order { Big, Little, Native }
+
+// All supported Blood 0.0.23 hosts use little-endian native words.
+priv fn big(order: Order) -> bool { order is .Big }
+
+/// Read 0..8 octets; the empty encoding represents zero.
+pub fn Cursor.get_uint(mut c: Cursor, width: u64, order: Order) -> u64 fails { Error } {
+    if width > 8 { fail .InvalidWidth }
+    check_read(width, c.remaining())?
+    let value: u64 = 0
+    for i in 0..width {
+        let offset = if big(order) { i } else { width - 1 - i }
+        value = (value << 8) | byte_at(c, c.pos + offset).to_u64()
+    }
+    c.pos += width
+    value
+}
+
+pub fn Cursor.get_int(mut c: Cursor, width: u64, order: Order) -> i64 fails { Error } {
+    let value = c.get_uint(width, order)?
+    if width == 0 || width == 8 { return value.to_i64() }
+    let bits = width * 8
+    let sign: u64 = 1
+    if (value & (sign << (bits - 1))) != 0 {
+        return (value | (std.u64.MAX << bits)).to_i64()
+    }
+    value.to_i64()
+}
+
+pub fn Cursor.get_u8(mut c: Cursor) -> u8 fails { Error } {
+    check_read(1, c.remaining())?
+    let value = byte_at(c, c.pos)
+    c.pos += 1
+    value
+}
+
+pub fn Cursor.get_i8(mut c: Cursor) -> i8 fails { Error } { c.get_u8()?.to_i8() }
+pub fn Cursor.get_u16(mut c: Cursor, order: Order) -> u16 fails { Error } {
+    c.get_uint(2, order)?.to_u16()
+}
+pub fn Cursor.get_i16(mut c: Cursor, order: Order) -> i16 fails { Error } {
+    c.get_u16(order)?.to_i16()
+}
+pub fn Cursor.get_u32(mut c: Cursor, order: Order) -> u32 fails { Error } {
+    c.get_uint(4, order)?.to_u32()
+}
+pub fn Cursor.get_i32(mut c: Cursor, order: Order) -> i32 fails { Error } {
+    c.get_u32(order)?.to_i32()
+}
+pub fn Cursor.get_u64(mut c: Cursor, order: Order) -> u64 fails { Error } {
+    c.get_uint(8, order)?
+}
+pub fn Cursor.get_i64(mut c: Cursor, order: Order) -> i64 fails { Error } {
+    c.get_u64(order)?.to_i64()
+}
+pub fn Cursor.get_f32(mut c: Cursor, order: Order) -> f32 fails { Error } {
+    std.f32.from_bits(c.get_u32(order)?)
+}
+pub fn Cursor.get_f64(mut c: Cursor, order: Order) -> f64 fails { Error } {
+    std.f64.from_bits(c.get_u64(order)?)
+}
+
+/// The same pair represents an unsigned value or a signed two's complement encoding.
+@derive(Copy)
+pub struct Word128 {
+    pub high: u64,
+    pub low: u64,
+}
+
+pub fn Cursor.get_word128(mut c: Cursor, order: Order) -> Word128 fails { Error } {
+    check_read(16, c.remaining())?
+    let first = c.get_u64(order)?
+    let last = c.get_u64(order)?
+    if big(order) {
+        Word128 { high: first, low: last }
+    } else {
+        Word128 { high: last, low: first }
+    }
+}

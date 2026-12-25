@@ -1,0 +1,74 @@
+namespace aliquot
+
+/// Emit the low width octets, including the empty encoding at width zero.
+pub fn Buffer.put_uint(mut b: Buffer, value: u64, width: u64, order: Order) fails { Error } {
+    if width > 8 { fail .InvalidWidth }
+    prepare(mut b, width)?
+    for i in 0..width {
+        let offset = if big(order) { width - 1 - i } else { i }
+        b.data.push((value >> (offset * 8)).to_u8())
+    }
+}
+
+pub fn Buffer.put_int(mut b: Buffer, value: i64, width: u64, order: Order) fails { Error } {
+    b.put_uint(value.to_u64(), width, order)?
+}
+
+pub fn Buffer.put_u8(mut b: Buffer, value: u8) fails { Error } {
+    prepare(mut b, 1)?
+    b.data.push(value)
+}
+
+pub fn Buffer.put_i8(mut b: Buffer, value: i8) fails { Error } {
+    b.put_u8(value.to_u8())?
+}
+
+pub fn Buffer.put_u16(mut b: Buffer, value: u16, order: Order) fails { Error } {
+    prepare(mut b, 2)?
+    if big(order) { b.data.push_u16_be(value) } else { b.data.push_u16_le(value) }
+}
+
+pub fn Buffer.put_i16(mut b: Buffer, value: i16, order: Order) fails { Error } {
+    b.put_u16(value.to_u16(), order)?
+}
+
+pub fn Buffer.put_u32(mut b: Buffer, value: u32, order: Order) fails { Error } {
+    prepare(mut b, 4)?
+    if big(order) { b.data.push_u32_be(value) } else { b.data.push_u32_le(value) }
+}
+
+pub fn Buffer.put_i32(mut b: Buffer, value: i32, order: Order) fails { Error } {
+    b.put_u32(value.to_u32(), order)?
+}
+
+priv fn append_word(mut data: Vec<u8>, value: u64, order: Order) {
+    if big(order) { data.push_u64_be(value) } else { data.push_u64_le(value) }
+}
+
+pub fn Buffer.put_u64(mut b: Buffer, value: u64, order: Order) fails { Error } {
+    prepare(mut b, 8)?
+    append_word(mut b.data, value, order)
+}
+
+pub fn Buffer.put_i64(mut b: Buffer, value: i64, order: Order) fails { Error } {
+    b.put_u64(value.to_u64(), order)?
+}
+
+pub fn Buffer.put_f32(mut b: Buffer, value: f32, order: Order) fails { Error } {
+    b.put_u32(value.to_bits(), order)?
+}
+
+pub fn Buffer.put_f64(mut b: Buffer, value: f64, order: Order) fails { Error } {
+    b.put_u64(value.to_bits(), order)?
+}
+
+pub fn Buffer.put_word128(mut b: Buffer, value: Word128, order: Order) fails { Error } {
+    prepare(mut b, 16)?
+    if big(order) {
+        append_word(mut b.data, value.high, order)
+        append_word(mut b.data, value.low, order)
+    } else {
+        append_word(mut b.data, value.low, order)
+        append_word(mut b.data, value.high, order)
+    }
+}
