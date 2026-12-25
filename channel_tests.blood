@@ -52,6 +52,27 @@ test "a stored notification coalesces and survives close" {
     assert !n.notify_one()
 }
 
+test "broadcast stores no permit and leaves an existing single permit intact" {
+    let n = Notify.new()
+    defer Notify.release(move n)
+    assert n.notify_all() == 0
+    assert !n.try_wait()
+    assert n.notify_one()
+    assert n.notify_all() == 0
+    assert n.try_wait()
+    assert !n.try_wait()
+    n.close()
+    assert n.notify_all() == 0
+    let closed = try {
+        n.wait()?
+        false
+    } catch {
+        std.sync.ChannelClosed {} => true,
+        std.tasks.Cancelled {} => false,
+    }
+    assert closed
+}
+
 test "semaphore budget expires without running the callback and restores on failure" {
     let gate = std.sync.Semaphore.new(2)
     let immediate = std.time.Duration { ns: 0 }

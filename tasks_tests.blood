@@ -71,19 +71,27 @@ test "bounded workers keep order and first success tolerates failed attempts" {
     }
 }
 
-priv fn measured_square(x: u64) -> (u64, u64) {
-    (std.perf.thread_id(), square(x))
+priv struct SquareJob { priv value: u64, priv label: str }
+
+impl Blocking<(u64, u64, str)> for SquareJob {
+    fn execute(move job: Self) -> (u64, u64, str) {
+        let SquareJob { value, label } = move job
+        (std.perf.thread_id(), square(value), move label)
+    }
 }
 
 test "blocking job joins a dedicated thread and propagates denied launches" {
     provide { std.sys.Threads.Live } {
         let caller = std.perf.thread_id()
-        let (worker, value) = blocking<u64, (u64, u64)>(12, measured_square)?
+        let job = SquareJob { value: 12, label: "a result owned by the caller" }
+        let (worker, value, label) = blocking<SquareJob, (u64, u64, str)>(move job)?
         assert worker != caller
         assert value == 144
+        assert label == "a result owned by the caller"
     }
     provide { std.sys.Threads.Denied } {
-        let denied = try blocking<u64, u64>(12, square)
+        let job = SquareJob { value: 12, label: "denied" }
+        let denied = try blocking<SquareJob, (u64, u64, str)>(move job)
         assert denied is .Err(std.sys.IoError { kind: .Denied, .. })
     }
 }

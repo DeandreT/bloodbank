@@ -1,5 +1,75 @@
 namespace perfusion
 
+priv fn notified(n: Notify) -> bool {
+    try {
+        n.wait()?
+        true
+    } catch {
+        std.sync.ChannelClosed {} => false,
+        std.tasks.Cancelled {} => false,
+    }
+}
+
+@timeout(ms: 3000)
+test "broadcast releases both parked waiters and a later waiter stays parked" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let n = Notify.new()
+        defer Notify.release(move n)
+        scope {
+            let first = fork { notified(n) }
+            let second = fork { notified(n) }
+            let parked = try std.tasks.sleep(std.time.Duration { ns: 1000 })
+            let count = n.notify_all()
+            let third = fork { notified(n) }
+            let again = try std.tasks.sleep(std.time.Duration { ns: 1000 })
+            n.close()
+            let a = std.tasks.Task.join_ok(move first)
+            let b = std.tasks.Task.join_ok(move second)
+            let c = std.tasks.Task.join_ok(move third)
+            assert parked.is_ok() && again.is_ok()
+            assert count == 2
+            assert a && b && !c
+        }
+    }
+}
+
+@timeout(ms: 3000)
+test "watch ignores stale wake hints until a newer publication arrives" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let feed = Topic.new<u64>(1, 1)?
+        defer Topic.release(move feed)
+        feed.publish(1)?
+        assert feed.snapshot(0)? is .Value { value: 1 }
+        let woke = std.sync.WaitFlag.new()
+        scope {
+            let task = fork {
+                let ready = try {
+                    feed.changed(0)?
+                } catch {
+                    UnknownReader {} => false,
+                    std.tasks.Cancelled {} => false,
+                }
+                woke.notify_all()
+                ready
+            }
+            let early = woke.wait_timeout(1000)
+            let published = try {
+                feed.publish(2)?
+                true
+            } catch {
+                std.sync.ChannelClosed {} => false,
+                std.Overflow {} => false,
+            }
+            feed.close()
+            let ready = std.tasks.Task.join_ok(move task)
+            assert !early && published
+            assert ready
+            assert feed.snapshot(0)? is .Value { value: 2 }
+            assert feed.snapshot(0)? is .Closed
+        }
+    }
+}
+
 @timeout(ms: 3000)
 test "external shutdown interrupts a sleeping task and retains its cancellation result" (seed: u64, mut t: std.Tape) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {

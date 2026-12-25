@@ -34,8 +34,8 @@ job must never depend on an index still waiting for a worker.
 `run { group => ... }` runs its root callback on the current thread under
 the supplied `Tasks` provider. For a single-threaded readiness loop, use
 `Selector.drive`; it dispatches one handler at a time on the calling thread.
-`PoolTasks` runs scoped children on native workers. `blocking(move input, work)`
-transfers an owned input and a noncapturing function to a dedicated OS thread.
+`PoolTasks` runs scoped children on native workers. `blocking(move job)`
+transfers an owned `Blocking` job to a dedicated OS thread.
 It joins before returning, yielding the waiting pool carrier's slot. Use `fork`
 around the call to overlap it with other work. Limit simultaneous launches:
 each call starts a fresh thread and creation failures propagate as
@@ -44,18 +44,22 @@ each call starts a fresh thread and creation failures propagate as
 ```blood
 namespace example
 
-priv fn count_bytes(text: str) -> u64 { text.len() }
+priv struct CountBytes { priv text: str }
+
+impl perfusion.Blocking<u64> for CountBytes {
+    fn execute(move job: Self) -> u64 { job.text.len() }
+}
 
 pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Threads.Live } {
-        let sample = "sand"
-        assert perfusion.blocking<str, u64>(move sample, count_bytes)? == 4
+        let sample = CountBytes { text: "sand" }
+        assert perfusion.blocking<CountBytes, u64>(move sample)? == 4
     }
 }
 ```
 
 `Threads.Live` requires scheduler authority and is provided separately from
-`std.sys.Host`. The work function borrows its input on the child thread and
+`std.sys.Host`. The job consumes its input on the child thread and
 returns an owned result. Use a `Result` value for application errors.
 
 ## Messages and shutdown
@@ -89,16 +93,42 @@ pub fn send_sample() -> u64 needs { std.tasks.Tasks }
   `send` or `abandon`; consume the answer with `receive` or `close`. Move
   linear endpoints between workers through a channel. A fork cannot take an
   outer linear local by move.
-* `Notify` retains a single permit. `notify_one` returns false when a permit
-  already exists or the channel is closed. Use `std.sync.WaitFlag.notify_all`
-  for a sticky broadcast. `race_three` waits for three such flags and returns
+* `Notify.notify_one` picks the oldest waiter or saves one permit. It returns
+  false when a permit already exists or the notifier is closed. `notify_all`
+  wakes only the current waiters and returns their count. It leaves an earlier
+  saved permit intact. Use `std.sync.WaitFlag.notify_all` for a sticky broadcast.
+  `race_three` waits for three such flags and returns
   the winning zero-based index. `race { ... }` accepts arbitrary operations;
   losing arms are cancelled and joined, and any prior side effects remain.
 * `Topic.new<T>(readers, retention)` fixes reader IDs at construction. Assign
   one consumer per ID. A lagging reader first receives `.Lagged { skipped }`,
   then the oldest retained value. `latest()` borrows the topic and clones the
   newest value without changing any cursor. Close before joining readers,
-  then release. Use retention one for a watch.
+  then release. Published values must own their storage and support cloning.
+* For a watch, call `changed(reader)` to wait for an unseen value, then
+  `snapshot(reader)` to copy and acknowledge the newest value under one lock.
+  A publication between these calls replaces the pending value. `snapshot`
+  also works alone: it returns `.Pending` when caught up and `.Closed` once
+  closed and caught up. An unseen final update remains readable after close.
+  Use separate reader IDs for broadcast and watch consumers.
+
+```blood
+namespace example
+
+pub fn main() fails { perfusion.EmptyCapacity, perfusion.UnknownReader,
+    std.sync.ChannelClosed, std.Overflow, std.tasks.Cancelled } {
+    let feed = perfusion.Topic.new<str>(1, 1)?
+    defer perfusion.Topic.release(move feed)
+    feed.publish("idle")?
+    assert feed.snapshot(0)? is .Value { value: "idle" }
+    feed.publish("starting")?
+    assert feed.changed(0)?
+    feed.publish("ready")?
+    assert feed.snapshot(0)? is .Value { value: "ready" }
+    assert feed.snapshot(0)? is .Pending
+    feed.close()
+}
+```
 * Guard shared state with `std.sync.Mutex.with`; use `std.sync.Barrier.wait`
   for a reusable rendezvous. `with_permits` returns `.None` on acquisition
   timeout and releases acquired permits on typed failures. A semaphore wait

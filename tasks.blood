@@ -64,19 +64,17 @@ pub fn cancel_on(stop: std.tasks.CancelSource, group: std.tasks.CancelToken)
     }
 }
 
-priv struct BlockingJob<I, O> {
-    priv input: I,
-    priv work: fn(I) -> O,
+/// The job owns its inputs; its implementation runs on a dedicated thread.
+pub trait Blocking<O> {
+    fn execute(move job: Self) -> O from {}
 }
 
-/// Transfer the input and function together so the thread entry captures
-/// nothing. Joining a dedicated thread lends the waiting pool worker's slot.
-pub fn blocking<I: std.Portable, O: std.Portable>(move input: I, work: fn(I) -> O) -> O
+/// Static dispatch keeps the thread entry capture-free. Joining a dedicated
+/// thread lends the waiting pool worker's slot.
+pub fn blocking<I: std.Portable + Blocking<O>, O: std.Portable>(move job: I) -> O
     needs { std.sys.Threads } fails { std.sys.IoError } {
-    let job: BlockingJob<I, O> = BlockingJob { input: move input, work }
-    let started = std.sys.Thread.spawn<BlockingJob<I, O>, O>(move job) { move request =>
-        let execute = request.work
-        execute(request.input)
+    let started = std.sys.Thread.spawn<I, O>(move job) { move request =>
+        Blocking.execute(move request)
     }
     match move started {
         .Ok(thread) => std.sys.Thread.join(move thread),

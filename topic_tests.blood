@@ -41,3 +41,37 @@ test "watch retains the latest owned value across overwrites and closure" {
     assert rejected
     assert feed.latest() == .Some("ready")
 }
+
+test "watch snapshots acknowledge the newest version independently of broadcast lag" {
+    let feed = Topic.new<str>(3, 1)?
+    defer Topic.release(move feed)
+    assert feed.snapshot(0)? is .Pending
+    feed.publish("A")?
+    assert feed.snapshot(0)? is .Value { value: "A" }
+    assert feed.snapshot(1)? is .Value { value: "A" }
+    assert feed.read(2)? is .Value { value: "A" }
+
+    feed.publish("B")?
+    assert feed.changed(0)?
+    assert feed.snapshot(1)? is .Value { value: "B" }
+    feed.publish("C")?
+    assert feed.snapshot(0)? is .Value { value: "C" }
+    assert feed.snapshot(0)? is .Pending
+    assert feed.changed(1)?
+    assert feed.snapshot(1)? is .Value { value: "C" }
+    assert feed.snapshot(1)? is .Pending
+    assert feed.read(2)? is .Lagged { skipped: 1 }
+    assert feed.read(2)? is .Value { value: "C" }
+
+    feed.publish("D")?
+    assert feed.snapshot(0)? is .Value { value: "D" }
+    feed.close()
+    assert !feed.changed(0)?
+    assert feed.snapshot(0)? is .Closed
+    assert feed.changed(1)?
+    assert feed.snapshot(1)? is .Value { value: "D" }
+    assert !feed.changed(1)?
+    assert feed.snapshot(1)? is .Closed
+    let invalid = try feed.snapshot(3)
+    assert invalid.is_err()
+}

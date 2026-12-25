@@ -25,8 +25,8 @@ pub enum Update<T> {
 @derive(Copy, std.Eq)
 pub struct UnknownReader {}
 
-/// Reader IDs are fixed for the scope, in 0..readers. Use retention 1 and
-/// latest() for a watch where only the newest version matters.
+/// Reader IDs are fixed for the scope, in 0..readers. Use retention one
+/// and snapshot() for a watch where only the newest version matters.
 pub fn Topic.new<T: std.Portable>(readers: u64, retention: u64) -> Topic<T> fails { EmptyCapacity } {
     if readers == 0 || retention == 0 { fail EmptyCapacity {} }
     let wakes = Vec.new_linear<std.sync.Channel<()>>()
@@ -37,33 +37,81 @@ pub fn Topic.new<T: std.Portable>(readers: u64, retention: u64) -> Topic<T> fail
     Topic { history: std.sync.Mutex.new(move state), wakes: move wakes }
 }
 
-pub fn Topic.publish<T: std.Portable + std.Clone>(topic: Topic<T>, value: T)
+@derive(Copy)
+priv enum Publication { Sent, Closed, Exhausted }
+
+pub fn Topic.publish<T: std.Portable + std.Clone + std.Storable>(topic: Topic<T>, value: T)
     fails { std.sync.ChannelClosed, std.Overflow } {
-    topic.history.with { mut state =>
-        if state.closed { fail std.sync.ChannelClosed {} }
-        if state.written == std.u64.MAX { fail std.Overflow {} }
-        if state.written < state.limit {
-            state.ring.push(value.clone())
+    let result: Publication = topic.history.with { mut state =>
+        if state.closed {
+            .Closed
+        } else if state.written == std.u64.MAX {
+            .Exhausted
         } else {
-            let index = state.written % state.limit
-            state.ring[index] = value.clone()
+            if state.written < state.limit {
+                state.ring.push(value.clone())
+            } else {
+                let index = state.written % state.limit
+                state.ring[index] = value.clone()
+            }
+            state.written += 1
+            .Sent
         }
-        state.written += 1
-    }?
-    for wake in topic.wakes { let _ = wake.try_send(()) }
+    }
+    match result {
+        .Closed => fail std.sync.ChannelClosed {},
+        .Exhausted => fail std.Overflow {},
+        .Sent => {
+            for wake in topic.wakes { let _ = wake.try_send(()) }
+        },
+    }
 }
 
-pub fn Topic.latest<T: std.Portable + std.Clone>(topic: Topic<T>) -> Option<T> {
+pub fn Topic.latest<T: std.Portable + std.Clone + std.Storable>(topic: Topic<T>) -> Option<T> {
     topic.history.with { mut state =>
         if state.written == 0 {
             .None
         } else {
-            state.ring.get_cloned((state.written - 1) % state.limit)
+            .Some(state.ring[(state.written - 1) % state.limit].clone())
         }
     }
 }
 
-pub fn Topic.try_read<T: std.Portable + std.Clone>(topic: Topic<T>, reader: u64) -> Update<T>
+/// Wait until an unseen version exists. The reader's cursor stays unchanged
+/// until snapshot or a broadcast read. False means closed with nothing left.
+pub fn Topic.changed<T: std.Portable>(topic: Topic<T>, reader: u64) -> bool
+    fails { UnknownReader, std.tasks.Cancelled } {
+    if reader >= topic.wakes.len() { fail UnknownReader {} }
+    loop {
+        let (unseen, closed) = topic.history.with { mut state =>
+            (state.cursors[reader] < state.written, state.closed)
+        }
+        if unseen || closed { return unseen }
+        let wake = try topic.wakes[reader].recv()
+        if wake.is_err() && std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+    }
+}
+
+/// Return and acknowledge only the newest unseen value in one critical
+/// section. Watch readers never report lag, even after ring wraparound.
+pub fn Topic.snapshot<T: std.Portable + std.Clone + std.Storable>(topic: Topic<T>, reader: u64) -> Update<T>
+    fails { UnknownReader } {
+    if reader >= topic.wakes.len() { fail UnknownReader {} }
+    topic.history.with { mut state =>
+        if state.cursors[reader] < state.written {
+            let newest = (state.written - 1) % state.limit
+            let value = state.ring[newest].clone()
+            state.cursors[reader] = state.written
+            .Value { value: move value }
+        } else if state.closed {
+            .Closed
+        } else {
+            .Pending
+        }
+    }
+}
+
+pub fn Topic.try_read<T: std.Portable + std.Clone + std.Storable>(topic: Topic<T>, reader: u64) -> Update<T>
     fails { UnknownReader } {
     if reader >= topic.wakes.len() { fail UnknownReader {} }
     topic.history.with { mut state =>
@@ -84,7 +132,7 @@ pub fn Topic.try_read<T: std.Portable + std.Clone>(topic: Topic<T>, reader: u64)
 }
 
 /// Have a single waiting consumer per reader ID. A stale wake is harmless.
-pub fn Topic.read<T: std.Portable + std.Clone>(topic: Topic<T>, reader: u64) -> Update<T>
+pub fn Topic.read<T: std.Portable + std.Clone + std.Storable>(topic: Topic<T>, reader: u64) -> Update<T>
     fails { UnknownReader, std.tasks.Cancelled } {
     loop {
         let update = topic.try_read(reader)?

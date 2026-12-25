@@ -49,29 +49,119 @@ pub fn Answer.receive<T: std.Portable>(move answer: Answer<T>) -> T
     }
 }
 
-/// One parked waiter or one stored permit. Multiple early calls coalesce.
-pub linear struct Notify { priv permit: std.sync.Channel<()> }
+priv linear struct Waiter {
+    priv id: u64,
+    priv signal: std.sync.Sink<()>,
+}
 
-pub fn Notify.new() -> Notify { Notify { permit: std.sync.Channel.new<()>(1) } }
+priv linear struct Waiters {
+    priv queue: Vec<Waiter>,
+    priv permit: bool,
+    priv closed: bool,
+}
 
-pub fn Notify.notify_one(n: Notify) -> bool { n.permit.try_send(()).is_ok() }
+/// Registration, one stored permit and the broadcast boundary share one lock.
+pub linear struct Notify { priv state: std.sync.Mutex<Waiters> }
 
-pub fn Notify.try_wait(n: Notify) -> bool { n.permit.try_recv().is_ok() }
+pub fn Notify.new() -> Notify {
+    let state = Waiters { queue: Vec.new_linear<Waiter>(), permit: false, closed: false }
+    Notify { state: std.sync.Mutex.new(move state) }
+}
 
-pub fn Notify.wait(n: Notify) fails { std.tasks.Cancelled, std.sync.ChannelClosed } {
-    n.permit.recv() catch {
-        std.sync.ChannelClosed {} => {
-            if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
-            fail std.sync.ChannelClosed {}
-        },
+priv fn finish_waiter(move waiter: Waiter, notify: bool) {
+    let Waiter { signal, .. } = move waiter
+    if notify { let _ = signal.try_send(()) }
+    std.sync.Sink.release(move signal)
+}
+
+pub fn Notify.notify_one(n: Notify) -> bool {
+    n.state.with { mut state =>
+        if state.closed || state.permit {
+            false
+        } else {
+            let next = state.queue.try_remove(0)
+            match move next {
+                .Some(waiter) => finish_waiter(move waiter, true),
+                .None => { state.permit = true },
+            }
+            true
+        }
     }
 }
 
-pub fn Notify.close(n: Notify) { n.permit.close() }
+/// Wake the registrations present at this instant. A later waiter needs
+/// another notification, unless notify_one already stored a permit.
+pub fn Notify.notify_all(n: Notify) -> u64 {
+    n.state.with { mut state =>
+        let batch = std.mem.replace(mut state.queue, Vec.new_linear<Waiter>())
+        let count = batch.len()
+        for waiter in move batch { finish_waiter(move waiter, true) }
+        count
+    }
+}
+
+pub fn Notify.try_wait(n: Notify) -> bool {
+    n.state.with { mut state =>
+        let ready = state.permit
+        state.permit = false
+        ready
+    }
+}
+
+@derive(Copy)
+priv enum Registration { Ready, Closed, Park }
+
+pub fn Notify.wait(n: Notify) fails { std.tasks.Cancelled, std.sync.ChannelClosed } {
+    let inbox = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move inbox)
+    let id = std.tasks.job_id()
+    let registration: Registration = n.state.with { mut state =>
+        if state.permit {
+            state.permit = false
+            .Ready
+        } else if state.closed {
+            .Closed
+        } else {
+            state.queue.push_linear(Waiter { id, signal: inbox.sink() })
+            .Park
+        }
+    }
+    if registration is .Ready { return }
+    if registration is .Closed { fail std.sync.ChannelClosed {} }
+    let result = try inbox.recv()
+    if result.is_ok() { return }
+    // If a send raced cancellation, take its assigned permit. Otherwise
+    // remove the registration before another notifier can select it.
+    n.state.with { mut state =>
+        for i in 0..state.queue.len() {
+            if state.queue[i].id == id {
+                let pending = state.queue.try_remove(i)
+                match move pending {
+                    .Some(waiter) => finish_waiter(move waiter, false),
+                    .None => (),
+                }
+                break
+            }
+        }
+    }
+    if inbox.try_recv().is_ok() { return }
+    if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+    fail std.sync.ChannelClosed {}
+}
+
+pub fn Notify.close(n: Notify) {
+    n.state.with { mut state =>
+        state.closed = true
+        let batch = std.mem.replace(mut state.queue, Vec.new_linear<Waiter>())
+        for waiter in move batch { finish_waiter(move waiter, false) }
+    }
+}
 
 pub fn Notify.release(move n: Notify) {
-    let Notify { permit } = move n
-    std.sync.Channel.release(move permit)
+    let Notify { state } = move n
+    let inner = std.sync.Mutex.into_inner(move state)
+    let Waiters { queue, .. } = move inner
+    for waiter in move queue { finish_waiter(move waiter, false) }
 }
 
 /// Acquire several permits with a finite budget, releasing them on every
