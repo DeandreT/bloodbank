@@ -1,0 +1,218 @@
+namespace graft
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Aborted,
+    Closed,
+    InvalidLimit,
+    MissingValue,
+    Rejected { code: u64 },
+}
+
+@derive(Eq, Show)
+pub enum Poll<T> {
+    Pending,
+    Item { value: T },
+    End,
+}
+
+/// Pending leaves the cursor live. End is permanent. An error consumes one step.
+pub trait Source<T> {
+    fn pull(mut s: Self) -> Poll<T> fails { Error };
+}
+
+pub struct Stream<S, T> {
+    priv source: S,
+    priv ended: bool = false,
+    priv remaining: u64 = std.u64.MAX,
+}
+
+pub fn stream<S: Source<T>, T>(move source: S) -> Stream<S, T> {
+    Stream { source }
+}
+
+pub fn Stream.is_done<S, T>(s: Stream<S, T>) -> bool {
+    s.ended || s.remaining == 0
+}
+
+pub fn Stream.take<S, T>(move s: Stream<S, T>, count: u64) -> Stream<S, T> {
+    Stream { remaining: std.num.min(s.remaining, count), ..s }
+}
+
+pub fn Stream.poll<S: Source<T>, T>(mut s: Stream<S, T>) -> Poll<T> fails { Error } {
+    if s.is_done() { return .End }
+    let step = Source.pull(mut s.source)?
+    if step is .End { s.ended = true }
+    if step is .Item { s.remaining -= 1 }
+    step
+}
+
+pub fn Stream.poll_until<S: Source<T>, T>(mut s: Stream<S, T>, stop: std.tasks.CancelSource)
+    -> Poll<T> fails { Error } {
+    if s.is_done() { return .End }
+    if stop.is_cancelled() {
+        s.ended = true
+        fail .Aborted
+    }
+    s.poll()?
+}
+
+pub struct Items<T> { priv queue: std.VecDeque<T> }
+
+impl<T> Source<T> for Items<T> {
+    fn pull(mut s: Self) -> Poll<T> fails { Error } {
+        match s.queue.pop_front() {
+            .Some(x) => .Item(x),
+            .None => .End,
+        }
+    }
+}
+
+pub fn items<T>(move values: Vec<T>) -> Stream<Items<T>, T> {
+    let queue: std.VecDeque<T> = std.VecDeque.new()
+    for x in move values { queue.push_back(move x) }
+    stream(Items { queue })
+}
+
+pub struct Steps<S, T> {
+    priv state: S,
+    priv next: fn(mut S) -> Result<Poll<T>, Error>,
+}
+
+impl<S, T> Source<T> for Steps<S, T> {
+    fn pull(mut s: Self) -> Poll<T> fails { Error } {
+        let next = s.next
+        next(mut s.state)?
+    }
+}
+
+pub fn unfold<S, T>(move state: S, next: fn(mut S) -> Result<Poll<T>, Error>)
+    -> Stream<Steps<S, T>, T> {
+    stream(Steps { state, next })
+}
+
+pub struct Mapped<S, T, U> {
+    priv input: Stream<S, T>,
+    priv apply: fn(T) -> U,
+}
+
+impl<S: Source<T>, T, U> Source<U> for Mapped<S, T, U> {
+    fn pull(mut s: Self) -> Poll<U> fails { Error } {
+        let apply = s.apply
+        match s.input.poll()? {
+            .Pending => .Pending,
+            .End => .End,
+            .Item(x) => .Item(apply(x)),
+        }
+    }
+}
+
+pub fn Stream.map<S: Source<T>, T, U>(move s: Stream<S, T>, apply: fn(T) -> U)
+    -> Stream<Mapped<S, T, U>, U> {
+    stream(Mapped { input: s, apply })
+}
+
+pub struct Checked<S, T, U> {
+    priv input: Stream<S, T>,
+    priv apply: fn(T) -> Result<U, Error>,
+}
+
+impl<S: Source<T>, T, U> Source<U> for Checked<S, T, U> {
+    fn pull(mut s: Self) -> Poll<U> fails { Error } {
+        let apply = s.apply
+        match s.input.poll()? {
+            .Pending => .Pending,
+            .End => .End,
+            .Item(x) => .Item(apply(x)?),
+        }
+    }
+}
+
+pub fn Stream.try_map<S: Source<T>, T, U>(move s: Stream<S, T>, apply: fn(T) -> Result<U, Error>)
+    -> Stream<Checked<S, T, U>, U> {
+    stream(Checked { input: s, apply })
+}
+
+pub struct Filtered<S, T> {
+    priv input: Stream<S, T>,
+    priv keep: fn(T) -> bool,
+}
+
+impl<S: Source<T>, T> Source<T> for Filtered<S, T> {
+    fn pull(mut s: Self) -> Poll<T> fails { Error } {
+        let keep = s.keep
+        // Yield control even when an infinite input rejects every item.
+        for i in 0..64 {
+            match s.input.poll()? {
+                .Pending => return .Pending,
+                .End => return .End,
+                .Item(x) => if keep(x) { return .Item(x) },
+            }
+        }
+        .Pending
+    }
+}
+
+pub fn Stream.filter<S: Source<T>, T>(move s: Stream<S, T>, keep: fn(T) -> bool)
+    -> Stream<Filtered<S, T>, T> {
+    stream(Filtered { input: s, keep })
+}
+
+pub struct Pair<A, B, T> {
+    priv left: Stream<A, T>,
+    priv right: Stream<B, T>,
+    priv alternate: bool,
+    priv prefer_right: bool = false,
+}
+
+impl<A: Source<T>, B: Source<T>, T> Source<T> for Pair<A, B, T> {
+    fn pull(mut s: Self) -> Poll<T> fails { Error } {
+        if !s.alternate {
+            let first = s.left.poll()?
+            if first is .End { return s.right.poll()? }
+            return first
+        }
+        let right = s.prefer_right
+        s.prefer_right = !right
+        let a = if right { s.right.poll()? } else { s.left.poll()? }
+        if a is .Item { return a }
+        let b = if right { s.left.poll()? } else { s.right.poll()? }
+        if b is .Item { return b }
+        if s.left.is_done() && s.right.is_done() { .End } else { .Pending }
+    }
+}
+
+pub fn Stream.chain<A: Source<T>, B: Source<T>, T>(move left: Stream<A, T>, move right: Stream<B, T>)
+    -> Stream<Pair<A, B, T>, T> {
+    stream(Pair { left, right, alternate: false })
+}
+
+pub fn Stream.merge<A: Source<T>, B: Source<T>, T>(move left: Stream<A, T>, move right: Stream<B, T>)
+    -> Stream<Pair<A, B, T>, T> {
+    stream(Pair { left, right, alternate: true })
+}
+
+/// Accumulators live with the caller across pending steps and recoverable failures.
+pub fn Stream.fold<S: Source<T>, T, A>(mut s: Stream<S, T>, mut acc: A,
+    reduce: (mut A, T) -> Result<(), Error>) -> bool fails { Error } {
+    for i in 0..64 {
+        match s.poll()? {
+            .End => return true,
+            .Pending => return false,
+            .Item(x) => { reduce(mut acc, x)? },
+        }
+    }
+    s.is_done()
+}
+
+pub fn Stream.collect<S: Source<T>, T>(mut s: Stream<S, T>, mut out: Vec<T>)
+    -> bool fails { Error } {
+    for i in 0..64 {
+        match s.poll()? {
+            .End => return true,
+            .Pending => return false,
+            .Item(x) => out.push(move x),
+        }
+    }
+    s.is_done()
+}

@@ -1,0 +1,108 @@
+namespace graft
+
+/// A false return means pending. Only accept after ready; flush before finishing.
+pub trait Destination<T> {
+    fn writable(d: Self) -> bool fails { Error };
+    fn accept(mut d: Self, item: T) fails { Error };
+    fn flush_output(mut d: Self) -> bool fails { Error };
+    fn finish_output(mut d: Self) -> bool fails { Error };
+}
+
+pub struct Sink<T> {
+    priv queue: std.VecDeque<T>,
+    priv limit: u64,
+    priv closing: bool = false,
+    priv flushed: bool = false,
+    priv closed: bool = false,
+}
+
+pub fn Sink.new<T>(limit: u64) -> Sink<T> fails { Error } {
+    if limit == 0 { fail .InvalidLimit }
+    Sink { queue: std.VecDeque.new(), limit }
+}
+
+pub fn Sink.len<T>(s: Sink<T>) -> u64 { s.queue.len() }
+
+pub fn Sink.is_ready<T>(s: Sink<T>) -> bool { !s.closing && s.len() < s.limit }
+
+pub fn Sink.is_closed<T>(s: Sink<T>) -> bool { s.closed }
+
+/// Returns ownership on refusal, including after close has started.
+pub fn Sink.feed<T>(mut s: Sink<T>, move item: T) -> Option<T> {
+    if !s.is_ready() { return .Some(item) }
+    s.queue.push_back(move item)
+    s.flushed = false
+    .None
+}
+
+pub fn Sink.recover<T>(mut s: Sink<T>) -> Option<T> { s.queue.pop_front() }
+
+pub fn Sink.flush<T, D: Destination<T>>(mut s: Sink<T>, mut dest: D, stop: std.tasks.CancelSource)
+    -> bool fails { Error } {
+    if s.closed { return true }
+    while !s.queue.is_empty() {
+        if stop.is_cancelled() { fail .Aborted }
+        if !Destination.writable(dest)? { return false }
+        if stop.is_cancelled() { fail .Aborted }
+        let .Some(item) = s.queue.pop_front() else { fail .MissingValue }
+        // A destination error means the borrowed item was not accepted.
+        let result: Result<(), Error> = try Destination.accept(mut dest, item)
+        if result is .Err(e) {
+            s.queue.push_front(move item)
+            fail e
+        }
+    }
+    if stop.is_cancelled() { fail .Aborted }
+    if !s.flushed { s.flushed = Destination.flush_output(mut dest)? }
+    s.flushed
+}
+
+pub fn Sink.close<T, D: Destination<T>>(mut s: Sink<T>, mut dest: D, stop: std.tasks.CancelSource)
+    -> bool fails { Error } {
+    if s.closed { return true }
+    s.closing = true
+    if !s.flush(mut dest, stop)? { return false }
+    if stop.is_cancelled() { fail .Aborted }
+    s.closed = Destination.finish_output(mut dest)?
+    s.closed
+}
+
+/// Read at most one local buffer per call. A pending input still flushes output.
+pub fn Sink.forward<T, S: Source<T>, D: Destination<T>>(mut s: Sink<T>,
+    mut input: Stream<S, T>, mut dest: D, stop: std.tasks.CancelSource) -> bool fails { Error } {
+    if s.closing { return s.close(mut dest, stop)? }
+    while s.is_ready() {
+        if stop.is_cancelled() { fail .Aborted }
+        match input.poll()? {
+            .Item(x) => { let _ = s.feed(move x) },
+            .Pending => break,
+            .End => return s.close(mut dest, stop)?,
+        }
+    }
+    let _ = s.flush(mut dest, stop)?
+    false
+}
+
+/// Transfer directly into a bounded channel; a failed send returns its item.
+pub fn Sink.flush_channel<T: std.Portable>(mut s: Sink<T>, ch: std.sync.Channel<T>,
+    stop: std.tasks.CancelSource) -> bool fails { Error } {
+    if s.closing { fail .Closed }
+    while !s.queue.is_empty() {
+        if stop.is_cancelled() { fail .Aborted }
+        let .Some(x) = s.queue.pop_front() else { fail .MissingValue }
+        match ch.try_send(move x) {
+            .Ok(_) => {},
+            .Err(e) => match move e {
+                .Full(item) => {
+                    s.queue.push_front(move item)
+                    return false
+                },
+                .Closed(item) => {
+                    s.queue.push_front(move item)
+                    fail .Closed
+                },
+            },
+        }
+    }
+    true
+}

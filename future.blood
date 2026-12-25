@@ -1,0 +1,217 @@
+namespace graft
+
+/// A single result, including failure, retires the computation.
+pub struct Future<S, T> {
+    priv input: Stream<S, T>,
+    priv done: bool = false,
+}
+
+pub fn Stream.first<S, T>(move input: Stream<S, T>) -> Future<S, T> {
+    Future { input }
+}
+
+pub fn lazy<S, T>(move state: S, step: fn(mut S) -> Result<Poll<T>, Error>)
+    -> Future<Steps<S, T>, T> {
+    unfold(move state, step).first()
+}
+
+pub fn ready<T>(move x: T) -> Future<Items<T>, T> {
+    let values: Vec<T> = []
+    values.push(move x)
+    items(move values).first()
+}
+
+pub fn Future.is_done<S, T>(f: Future<S, T>) -> bool { f.done }
+
+pub fn Future.poll<S: Source<T>, T>(mut f: Future<S, T>) -> Poll<T> fails { Error } {
+    if f.done { return .End }
+    f.done = true
+    let step = f.input.poll()?
+    if step is .Pending { f.done = false }
+    if step is .End { fail .MissingValue }
+    step
+}
+
+pub fn Future.poll_until<S: Source<T>, T>(mut f: Future<S, T>, stop: std.tasks.CancelSource)
+    -> Poll<T> fails { Error } {
+    if f.done { return .End }
+    if stop.is_cancelled() {
+        f.done = true
+        fail .Aborted
+    }
+    f.poll()?
+}
+
+impl<S: Source<T>, T> Source<T> for Future<S, T> {
+    fn pull(mut f: Self) -> Poll<T> fails { Error } { f.poll()? }
+}
+
+pub fn Future.into_stream<S: Source<T>, T>(move f: Future<S, T>) -> Stream<Future<S, T>, T> {
+    stream(move f)
+}
+
+pub fn Future.map<S: Source<T>, T, U>(move f: Future<S, T>, apply: fn(T) -> U)
+    -> Future<Mapped<Future<S, T>, T, U>, U> {
+    f.into_stream().map(apply).first()
+}
+
+pub fn Future.try_map<S: Source<T>, T, U>(move f: Future<S, T>, apply: fn(T) -> Result<U, Error>)
+    -> Future<Checked<Future<S, T>, T, U>, U> {
+    f.into_stream().try_map(apply).first()
+}
+
+pub struct Boxed<S, T> { priv slot: Box<Future<S, T>> }
+
+pub fn Future.boxed<S: Source<T>, T>(move f: Future<S, T>) -> Future<Boxed<S, T>, T> {
+    let input: Stream<Boxed<S, T>, T> = stream(Boxed { slot: Box.new(move f) })
+    input.first()
+}
+
+impl<S: Source<T>, T> Source<T> for Boxed<S, T> {
+    fn pull(mut s: Self) -> Poll<T> fails { Error } {
+        let slot = s.slot.view_of_mut()
+        slot[0].poll()?
+    }
+}
+
+pub struct Then<S, T, R, U> {
+    priv input: Stream<S, T>,
+    priv start: fn(T) -> Future<R, U>,
+    priv active: Option<Future<R, U>> = .None,
+}
+
+impl<S: Source<T>, T, R: Source<U> + std.Storable, U: std.Storable> Source<U> for Then<S, T, R, U> {
+    fn pull(mut s: Self) -> Poll<U> fails { Error } {
+        let start = s.start
+        let child = match s.active.take() {
+            .Some(f) => f,
+            .None => match s.input.poll()? {
+                .Pending => return .Pending,
+                .End => return .End,
+                .Item(x) => start(x),
+            },
+        }
+        let result = child.poll()?
+        if result is .Pending { s.active = .Some(child) }
+        result
+    }
+}
+
+pub fn Stream.then<S: Source<T>, T, R: Source<U> + std.Storable, U: std.Storable>(
+    move input: Stream<S, T>, start: fn(T) -> Future<R, U>
+) -> Stream<Then<S, T, R, U>, U> {
+    stream(Then { input, start })
+}
+
+pub fn Future.then<S: Source<T>, T, R: Source<U> + std.Storable, U: std.Storable>(
+    move f: Future<S, T>, start: fn(T) -> Future<R, U>
+) -> Future<Then<Future<S, T>, T, R, U>, U> {
+    f.into_stream().then(start).first()
+}
+
+@derive(Eq, Show)
+pub enum Winner<T> { Left { value: T }, Right { value: T } }
+
+/// Prefer the left on ties. Both handles stay with the caller.
+pub fn select<A: Source<T>, B: Source<T>, T>(mut left: Future<A, T>, mut right: Future<B, T>)
+    -> Poll<Winner<T>> fails { Error } {
+    if left.poll()? is .Item(x) { return .Item(.Left(x)) }
+    if right.poll()? is .Item(y) { return .Item(.Right(y)) }
+    if left.is_done() && right.is_done() { .End } else { .Pending }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Order { Input, Completion }
+
+priv enum Slot<S, T> {
+    Running { job: Future<S, T> },
+    Finished { result: Result<T, Error> },
+}
+
+/// A finished value waiting on an earlier job still occupies a slot.
+pub struct Window<S, T> {
+    priv slots: std.VecDeque<Slot<S, T>>,
+    priv limit: u64,
+    priv order: Order,
+}
+
+pub fn Window.new<S, T>(limit: u64, order: Order) -> Window<S, T> fails { Error } {
+    if limit == 0 { fail .InvalidLimit }
+    Window { slots: std.VecDeque.new(), limit, order }
+}
+
+pub fn Window.len<S, T>(w: Window<S, T>) -> u64 { w.slots.len() }
+
+pub fn Window.has_room<S, T>(w: Window<S, T>) -> bool { w.len() < w.limit }
+
+/// Discard every outstanding job and any ordered results still waiting for release.
+pub fn Window.clear<S, T>(mut w: Window<S, T>) { w.slots.clear() }
+
+/// Return the original job on backpressure.
+pub fn Window.offer<S, T>(mut w: Window<S, T>, move job: Future<S, T>) -> Option<Future<S, T>> {
+    if !w.has_room() { return .Some(job) }
+    w.slots.push_back(.Running(job))
+    .None
+}
+
+priv fn advance<S: Source<T>, T>(move slot: Slot<S, T>) -> Slot<S, T> {
+    match move slot {
+        .Finished(r) => .Finished(r),
+        .Running(f) => {
+            let attempt: Result<Poll<T>, Error> = try f.poll()
+            match move attempt {
+                .Err(e) => .Finished(.Err(e)),
+                .Ok(step) => match move step {
+                    .Item(x) => .Finished(.Ok(x)),
+                    .Pending => .Running(f),
+                    .End => .Finished(.Err(.MissingValue)),
+                },
+            }
+        },
+    }
+}
+
+/// At most one poll per job. Rotate pending jobs for fairness in completion order.
+pub fn Window.poll<S: Source<T>, T>(mut w: Window<S, T>) -> Poll<T> fails { Error } {
+    let n = w.len()
+    if n == 0 { return .End }
+    for i in 0..n {
+        let .Some(slot) = w.slots.pop_front() else { fail .MissingValue }
+        let next = advance(move slot)
+        if w.order is .Completion || i == 0 {
+            match move next {
+                .Finished(r) => return .Item(r?),
+                .Running(f) => w.slots.push_back(.Running(f)),
+            }
+        } else {
+            w.slots.push_back(move next)
+        }
+    }
+    .Pending
+}
+
+pub struct Buffered<A, S, T> {
+    priv input: Stream<A, Future<S, T>>,
+    priv active: Window<S, T>,
+}
+
+impl<A: Source<Future<S, T>>, S: Source<T>, T> Source<T> for Buffered<A, S, T> {
+    fn pull(mut s: Self) -> Poll<T> fails { Error } {
+        while s.active.has_room() {
+            match s.input.poll()? {
+                .End => break,
+                .Pending => break,
+                .Item(job) => { let _ = s.active.offer(move job) },
+            }
+        }
+        if s.active.len() == 0 && !s.input.is_done() { return .Pending }
+        s.active.poll()?
+    }
+}
+
+pub fn buffered<A: Source<Future<S, T>>, S: Source<T>, T>(
+    move input: Stream<A, Future<S, T>>, limit: u64, order: Order
+) -> Stream<Buffered<A, S, T>, T> fails { Error } {
+    let active: Window<S, T> = Window.new(limit, order)?
+    stream(Buffered { input, active })
+}

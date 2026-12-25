@@ -1,0 +1,52 @@
+namespace graft
+
+/// Run indexed work in a bounded task scope. A failure cancels siblings.
+pub fn try_join<T: std.Portable>(count: u64, limit: u64,
+    work: u64 -> Result<T, Error> from {}) -> Vec<T> needs { std.tasks.Tasks } fails { Error } {
+    if limit == 0 { fail .InvalidLimit }
+    std.tasks.all_n(count, limit, work)?
+}
+
+/// Cancel remaining workers on success. Report the earliest input error if all fail.
+pub fn first_success<T: std.Portable>(count: u64, limit: u64,
+    work: u64 -> Result<T, Error> from {}) -> T needs { std.tasks.Tasks } fails { Error } {
+    if limit == 0 { fail .InvalidLimit }
+    if count == 0 { fail .MissingValue }
+    std.tasks.race_n_ok(count, limit, work)?
+}
+
+/// Pair two independent operations, retaining both outcomes even on failure.
+pub fn join<A: std.Portable, B: std.Portable>(
+    left: () -> A from {}, right: () -> B from {}
+) -> (A, B) needs { std.tasks.Tasks } {
+    all { left(), right() }
+}
+
+/// A sticky signal lets a producer finish before a consumer starts waiting.
+pub struct Signal { priv flag: std.sync.WaitFlag }
+
+pub fn Signal.new() -> Signal { Signal { flag: std.sync.WaitFlag.new() } }
+
+pub fn Signal.wake(s: Signal) { s.flag.notify_all() }
+
+pub fn Signal.is_ready(s: Signal) -> bool { s.flag.is_set() }
+
+pub fn Signal.wait(s: Signal, timeout_ns: u64) -> bool {
+    s.flag.wait_cancel(.Some(timeout_ns))
+}
+
+/// Publish cancellation before notifying an event loop that may already be asleep.
+pub fn abort_and_wake(stop: std.tasks.CancelSource, wake: std.sys.Waker) {
+    stop.cancel()
+    wake.wake()
+}
+
+pub fn receive<T: std.Portable>(ch: std.sync.Channel<T>) -> Poll<T> {
+    match ch.try_recv() {
+        .Ok(x) => .Item(x),
+        .Err(e) => match e {
+            .Empty => .Pending,
+            .Closed => .End,
+        },
+    }
+}

@@ -1,0 +1,50 @@
+namespace graft
+
+priv fn indexed(i: u64) -> Result<u64, Error> { .Ok(i + 10) }
+
+priv fn reject_first(i: u64) -> Result<u64, Error> {
+    if i == 0 { return .Err(.Rejected(i)) }
+    .Ok(i)
+}
+
+priv fn reject_all(i: u64) -> Result<u64, Error> { .Err(.Rejected(i)) }
+
+test "scoped joins keep input order and support empty batches" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let pair = join<u64, bool>({ => 21 }, { => true })
+        assert pair.0 == 21
+        assert pair.1
+        assert try_join(5, 2, indexed)? == [10, 11, 12, 13, 14]
+        assert try_join(0, 1, indexed)?.is_empty()
+        let invalid = try try_join(1, 0, indexed)
+        assert invalid == .Err(.InvalidLimit)
+    }
+}
+
+test "task errors cancel a join but allow a later success in a race" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let rejected = try try_join(3, 1, reject_first)
+        assert rejected == .Err(.Rejected(0))
+        assert first_success(3, 1, reject_first)? == 1
+        let failed = try first_success(3, 2, reject_all)
+        assert failed == .Err(.Rejected(0))
+        let empty = try first_success(0, 1, indexed)
+        assert empty == .Err(.MissingValue)
+    }
+}
+
+test "a notification before wait remains observable after producer exit" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let signal = Signal.new()
+        assert !signal.wait(0)
+        scope {
+            let producer: std.tasks.Task<(), std.tasks.NoError> = fork {
+                signal.wake()
+                signal.wake()
+            }
+            std.tasks.Task.join_ok(move producer)
+        }
+        assert signal.is_ready()
+        assert signal.wait(0)
+    }
+}

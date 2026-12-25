@@ -1,0 +1,90 @@
+# Graft
+
+Graft composes lazy streams, one-result computations and bounded output queues in Blood 0.0.23. The root package uses the standard library. Task operations require the `Scheduler` capability and a `std.tasks.Tasks` provider.
+
+## Pull a stream
+
+```blood
+namespace orchard
+
+priv fn ripe(score: u64) -> bool { score >= 8 }
+priv fn price(score: u64) -> u64 { score * 3 }
+
+pub fn prices() -> Vec<u64> fails { graft.Error } {
+    let input = graft.items<u64>([5, 8, 9, 6]).filter(ripe).map(price)
+    let out: Vec<u64> = []
+    while !input.collect(mut out)? {}
+    out
+}
+```
+
+This finite input yields `[24, 27]`. `collect` appends to the caller's vector. `fold` updates a caller-owned accumulator through a callback returning `Result<(), graft.Error>`. Both return `true` at end and yield after at most 64 pulls. A failure preserves the accumulated prefix. `try_map` consumes a rejected item and lets the caller resume on the next item.
+
+`poll()` returns `.Item(value)`, `.Pending` or `.End`. A stream stays ended. `take(0)` never polls its input. `chain` waits for the left stream to end. `merge` alternates which side gets the first chance and checks the other side on pending. `then` holds one child future until completion.
+
+For external inputs, arrange notification before checking readiness and yield to the event loop on pending. Avoid spinning on an idle source. Reschedule promptly when an adapter yields for its work budget, including after 64 consecutive filter misses. Implement `graft.Source<T>` for custom state or pass `unfold` a state and a noncapturing step function. Stored functions return explicit `Result` values for fallible work.
+
+## Drive several futures
+
+```blood
+namespace orchard
+
+priv fn countdown(mut n: u64) -> Result<graft.Poll<str>, graft.Error> {
+    if n == 0 { return .Ok(.Item("ripe")) }
+    n -= 1
+    .Ok(.Pending)
+}
+
+pub fn harvest() -> Vec<str> fails { graft.Error } {
+    let jobs = graft.items([graft.lazy(2u64, countdown), graft.lazy(0u64, countdown)])
+    let stream = graft.buffered(move jobs, 2, .Completion)?
+    let out: Vec<str> = []
+    while !stream.collect(mut out)? {}
+    out
+}
+```
+
+The first poll starts the work. `.Completion` yields the first observed result. `.Input` preserves submission order, including errors. Completed results waiting behind an earlier job count toward the limit. Zero capacity fails with `.InvalidLimit`. Use `Window.new` and `offer` for dynamic admission; `offer` returns a refused job intact. An empty window reports `.End` and accepts new work later.
+
+`ready` wraps a value. `first` takes one result from a stream and fails with `.MissingValue` on empty input. A future retires after either success or failure. `select` checks the left future first and leaves the other available. `boxed` places the concrete future in owned heap storage. Its state type remains visible; callbacks must not keep pointers into mutable state across polls.
+
+## Run scoped work
+
+```blood
+namespace orchard
+
+priv fn inspect(i: u64) -> Result<u64, graft.Error> { .Ok(i + 100) }
+
+pub fn labels() -> Vec<u64> fails { graft.Error } {
+    provide { std.tasks.PoolTasks } {
+        graft.try_join(12, 3, inspect)?
+    }
+}
+```
+
+`try_join` runs bounded indexed work, cancels siblings on the first failure and returns successful results in index order. `first_success` cancels on success and reports the lowest-index error if every job fails. `join` runs two operations in a shared scope. Workers obey Blood's sharing rules. Deterministic fixtures supply `std.tasks.Tasks.Deterministic`.
+
+Pass a live `std.tasks.CancelSource` to `poll_until` on every poll of an abortable stream or future. Cancellation is cooperative: the next poll reports `.Aborted`, then `.End`. Close every owning handle, including shares. `abort_and_wake` publishes cancellation before waking a registered `std.sys.Waker`. `Signal` is a sticky, one-shot notification that also works when wake precedes wait.
+
+## Apply backpressure
+
+```blood
+namespace orchard
+
+pub fn dispatch(ch: std.sync.Channel<str>, mut pending: graft.Sink<str>,
+    stop: std.tasks.CancelSource) -> bool fails { graft.Error } {
+    pending.flush_channel(ch, stop)?
+}
+```
+
+Create `graft.Sink.new<str>(8)?` and `feed` owned strings. `.None` means queued; `.Some(item)` gives the item back. `flush_channel` leaves unsent items queued on full, cancellation or closure. `receive` distinguishes an empty live channel from a closed, drained one.
+
+For custom output implement `Destination<T>`. `writable` gates `accept`; failed acceptance must leave the item unconsumed. Keep the same destination throughout a flush and close sequence. `forward` stops pulling at capacity, flushes on pending input and closes on end. Once `close` starts, new feeds are refused. On interruption resume with a live cancellation source or use `recover` for unsent values. Already accepted values stay with the destination.
+
+For bytes, `reader` adapts a chunk stream to bounded reads. `write_all` keeps its position through partial writes to a `ByteOutput`. `transfer` copies one bounded read at a time and reports progress through `count`. These adapters rely on the caller's device readiness and wake mechanism. They do not close the underlying device.
+
+See the sibling `*_tests.blood` files for controlled delays, interrupted flushes, partial byte transfers and task providers.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,106 @@
+namespace graft
+
+priv fn double(x: u64) -> u64 { x * 2 }
+
+priv fn even(x: u64) -> bool { x % 2 == 0 }
+
+priv fn checked(x: u64) -> Result<u64, Error> {
+    if x == 3 { return .Err(.Rejected(3)) }
+    .Ok(x + 1)
+}
+
+priv fn intermittent(mut i: u64) -> Result<Poll<u64>, Error> {
+    i += 1
+    if i > 4 { return .Ok(.End) }
+    if i % 2 == 1 { return .Ok(.Pending) }
+    .Ok(.Item(i))
+}
+
+test "map filter and take bound demand without eager reads" {
+    let s = items<u64>([1, 2, 3, 4, 5, 6]).filter(even).map(double).take(2).take(9)
+    let out: Vec<u64> = []
+    assert s.collect(mut out)?
+    assert out == [4, 8]
+    assert s.is_done()
+    assert s.poll()? is .End
+    let empty = items<u64>([3]).try_map(checked).take(0)
+    assert empty.poll()? is .End
+}
+
+test "a failed mapping consumes only the rejected item" {
+    let s = items<u64>([1, 3, 4]).try_map(checked)
+    let out: Vec<u64> = []
+    let result = try s.collect(mut out)
+    assert result == .Err(.Rejected(3))
+    assert out == [2]
+    assert s.collect(mut out)?
+    assert out == [2, 5]
+}
+
+test "fold preserves partial work across pending and rejection" {
+    let s = unfold(0u64, intermittent)
+    let total: u64 = 0
+    let a = s.fold(mut total) { mut sum, x =>
+        sum += x
+        .Ok(())
+    }?
+    assert !a
+    assert total == 0
+    let b = s.fold(mut total) { mut sum, x =>
+        sum += x
+        .Ok(())
+    }?
+    assert !b
+    assert total == 2
+    let failed = try s.fold(mut total, { mut sum, x =>
+        if x == 4 { return .Err(.Rejected(x)) }
+        sum += x
+        .Ok(())
+    })
+    assert failed == .Err(.Rejected(4))
+    assert total == 2
+    assert s.poll()? is .End
+}
+
+test "chain waits for the first end while merge bypasses pending" {
+    let chained = unfold(0u64, intermittent).chain(items<u64>([7]))
+    assert chained.poll()? is .Pending
+    assert chained.poll()? == .Item(2)
+    assert chained.poll()? is .Pending
+    assert chained.poll()? == .Item(4)
+    assert chained.poll()? == .Item(7)
+    assert chained.poll()? is .End
+    let merged = unfold(0u64, intermittent).merge(items<u64>([7]))
+    assert merged.poll()? == .Item(7)
+    assert merged.poll()? == .Item(2)
+    assert merged.poll()? is .Pending
+    assert merged.poll()? == .Item(4)
+    assert merged.poll()? is .End
+}
+
+test "round robin handles unequal lengths and repeated end" {
+    let s = items<u64>([1, 3, 5, 6]).merge(items<u64>([2, 4]))
+    let out: Vec<u64> = []
+    assert s.collect(mut out)?
+    assert out == [1, 2, 3, 4, 5, 6]
+    assert s.poll()? is .End
+}
+
+test "filter and collection both yield after bounded work" {
+    let rejected = items(Vec.filled<u64>(65, 1)).filter(even)
+    assert rejected.poll()? is .Pending
+    assert rejected.poll()? is .End
+    let s = items(Vec.filled<u64>(65, 5))
+    let out: Vec<u64> = []
+    assert !s.collect(mut out)?
+    assert out.len() == 64
+    assert s.collect(mut out)?
+    assert out.len() == 65
+}
+
+test "owned values survive pull and chained collection" {
+    let a = items<str>(["lime", "mint"]).chain(items<str>(["lemon"]))
+    let out: Vec<str> = []
+    assert a.collect(mut out)?
+    assert out == ["lime", "mint", "lemon"]
+}
