@@ -19,10 +19,15 @@ pub fn close(move fd: std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
 
 /// Atomically request a new close-on-exec descriptor above the standard streams.
 /// The two owners share a file offset and file status flags.
-@target(os: "linux", os: "macos")
 pub fn duplicate(fd: std.os.BorrowedFd) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
-    let command: i32 = if std.os.linux() { 1030 } else { 67 }
-    let raw: i32 = retry() { try std.os.Libc.fcntl(fd.raw_fd(), command, 3) }?
+    let raw: i32 = retry() {
+        if std.os.target() is .Linux | .MacOs {
+            let command: i32 = if std.os.linux() { 1030 } else { 67 }
+            try std.os.Libc.fcntl(fd.raw_fd(), command, 3)
+        } else {
+            .Err(std.os.Errno { code: std.os.ENOSYS })
+        }
+    }?
     std.os.from_raw(raw)
 }
 

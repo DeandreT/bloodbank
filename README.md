@@ -81,7 +81,9 @@ sharing the offset and file status flags.
 
 ## Native access
 
-Target 64-bit Linux or macOS. Supply `std.os.Libc` at the application
+Target 64-bit Linux or macOS. `duplicate`, `identity`, `limits`, `thread_id`
+and `yield_now` fail with `ENOSYS` outside these operating systems. `fifo_at`
+fails with `ENOSYS` outside Linux. Supply `std.os.Libc` at the application
 boundary for descriptor operations. Supply `intima.Unix` for `identity`,
 `limits`, `thread_id`, `yield_now` and `fifo_at`. An application using native
 bindings needs `ffi: Ffi {}` and must grant `allow_ffi: true` to the dependency.

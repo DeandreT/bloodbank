@@ -47,14 +47,14 @@ test "invalid relative time is rejected before opening a connection" {
 @target(os: "linux", os: "macos")
 test "query process identity and descriptor limits without mutation" {
     provide { Unix } {
-        let me = identity()
+        let me = identity()?
         assert me.pid == std.os.current_pid()
         assert me.pid > 0
         assert me.effective_uid.is_some()
         assert me.effective_gid.is_some()
-        let before = thread_id()
+        let before = thread_id()?
         yield_now()?
-        assert thread_id() == before
+        assert thread_id()? == before
         let files = limits(.Descriptors)?
         if files.hard is .Some(maximum) {
             assert files.soft is .Some(current) && current <= maximum

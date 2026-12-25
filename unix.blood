@@ -18,8 +18,8 @@ pub shareable extern service Unix {
     priv fn mkfifoat(dir: i32, name: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifoat";
 }
 
-@target(os: "linux")
 pub fn fifo_at(parent: std.os.DirFd, name: [u8], mode: u32) needs { Unix } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: std.os.ENOSYS } }
     check_name(name)?
     check_mode(mode)?
     provide { std.mem.Arena } {
@@ -42,8 +42,8 @@ priv fn finite(value: u64) -> Option<u64> {
     if value == infinity { .None } else { .Some(value) }
 }
 
-@target(os: "linux", os: "macos")
 pub fn limits(resource: Resource) -> Limits needs { Unix } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
     let id: i32 = match resource {
         .Cpu => 0,
         .FileSize => 1,
@@ -66,8 +66,8 @@ pub struct Identity {
     pub effective_gid: Option<u32>
 }
 
-@target(os: "linux", os: "macos")
-pub fn identity() -> Identity needs { Unix } {
+pub fn identity() -> Identity needs { Unix } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
     Identity {
         pid: std.os.current_pid(),
         parent: Unix.getppid().to_u32(),
@@ -80,13 +80,13 @@ pub fn identity() -> Identity needs { Unix } {
 @derive(Copy, std.Eq)
 pub struct ThreadId { priv token: u64 }
 
-@target(os: "linux", os: "macos")
-pub fn thread_id() -> ThreadId needs { Unix } {
+pub fn thread_id() -> ThreadId needs { Unix } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
     ThreadId { token: Unix.pthread_self() }
 }
 
-@target(os: "linux", os: "macos")
 pub fn yield_now() needs { Unix } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
     let _ = Unix.sched_yield()?
 }
 
