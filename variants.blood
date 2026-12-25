@@ -34,7 +34,7 @@ pub fn tagged(layout: Tag, variant: Variant) -> Value fails { Error } {
     match layout {
         .External => {
             let .Some(body) = variant.payload else { return .Text(move name) }
-            .Map([field(name, move body)])
+            .Map([field(name, body.clone())])
         },
         .Internal(key) => {
             let pairs: Vec<Entry> = [field(key, .Text(move name))]
@@ -52,7 +52,7 @@ pub fn tagged(layout: Tag, variant: Variant) -> Value fails { Error } {
         .Adjacent(key, content) => {
             if key == content { fail invalid("tag and content names must differ") }
             let pairs: Vec<Entry> = [field(key, .Text(move name))]
-            if variant.payload is .Some(body) { pairs.push(field(content, move body)) }
+            if variant.payload is .Some(body) { pairs.push(field(content, body.clone())) }
             .Map(move pairs)
         },
     }
@@ -61,7 +61,7 @@ pub fn tagged(layout: Tag, variant: Variant) -> Value fails { Error } {
 pub fn variant_of(layout: Tag, v: Value) -> Variant fails { Error } {
     match layout {
         .External => {
-            if v is .Text(name) { return Variant { name } }
+            if v is .Text(name) { return Variant { name: name.clone() } }
             let .Map(pairs) = v else { fail invalid("expected externally tagged variant") }
             if pairs.len() != 1 { fail invalid("expected one variant name") }
             Variant { name: from_value<str>(pairs[0].key)?, payload: .Some(pairs[0].value.clone()) }

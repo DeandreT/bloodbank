@@ -70,23 +70,33 @@ priv fn put_value(mut w: std.bytes.Writer, v: Value, depth: u64) fails { Error }
     }
 }
 
-@derive(Copy)
+/// Owned input and a committed byte position. A failed parse leaves pos untouched.
 pub struct Decoder {
-    priv input: std.bytes.Reader
+    priv input: Vec<u8>
+    priv pos: u64
 }
 
-pub fn Decoder.new(bytes: [u8]) -> Decoder {
-    Decoder { input: std.bytes.Reader.new(bytes) }
+pub fn Decoder.new(bytes: [u8]) -> Decoder from {} {
+    Decoder.from_vec(bytes.to_vec())
 }
 
-pub fn Decoder.remaining(d: Decoder) -> u64 { d.input.remaining() }
+pub fn Decoder.from_vec(move input: Vec<u8>) -> Decoder {
+    Decoder { input: move input, pos: 0 }
+}
+
+pub fn Decoder.remaining(d: Decoder) -> u64 { d.input.len() - d.pos }
+
+priv fn read_at(bytes: [u8], mut pos: u64) -> Value from {} fails { Error } {
+    let cursor = std.bytes.Reader.new(bytes)
+    if cursor.seek(pos).is_none() { fail invalid("invalid byte position") }
+    let v = take_value(mut cursor, 0)?
+    pos = cursor.pos()
+    v
+}
 
 impl Deserializer for Decoder {
     fn read_value(mut source: Decoder) -> Value fails { Error } {
-        let cursor = source.input.clone()
-        let v = take_value(mut cursor, 0)?
-        source.input = cursor
-        v
+        read_at(source.input, mut source.pos)?
     }
 }
 
@@ -107,7 +117,7 @@ priv fn chunk(mut r: std.bytes.Reader) -> [u8] from { r } fails { Error } {
 
 /// Borrow the payload of a single complete binary blob.
 pub fn borrow_blob(bytes: [u8]) -> [u8] from { bytes } fails { Error } {
-    let r = std.bytes.Reader.new(bytes).clone()
+    let r = std.bytes.Reader.new(bytes)
     let .Some(tag) = r.u8() else { fail bad(r, "expected bytes") }
     if tag != 7 { fail bad(r, "expected bytes") }
     let n = word(mut r)?
@@ -171,8 +181,8 @@ pub fn encode<T: Serialize>(x: T) -> Vec<u8> fails { Error } {
 }
 
 pub fn decode<T: Deserialize>(bytes: [u8]) -> T from {} fails { Error } {
-    let d = Decoder.new(bytes).clone()
-    let result: T = read(mut d)?
-    if d.remaining() != 0 { fail bad(d.input, "trailing bytes") }
+    let pos: u64 = 0
+    let result = from_value<T>(read_at(bytes, mut pos)?)?
+    if pos != bytes.len() { fail Error { message: "trailing bytes", offset: .Some(pos) } }
     result
 }

@@ -82,7 +82,8 @@ tries untagged alternatives from left to right. See
 boundary. `write`, `read` and `transcode` handle one tree per call.
 `visit` dispatches to `Visitor<T>` with a scalar, `SeqAccess` or `MapAccess`.
 Consume every element and pair; `ignore` advances past a pending map value.
-The accessors borrow slices and advance only after successful conversion.
+The accessors own snapshots of their input and advance only after successful
+conversion. A snapshot includes nested values.
 See [access_tests.blood](access_tests.blood) for a stateful visitor.
 
 The included binary format assigns tags 0–10 to null, false, true, signed
@@ -93,6 +94,8 @@ Counts use the same eight-byte encoding. Explicit presence preserves nested
 options such as `Some(None)`. `decode` requires one complete item, checks
 UTF-8, and permits nesting through depth 64 (root depth zero). A `Decoder`
 can read consecutive items; a syntax error leaves its cursor unchanged.
+`Decoder.new` copies the input. Use `Decoder.from_vec(move bytes)` to hand
+over a buffer directly. Single-item `decode` reads the supplied slice directly.
 Discard the encoder if a write fails.
 
 `Blob` selects raw bytes; `Vec<u8>` uses sequence semantics. `borrow_blob`

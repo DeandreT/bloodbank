@@ -1,14 +1,13 @@
 namespace serotype
 
-/// Borrow a sequence or a map for the duration of a visit.
-@derive(Copy)
+/// Own a snapshot so a visitor can advance independently of the source.
 pub struct SeqAccess {
-    priv items: [Value]
+    priv items: Vec<Value>
     priv pos: u64
 }
 
-pub fn SeqAccess.new(items: [Value]) -> SeqAccess {
-    SeqAccess { items, pos: 0 }
+pub fn SeqAccess.new(items: [Value]) -> SeqAccess from {} {
+    SeqAccess { items: items.to_vec(), pos: 0 }
 }
 
 pub fn SeqAccess.remaining(a: SeqAccess) -> u64 { a.items.len() - a.pos }
@@ -21,15 +20,14 @@ pub fn SeqAccess.next<T: Deserialize>(mut a: SeqAccess) -> Option<T> from {} fai
     .Some(move item)
 }
 
-@derive(Copy)
 pub struct MapAccess {
-    priv pairs: [Entry]
+    priv pairs: Vec<Entry>
     priv pos: u64
     priv pending: bool
 }
 
-pub fn MapAccess.new(pairs: [Entry]) -> MapAccess {
-    MapAccess { pairs, pos: 0, pending: false }
+pub fn MapAccess.new(pairs: [Entry]) -> MapAccess from {} {
+    MapAccess { pairs: pairs.to_vec(), pos: 0, pending: false }
 }
 
 pub fn MapAccess.remaining(a: MapAccess) -> u64 { a.pairs.len() - a.pos }
@@ -64,13 +62,13 @@ pub trait Visitor<T> {
 pub fn visit<T, V: Visitor<T>>(mut state: V, v: Value) -> T from {} fails { Error } {
     match v {
         .Sequence(items) => {
-            let access = SeqAccess.new(items).clone()
+            let access = SeqAccess.new(items)
             let result: T = Visitor.sequence(mut state, mut access)?
             if access.remaining() != 0 { fail invalid("unconsumed sequence elements") }
             result
         },
         .Map(pairs) => {
-            let access = MapAccess.new(pairs).clone()
+            let access = MapAccess.new(pairs)
             let result: T = Visitor.mapping(mut state, mut access)?
             if access.remaining() != 0 { fail invalid("unconsumed map entries") }
             result

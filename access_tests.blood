@@ -38,7 +38,8 @@ test "visitor folds repeated keys and skips a nested subtree" {
 
 test "map access rejects misordered calls and can retry failed conversions" {
     let pairs: Vec<Entry> = [field("one", .Unsigned(4))]
-    let a = MapAccess.new(pairs).clone()
+    let a = MapAccess.new(pairs)
+    pairs.clear()
     assert (try MapAccess.next_value<u64>(mut a)).is_err()
     assert MapAccess.next_key<str>(mut a)? is .Some(key) && key == "one"
     assert (try MapAccess.next_key<str>(mut a)).is_err()
@@ -50,7 +51,8 @@ test "map access rejects misordered calls and can retry failed conversions" {
 
 test "sequence advances on success only" {
     let items: Vec<Value> = [.Null, .Text("end")]
-    let a = SeqAccess.new(items).clone()
+    let a = SeqAccess.new(items)
+    items.clear()
     assert (try SeqAccess.next<str>(mut a)).is_err()
     assert a.remaining() == 2
     assert SeqAccess.next<Ignored>(mut a)?.is_some()

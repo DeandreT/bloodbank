@@ -16,8 +16,8 @@ pub fn omittable<T: Serialize>(name: str, x: Option<T>) -> Option<Entry> fails {
 
 pub fn record(move members: Vec<Option<Entry>>) -> Value {
     let pairs: Vec<Entry> = []
-    for item in members {
-        if item is .Some(pair) { pairs.push(move pair) }
+    for item in move members {
+        if move item is .Some(pair) { pairs.push(move pair) }
     }
     .Map(move pairs)
 }
