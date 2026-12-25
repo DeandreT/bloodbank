@@ -82,12 +82,27 @@ test "draining a chain respects both read and write limits" {
     assert out.remaining_mut() == 0
 }
 
-test "iteration walks visible content and stays exhausted" {
-    let source = Cursor.chain("AB", "CD")
+priv fn sum_octets(mut input: Cursor) -> u64 {
     let sum: u64 = 0
-    for item in source.take(3) { sum += item.to_u64() }
-    assert sum == 198
+    while true {
+        let .Some(item) = input.next() else { break }
+        sum += item.to_u64()
+    }
+    sum
+}
+
+test "iteration walks visible content and stays exhausted" {
+    let first = Frozen.copy_from("AB")
+    let second = Frozen.copy_from("CD")
+    let source = Cursor.chain(first.view_of(), second.view_of())
+    let window = source.take(3)
+    assert sum_octets(mut window) == 198
+    assert window.position() == 3
+    assert window.remaining() == 0
+    assert window.next().is_none()
+    assert window.next().is_none()
     assert source.position() == 0
+    assert source.remaining() == 4
     let limited = source.take(3)
     assert (limited.next() ?? 0) == 'A'
     assert (limited.next() ?? 0) == 'B'

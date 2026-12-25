@@ -37,9 +37,23 @@ Use `Cursor.new(src)` for a single slice or `packet.cursor()` for an owner.
 Each cursor borrows its input and tracks its own position. Copying one saves
 a bookmark. `take(n)` creates a cursor limited to the next `n` octets or the
 remaining input, whichever is shorter. `chunk()` and `second_chunk()` expose
-the two visible runs in order. `for item in input.take(3)` iterates over a
-fresh bounded cursor and leaves `input` in place. Call `input.next()` to
-advance `input` itself, receiving `.None` at the end.
+the two visible runs in order. Use `next()` on a local cursor to advance its
+position. It returns `.None` each time after the end. This example sums up
+to three octets without advancing the source:
+
+```blood
+namespace sample
+
+pub fn prefix_sum(input: aliquot.Cursor) -> u64 {
+    let window = input.take(3)
+    let sum: u64 = 0
+    while true {
+        let .Some(item) = window.next() else { break }
+        sum += item.to_u64()
+    }
+    sum
+}
+```
 
 `get_u8` and `get_i8` read one octet. The `get_u16`, `get_i16`, `get_u32`,
 `get_i32`, `get_u64`, `get_i64`, `get_f32`, `get_f64` and `get_word128`
