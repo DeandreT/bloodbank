@@ -1,0 +1,108 @@
+namespace antigen
+
+/// A 128-bit unsigned integer in high-word, low-word order.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Id {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Variant { Ncs, Rfc, Microsoft, Future }
+
+@derive(Copy, Eq, Show)
+pub enum Version { Nil, Time, Dce, Md5, Random, Sha1, Reordered, Unix, Custom, Max }
+
+@derive(Copy, Eq, Show)
+pub enum Error { Length, Wrapper, Separator, Digit, Timestamp, Sequence, Exhausted }
+
+pub fn Id.nil() -> Id { Id { hi: 0, lo: 0 } }
+pub fn Id.max() -> Id { Id { hi: std.u64.MAX, lo: std.u64.MAX } }
+pub fn Id.is_nil(x: Id) -> bool { x == Id.nil() }
+pub fn Id.is_max(x: Id) -> bool { x == Id.max() }
+
+pub fn Id.variant(x: Id) -> Variant {
+    if x.lo >> 63 == 0 { return .Ncs }
+    if x.lo >> 62 == 2 { return .Rfc }
+    if x.lo >> 61 == 6 { return .Microsoft }
+    .Future
+}
+
+pub fn Id.version_num(x: Id) -> u8 { ((x.hi >> 12) & 15).to_u8() }
+
+pub fn Id.version(x: Id) -> Option<Version> {
+    if x.is_nil() { return .Some(.Nil) }
+    if x.is_max() { return .Some(.Max) }
+    match x.version_num() {
+        1 => .Some(.Time),
+        2 => .Some(.Dce),
+        3 => .Some(.Md5),
+        4 => .Some(.Random),
+        5 => .Some(.Sha1),
+        6 => .Some(.Reordered),
+        7 => .Some(.Unix),
+        8 => .Some(.Custom),
+        _ => .None,
+    }
+}
+
+pub fn Id.from_bytes(data: [u8; 16]) -> Id {
+    Id { hi: std.bytes.load_u64_be(data, 0), lo: std.bytes.load_u64_be(data, 8) }
+}
+
+pub fn Id.from_slice(data: [u8]) -> Id fails { Error } {
+    if data.len() != 16 { fail .Length }
+    Id { hi: std.bytes.load_u64_be(data, 0), lo: std.bytes.load_u64_be(data, 8) }
+}
+
+pub fn Id.bytes(x: Id) -> [u8; 16] {
+    let data = [0u8; 16]
+    std.bytes.store_u64_be_slice(mut data, 0, x.hi)
+    std.bytes.store_u64_be_slice(mut data, 8, x.lo)
+    data
+}
+
+/// Reverse all 16 bytes, for little-endian integer storage.
+pub fn Id.swap_bytes(x: Id) -> Id {
+    Id { hi: x.lo.swap_bytes(), lo: x.hi.swap_bytes() }
+}
+
+@derive(Copy, Eq)
+pub struct Fields {
+    pub first: u32,
+    pub second: u16,
+    pub third: u16,
+    pub tail: u64,
+}
+
+pub fn Id.fields(x: Id) -> Fields {
+    Fields {
+        first: (x.hi >> 32).to_u32(),
+        second: ((x.hi >> 16) & 0xffff).to_u16(),
+        third: (x.hi & 0xffff).to_u16(),
+        tail: x.lo,
+    }
+}
+
+pub fn Id.from_fields(f: Fields) -> Id {
+    let hi = (f.first.to_u64() << 32) | (f.second.to_u64() << 16) | f.third.to_u64()
+    Id { hi, lo: f.tail }
+}
+
+/// Reverse each of the first three fields independently; preserve the tail.
+pub fn Id.swap_fields(x: Id) -> Id {
+    let f = x.fields()
+    Id.from_fields(Fields {
+        first: f.first.swap_bytes(),
+        second: f.second.swap_bytes(),
+        third: f.third.swap_bytes(),
+        tail: f.tail,
+    })
+}
+
+pub fn Id.bytes_le(x: Id) -> [u8; 16] { x.swap_fields().bytes() }
+
+pub fn Id.from_slice_le(data: [u8]) -> Id fails { Error } {
+    let x = Id.from_slice(data)?
+    x.swap_fields()
+}
