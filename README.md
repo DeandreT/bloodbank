@@ -73,6 +73,10 @@ a policy mismatch. The decoder skips no whitespace.
 
 ## Incremental input and output
 
+The decoder needs no host capabilities. To run the writer example in a
+package with `caps: []`, add `test_caps: [.Stdio]` to its `package.blood`.
+The test captures all output in memory.
+
 ```blood
 test "split the last group" {
     let d = globin.standard().decoder()

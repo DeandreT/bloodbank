@@ -116,12 +116,12 @@ test "reader handles bytewise input, tiny destinations and repeated EOF" {
 test "a reader crossing the input buffer boundary checks the final symbol" {
     provide { std.sys.Stdio.Capture, Stdin } {
         let text = ""
-        for i in 0..256 { text.push("aWNl") }
+        for _ in 0..256 { text.push("aWNl") }
         text.push("aR==")
         std.sys.Stdio.Capture.feed_text(text)
         let r = standard().reader()
         let dst: [u8; 3] = [0; 3]
-        for i in 0..256 {
+        for _ in 0..256 {
             assert r.read(mut dst[0..3])? == 3
             assert std.text.from_utf8_slice(dst[0..3])? == "ice"
         }
