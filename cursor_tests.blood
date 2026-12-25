@@ -83,10 +83,17 @@ test "draining a chain respects both read and write limits" {
 }
 
 test "iteration walks visible content and stays exhausted" {
-    let c = Cursor.chain("AB", "CD").take(3)
+    let source = Cursor.chain("AB", "CD")
     let sum: u64 = 0
-    for item in c { sum += item.to_u64() }
+    for item in source.take(3) { sum += item.to_u64() }
     assert sum == 198
+    assert source.position() == 0
+    let limited = source.take(3)
+    assert (limited.next() ?? 0) == 'A'
+    assert (limited.next() ?? 0) == 'B'
+    assert (limited.next() ?? 0) == 'C'
+    assert limited.next().is_none()
+    assert limited.next().is_none()
     let empty = Frozen.new()
     let it = empty.cursor()
     assert it.next().is_none()

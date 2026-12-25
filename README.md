@@ -37,7 +37,9 @@ Use `Cursor.new(src)` for a single slice or `packet.cursor()` for an owner.
 Each cursor borrows its input and tracks its own position. Copying one saves
 a bookmark. `take(n)` creates a cursor limited to the next `n` octets or the
 remaining input, whichever is shorter. `chunk()` and `second_chunk()` expose
-the two visible runs in order. `for item in input` iterates over octets.
+the two visible runs in order. `for item in input.take(3)` iterates over a
+fresh bounded cursor and leaves `input` in place. Call `input.next()` to
+advance `input` itself, receiving `.None` at the end.
 
 `get_u8` and `get_i8` read one octet. The `get_u16`, `get_i16`, `get_u32`,
 `get_i32`, `get_u64`, `get_i64`, `get_f32`, `get_f64` and `get_word128`
