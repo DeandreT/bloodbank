@@ -8,18 +8,27 @@ priv layer NoEntropy: std.sys.Random {
 
 test "entropy failure leaves the generator untouched" {
     let g = Generator.new()
+    let first = g.next_at(37, [0u8; 10])?
     provide { NoEntropy, std.sys.Clock.Fixed } {
-        assert (try v4()).is_err()
+        let failed_v4 = try {
+            let _ = v4()?
+            false
+        } catch {
+            std.os.Errno { code } => code == std.os.EIO,
+        }
+        assert failed_v4
         let failed = try {
             let _ = g.next()?
             false
         } catch {
-            std.os.Errno { .. } => true,
-            _other => false,
+            std.os.Errno { code } => code == std.os.EIO,
+            _ => ?,
         }
         assert failed
     }
-    assert g.next_at(0, [0u8; 10])? == v7_from(0, [0u8; 10])?
+    let after = g.next_at(0, [0u8; 10])?
+    assert after.hi == first.hi
+    assert after.lo == first.lo + 1
 }
 
 test "RFC 9562 name vectors and byte sensitive names" {

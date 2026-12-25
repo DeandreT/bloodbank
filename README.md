@@ -48,7 +48,9 @@ provide { std.sys.Host } {
 - `v3` (MD5) and `v5` (SHA-1) use the namespace bytes followed by the exact name bytes. Choose `DNS`, `URL`, `OID`, `X500` or your own `Id`. Normalize names before calling if needed. Use these digests for naming only; they provide no authentication.
 - `v4()` requests 16 bytes from `std.sys.Random`. `v4_from` accepts a caller-supplied 16-byte array. `v8` sets the version and variant on 16 application-defined bytes.
 - `v7()` reads `std.sys.Clock` and `std.sys.Random`. `v7_from(ms, random)?` accepts unsigned Unix milliseconds and ten bytes. Both reserve 74 random bits. Use fresh system entropy for independent identifiers. Hosts without a live entropy provider can supply a service layer or pass secure random bytes directly.
-- `Generator.next()` holds ordering state per instance. `next_at(ms, random)?` takes explicit inputs. If a candidate would repeat or sort earlier, the generator advances the last payload, carrying into logical milliseconds when necessary. At the final representable value it fails with `.Exhausted`. Keep one generator for each ordered stream. Separate streams and restarts have independent state.
+- `Generator.next()` holds ordering state per instance. `next_at(ms, random)?` takes explicit inputs. If a candidate would repeat or sort earlier, the generator advances the last payload, carrying into logical milliseconds when necessary. At the final representable value it fails with `.Exhausted`. Failed calls leave the cursor unchanged.
+
+Each generator owns one heap-allocated cursor. Pass the generator by `mut` or move it to transfer the stream. Keep one generator per ordered stream: explicitly cloning a cursor can produce duplicate identifiers. Separate streams and restarts have independent state.
 
 The clock and entropy operations propagate operating system entropy failures. A negative Unix reading or a millisecond count exceeding 48 bits fails with `.Timestamp`. Fixed test layers are deterministic and unsuitable for live identifiers.
 

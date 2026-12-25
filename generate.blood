@@ -67,19 +67,16 @@ priv fn successor(x: Id) -> Id fails { Error } {
     Id { hi: ((ms + 1) << 16) | 0x7000, lo: RFC_BITS }
 }
 
-/// Keep a single instance per stream. Failed requests leave it unchanged.
-pub struct Generator { priv last: Id }
+/// Own the stream's cursor so transferring a generator cannot implicitly fork it.
+pub struct Generator { priv last: Box<Id> }
 
-pub fn Generator.new() -> Generator { Generator { last: Id.nil() } }
+pub fn Generator.new() -> Generator { Generator { last: Box.new(Id.nil()) } }
 
 priv fn accept(mut g: Generator, candidate: Id) -> Id fails { Error } {
-    if candidate > g.last {
-        g.last = candidate
-    } else {
-        let next = successor(g.last)?
-        g.last = next
-    }
-    g.last
+    let last = g.last.get()
+    let next = if candidate > last { candidate } else { successor(last)? }
+    g.last.set(next)
+    next
 }
 
 pub fn Generator.next_at(mut g: Generator, ms: u64, random: [u8; 10]) -> Id fails { Error } {

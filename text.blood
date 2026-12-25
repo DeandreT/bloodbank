@@ -12,7 +12,9 @@ pub fn Id.format(x: Id, form: Format, casing: std.enc.Case = .Lower) -> str {
     let s = ""
     if form == .Braced { s.push("{") }
     if form == .Urn {
-        for i in 0..9 { std.text.push_byte(mut s, PREFIX[i]) }
+        for i in 0..9 {
+            std.text.push_ascii(mut s, std.text.Ascii(PREFIX[i]))
+        }
     }
     s.push(digits[0..8])
     for i in 0..3 {
