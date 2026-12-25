@@ -1,0 +1,186 @@
+namespace ligature
+
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    Syntax { reason: xml.Fault }
+    Incomplete
+    Limit
+    Closed
+    MissingRoot
+    ExtraRoot
+    OutsideRoot
+    MismatchedEnd
+    Unclosed
+    Declaration
+    Encoding
+    Doctype
+    Reference
+    Namespace
+    Duplicate
+    InvalidEvent
+}
+
+@derive(Copy, Eq, Show)
+pub struct Error {
+    pub at: u64
+    pub fault: Fault
+}
+
+priv fn translate(e: xml.Error) -> Error {
+    match e {
+        .Malformed { at, fault } => Error { at, fault: .Syntax { reason: fault } }
+        .Truncated { at } => Error { at, fault: .Incomplete }
+        .TooLarge { at, .. } => Error { at, fault: .Limit }
+        .TooManyAttributes { at, .. } => Error { at, fault: .Limit }
+        .WrongState { at } => Error { at, fault: .Closed }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub token_bytes: u64 = 1_048_576
+    pub buffer_bytes: u64 = 4_194_304
+    pub attributes: u64 = 128
+    pub depth: u64 = 128
+    pub name_bytes: u64 = 1024
+    pub uri_bytes: u64 = 1024
+    pub expand_empty: bool = false
+    pub split_references: bool = true
+    pub trim_start: bool = false
+    pub trim_end: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Bom
+    Declaration
+    Start
+    Empty
+    End
+    Text
+    Reference
+    Cdata
+    Comment
+    Instruction
+}
+
+@derive(Eq, Show)
+pub struct Name {
+    pub qualified: str = ""
+    pub prefix: str = ""
+    pub local: str = ""
+    pub uri: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Attribute {
+    pub name: Name
+    pub value: str
+    pub raw: str
+    pub quote: u8
+    pub start: u64
+    pub value_start: u64
+    pub end: u64
+}
+
+@derive(Eq, Show)
+pub struct Declaration {
+    pub version: str
+    pub encoding: Option<str>
+    pub standalone: Option<bool>
+}
+
+/// An owned lexical snapshot. Intervals are half-open byte offsets.
+@derive(Eq, Show)
+pub struct Event {
+    pub kind: Kind
+    pub start: u64
+    pub end: u64
+    pub raw: str
+    pub name: Name = Name {}
+    pub attributes: Vec<Attribute> = []
+    pub value: str = ""
+    pub declaration: Option<Declaration> = .None
+}
+
+pub fn Event.attribute(e: Event, qualified: str) -> Option<Attribute> {
+    for a in e.attributes {
+        if a.name.qualified == qualified { return .Some(a.clone()) }
+    }
+    .None
+}
+
+pub fn Event.attribute_ns(e: Event, uri: str, local: str) -> Option<Attribute> {
+    for a in e.attributes {
+        if a.name.local == local && a.name.uri == uri { return .Some(a.clone()) }
+    }
+    .None
+}
+
+pub enum Step {
+    Item { event: Event }
+    NeedMore
+    Eof
+}
+
+priv fn space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn skip_space(s: str, from_at: u64) -> u64 {
+    let i = from_at
+    while i < s.len() && space(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn reference_end(s: str, i: u64, base: u64) -> u64 fails { Error } {
+    let j = s.find_from(";", i + 1) ?? s.len()
+    if j == s.len() { fail Error { at: base + i, fault: .Reference } }
+    let spelling = s[i..j + 1]
+    if s[i + 1..j].contains("&") || xml.decode(spelling) == spelling {
+        fail Error { at: base + i, fault: .Reference }
+    }
+    j + 1
+}
+
+priv fn resolved(s: str, base: u64) -> str fails { Error } {
+    let i: u64 = 0
+    while i < s.len() {
+        let hit = s.find_from("&", i) ?? s.len()
+        if hit == s.len() { break }
+        i = reference_end(s, hit, base)?
+    }
+    xml.decode(s)
+}
+
+/// Resolve predefined and numeric references once, rejecting unknown names.
+pub fn unescape(s: str) -> str fails { Error } {
+    check_chars(s)?
+    resolved(s, 0)?
+}
+
+priv fn check_chars(s: str) fails { Error } {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        if (cp < 32 && cp != 9 && cp != 10 && cp != 13) || cp == 0xfffe || cp == 0xffff {
+            fail Error { at: i, fault: .Syntax { reason: .InvalidChar } }
+        }
+        i += d.len
+    }
+}
+
+pub fn escape(s: str) -> str fails { Error } {
+    check_chars(s)?
+    let out = std.bytes.Bytes.new()
+    xml.escape_text(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn escape_attribute(s: str) -> str fails { Error } {
+    check_chars(s)?
+    let out = std.bytes.Bytes.new()
+    xml.escape_attr(mut out, s)
+    std.text.from_utf8_lossy(out.view_of())
+}
