@@ -41,6 +41,7 @@ pub fn Encoder.set_level(mut e: Encoder, level: u8) fails { Error } {
 
 // Complete streams use the standard encoder. For sync points and preset
 // history, write fixed codes with a bounded hash-chain match search.
+@derive(Copy)
 priv struct Writer { priv acc: u64 = 0, priv count: u64 = 0 }
 
 priv fn put(mut w: Writer, mut out: Vec<u8>, value: u64, width: u64) {
