@@ -76,11 +76,11 @@ priv fn finish_node(mut node: Node, end: u64, past: u64) {
     node.past = past
 }
 
-pub fn Document.input(d: Document) -> view str { d.source }
+pub fn Document.input(d: Document) -> view str from { d } { d.source }
 pub fn Document.len(d: Document) -> u64 { d.nodes.len() }
-pub fn Document.root(d: Document) -> view Node { d.nodes[0] }
-pub fn Document.root_element(d: Document) -> view Node { d.nodes[d.element] }
-pub fn Document.node(d: Document, id: u64) -> Option<view Node> { d.nodes.get_view(id) }
+pub fn Document.root(d: Document) -> view Node from { d } { d.nodes[0] }
+pub fn Document.root_element(d: Document) -> view Node from { d } { d.nodes[d.element] }
+pub fn Document.node(d: Document, id: u64) -> Option<view Node> from { d } { d.nodes.get_view(id) }
 
 pub fn Document.position(d: Document, offset: u64) -> Position {
     locate(d.source, offset)
@@ -107,20 +107,20 @@ pub fn Node.named(n: Node, uri: str, local: str) -> bool {
     n.kind is .Element && n.name.uri == uri && n.name.local == local
 }
 
-pub fn Node.attribute_node(n: Node, uri: str, local: str) -> Option<view Attribute> {
+pub fn Node.attribute_node(n: Node, uri: str, local: str) -> Option<view Attribute> from { n } {
     for a in n.attributes {
         if a.name.uri == uri && a.name.local == local { return .Some(a) }
     }
     .None
 }
 
-pub fn Node.attribute(n: Node, uri: str, local: str) -> Option<view str> {
+pub fn Node.attribute(n: Node, uri: str, local: str) -> Option<view str> from { n } {
     let .Some(a) = n.attribute_node(uri, local) else { return .None }
     .Some(a.value)
 }
 
 /// Direct text only: an element contributes its first child if that child is text.
-pub fn Document.text(d: Document, id: u64) -> Option<view str> {
+pub fn Document.text(d: Document, id: u64) -> Option<view str> from { d } {
     let .Some(n) = d.node(id) else { return .None }
     if n.kind is .Text || n.kind is .Comment { return .Some(n.value) }
     if n.kind is .Element && n.first is .Some(child) {
@@ -129,7 +129,7 @@ pub fn Document.text(d: Document, id: u64) -> Option<view str> {
     .None
 }
 
-pub fn Document.tail(d: Document, id: u64) -> Option<view str> {
+pub fn Document.tail(d: Document, id: u64) -> Option<view str> from { d } {
     let .Some(n) = d.node(id) else { return .None }
     let .Some(next) = n.next else { return .None }
     if d.nodes[next].kind is .Text { .Some(d.nodes[next].value) } else { .None }
@@ -147,7 +147,7 @@ pub fn Document.children(d: Document, id: u64) -> Vec<u64> {
 }
 
 /// Inclusive, in preorder. The interval ends before the next sibling.
-pub fn Document.descendants(d: Document, id: u64) -> [Node] {
+pub fn Document.descendants(d: Document, id: u64) -> [Node] from { d } {
     let .Some(n) = d.node(id) else { return d.nodes.view_of()[0..0] }
     d.nodes.view_of()[id..n.past]
 }
@@ -242,7 +242,7 @@ pub fn Document.walk(d: Document, id: u64, axis: Axis) -> Vec<u64> {
 pub const XML_URI: str = "http://www.w3.org/XML/1998/namespace"
 priv const XMLNS_URI: str = "http://www.w3.org/2000/xmlns/"
 
-priv fn resolve(nodes: Vec<Node>, id: u64, prefix: str) -> Option<view str> {
+priv fn resolve(nodes: Vec<Node>, id: u64, prefix: str) -> Option<view str> from { nodes } {
     if id >= nodes.len() { return .None }
     if prefix == "xml" { return .Some(XML_URI) }
     let cursor = id
@@ -258,7 +258,7 @@ priv fn resolve(nodes: Vec<Node>, id: u64, prefix: str) -> Option<view str> {
     .None
 }
 
-pub fn Document.namespace_uri(d: Document, id: u64, prefix: str) -> Option<view str> {
+pub fn Document.namespace_uri(d: Document, id: u64, prefix: str) -> Option<view str> from { d } {
     resolve(d.nodes, id, prefix)
 }
 

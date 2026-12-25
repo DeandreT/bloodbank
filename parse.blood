@@ -1,6 +1,6 @@
 namespace bloodwood
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Options {
     pub allow_dtd: bool = false
     pub max_bytes: u64 = 33_554_432
@@ -64,7 +64,7 @@ pub fn parse_with(source: str, options: Options) -> Document fails { Error } {
     if size > options.max_bytes || options.max_nodes == 0 {
         fail problem(source, .Limit, 0, size)
     }
-    let b = Builder { options, entities: Map.new() }
+    let b = Builder { options: options.clone(), entities: Map.new() }
     b.nodes.push(new_node(0, .Root, Span { start: 0, end: size }))
     scan(mut b, source, Span { start: 0, end: size }, 0)?
     if b.element == 0 { fail problem(source, .MissingRoot, size, size) }
@@ -95,21 +95,21 @@ priv fn syntax_error(s: str, offset: u64) -> Error {
 
 // Each entity is scanned as an independently balanced fragment. Source spans
 // inside replacement markup refer to its declaration in the original input.
-priv fn scan(mut b: Builder, s: str, region: Span, nesting: u64) fails { Error } {
-    let base = region.start
+priv fn scan(mut b: Builder, s: str, fragment: Span, nesting: u64) fails { Error } {
+    let base = fragment.start
     let floor = b.current
     let scanner = xml.Scanner.with_options(xml.Options {
         max_token_bytes: b.options.max_bytes
         max_attributes: b.options.max_attributes
         reject_duplicate_attrs: false
     })
-    scanner.push(s[base..region.end])
+    scanner.push(s[base..fragment.end])
     scanner.finish()
     loop {
         let t = match step(mut scanner, s, base)? {
             .Token { token } => token,
             .Eof => break,
-            .NeedMore => fail problem(s, .Unclosed, base + scanner.offset(), region.end),
+            .NeedMore => fail problem(s, .Unclosed, base + scanner.offset(), fragment.end),
         }
         let start = base + t.start
         let end = base + t.end
@@ -168,7 +168,7 @@ priv fn scan(mut b: Builder, s: str, region: Span, nesting: u64) fails { Error }
                     if name.contains(":") { fail problem(s, .BadName, start, end) }
                     let data = skip_space(s, body.start, body.end)
                     let id = append(mut b, s, .Pi, span, normalize(s[data..body.end], false))?
-                    b.nodes[id].name.local = name.clone()
+                    b.nodes[id].name.local = name.to_owned()
                 }
             },
             .Declaration => {
@@ -180,7 +180,7 @@ priv fn scan(mut b: Builder, s: str, region: Span, nesting: u64) fails { Error }
             },
         }
     }
-    if b.current != floor { fail problem(s, .Unclosed, b.nodes[b.current].span.start, region.end) }
+    if b.current != floor { fail problem(s, .Unclosed, b.nodes[b.current].span.start, fragment.end) }
 }
 
 priv fn matches_close(name: Name, closing: str) -> bool {
@@ -296,7 +296,7 @@ priv fn expanded_name(mut b: Builder, s: str, id: u64, start: u64, local: u64, e
                 fail problem(s, .Limit, start, end)
             }
             b.uri_bytes += found.len()
-            uri = found.clone()
+            uri = found.to_owned()
         } else if !prefix.is_empty() {
             fail problem(s, .BadNamespace, start, end)
         }
@@ -311,9 +311,9 @@ priv fn normalize(raw: str, attr: bool) -> str {
 
 // Attribute expansion returns a string. Content expansion emits text and
 // balanced fragments directly, so adjacent literal and decoded runs coalesce.
-priv fn expand(mut b: Builder, s: str, region: Span, attr: bool, nesting: u64) -> str fails { Error } {
-    let at = region.start
-    let end = region.end
+priv fn expand(mut b: Builder, s: str, fragment: Span, attr: bool, nesting: u64) -> str fails { Error } {
+    let at = fragment.start
+    let end = fragment.end
     let result = ""
     while at < end {
         let start = at
