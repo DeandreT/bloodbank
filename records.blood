@@ -107,6 +107,7 @@ pub layer Subscriber.Filtered(filter: Filter): Subscriber needs { Subscriber } {
 }
 
 /// A live gate affects new spans and events. Already opened spans still close.
+/// Wire this layer from a function receiving `active: view Atomic<bool>`.
 pub layer Subscriber.Switch(active: Atomic<bool>): Subscriber needs { Subscriber } {
     fn enabled(kind: Kind, metadata: Metadata) -> bool {
         active.load(.Acquire) && Subscriber.enabled(kind, metadata)

@@ -66,9 +66,38 @@ provide {
 Severity runs from Trace through Debug, Info, Warn and Error. The last matching
 exact target and optional kind sets the inclusive minimum. `event_lazy` builds
 fields only after the subscriber accepts a site. Use `Subscriber.enabled` to
-avoid expensive span arguments. `Subscriber.Switch` accepts an `Atomic<bool>`
-for live changes. An accepted span still completes after the switch turns off.
-A disabled span runs its body in the existing context and emits no records.
+avoid expensive span arguments. An accepted span still completes after the
+switch turns off. A disabled span runs its body in the existing context and
+emits no records.
+
+For live changes, let the caller own the atomic. Wire `Subscriber.Switch` in
+a function that receives a `view` parameter. Blood rejects a layer that
+borrows a locally owned atomic directly.
+
+```blood
+pub fn sample(active: view Atomic<bool>) -> Vec<venogram.Record> {
+    let recorder = venogram.Recorder.new()
+    defer recorder.close()
+    provide {
+        venogram.Context.Local,
+        venogram.Subscriber.Recording(recorder),
+        venogram.Subscriber.Switch(active),
+    } {
+        let meta = venogram.site(.Info, "oven", "sample")
+        venogram.event(meta, [venogram.message("first")])
+        active.store(false, .Release)
+        venogram.event(meta, [venogram.message("second")])
+    }
+    recorder.drain()
+}
+
+test "disable samples after the first reading" {
+    let active = Atomic.new<bool>(true)
+    let rows = sample(active)
+    assert rows.len() == 1
+    assert !active.load(.Acquire)
+}
+```
 
 ## Context and polling
 

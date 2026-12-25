@@ -249,10 +249,9 @@ test "interleaved pending and ready polls always restore the scheduler" {
     assert recorder.drain().len() == 2
 }
 
-test "changing interest at a repeated site preserves open span lifetimes" {
+priv fn capture_pulses(active: view Atomic<bool>) -> Vec<Record> {
     let recorder = Recorder.new()
     defer recorder.close()
-    let active = Atomic.new<bool>(true)
     provide { Context.Local, Subscriber.Recording(recorder), Subscriber.Switch(active) } {
         let meta = site(.Error, "pump", "pulse")
         let s = span(meta, [])
@@ -262,7 +261,13 @@ test "changing interest at a repeated site preserves open span lifetimes" {
         }
         s.close()
     }
-    let rows = recorder.drain()
+    recorder.drain()
+}
+
+test "changing interest at a repeated site preserves open span lifetimes" {
+    let active = Atomic.new<bool>(true)
+    let rows = capture_pulses(active)
+    assert !active.load(.Acquire)
     assert rows.len() == 4
     assert rows[1].find("tick") is .Some(.Unsigned(0))
     assert rows[2].find("tick") is .Some(.Unsigned(2))
