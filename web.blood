@@ -5,7 +5,7 @@ impl<S, M> ui.App<Event<M>> for Host<S, M> {
         h.paint(mut v)
     }
 
-    fn on(mut h: Host<S, M>, event: Event<M>, mut cmds: ui.Cmds<Event<M>>) from {} {
+    fn on(mut h: Host<S, M>, event: Event<M>, mut cmds: ui.Cmds<Event<M>>) {
         let now = h.frame.now_ns
         let _ = h.dispatch(now, event)
         if h.frame.is_closed() { cmds.quit() }

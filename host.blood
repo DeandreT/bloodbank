@@ -12,6 +12,7 @@ pub enum Error {
     InvalidViewport
     Initialization(str)
     OpenWindow
+    OpenChild
     WrongPlatform
     Closed
 }
@@ -31,6 +32,8 @@ pub struct Options {
 pub enum Event<M> {
     Message(M)
     Window(ui.WindowInfo)
+    ChildWindow(ui.WindowInfo)
+    ChildClose
     Theme(ui.tokens.Theme)
     Repaint
     Wake
@@ -43,6 +46,7 @@ pub struct Frame {
     pub options: Options
     pub storage: Storage
     pub window: ui.WindowInfo
+    pub child: Child = Child.new()
     pub now_ns: u64
     pub updates: u64 = 0
     pub saves: u64 = 0
@@ -103,7 +107,7 @@ priv fn initial_size(kind: ui.app.WindowKind) -> ui.app.Size {
 /// The creator sees restored geometry and storage before any update or view.
 pub fn start<S, M>(
     move options: Options, move storage: Storage, now_ns: u64, move app: App<S, M>,
-    create: Frame -> Result<S, Error>,
+    create: Frame -> Result<S, Error> from {},
 ) -> Host<S, M> fails { Error } {
     if options.renderer != .Automatic { fail .UnsupportedRenderer }
     let opts = move options
@@ -157,6 +161,7 @@ pub fn Host.save<S, M>(mut h: Host<S, M>) {
 pub fn Host.finish<S, M>(mut h: Host<S, M>) {
     if h.frame.closed { return }
     h.save()
+    h.frame.child.dispose()
     h.frame.closed = true
     h.frame.closing = false
     h.frame.repaint_ns = .None
@@ -179,6 +184,16 @@ pub fn Host.dispatch<S, M>(mut h: Host<S, M>, now_ns: u64, event: Event<M>) -> b
         }
         .Wake => return h.tick(now_ns)
         .Close => h.frame.closing = true
+        .ChildClose => {
+            if !h.frame.child.is_open() { return false }
+            begin_child_close(mut h.frame.child)
+        }
+        .ChildWindow(info) => {
+            if !h.frame.child.is_open() { return false }
+            if valid_dimension(info.w) && valid_dimension(info.h) {
+                h.frame.child.window = info
+            }
+        }
         .Theme(theme) => h.frame.options.viewport.theme = theme
         .Window(info) => {
             if valid_dimension(info.w) && valid_dimension(info.h) {
@@ -191,6 +206,7 @@ pub fn Host.dispatch<S, M>(mut h: Host<S, M>, now_ns: u64, event: Event<M>) -> b
     h.frame.updates += 1
     let update = h.app.update
     update(mut h.state, event, mut h.frame)
+    if h.frame.child.close_requested() { h.frame.child.dispose() }
     if h.frame.closing {
         h.finish()
         return false

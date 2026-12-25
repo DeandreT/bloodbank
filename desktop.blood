@@ -47,7 +47,7 @@ pub fn run<S: std.Storable, M: std.Clone + std.Storable>(
 
 /// Load before creation, publish each completed save, and close on every return.
 pub fn run_file<S: std.Storable, M: std.Clone + std.Storable>(
-    path: str, move options: Options, move app: App<S, M>, create: Frame -> Result<S, Error>,
+    path: str, move options: Options, move app: App<S, M>, create: Frame -> Result<S, Error> from {},
 ) -> Host<S, M> needs { ui.WindowHost, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
     if options.platform != .Desktop { fail .WrongPlatform }
     let data = if options.persist { load(path)? } else { Storage.new() }

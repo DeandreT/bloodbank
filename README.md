@@ -1,6 +1,7 @@
 # Carmine
 
-Carmine hosts one application model and one root view. A creator restores the
+Carmine hosts one application model with a root view and an optional desktop
+child window. A creator restores the
 model, an update function handles typed events, and a draw function declares
 the view. The same model can run in a desktop window, on a browser surface,
 or under an explicit clock in a test.
@@ -85,6 +86,47 @@ and `get` handle strings; `put_value` and `value<T>` encode typed settings.
 Use trusted application keys. For custom storage, load before `start` and
 flush `h.frame.storage` when `h.frame.saves` changes.
 
+## Embed a child window
+
+Use `next_pair` in place of `run` when the application needs a second
+desktop window. The runner creates separate scenes for `.Parent` and
+`.Child`. Both views read the same model and send messages to the same
+update function. For example, add this view beside the counter's `draw`:
+
+```blood
+priv fn details(count: u64, f: carmine.Frame, mut v: ui.View<carmine.Event<Action>>) {
+    let label = if f.child.window.focused { "Active" } else { "Details" }
+    v.col("details", ui.Box { gap: 8.0 }) { mut v =>
+        v.text("value", "$label: $count", ui.StyleId.none())
+        v.button("add", "Add one", .Message(.Add))
+    }
+}
+```
+
+After creating `host`, drive both windows in the `ui.WindowHost` scope:
+
+```blood
+let runner = ui.app.Runner.open<carmine.WindowId, carmine.Event<Action>>()
+defer runner.close()
+let _ = host.frame.child.show("Details", 320.0, 180.0)
+while carmine.next_pair(mut runner, mut host, details)? {}
+```
+
+`show` returns false for an invalid size. `hide()` keeps the scene alive;
+`show` restores it with its existing dimensions. Native focus and size
+changes arrive as `ChildWindow(info)`. The window manager controls keyboard
+focus. Tag window-specific widget actions in your message type.
+
+Handle `ChildClose` with `f.child.cancel_close()` to keep the window open.
+Otherwise the next shell pass removes the child. To initiate the same
+cancelable request from the embedding loop, call
+`host.dispatch(ui.WindowHost.now_ns(), .ChildClose)`. `f.child.dispose()`
+skips the veto. Parent repaint deadlines, storage and save hooks continue
+after child disposal. `OpenChild` leaves the parent alive; callers can
+handle this error and continue the loop. Closing the parent ends both
+windows. See [the headless runner fixture](host_tests.blood) for direct
+window events, temporary hiding, veto and parent-only updates.
+
 ## Browser embedding
 
 Start with `platform: .Web`, pass the host to `WebRunner.open`, then drive
@@ -109,7 +151,7 @@ clock, rendering and local storage. Serialize `Storage` with `std.json`.
 Desktop rendering and display selection follow the installed UI host,
 including Wayland and X11 where available. Explicit `.OpenGl` selection fails
 with `.UnsupportedRenderer`. There is no direct graphics context, screenshot
-API, secondary viewport manager, automatic system-theme listener, native
+API, arbitrary window hierarchy, automatic system-theme listener, native
 raw-event filter, or widget-memory snapshot. The browser surface uses its
 default shell theme; draw code can read the requested theme from the frame.
 Only application settings and standard-window dimensions persist.

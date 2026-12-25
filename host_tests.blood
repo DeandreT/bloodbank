@@ -4,6 +4,7 @@ priv struct Probe {
     count: u64 = 0
     paints: u64 = 0
     veto: bool = false
+    child_closes: u64 = 0
     trace: str = ""
 }
 
@@ -22,6 +23,11 @@ priv fn record(mut p: Probe, event: Event<u64>, mut f: Frame) {
             p.trace.push("m")
         }
         .Window(_) => p.trace.push("w")
+        .ChildWindow(_) => p.trace.push("d")
+        .ChildClose => {
+            p.child_closes += 1
+            if p.veto { f.child.cancel_close() }
+        }
         .Theme(_) => p.trace.push("t")
         .Close => {
             p.trace.push("c")
@@ -215,4 +221,92 @@ test "headless desktop runner opens, redraws and cleans up" {
         h.finish()
         assert !next(mut runner, mut h)?
     }
+}
+
+priv fn detail(p: Probe, _f: Frame, mut v: ui.View<Event<u64>>) {
+    v.text("shared", "Total: ${p.count}", ui.StyleId.none())
+    v.button("add", "Add", .Message(4))
+}
+
+priv fn post_child(mut runner: ui.app.Runner<WindowId, Event<u64>>, kind: u32) -> bool needs { ui.WindowHost } {
+    let posted = false
+    let found = runner.with_window(.Child) { mut window =>
+        posted = window.post_event(kind, 0, 0, 0)
+    }
+    found && posted
+}
+
+test "child inbox routes focus and close independently while parent repaints and saves" {
+    provide { ui.WindowHost } {
+        let opts = fixture()
+        opts.save_interval_ns = 0
+        let h = start(move opts, Storage.new(), ui.WindowHost.now_ns(), callbacks(), restore)?
+        let runner = ui.app.Runner.open_headless<WindowId, Event<u64>>()
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        assert next_pair(mut runner, mut h, detail)?
+        assert runner.open_count() == 1
+        let parent = runner.window_handle(.Parent)
+        assert h.frame.child.show("Details", 320.0, 180.0)
+        assert next_pair(mut runner, mut h, detail)?
+        assert runner.open_count() == 2
+        let child = runner.window_handle(.Child)
+        assert child != parent
+        h.frame.child.hide()
+        assert next_pair(mut runner, mut h, detail)?
+        assert h.frame.child.show("Restored", 500.0, 500.0)
+        assert next_pair(mut runner, mut h, detail)?
+        assert runner.window_handle(.Child) == child
+        assert post_child(mut runner, ui.engine.EV_FOCUS)
+        assert next_pair(mut runner, mut h, detail)?
+        assert next_pair(mut runner, mut h, detail)?
+        assert h.frame.child.window.focused
+        let sent = runner.send(mut h, .Child, .Message(4)) { mut host, move event, mut _cmds =>
+            let _ = host.dispatch(ui.WindowHost.now_ns(), event)
+        }
+        assert sent
+        assert h.state.count == 4
+        h.state.veto = true
+        assert post_child(mut runner, ui.engine.EV_QUIT)
+        assert next_pair(mut runner, mut h, detail)?
+        assert next_pair(mut runner, mut h, detail)?
+        assert h.state.child_closes == 1
+        assert runner.window_handle(.Child) == child
+        assert !h.frame.child.close_requested()
+        h.state.veto = false
+        assert post_child(mut runner, ui.engine.EV_QUIT)
+        assert next_pair(mut runner, mut h, detail)?
+        assert next_pair(mut runner, mut h, detail)?
+        assert h.state.child_closes == 2
+        assert !runner.is_open(.Child)
+        assert !h.frame.child.is_open()
+        assert runner.open_count() == 1
+        assert runner.window_handle(.Parent) == parent
+        assert h.frame.saves == 0
+        let before = h.state.paints
+        h.frame.request_repaint()
+        assert next_pair(mut runner, mut h, detail)?
+        assert h.state.paints == before + 1
+        h.save()
+        assert h.frame.storage.value<u64>("count")? == 4
+        assert !h.frame.is_closed()
+        h.finish()
+        assert h.frame.saves == 2
+    }
+}
+
+test "closed child ignores late events and can be created again" {
+    let h = fresh()?
+    assert !h.frame.child.show("Invalid", 0.0, 40.0)
+    assert h.frame.child.show("First", 320.0, 180.0)
+    assert h.dispatch(11, .ChildClose)
+    assert !h.dispatch(12, .ChildClose)
+    assert !h.dispatch(13, .ChildWindow(ui.WindowInfo { w: 42.0, h: 42.0, focused: true }))
+    assert h.state.child_closes == 1
+    assert h.frame.child.show("Second", 300.0, 150.0)
+    assert !h.frame.child.window.focused
+    assert h.frame.child.window.w == 300.0
+    assert !h.dispatch(14, .Close)
+    assert !h.frame.child.is_open()
+    assert h.frame.is_closed()
 }
