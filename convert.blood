@@ -1,0 +1,99 @@
+namespace pathotype
+
+priv struct Selection {
+    priv variant: str,
+    priv field: std.meta.Field,
+    priv positional: bool,
+    priv capture: str,
+}
+
+priv fn capture_field(r: Roles, fields: Vec<std.meta.Field>) -> str {
+    if r.trace is .Some(i) {
+        if fields[i].default is .Required { return fields[i].name.clone() }
+    }
+    ""
+}
+
+priv fn selection(s: std.meta.Schema) -> Selection fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    if info.shape is .Struct { fields, .. } {
+        let attrs = std.meta.def_attrs(s, s.target)
+        let r = roles(s, info.name, attrs, fields)?
+        if r.convert {
+            if r.source is .Some(i) {
+                return Selection {
+                    variant: "", field: fields[i].clone(), positional: false,
+                    capture: capture_field(r, fields),
+                }
+            }
+        }
+        fail refuse(info.name, "mark the struct or its source field with convert")
+    }
+    let variants = s.variants()
+    let chosen: Option<Selection> = .None
+    let previous = ""
+    for v in variants {
+        let r = roles(s, v.name, v.attrs, v.fields)?
+        if !r.convert { continue }
+        check_selection(previous, v.name)?
+        if r.source is .Some(i) {
+            previous = v.name.clone()
+            chosen = .Some(Selection {
+                variant: v.name.clone(),
+                field: v.fields[i].clone(),
+                positional: std.meta.is_positional(v.fields.view_of()),
+                capture: capture_field(r, v.fields),
+            })
+        }
+    }
+    let .Some(found) = chosen else { fail refuse(info.name, "mark one variant or source field with convert") }
+    found
+}
+
+@budget(max_steps: 1000000)
+pub fn derive_convert(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let selected = selection(s)?
+        let target = s.target
+        let name = std.meta.def_info(s, target).name
+        let b = std.meta.builder(s)
+        let ty = std.meta.named_ty(mut b, target)
+        let param = std.meta.ParamSig {
+            name: "cause",
+            ty: selected.field.ty,
+            convention: .Move,
+            attrs: [],
+            refined: .None,
+        }
+        let cause = std.meta.param(mut b, 0)
+        let variant = selected.variant
+        let inits = [std.meta.FieldInit { name: selected.field.name.clone(), value: cause }]
+        let services: Vec<std.meta.Ty> = []
+        if !selected.capture.is_empty() {
+            let trace = std.meta.declared_use(s, "pathotype.Trace")?
+            let capture = std.meta.declared_use(s, "pathotype.capture_trace")?
+            services.push(std.meta.named_ty(mut b, trace))
+            inits.push(std.meta.FieldInit { name: selected.capture.clone(), value: quote { $capture() } })
+        }
+        let body: std.meta.Expr = if variant.is_empty() {
+            quote { $target { ..$inits } }
+        } else if selected.positional {
+            let args = [std.meta.CallArg { convention: .Move, value: cause }]
+            quote { $target.$variant(..$args) }
+        } else {
+            quote { $target.$variant { ..$inits } }
+        }
+        let constructor: std.meta.Item = .Fn {
+            name: "${name}.from_source",
+            params: [param],
+            return_type: ty,
+            needs: services,
+            overflow: .Default,
+            body,
+        }
+        std.meta.items(b, [constructor])
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}

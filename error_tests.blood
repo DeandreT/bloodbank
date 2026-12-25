@@ -1,0 +1,190 @@
+namespace pathotype
+
+@derive(pathotype.Error, pathotype.Display, Eq)
+@pathotype.Error(message: "slot {slot} rejected {token:?}")
+priv struct BadToken {
+    priv slot: u64,
+    priv token: str,
+}
+
+@derive(pathotype.Error, pathotype.Convert)
+priv enum DecodeFault {
+    @pathotype.Error(message: "record unreadable", convert)
+    Invalid(BadToken),
+    @pathotype.Error(message: "{1}: need {0} bytes at {1}")
+    Short(u64, str),
+    @pathotype.Error(message: "expected {expected}, got {1}")
+    Version { expected: u64, actual: u64 },
+    @pathotype.Error(message: "no records")
+    Empty,
+    Offline,
+}
+
+@derive(pathotype.Error)
+@pathotype.Error(message: "load {file}")
+priv struct LoadFault {
+    priv file: str,
+    priv source: DecodeFault,
+}
+
+@derive(pathotype.Error, pathotype.Convert, pathotype.Display)
+@pathotype.Error(transparent, convert)
+priv struct PublicFault {
+    priv detail: LoadFault,
+}
+
+priv fn scan(token: str) -> u64 fails { BadToken } {
+    if token == "ready" { return 1 }
+    fail BadToken { slot: 7, token: token.clone() }
+}
+
+priv fn decode_record(token: str) -> u64 fails { DecodeFault } {
+    if token.is_empty() { fail .Empty }
+    scan(token) catch { e => fail DecodeFault.from_source(move e) }
+}
+
+priv fn load_record(file: str, token: str) -> u64 fails { PublicFault } {
+    decode_record(token) catch {
+        e => fail PublicFault.from_source(LoadFault { file: file.clone(), source: e }),
+    }
+}
+
+test "success bypasses conversion" {
+    assert load_record("a", "ready")? == 1
+}
+
+test "a typed failure crosses three boundaries and retains its payload" {
+    let result: Result<u64, PublicFault> = try load_record("a", "late")
+    let .Err(e) = result else { fail NotFound {} }
+    assert "$e" == "load a"
+    let r = Error.report(e)
+    assert r.len() == 3
+    assert r.current.tag == "LoadFault"
+    assert r.chain(" / ") == "load a / record unreadable / slot 7 rejected \"late\""
+    let .Some(first) = r.source() else { fail NotFound {} }
+    assert first.tag == "DecodeFault.Invalid"
+    assert r.root().tag == "BadToken"
+    assert r.at(0) is .Some(_)
+    assert r.at(3).is_none()
+    assert r.at(std.u64.MAX).is_none()
+    let .Invalid(bad) = e.detail.source else { fail NotFound {} }
+    assert bad == BadToken { slot: 7, token: "late" }
+}
+
+test "unit variants have no implicit causes" {
+    let e: DecodeFault = .Empty
+    let r = Error.report(e)
+    assert r.source().is_none()
+    assert r.root().message == "no records"
+    assert r.backtrace().is_none()
+    let other: DecodeFault = .Offline
+    assert display(other) == "DecodeFault.Offline"
+}
+
+test "named and positional fields can mix and repeat" {
+    let short: DecodeFault = .Short(19, "α")
+    assert display(short) == "α: need 19 bytes at α"
+    let version: DecodeFault = .Version { expected: 3, actual: 2 }
+    assert display(version) == "expected 3, got 2"
+    assert Error.report(version).current.tag == "DecodeFault.Version"
+}
+
+test "quoted strings escape controls and never reinterpret field contents" {
+    let bad = BadToken { slot: 0, token: "{slot}\n\"λ" }
+    assert "$bad" == "slot 0 rejected \"{slot}\\n\\\"λ\""
+}
+
+@derive(pathotype.Error)
+@pathotype.Error(message: "check {{β}} {0} = {value}")
+priv struct Mismatch<T: Show + Discard> {
+    priv value: T,
+}
+
+test "generic fields use their Show implementation" {
+    let m = Mismatch<str> { value: "β" }
+    assert display(m) == "check {β} β = β"
+}
+
+@derive(pathotype.Error)
+@pathotype.Error(message: "filter stopped")
+priv struct FilterFault {
+    @pathotype.Error(source)
+    priv problem: Option<BadToken>,
+}
+
+test "absent and present optional sources differ by exactly one frame" {
+    let e = FilterFault { problem: .None }
+    assert Error.report(e).len() == 1
+    e.problem = .Some(BadToken { slot: 9, token: "?" })
+    assert Error.report(e).len() == 2
+}
+
+@derive(pathotype.Error, pathotype.Convert)
+priv enum DeliveryFault {
+    @pathotype.Error(message: "send: {reason}")
+    Send {
+        @pathotype.Error(convert)
+        reason: BadToken,
+        trace: Backtrace = Backtrace { sites: ["delivery"] },
+    },
+    @pathotype.Error(transparent)
+    Retry(BadToken),
+}
+
+test "named conversion keeps the source and initializes the trace" {
+    let bad = BadToken { slot: 4, token: "x" }
+    let fault = DeliveryFault.from_source(bad.clone())
+    let r = Error.report(fault)
+    assert r.current.message == "send: slot 4 rejected \"x\""
+    assert r.len() == 2
+    let .Send { reason, .. } = fault else { fail NotFound {} }
+    assert reason == bad
+    let outer = Report.context(move r, "Queue", "flush")
+    let .Some(trace) = outer.backtrace() else { fail NotFound {} }
+    assert trace.sites[0] == "delivery"
+    let newer = with_trace(move outer, Backtrace { sites: ["flush"] })
+    let .Some(latest) = newer.backtrace() else { fail NotFound {} }
+    assert latest.sites[0] == "flush"
+    let .Some(prior) = newer.source() else { fail NotFound {} }
+    assert prior.trace.is_some()
+}
+
+test "transparent enum delegates the entire diagnostic" {
+    let bad = BadToken { slot: 4, token: "x" }
+    let e: DeliveryFault = .Retry(bad.clone())
+    assert Error.report(e) == Error.report(bad)
+}
+
+test "long context chains walk without recursion and preserve duplicate messages" {
+    let r = Report.new("root", "x")
+    for i in 0..256 {
+        r = Report.context(move r, "$i", "x")
+    }
+    assert r.len() == 257
+    let .Some(frame) = r.at(255) else { fail NotFound {} }
+    assert frame.tag == "0"
+    assert r.root().tag == "root"
+    assert r.chain("").len() == 257
+}
+
+@derive(pathotype.Error, pathotype.Convert)
+@pathotype.Error(message: "submit", convert)
+priv struct SubmitFault {
+    priv source: BadToken,
+    priv origin: Backtrace,
+}
+
+priv layer TestTrace: Trace {
+    fn capture() -> Backtrace { Backtrace { sites: ["submit", "batch"] } }
+}
+
+test "required trace is supplied once at conversion and survives its provider" {
+    let fault = provide { TestTrace } {
+        SubmitFault.from_source(BadToken { slot: 8, token: "raw" })
+    }
+    let r = Error.report(fault)
+    let .Some(trace) = r.backtrace() else { fail NotFound {} }
+    assert trace.sites.len() == 2
+    assert trace.sites[1] == "batch"
+    assert r.root().tag == "BadToken"
+}

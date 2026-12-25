@@ -1,0 +1,78 @@
+namespace pathotype
+
+priv fn rejection(text: str) -> str {
+    try {
+        let _ = parts(text, ["value"], "Example")?
+        ""
+    } catch {
+        std.meta.Refused { field, reason } => "$field: $reason",
+    }
+}
+
+test "invalid messages identify the declaration and failing byte or key" {
+    assert rejection("λ{value") == "Example: unclosed field at byte 2"
+    assert rejection("}}}") == "Example: unexpected closing brace at byte 2"
+    assert rejection("{missing}") == "Example: unknown message field `missing`"
+    assert rejection("{1}").contains("unknown message field")
+    assert rejection("{18446744073709551616}").contains("unknown message field")
+    assert rejection("{00}").contains("unknown message field")
+    assert rejection("{}").contains("expected a field")
+    assert rejection("{:?}").contains("expected a field")
+    assert rejection("{value:x}").contains("expected a field")
+    assert rejection("{{{value}}}").is_empty()
+    assert rejection("").is_empty()
+}
+
+test "conversion collisions identify both declarations" {
+    let diagnostic = try {
+        check_selection("Read", "Write")?
+        ""
+    } catch {
+        std.meta.Refused { field, reason } => "$field: $reason",
+    }
+    assert diagnostic.starts_with("Write:")
+    assert diagnostic.contains("Read")
+}
+
+priv fn flag(key: str) -> std.meta.AttrArg {
+    std.meta.AttrArg { key: key.clone(), value: .Bool { value: true } }
+}
+
+priv fn string_field(name: str, move attrs: Vec<std.meta.AttrArg>) -> std.meta.Field {
+    std.meta.Field {
+        name: name.clone(), born: name.clone(), ty: std.meta.Ty { id: 0 },
+        attrs, refined: .None,
+    }
+}
+
+/// Exercise refusals without including ill-formed declarations in the package.
+priv fn invalid_shape(move attrs: Vec<std.meta.AttrArg>, move fields: Vec<std.meta.Field>) -> str {
+    let target = std.meta.Def { id: 0 }
+    let info = std.meta.DefInfo {
+        name: "Broken", path: "sample.Broken", generic_path: "", type_args: [],
+        has_origin: false, shape: .Struct { linear: false, fields },
+    }
+    let s = std.meta.Schema {
+        target, trait_def: target, defs: [info], types: [.Str],
+        implemented: [], uses: [], def_attrs: [attrs],
+    }
+    match derive_error(s) {
+        .Refuse { field, reason } => "$field: $reason",
+        _ => "",
+    }
+}
+
+test "refuse ambiguous source annotations before emitting a report" {
+    let a = string_field("source", [])
+    let b = string_field("detail", [flag("source")])
+    assert invalid_shape([], [a, b]).contains("only one source")
+    assert invalid_shape([flag("source")], []).contains("source field is required")
+}
+
+test "reject transparent messages and unexpected conversion payloads" {
+    let msg = std.meta.AttrArg { key: "message", value: .Str { value: "hidden" } }
+    assert invalid_shape([flag("transparent"), msg], [string_field("x", [])]).contains("no message")
+    assert invalid_shape([flag("transparent")], []).contains("exactly one field")
+    let fields = [string_field("source", []), string_field("label", [])]
+    assert invalid_shape([flag("convert")], move fields).starts_with("label: conversion only")
+}

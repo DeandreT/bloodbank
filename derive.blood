@@ -1,0 +1,192 @@
+namespace pathotype
+
+priv fn optional(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    if std.meta.ty_node(s, ty) is .Named { def, .. } {
+        let info = std.meta.def_info(s, def)
+        return info.path == "std.Option" || info.generic_path == "std.Option"
+    }
+    false
+}
+
+priv fn is_trace(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    if std.meta.ty_node(s, ty) is .Named { def, .. } {
+        return std.meta.def_info(s, def).path == "pathotype.Backtrace"
+    }
+    false
+}
+
+priv struct Roles {
+    priv source: Option<u64> = .None,
+    priv trace: Option<u64> = .None,
+    priv transparent: bool,
+    priv convert: bool,
+}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn roles(
+    s: std.meta.Schema,
+    tag: str,
+    attrs: Vec<std.meta.AttrArg>,
+    fields: Vec<std.meta.Field>,
+) -> Roles fails { std.meta.Refused } {
+    let r = Roles {
+        transparent: std.meta.attr_bool(attrs, "transparent")?,
+        convert: std.meta.attr_bool(attrs, "convert")?,
+    }
+    if std.meta.has_attr(attrs, "trace")? { fail refuse(tag, "mark a trace field") }
+    if r.transparent && (fields.len() != 1 || std.meta.has_attr(attrs, "message")?) {
+        fail refuse(tag, "transparent requires exactly one field and no message")
+    }
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if std.meta.has_attr(f.attrs, "message")? || std.meta.has_attr(f.attrs, "transparent")? {
+            fail refuse(f.name, "put message or transparent on the struct or variant")
+        }
+        let conversion = std.meta.attr_bool(f.attrs, "convert")?
+        if conversion { r.convert = true }
+        if f.name == "source" || conversion || std.meta.attr_bool(f.attrs, "source")? {
+            if r.source.is_some() { fail refuse(f.name, "only one source is allowed in $tag") }
+            r.source = .Some(i)
+        }
+        if is_trace(s, f.ty) || std.meta.attr_bool(f.attrs, "trace")? {
+            if r.trace.is_some() { fail refuse(f.name, "only one trace is allowed in $tag") }
+            r.trace = .Some(i)
+        }
+    }
+    if r.transparent || r.convert || std.meta.attr_bool(attrs, "source")? {
+        if r.source.is_none() {
+            for i in 0..fields.len() {
+                if r.trace == .Some(i) { continue }
+                if r.source.is_some() { fail refuse(tag, "mark the source field explicitly") }
+                r.source = .Some(i)
+            }
+        }
+        if r.source.is_none() { fail refuse(tag, "a source field is required") }
+    }
+    if r.source is .Some(index) {
+        if r.trace == .Some(index) { fail refuse(tag, "a source cannot also store the trace") }
+        if (r.transparent || r.convert) && optional(s, fields[index].ty) {
+            fail refuse(tag, "transparent and converting sources must be present")
+        }
+    }
+    if r.convert {
+        for i in 0..fields.len() {
+            if r.source == .Some(i) { continue }
+            if r.trace != .Some(i) || std.meta.is_positional(fields.view_of()) {
+                fail refuse(fields[i].name, "conversion only supplies the source and a named trace")
+            }
+        }
+    }
+    r
+}
+
+priv fn frame_body(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    tag: str,
+    attrs: Vec<std.meta.AttrArg>,
+    fields: Vec<std.meta.Field>,
+    ops: Vec<std.meta.Operand>,
+    r: Roles,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let tr = s.trait_def
+    if r.transparent {
+        let x = std.meta.read_op(mut b, ops[0])
+        return quote { $tr.report($x) }
+    }
+    let text = std.meta.attr_str(attrs, "message", tag)?
+    let msg = render(mut b, s, tag, text, fields, ops, r.source)?
+    let body: std.meta.Expr = match r.source {
+        .None => {
+            let new_report = std.meta.declared_use(s, "pathotype.Report.new")?
+            quote { $new_report($tag, $msg) }
+        },
+        .Some(i) => {
+            let x = std.meta.read_op(mut b, ops[i])
+            if optional(s, fields[i].ty) {
+                let wrap = std.meta.declared_use(s, "pathotype.with_optional")?
+                quote { $wrap($x, $tag, $msg) }
+            } else {
+                let wrap = std.meta.declared_use(s, "pathotype.Report.context")?
+                quote { $wrap($tr.report($x), $tag, $msg) }
+            }
+        },
+    }
+    if r.trace is .Some(i) {
+        let attach = std.meta.declared_use(s, "pathotype.with_trace")?
+        let trace = std.meta.read_op(mut b, ops[i])
+        return quote { $attach($body, $trace) }
+    }
+    body
+}
+
+priv fn check_selection(previous: str, tag: str) fails { std.meta.Refused } {
+    if !previous.is_empty() {
+        fail refuse(tag, "from_source already selects $previous; use explicit constructors for other variants")
+    }
+}
+
+priv fn report_body(mut b: std.meta.Builder, s: std.meta.Schema) -> std.meta.Expr fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let attrs = std.meta.def_attrs(s, s.target)
+    if info.shape is .Struct { fields, .. } {
+        let r = roles(s, info.name, attrs, fields)?
+        return frame_body(mut b, s, info.name, attrs, fields, std.meta.struct_ops(0, fields), r)?
+    }
+    if !attrs.is_empty() { fail refuse(info.name, "put error attributes on individual variants") }
+    let arms: Vec<std.meta.MatchArm> = []
+    let selected = ""
+    let variants = s.variants()
+    for v in variants {
+        let tag = "${info.name}.${v.name}"
+        let r = roles(s, tag, v.attrs, v.fields)?
+        if r.convert {
+            check_selection(selected, tag)?
+            selected = tag.clone()
+        }
+        let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "p_", v.fields)
+        let ops = std.meta.local_ops("p_", v.fields)
+        let body = frame_body(mut b, s, tag, v.attrs, v.fields, ops, r)?
+        arms.push(std.meta.arm(mut b, pat, body))
+    }
+    if arms.is_empty() { fail refuse(info.name, "an empty enum has no failure to report") }
+    let value = std.meta.param(mut b, 0)
+    quote { match $value { ..$arms } }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_error(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let b = std.meta.builder(s)
+        let body = report_body(mut b, s)?
+        std.meta.emit_one(b, "report", .Default, body)
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+@budget(max_steps: 500000)
+pub fn derive_display(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let b = std.meta.builder(s)
+        let show = std.meta.declared_use(s, "std.Show")?
+        let append = std.meta.declared_use(s, "pathotype.append_message")?
+        let x = std.meta.param(mut b, 0)
+        let out = std.meta.param(mut b, 1)
+        let body: std.meta.Expr = quote { $append($x, mut $out) }
+        let ty = std.meta.named_ty(mut b, s.target)
+        let item: std.meta.Item = .Impl {
+            trait_def: show,
+            self_type: ty,
+            fns: [std.meta.ImplFn { name: "show", overflow: .Default, body }],
+        }
+        std.meta.items(b, [item])
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
