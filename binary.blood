@@ -83,7 +83,7 @@ pub fn Decoder.remaining(d: Decoder) -> u64 { d.input.remaining() }
 
 impl Deserializer for Decoder {
     fn read_value(mut source: Decoder) -> Value fails { Error } {
-        let cursor = source.input
+        let cursor = source.input.clone()
         let v = take_value(mut cursor, 0)?
         source.input = cursor
         v
@@ -107,7 +107,7 @@ priv fn chunk(mut r: std.bytes.Reader) -> [u8] from { r } fails { Error } {
 
 /// Borrow the payload of a single complete binary blob.
 pub fn borrow_blob(bytes: [u8]) -> [u8] from { bytes } fails { Error } {
-    let r = std.bytes.Reader.new(bytes)
+    let r = std.bytes.Reader.new(bytes).clone()
     let .Some(tag) = r.u8() else { fail bad(r, "expected bytes") }
     if tag != 7 { fail bad(r, "expected bytes") }
     let n = word(mut r)?
@@ -171,7 +171,7 @@ pub fn encode<T: Serialize>(x: T) -> Vec<u8> fails { Error } {
 }
 
 pub fn decode<T: Deserialize>(bytes: [u8]) -> T from {} fails { Error } {
-    let d = Decoder.new(bytes)
+    let d = Decoder.new(bytes).clone()
     let result: T = read(mut d)?
     if d.remaining() != 0 { fail bad(d.input, "trailing bytes") }
     result

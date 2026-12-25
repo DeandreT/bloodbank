@@ -64,13 +64,13 @@ pub trait Visitor<T> {
 pub fn visit<T, V: Visitor<T>>(mut state: V, v: Value) -> T from {} fails { Error } {
     match v {
         .Sequence(items) => {
-            let access = SeqAccess.new(items)
+            let access = SeqAccess.new(items).clone()
             let result: T = Visitor.sequence(mut state, mut access)?
             if access.remaining() != 0 { fail invalid("unconsumed sequence elements") }
             result
         },
         .Map(pairs) => {
-            let access = MapAccess.new(pairs)
+            let access = MapAccess.new(pairs).clone()
             let result: T = Visitor.mapping(mut state, mut access)?
             if access.remaining() != 0 { fail invalid("unconsumed map entries") }
             result

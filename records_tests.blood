@@ -115,7 +115,7 @@ test "untagged decode chooses first successful alternative" {
     assert (try from_value<Choice<u8, u64>>(.Text("1"))).is_err()
 }
 
-@derive(std.Name, std.FromName)
+@derive(Copy, std.Name, std.FromName)
 priv enum Signal {
     @std.Name(text: "go-ahead")
     Proceed
@@ -129,6 +129,7 @@ test "named unit variants honor explicit spelling" {
     assert (try from_value<Named<Signal>>(.Text("missing"))).is_err()
 }
 
+@derive(Copy)
 priv struct Minute { pub n: u8 }
 
 impl Serialize for Minute {

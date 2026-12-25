@@ -80,6 +80,7 @@ impl Deserialize for Value {
     fn deserialize(v: Value) -> Value fails { Error } { v.clone() }
 }
 
+@derive(Copy)
 pub struct Ignored {}
 
 impl Deserialize for Ignored {

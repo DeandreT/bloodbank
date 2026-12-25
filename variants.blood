@@ -1,6 +1,7 @@
 namespace serotype
 
 /// Use with @derive(std.Name, std.FromName) on fieldless enums.
+@derive(Copy)
 pub struct Named<T> { pub item: T }
 
 impl<T: std.Name> Serialize for Named<T> {
@@ -83,6 +84,7 @@ pub fn Variant.decode<T: Deserialize>(variant: Variant) -> T from {} fails { Err
 }
 
 /// Alternatives are tried in declaration order. Nest Choice for more than two.
+@derive(Copy)
 pub enum Choice<A, B> {
     First(A)
     Second(B)

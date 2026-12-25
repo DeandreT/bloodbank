@@ -12,8 +12,13 @@ test "binary numbers retain sign, precision and range" {
     assert decode<f64>(encode(std.f64.from_bits(bits))?)?.to_bits() == bits
 }
 
-test "binary signed integer round trip" (n: i64) {
-    assert decode<i64>(encode(n)?)? == n
+test "binary signed integer round trip" (seed: u64) {
+    for i in 0..32 {
+        let n = (std.rand.splitmix_word(seed, i) & std.i64.MAX.to_u64()).to_i64()
+        let negative: i64 = -1 - n
+        assert decode<i64>(encode(n)?)? == n
+        assert decode<i64>(encode(negative)?)? == negative
+    }
 }
 
 test "pair layout has a count followed by independent element tags" {
@@ -55,7 +60,7 @@ test "reject truncated input at every boundary and trailing bytes" {
     let bytes = encode(v)?
     let slice = bytes.view_of()
     for i in 0..slice.len() {
-        let d = Decoder.new(slice[0..i])
+        let d = Decoder.new(slice[0..i]).clone()
         assert (try Deserializer.read_value(mut d)).is_err()
         assert d.remaining() == i
     }
@@ -80,7 +85,7 @@ test "transcode a single item and leave the following item for a typed read" {
     write(mut enc, false)?
     write(mut enc, "tail")?
     let bytes = Encoder.finish(move enc)
-    let source = Decoder.new(bytes)
+    let source = Decoder.new(bytes).clone()
     let sink = Encoder.new()
     transcode(mut source, mut sink)?
     assert !decode<bool>(Encoder.finish(move sink))?
