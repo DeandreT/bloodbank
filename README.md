@@ -1,0 +1,111 @@
+# Tunica
+
+Tunica drives TLS 1.3 client and server connections over caller-owned byte
+buffers. The official Blood `tls` package handles certificates, signatures,
+handshakes, key updates and record protection. **Both the provider and this
+library are experimental and unaudited. Do not use them in production.**
+
+Use Blood 0.0.23. Run `blood pkg lock` to resolve the release dependency,
+then `blood test`. Applications that reference `tls` types directly should
+declare that dependency too. The provider requires the `.Fs` capability
+for system trust. Tunica also declares `.Clock` and `.Random`.
+
+## Configure a client
+
+```blood
+namespace sample
+
+pub fn connect(bundle: [u8]) -> tunica.Handshake
+    needs { std.sys.Clock, std.sys.Random }
+    fails { tunica.ConfigError, tls.BadServerName, tls.Error, std.os.Errno, tunica.ShortRandomRead } {
+    let client = tunica.Client.from_pem("lab.test", bundle, tunica.Policy { alpn: ["sample/1"] })?
+    defer client.close()
+    client.start()?
+}
+```
+
+Use `Client.system(host, policy)` with `std.sys.TlsRoots` for system trust.
+For individual DER certificates, create `tls.TrustStore.new()`, call
+`roots.insert_der(der)?` for each anchor, then call
+`tunica.Client.new(host, move roots, tunica.Policy {})?`. The PEM loader can
+skip unsuitable anchors; use `tls.TrustStore.from_pem(bundle)?` and inspect
+`skipped()` before passing the store to `Client.new` if this matters.
+Empty stores fail. No constructor disables certificate validation.
+
+Use just the intended host name or address. The provider sends DNS names
+as SNI and checks the certificate's DNS subject alternative names. IP
+literals use address matching and omit SNI. Use `std.sys.Clock.Live` and
+`std.sys.Random.Live` for real connections; the calling application controls
+these services. Every start requests fresh entropy.
+
+## Configure a server
+
+```blood
+namespace sample
+
+pub fn listener(chain: [u8], move credential: Vec<u8>) -> tunica.Server
+    fails { tls.ServerConfigError, tunica.ConfigError } {
+    defer std.crypto.Wipe.wipe_in_place(mut credential)
+    let identity = tls.ServerIdentity.from_pem(chain, credential, ["lab.test"])?
+    tunica.Server.single(move identity, tunica.Policy { alpn: ["sample/1"] })?
+}
+```
+
+Supply the leaf-first PEM chain and matching signing credential from
+application-managed storage. `Server.single` serves the same identity for
+all names. For multiple identities, build `Vec.new_linear<tls.ServerIdentity>()`,
+use `push_linear(move identity)` and call
+`tunica.Server.new(move identities, .None, tunica.Policy {})?`. An unmatched
+DNS name then fails; absent SNI selects the first identity. `.Some(index)`
+chooses an explicit fallback. Call `server.start()?` for each new connection.
+Close each reusable client and server when finished. Existing handshakes keep
+their own references.
+
+## Drive the connection
+
+```blood
+namespace sample
+
+pub fn send(mut connection: tunica.Connection, mut outgoing: std.bytes.Bytes)
+    fails { tunica.Closed, tls.Error } {
+    connection.write("parcel", mut outgoing)?
+}
+```
+
+1. Keep separate `std.bytes.Bytes.new()` receive and send buffers per
+   endpoint. Call `handshake.advance(mut received, mut outgoing)?` immediately
+   on the client. On `.Waiting { next }`, retain `next` and advance it
+   when more bytes arrive. On `.Ready { connection }`, keep the connection.
+   Send pending bytes after every step, including the final flight. Remove
+   only the prefix actually sent with `outgoing.consume(n)`.
+2. Check `connection.alpn()` before dispatching application traffic. An
+   empty offer allows no selection. The server prefers its first common
+   protocol. Offers use UTF-8 strings of 1–255 bytes each, unique within
+   a 4096-byte encoded list. `suite()` and `group()` expose negotiated
+   parameters. `server_certificate()` returns the client's validated peer
+   summary, including path length and expiry.
+3. Drain leftover handshake input first. `connection.read(mut received,
+   mut plaintext, mut outgoing)?` processes one record. Continue on `.Data`
+   or `.Handled`, receive more on `.NeedMore`, and answer `.PeerClosed`
+   with `connection.close(mut outgoing)`. `write` appends encrypted records.
+   `update_keys(.Requested, mut outgoing)?` requests reciprocal rotation.
+   Flush output from reads too. Bound buffers and enforce timeouts in the
+   transport.
+4. Drain input before reporting transport EOF with `eof()`. Missing
+   `close_notify` raises `tls.Error.Truncated`. Handshake failure consumes
+   the handshake. On fatal record errors, flush any pending alert and
+   `connection.abort()`. Use `abort()` for cancellation or `close` for
+   graceful shutdown, then flush the final bytes. Both consume the connection.
+
+See `connection_tests.blood` for a complete in-memory exchange with a
+temporary authority, distinct name and issuer failures, and record I/O.
+No network access or stored credentials are required.
+
+## Scope
+
+`Policy` defaults to `.Tls13`. `.Tls12And13` allows the same TLS 1.3
+handshake; `.Tls12` fails locally with `.NoCommonVersion` before any bytes
+are sent. There is no TLS 1.2 engine. This API provides server authentication
+only. It has no QUIC transport, client certificates, session resumption,
+early data, online revocation checking, alternate providers or built-in
+socket driver. The provider's certificate and algorithm coverage applies.

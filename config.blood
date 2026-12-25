@@ -1,0 +1,110 @@
+namespace tunica
+
+/// The provider can negotiate only TLS 1.3. Reject incompatible policy locally.
+@derive(Eq, Show, Copy)
+pub enum Versions { Tls13, Tls12And13, Tls12 }
+
+pub struct Policy {
+    pub versions: Versions = .Tls13
+    pub alpn: Vec<str> = []
+}
+
+@derive(Eq, Show, Copy)
+pub enum ConfigError { NoCommonVersion, EmptyRoots, InvalidProtocol, DuplicateProtocol, ListTooLong }
+
+priv fn validate(policy: Policy) fails { ConfigError } {
+    if policy.versions == .Tls12 { fail .NoCommonVersion }
+    // Leave room for the other extensions in a single ClientHello record.
+    let total: u64 = 0
+    for i in 0..policy.alpn.len() {
+        let n = policy.alpn[i].len()
+        if n == 0 || n > 255 { fail .InvalidProtocol }
+        total += n + 1
+        if total > 4096 { fail .ListTooLong }
+        for j in 0..i {
+            if policy.alpn[i] == policy.alpn[j] { fail .DuplicateProtocol }
+        }
+    }
+}
+
+/// The client can start multiple independent handshakes for the same host.
+pub linear struct Client { priv engine: tls.Client }
+
+pub fn Client.new(host: str, move roots: tls.TrustStore, move policy: Policy) -> Client
+    fails { ConfigError, tls.BadServerName } {
+    validate(policy)?
+    if roots.len() == 0 { fail ConfigError.EmptyRoots }
+    let server_name = tls.ServerName.parse(host)?
+    let cfg = tls.ClientConfig { server_name, roots, alpn: policy.alpn }
+    Client { engine: tls.Client.from_config(move cfg) }
+}
+
+pub fn Client.system(host: str, move policy: Policy) -> Client
+    needs { std.sys.TlsRoots } fails { ConfigError, tls.BadServerName, tls.Error } {
+    let roots = tls.TrustStore.system()?
+    Client.new(host, move roots, move policy)?
+}
+
+/// Parse an explicit trust bundle without consulting system trust.
+pub fn Client.from_pem(host: str, bundle: [u8], move policy: Policy) -> Client
+    fails { ConfigError, tls.BadServerName, tls.Error } {
+    let roots = tls.TrustStore.from_pem(bundle)?
+    Client.new(host, move roots, move policy)?
+}
+
+pub fn Client.close(move c: Client) {
+    let Client { engine } = c
+    engine.close()
+}
+
+pub linear struct Server { priv engine: tls.TlsServer }
+
+/// Identities own their keys. On failure they are wiped by us or the provider.
+pub fn Server.new(move identities: Vec<tls.ServerIdentity>, fallback: Option<u64>, move policy: Policy) -> Server
+    fails { ConfigError, tls.ServerConfigError } {
+    let cfg = tls.ServerConfig { identities, fallback }
+    try { validate(policy)? } catch {
+        problem => {
+            cfg.wipe()
+            fail problem
+        }
+    }
+    cfg.alpn = policy.alpn
+    Server { engine: tls.TlsServer.from_config(move cfg)? }
+}
+
+/// Serve one identity for every SNI value, including an absent one.
+pub fn Server.single(move identity: tls.ServerIdentity, move policy: Policy) -> Server
+    fails { ConfigError, tls.ServerConfigError } {
+    let identities = Vec.new_linear<tls.ServerIdentity>()
+    identities.push_linear(move identity)
+    Server.new(move identities, .Some(0), move policy)?
+}
+
+pub fn Server.close(move s: Server) {
+    let Server { engine } = s
+    engine.close()
+}
+
+pub struct ShortRandomRead {}
+
+priv fn fresh() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno, ShortRandomRead } {
+    let raw = std.sys.Random.bytes(32)?
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    if raw.len() != 32 { fail ShortRandomRead {} }
+    tls.array32(raw.view_of())
+}
+
+pub fn Client.start(c: Client) -> Handshake
+    needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno, ShortRandomRead } {
+    let seed = fresh()?
+    defer std.crypto.Wipe.wipe_in_place(mut seed)
+    begin_client(c.engine.handshake(seed, std.sys.Clock.wall()))
+}
+
+pub fn Server.start(s: Server) -> Handshake
+    needs { std.sys.Random } fails { std.os.Errno, ShortRandomRead } {
+    let seed = fresh()?
+    defer std.crypto.Wipe.wipe_in_place(mut seed)
+    begin_server(s.engine.handshake(seed))
+}

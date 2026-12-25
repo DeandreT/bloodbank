@@ -1,0 +1,75 @@
+namespace tunica
+
+test "version selection takes the intersection with provider capabilities" {
+    validate(Policy {})?
+    validate(Policy { versions: .Tls12And13 })?
+    let result = try validate(Policy { versions: .Tls12 })
+    assert result is .Err(.NoCommonVersion)
+}
+
+test "ALPN bounds apply to encoded bytes and the entire offer" {
+    let token = ""
+    for _ in 0..255 { token.push("a") }
+    validate(Policy { alpn: [token.clone()] })?
+    token.push("b")
+    assert (try validate(Policy { alpn: [token] })) is .Err(.InvalidProtocol)
+    assert (try validate(Policy { alpn: [""] })) is .Err(.InvalidProtocol)
+    assert (try validate(Policy { alpn: ["one", "two", "one"] })) is .Err(.DuplicateProtocol)
+    let names: Vec<str> = []
+    for i in 0..512 { names.push("sample-$i") }
+    assert (try validate(Policy { alpn: names })) is .Err(.ListTooLong)
+}
+
+test "empty trust cannot start a handshake" {
+    let refused = try {
+        let client = Client.new("lab.test", tls.TrustStore.new(), Policy {})?
+        client.close()
+        false
+    } catch {
+        ConfigError.EmptyRoots => true
+        _ => ?
+    }
+    assert refused
+}
+
+test "an incompatible client fails before loading a handshake or requesting entropy" {
+    let refused = try {
+        let client = Client.new("lab.test", tls.TrustStore.new(), Policy { versions: .Tls12 })?
+        client.close()
+        false
+    } catch {
+        ConfigError.NoCommonVersion => true
+        _ => ?
+    }
+    assert refused
+}
+
+test "system root lookup honors the provided empty store" {
+    provide { std.sys.TlsRoots.Empty } {
+        let refused = try {
+            let client = Client.system("lab.test", Policy {})?
+            client.close()
+            false
+        } catch {
+            ConfigError.EmptyRoots => true
+            _ => ?
+        }
+        assert refused
+    }
+}
+
+test "invalid DER cannot create an anchor and malformed PEM fails" {
+    let store = tls.TrustStore.new()
+    assert (try store.insert_der([0x30, 0])).is_err()
+    assert store.len() == 0
+    assert (try tls.TrustStore.from_pem("-----BEGIN CERTIFICATE-----\n!")).is_err()
+}
+
+test "host parsing distinguishes DNS names from address literals" {
+    let dns = tls.ServerName.parse("LAB.test")?
+    assert dns is .Dns { name } && name == "lab.test"
+    assert tls.ServerName.parse("192.0.2.1")? is .Ip4 { .. }
+    assert tls.ServerName.parse("2001:db8::1")? is .Ip6 { .. }
+    assert (try tls.ServerName.parse("lab.test:443")).is_err()
+    assert (try tls.ServerName.parse("*.test")).is_err()
+}

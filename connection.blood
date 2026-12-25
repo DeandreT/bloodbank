@@ -1,0 +1,111 @@
+namespace tunica
+
+priv enum Side {
+    ClientSide { state: tls.TlsHandshake }
+    ServerSide { state: tls.ServerHandshake }
+}
+
+pub struct Handshake { priv side: Side }
+
+priv fn begin_client(move state: tls.TlsHandshake) -> Handshake {
+    Handshake { side: Side.ClientSide { state } }
+}
+
+priv fn begin_server(move state: tls.ServerHandshake) -> Handshake {
+    Handshake { side: Side.ServerSide { state } }
+}
+
+pub enum Progress {
+    Waiting { next: Handshake }
+    Ready { connection: Connection }
+}
+
+pub struct Connection {
+    priv session: tls.Session
+    priv suite: tls.CipherSuite
+    priv group: tls.Group
+    priv protocol: Option<str>
+    priv verified: Option<tls.PeerInfo>
+}
+
+/// Keep both buffers across calls. Flush output even on Waiting or failure.
+pub fn Handshake.advance(move h: Handshake, mut received: std.bytes.Bytes, mut outgoing: std.bytes.Bytes)
+    -> Progress fails { tls.Error } {
+    let Handshake { side } = h
+    match side {
+        .ClientSide { state } => match state.step(mut received, mut outgoing)? {
+            .NeedMore { hs } => Progress.Waiting { next: begin_client(move hs) }
+            .Established { session, peer } => Progress.Ready { connection: Connection {
+                session, suite: peer.suite, group: peer.group, protocol: peer.alpn.clone(), verified: .Some(peer)
+            } }
+        }
+        .ServerSide { state } => match state.step(mut received, mut outgoing)? {
+            .NeedMore { hs } => Progress.Waiting { next: begin_server(move hs) }
+            .Established { session, peer } => Progress.Ready { connection: Connection {
+                session, suite: peer.suite, group: peer.group, protocol: peer.alpn, verified: .None
+            } }
+        }
+    }
+}
+
+pub fn Handshake.abort(move h: Handshake) -> tls.Phase {
+    let Handshake { side } = h
+    match side {
+        .ClientSide { state } => state.abort()
+        .ServerSide { state } => state.abort()
+    }
+}
+
+pub fn Handshake.eof(move h: Handshake) fails { tls.Error } {
+    fail tls.Error.Truncated { at: h.abort() }
+}
+
+pub fn Connection.alpn(c: Connection) -> Option<str> { c.protocol.clone() }
+pub fn Connection.suite(c: Connection) -> tls.CipherSuite { c.suite }
+pub fn Connection.group(c: Connection) -> tls.Group { c.group }
+
+/// Present only on the client: this provider authenticates the server.
+pub fn Connection.server_certificate(c: Connection) -> Option<tls.PeerInfo> { c.verified.clone() }
+
+pub fn Connection.peer_closed(c: Connection) -> bool { c.session.peer_closed() }
+pub fn Connection.is_alive(c: Connection) -> bool { c.session.is_alive() }
+
+pub struct Closed {}
+
+/// Append a complete sequence of records; an empty write does nothing.
+pub fn Connection.write(mut c: Connection, data: [u8], mut outgoing: std.bytes.Bytes)
+    fails { Closed, tls.Error } {
+    if !c.is_alive() || c.peer_closed() { fail Closed {} }
+    outgoing.reserve(tls.sealed_len(data.len))
+    c.session.seal(data, mut outgoing)?
+}
+
+pub fn Connection.update_keys(mut c: Connection, request: tls.UpdateRequest, mut outgoing: std.bytes.Bytes)
+    fails { Closed, tls.Error } {
+    if !c.is_alive() || c.peer_closed() { fail Closed {} }
+    c.session.update_keys(request, mut outgoing)?
+}
+
+/// Process one record. The provider may append an alert or key update to outgoing.
+pub fn Connection.read(mut c: Connection, mut received: std.bytes.Bytes, mut plaintext: std.bytes.Bytes,
+    mut outgoing: std.bytes.Bytes) -> tls.Opened fails { tls.Error } {
+    c.session.open(mut received, mut plaintext, mut outgoing)?
+}
+
+/// Call only after draining buffered records. Transport EOF alone cannot authenticate closure.
+pub fn Connection.eof(mut c: Connection) fails { tls.Error } {
+    if !c.peer_closed() {
+        c.session.mark_failed()
+        fail tls.Error.Truncated { at: .Connected }
+    }
+}
+
+pub fn Connection.close(move c: Connection, mut outgoing: std.bytes.Bytes) {
+    let Connection { session, .. } = c
+    session.close_notify(mut outgoing)
+}
+
+pub fn Connection.abort(move c: Connection) {
+    let Connection { session, .. } = c
+    session.abort()
+}

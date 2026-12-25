@@ -1,0 +1,238 @@
+namespace tunica
+
+priv struct Endpoints { priv client: Client, priv server: Server }
+priv struct Pair { priv left: Connection, priv right: Connection }
+priv struct UnexpectedFlight {}
+
+priv fn endpoints(host: str, trusted: bool, move protocols: Vec<str>) -> Endpoints
+    needs { std.sys.Random }
+    fails { std.os.Errno, ShortRandomRead, tls.CertWriteError, tls.CertRejected,
+        tls.ServerConfigError, tls.BadServerName, ConfigError } {
+    let issuer = fresh()?
+    defer std.crypto.Wipe.wipe_in_place(mut issuer)
+    let leaf = fresh()?
+    defer std.crypto.Wipe.wipe_in_place(mut leaf)
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 0 }
+        not_after: std.time.Timestamp { ns: 86400000000000 }
+    }
+    let ca = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Laboratory", key: issuer, serial: [1; 16], validity: validity.clone()
+    })?
+    let cert = tls.cert_leaf_p256("lab.test", validity, ca, issuer, leaf, [2; 16])?
+    let store = tls.TrustStore.new()
+    if trusted {
+        store.insert_der(ca)?
+    } else {
+        let other = fresh()?
+        defer std.crypto.Wipe.wipe_in_place(mut other)
+        let unrelated = tls.cert_ca_p256(tls.CertAuthority {
+            common_name: "Other Laboratory", key: other, serial: [3; 16], validity
+        })?
+        store.insert_der(unrelated)?
+    }
+    let client = Client.new(host, move store, Policy { alpn: protocols })?
+    errdefer client.close()
+    let key = tls.ServerKey.p256(leaf)?
+    let identity = tls.ServerIdentity { chain: [cert], key, names: ["lab.test"] }
+    let server = Server.single(move identity, Policy { alpn: ["sample/2", "sample/1"] })?
+    Endpoints { client, server }
+}
+
+priv fn waiting(move progress: Progress) -> Handshake fails { UnexpectedFlight } {
+    match progress {
+        .Waiting { next } => next
+        .Ready { connection } => {
+            connection.abort()
+            fail UnexpectedFlight {}
+        }
+    }
+}
+
+priv fn ready(move progress: Progress) -> Connection fails { UnexpectedFlight } {
+    match progress {
+        .Ready { connection } => connection
+        .Waiting { next } => {
+            let _ = next.abort()
+            fail UnexpectedFlight {}
+        }
+    }
+}
+
+/// Both endpoints use the same default group, so no retry flight is expected.
+priv fn exchange(move endpoints: Endpoints) -> Pair
+    needs { std.sys.Random, std.sys.Clock }
+    fails { std.os.Errno, ShortRandomRead, UnexpectedFlight, tls.Error } {
+    let Endpoints { client, server } = endpoints
+    defer client.close()
+    defer server.close()
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+    let first = client.start()?
+    let pending = waiting(first.advance(mut to_client, mut to_server)?)?
+    let response = try {
+        let receiver = server.start()?
+        waiting(receiver.advance(mut to_server, mut to_client)?)?
+    } catch {
+        problem => {
+            let _ = pending.abort()
+            fail problem
+        }
+    }
+    let left = try {
+        ready(pending.advance(mut to_client, mut to_server)?)?
+    } catch {
+        problem => {
+            let _ = response.abort()
+            fail problem
+        }
+    }
+    errdefer left.abort()
+    let right = ready(response.advance(mut to_server, mut to_client)?)?
+    Pair { left, right }
+}
+
+test "trusted TLS 1.3 handshake, server ALPN preference, split records and reciprocal key update" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let Pair { left, right } = exchange(endpoints("lab.test", true, ["sample/1", "sample/2"])?)?
+        defer left.abort()
+        defer right.abort()
+        assert left.alpn() == .Some("sample/2")
+        assert left.alpn() == right.alpn()
+        assert left.suite() == right.suite()
+        assert left.group() == right.group()
+        assert left.server_certificate().is_some()
+        assert right.server_certificate().is_none()
+        let outgoing = std.bytes.Bytes.new()
+        let reply = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        left.write("", mut outgoing)?
+        assert outgoing.is_empty()
+        left.write("parcel", mut outgoing)?
+        let received = std.bytes.Bytes.new()
+        received.push_byte(outgoing.view_of()[0])
+        assert right.read(mut received, mut plain, mut reply)? == .NeedMore
+        assert plain.is_empty()
+        outgoing.consume(1)
+        received.push_bytes(outgoing.view_of())
+        outgoing.clear()
+        assert right.read(mut received, mut plain, mut reply)? == .Data
+        assert plain.to_str()? == "parcel"
+        plain.clear()
+        right.update_keys(.Requested, mut reply)?
+        assert left.read(mut reply, mut plain, mut outgoing)? == .Handled
+        assert right.read(mut outgoing, mut plain, mut reply)? == .Handled
+        right.write("received", mut reply)?
+        assert left.read(mut reply, mut plain, mut outgoing)? == .Data
+        assert plain.to_str()? == "received"
+    }
+}
+
+priv fn refusal(move endpoints: Endpoints) -> tls.Error
+    needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno, ShortRandomRead, UnexpectedFlight } {
+    let pair = try { exchange(move endpoints)? } catch {
+        tls.Error.Cert { fault, depth } => return tls.Error.Cert { fault, depth }
+        tls.Error.Protocol { rule, at } => return tls.Error.Protocol { rule, at }
+        tls.Error.Alert { .. } => fail UnexpectedFlight {}
+        tls.Error.Truncated { .. } => fail UnexpectedFlight {}
+        tls.Error.Io { .. } => fail UnexpectedFlight {}
+        _ => ?
+    }
+    let Pair { left, right } = pair
+    left.abort()
+    right.abort()
+    fail UnexpectedFlight {}
+}
+
+test "wrong DNS name and unrelated authority give different certificate failures" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let wrong = refusal(endpoints("elsewhere.test", true, [])?)?
+        assert wrong is .Cert { fault: .NameMismatch, .. }
+        let unknown = refusal(endpoints("lab.test", false, [])?)?
+        assert unknown is .Cert { fault: .UnknownIssuer, .. }
+    }
+}
+
+test "disjoint application protocols fail negotiation" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let refused = refusal(endpoints("lab.test", true, ["other"])?)?
+        assert refused is .Protocol { rule: .NoApplicationProtocol, .. }
+    }
+}
+
+test "transport truncation retires keys and rejects later writes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let Pair { left, right } = exchange(endpoints("lab.test", true, [])?)?
+        defer left.abort()
+        defer right.abort()
+        assert left.alpn().is_none()
+        assert (try right.eof()) is .Err(.Truncated { at: .Connected })
+        assert !right.is_alive()
+        let out = std.bytes.Bytes.new()
+        let blocked = try {
+            right.write("late", mut out)?
+            false
+        } catch {
+            Closed { .. } => true
+            _ => ?
+        }
+        assert blocked
+        assert out.is_empty()
+    }
+}
+
+test "a damaged record never releases application bytes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let Pair { left, right } = exchange(endpoints("lab.test", true, [])?)?
+        defer left.abort()
+        defer right.abort()
+        let wire = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let alerts = std.bytes.Bytes.new()
+        left.write("fragile", mut wire)?
+        let end = wire.len()
+        let last = wire.view_of()[end - 1]
+        let tail = wire.slice_mut(end - 1, end)
+        tail[0] = last ^ 1
+        let outcome = try right.read(mut wire, mut plain, mut alerts)
+        assert outcome is .Err(.Protocol { rule: .BadRecordMac, .. })
+        assert plain.is_empty()
+        assert !right.is_alive()
+        assert !alerts.is_empty()
+    }
+}
+
+test "a handshake EOF reports the waiting phase even after configuration release" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let Endpoints { client, server } = endpoints("lab.test", true, [])?
+        server.close()
+        let first = try { client.start()? } catch {
+            problem => {
+                client.close()
+                fail problem
+            }
+        }
+        client.close()
+        let input = std.bytes.Bytes.new()
+        let output = std.bytes.Bytes.new()
+        let pending = waiting(first.advance(mut input, mut output)?)?
+        assert !output.is_empty()
+        assert (try pending.eof()) is .Err(.Truncated { at: .ServerHello })
+    }
+}
+
+test "close notification authenticates the end of the stream" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let Pair { left, right } = exchange(endpoints("lab.test", true, [])?)?
+        let incoming = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let reply = std.bytes.Bytes.new()
+        left.close(mut incoming)
+        errdefer right.abort()
+        assert right.read(mut incoming, mut plain, mut reply)? == .PeerClosed
+        assert right.peer_closed()
+        right.eof()?
+        right.close(mut reply)
+        assert !reply.is_empty()
+    }
+}
