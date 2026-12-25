@@ -1,0 +1,108 @@
+namespace hematocrit
+
+// Each read transaction advances a local bit offset. A split token retries
+// from its first bit without replaying any earlier output or checksum work.
+priv fn bits(src: [u8], mut at: u64, count: u64) -> u64 fails { Error } {
+    if at + count > src.len() * 8 { fail .Truncated }
+    let value: u64 = 0
+    for i in 0..count {
+        value |= ((src[at / 8].to_u64() >> (at % 8)) & 1) << i
+        at += 1
+    }
+    value
+}
+
+priv struct Tree {
+    priv counts: Vec<u64> = [],
+    priv symbols: Vec<u64> = [],
+}
+
+priv fn tree(widths: [u8], allow_empty: bool, allow_single: bool) -> Tree fails { Error } {
+    let counts: Vec<u64> = Vec.filled(16, 0)
+    for w in widths {
+        if w > 0 { counts[w.to_u64()] += 1 }
+    }
+    let free: u64 = 1
+    let symbols: Vec<u64> = []
+    for n in 1u64..16 {
+        free *= 2
+        if counts[n] > free { fail .InvalidBlock }
+        free -= counts[n]
+        for i in 0..widths.len() {
+            if widths[i].to_u64() == n { symbols.push(i) }
+        }
+    }
+    if free != 0 && !(allow_empty && symbols.is_empty()) &&
+        !(allow_single && symbols.len() == 1 && counts[1] == 1) { fail .InvalidBlock }
+    Tree { counts, symbols }
+}
+
+priv fn symbol(t: Tree, src: [u8], mut at: u64) -> u64 fails { Error } {
+    if t.symbols.is_empty() { fail .InvalidBlock }
+    let code: u64 = 0
+    let base: u64 = 0
+    for n in 1u64..16 {
+        code = code * 2 + bits(src, mut at, 1)?
+        if code < t.counts[n] { return t.symbols[base + code] }
+        code -= t.counts[n]
+        base += t.counts[n]
+    }
+    fail .InvalidBlock
+}
+
+priv fn fixed() -> (Tree, Tree) fails { Error } {
+    let widths: Vec<u8> = Vec.filled(288, 8)
+    for i in 144u64..256 { widths[i] = 9 }
+    for i in 256u64..280 { widths[i] = 7 }
+    let distances: Vec<u8> = Vec.filled(32, 5)
+    (tree(widths, false, false)?, tree(distances, false, false)?)
+}
+
+priv fn dynamic(src: [u8], mut at: u64) -> (Tree, Tree) fails { Error } {
+    let literals = bits(src, mut at, 5)? + 257
+    let distances = bits(src, mut at, 5)? + 1
+    let count = bits(src, mut at, 4)? + 4
+    if literals > 286 || distances > 30 { fail .InvalidBlock }
+    let alphabet: Vec<u8> = Vec.filled(19, 0)
+    for i in 0..count {
+        let index = std.compress.deflate.CL_ORDER[i].to_u64()
+        alphabet[index] = bits(src, mut at, 3)?.to_u8()
+    }
+    let lengths = tree(alphabet, false, false)?
+    let widths: Vec<u8> = []
+    let total = literals + distances
+    while widths.len() < total {
+        let s = symbol(lengths, src, mut at)?
+        let run: u64 = 1
+        let value: u8 = 0
+        if s < 16 {
+            value = s.to_u8()
+        } else if s == 16 {
+            if widths.is_empty() { fail .InvalidBlock }
+            value = widths[widths.len() - 1]
+            run = bits(src, mut at, 2)? + 3
+        } else if s == 17 {
+            run = bits(src, mut at, 3)? + 3
+        } else {
+            run = bits(src, mut at, 7)? + 11
+        }
+        if run > total - widths.len() { fail .InvalidBlock }
+        for _ in 0..run { widths.push(value) }
+    }
+    if widths[256] == 0 { fail .InvalidBlock }
+    let lit = tree(widths.view_of()[0..literals], false, true)?
+    let dist = tree(widths.view_of()[literals..total], true, true)?
+    (lit, dist)
+}
+
+priv fn reference(s: u64, dist: Tree, src: [u8], mut at: u64) -> (u64, u64) fails { Error } {
+    if s > 285 { fail .InvalidBlock }
+    let i = s - 257
+    let length = std.compress.deflate.LENGTH_BASE[i].to_u64() +
+        bits(src, mut at, std.compress.deflate.LENGTH_EXTRA[i].to_u64())?
+    let j = symbol(dist, src, mut at)?
+    if j >= 30 { fail .InvalidBlock }
+    let distance = std.compress.deflate.DIST_BASE[j].to_u64() +
+        bits(src, mut at, std.compress.deflate.DIST_EXTRA[j].to_u64())?
+    (length, distance)
+}

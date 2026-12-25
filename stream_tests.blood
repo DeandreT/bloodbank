@@ -1,0 +1,101 @@
+namespace hematocrit
+
+test "flush makes bytes visible and full flush creates a restart point" {
+    let formats: Vec<Format> = [.Raw, .Zlib, .Gzip]
+    for f in formats {
+        let e = Encoder.new(f, DEFAULT_LEVEL)?
+        let d = Decoder.new(f, Limits {})
+        let wire: Vec<u8> = []
+        let plain: Vec<u8> = []
+        let _ = e.push(b"sun", .None, mut wire)?
+        assert e.push(b"rise ", .Sync, mut wire)?.status == .Flushed
+        assert d.push(wire, mut plain)?.status == .NeedInput
+        assert plain == std.bytes.of_str("sunrise ")
+        let first = wire.len()
+        let _ = e.push(b"sunrise ", .Full, mut wire)?
+        let restart = wire.len()
+        let _ = d.push(wire.view_of()[first..restart], mut plain)?
+        e.set_level(FAST)?
+        let _ = e.push(b"sunset", .None, mut wire)?
+        assert e.finish(mut wire)?.status == .StreamEnd
+        let step = d.push(wire.view_of()[restart..wire.len()], mut plain)?
+        assert step.status == .StreamEnd
+        assert d.finish()? == .StreamEnd
+        assert plain == std.bytes.of_str("sunrise sunrise sunset")
+        assert d.total_in() == wire.len()
+        assert d.total_out() == plain.len()
+        assert e.total_in() == plain.len()
+        assert e.total_out() == wire.len()
+        let twice = try e.finish(mut wire)
+        assert twice.err() == .Some(.Closed)
+        if f == .Raw {
+            assert std.compress.deflate.inflate_raw(wire, 64)? == plain
+            assert std.compress.deflate.inflate_raw(wire.view_of()[restart..wire.len()], 64)? == std.bytes.of_str("sunset")
+        } else if f == .Zlib {
+            let opts = std.compress.deflate.Options { max_out: 64 }
+            assert std.compress.deflate.inflate_zlib(wire, opts)? == plain
+        } else {
+            assert std.compress.gzip.decompress(wire, 64)? == plain
+        }
+    }
+}
+
+test "single byte output budgets split overlapping matches without losing suffix" {
+    let data: Vec<u8> = Vec.filled(1030, 171)
+    let wire = encode(.Raw, data, BEST)?
+    let end = wire.len()
+    wire.push(123)
+    let d = Decoder.new(.Raw, Limits { output: 1030 })
+    let out: Vec<u8> = [5]
+    let zero = d.push_bounded(wire, 0, mut out)?
+    assert zero.consumed == 0 && zero.written == 0 && zero.status == .NeedOutput
+    let at: u64 = 0
+    for _ in 0u64..1031 {
+        let step = d.push_bounded(wire.view_of()[at..wire.len()], 1, mut out)?
+        at += step.consumed
+        assert step.written <= 1
+        if step.status == .StreamEnd { break }
+        assert step.status == .NeedOutput
+    }
+    assert d.finish()? == .StreamEnd
+    assert at == end
+    assert out.slice(1, out.len()) == data
+    assert refused(.Raw, wire, Limits { output: 1029 }) == .Some(.OutputLimit)
+}
+
+test "staged blocks span the history window at stored and compressed levels" {
+    let data: Vec<u8> = []
+    for i in 0u64..66000 { data.push((i % 251).to_u8()) }
+    let levels: Vec<u8> = [0, 1, 6]
+    for level in levels {
+        let e = Encoder.new(.Zlib, level)?
+        let wire: Vec<u8> = []
+        let first = e.push(data, .None, mut wire)?
+        assert first.written > 2
+        let _ = e.finish(mut wire)?
+        assert decode(.Zlib, wire, Limits {})? == data
+        assert std.compress.deflate.inflate_zlib(wire, std.compress.deflate.Options {})? == data
+    }
+}
+
+test "bytewise decoding across tables, backreferences and trailer" {
+    let data: Vec<u8> = []
+    for i in 0u64..8192 { data.push(((i * i + i / 8) % 29).to_u8()) }
+    let wire = std.compress.gzip.compress_level(data, 9)
+    let d = Decoder.new(.Gzip, Limits {})
+    let out: Vec<u8> = []
+    for i in 0..wire.len() {
+        let step = d.push(wire.view_of()[i..i + 1], mut out)?
+        assert step.consumed == 1
+    }
+    assert d.finish()? == .StreamEnd
+    assert out == data
+}
+
+test "empty sync and finish emit a valid stream" {
+    let e = Encoder.new(.Raw, 0)?
+    let wire: Vec<u8> = []
+    assert e.push(b"", .Sync, mut wire)?.written == 5
+    let _ = e.finish(mut wire)?
+    assert decode(.Raw, wire, Limits { output: 0 })?.is_empty()
+}
