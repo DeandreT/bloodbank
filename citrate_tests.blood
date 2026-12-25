@@ -124,8 +124,11 @@ test "map edits preserve shifted order and distinguish null" {
 test "pointer roots empty names escaped slashes and canonical indices" {
     let root = parse("{\"\":{\"a/b\":[{\"~1\":null}]}}")?
     assert pointer(root, "")? == root
+    assert pointer(root, "/")?.is_object()
     assert pointer(root, "//a~1b/0/~01")?.is_null()
-    let invalid: Vec<str> = ["bad", "/~2", "//a~1b/00", "//a~1b/+0", "//a~1b/-", "//a~1b/18446744073709551616", "//a~1b/"]
+    let nested = parse("{\"雪\":{\"\":7}}")?
+    assert pointer(nested, "/雪/")?.as_u64() == .Some(7)
+    let invalid: Vec<str> = ["bad", "/~", "/~2", "//a~1b/00", "//a~1b/+0", "//a~1b/-", "//a~1b/18446744073709551616", "//a~1b/"]
     for path in invalid {
         let result = try pointer(root, path)
         assert result.is_err()

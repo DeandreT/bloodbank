@@ -1,19 +1,24 @@
 namespace citrate;
 
+priv fn decode_token(part: str) -> str fails { NotFound } {
+    for i in 0..part.len() {
+        if part.byte(i) == '~' {
+            if i + 1 == part.len() { fail NotFound {} }
+            let c = part.byte(i + 1)
+            if c != '0' && c != '1' { fail NotFound {} }
+        }
+    }
+    part.replace("~1", "/").replace("~0", "~")
+}
+
 priv fn tokens(path: str) -> Vec<str> fails { NotFound } {
     if path.is_empty() { return [] }
     if !path.starts_with("/") { fail NotFound {} }
-    let parts = path[1..path.len()].split("/")
+    // Skip only the prefix before the first slash. Later empty tokens are keys.
+    let parts = path.split("/")
     let decoded: Vec<str> = []
-    for part in parts {
-        for i in 0..part.len() {
-            if part.byte(i) == '~' {
-                if i + 1 == part.len() { fail NotFound {} }
-                let c = part.byte(i + 1)
-                if c != '0' && c != '1' { fail NotFound {} }
-            }
-        }
-        decoded.push(part.replace("~1", "/").replace("~0", "~"))
+    for i in 1..parts.len() {
+        decoded.push(decode_token(parts[i])?)
     }
     decoded
 }
