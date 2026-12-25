@@ -163,7 +163,7 @@ pub struct Rlimit {
     pub rlim_max: u64 = 0
 }
 
-@repr(C) @derive(Copy)
+@repr(C)
 pub struct Stat {
     pub st_dev: u64 = 0
     pub st_ino: u64 = 0
@@ -186,7 +186,7 @@ pub fn Stat.file_type(s: Stat) -> u32 { s.st_mode & S_IFMT }
 
 priv fn empty_stat() -> Stat { Stat {} }
 
-@repr(C) @derive(Copy)
+@repr(C)
 pub struct SigSet {
     priv words: [u64; 16] = [0; 16]
 }
