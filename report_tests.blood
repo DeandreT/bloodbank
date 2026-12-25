@@ -1,0 +1,110 @@
+namespace bloodfilm
+
+priv enum Fault {
+    Invalid { line: u64 },
+    File { name: str },
+}
+
+impl std.Show for Fault {
+    fn show(f: Self, mut s: str) {
+        match f {
+            .Invalid(line) => s.push("invalid line $line"),
+            .File(name) => s.push("reading $name"),
+        }
+    }
+}
+
+test "one cause has no synthetic source or heading" {
+    let r = message("paused")
+    assert r.len() == 1
+    assert r.context_at(0).is_none()
+    assert r.root_cause() == "paused"
+    assert r.alternate() == "paused"
+    assert r.diagnostic() == "paused"
+    assert r.structure() == "Report {\n    root: \"paused\",\n}"
+    assert r.backtrace().is_none()
+}
+
+test "typed and textual contexts preserve order and inspectable data" {
+    let r = Report.new(Fault.Invalid(8)).typed_context(.File("log")).context("reload")
+    assert "$r" == "reload"
+    assert r.chain() == ["reload", "reading log", "invalid line 8"]
+    assert r.alternate() == "reload: reading log: invalid line 8"
+    assert r.diagnostic() == "reload\n\nCaused by:\n   0: reading log\n   1: invalid line 8"
+    assert r.context_at(2).is_none()
+    assert r.context_at(std.u64.MAX).is_none()
+    if r.context_at(1) is .Some(frame) {
+        if frame is .Typed(cause) {
+            if cause is .File(name) { assert name == "log" } else { assert false }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if r.root_cause() is .Invalid(line) { assert line == 8 } else { assert false }
+}
+
+test "root changes are visible and failed extraction keeps diagnostics" {
+    let r = Report.new(Fault.Invalid(9)).context("decode").attach("row", "4")
+    r.root = .Invalid(10)
+    let miss = r.take_if { cause => cause is .File }
+    let kept = miss.error()?
+    assert kept.alternate() == "decode: invalid line 10"
+    assert kept.attachments()[0].value == "4"
+    let hit = kept.take_if { cause => cause is .Invalid }
+    if hit.value()? is .Invalid(line) { assert line == 10 } else { assert false }
+}
+
+test "notes and captured traces survive boxing without becoming causes" {
+    let calls: u64 = 0
+    let base = message("closed").attach("id", "first").context("send").attach("id", "second")
+    let traced = base.capture() {
+        calls += 1
+        Option.Some("worker\ncaller")
+    }
+    let saved = traced.capture() {
+        calls += 1
+        Option.Some("replacement")
+    }
+    let r = from_boxed(saved.into_boxed())?
+    assert calls == 1
+    assert r.attachments().len() == 2
+    assert r.attachments()[0].depth == 0
+    assert r.attachments()[1].depth == 1
+    assert r.chain() == ["send", "closed"]
+    assert r.diagnostic() == "send\n\nCaused by:\n    closed\nid: first\nid: second\n\nStack backtrace:\nworker\ncaller"
+    assert r.structure().contains("attachment[1]: \"id\" = \"second\"")
+    assert r.structure().contains("backtrace: \"worker\\ncaller\"")
+    assert r.into_root() == "closed"
+}
+
+test "unsupported capture and an emptied box are handled explicitly" {
+    let r = message("no path").capture() { .None }
+    assert r.diagnostic() == "no path"
+    let slot = r.into_boxed()
+    let taken = slot.take()
+    assert taken.into_root() == "no path"
+    let outcome: Result<Report<str>, NotFound> = try from_boxed(move slot)
+    assert outcome.is_err()
+}
+
+test "line breaks quotes and empty contexts retain boundaries" {
+    let r = message("β\n\"z\"").context("")
+    assert r.diagnostic() == "\n\nCaused by:\n    β\n    \"z\""
+    assert r.structure().contains("\\n\\\"z\\\"")
+    assert r.alternate() == ": β\n\"z\""
+}
+
+test "deep repeated contexts have stable indices and an independent snapshot" {
+    let r = message("initial")
+    for _ in 0..1024 {
+        r = r.context("again")
+    }
+    let snapshot = r.chain()
+    r.root = "updated"
+    assert snapshot.len() == 1025
+    assert snapshot[1023] == "again"
+    assert snapshot[1024] == "initial"
+    assert r.root_cause() == "updated"
+}
