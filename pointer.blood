@@ -105,8 +105,9 @@ pub fn replace(mut root: std.json.Value, path: str, move replacement: std.json.V
     old
 }
 
-/// Follow a path in a flat document without cloning any subtrees.
-pub fn select(root: std.json.DocNode, path: str) -> std.json.DocNode from { root } fails { NotFound } {
+/// Walk borrowed nodes, then copy the selected wire span into an independent
+/// strict document. Its depth budget accommodates the full selected subtree.
+pub fn select(root: std.json.DocNode, path: str) -> std.json.Doc fails { NotFound, Error } {
     let node = root
     let parts = tokens(path)?
     for part in parts {
@@ -114,7 +115,8 @@ pub fn select(root: std.json.DocNode, path: str) -> std.json.DocNode from { root
         let .Some(child) = next else { fail NotFound {} }
         node = child
     }
-    node
+    let bytes = node.raw_bytes()
+    document(bytes, bytes.len)?
 }
 
 /// Extract an insertion-ordered editable map. Use shift_remove to retain

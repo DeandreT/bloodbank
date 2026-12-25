@@ -56,7 +56,10 @@ true. `pointer(tree, "/a~1b/~0")` returns an owned copy under `a/b` then
 and noncanonical array indices fail with `NotFound`. `replace` returns
 the old subtree and leaves the original untouched on lookup failure.
 Both operations clone the tree once. `select` walks a document by
-reference for repeated reads.
+reference and reparses only the selected span into an independent
+`std.json.Doc`. Use `.raw()` for its original bytes or `.root()` for
+typed access. A missing or malformed path fails with `NotFound`; strict
+validation of the selected span can fail with `citrate.Error`.
 
 Numbers keep their original spelling, including integers of arbitrary
 length, negative zero and exponents. Use `as_u64`, `as_i64`, `as_f64`,
@@ -74,8 +77,8 @@ pub struct Packet {
 
 pub fn extract(bytes: [u8]) -> str fails { citrate.Error, NotFound, std.Malformed } {
     let doc = citrate.document(bytes, 1024)?
-    let node = citrate.select(doc.root(), "/payload")?
-    std.text.from_utf8_slice(node.raw_bytes())?
+    let selected = citrate.select(doc.root(), "/payload")?
+    std.text.from_utf8_slice(selected.raw())?
 }
 ```
 

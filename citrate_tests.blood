@@ -44,9 +44,11 @@ test "exact raw subtree retains escapes whitespace duplicate names and numeric s
     let packet = decode<Envelope>(text)?
     assert packet.payload == inner
     assert encode(packet) == text
-    let doc = document(text, 2)?
-    let selected = select(doc.root(), "/payload")?
-    assert std.text.from_utf8_slice(selected.raw_bytes())? == inner
+    let selected = {
+        let doc = document(text, 2)?
+        select(doc.root(), "/payload")?
+    }
+    assert std.text.from_utf8_slice(selected.raw())? == inner
 }
 
 test "unicode pair and null byte decode as scalars" {
@@ -147,8 +149,18 @@ test "flat document accepts deep arrays under an explicit budget" {
     let bounded = try parse(text)
     assert bounded.is_err()
     let doc = document(text, 512)?
-    assert select(doc.root(), path)?.as_u64() == .Some(7)
+    let subtree = select(doc.root(), "")?
+    assert std.text.from_utf8_slice(subtree.raw())? == text
+    let leaf = select(subtree.root(), path)?
+    assert leaf.root().as_u64() == .Some(7)
     assert raw(text)? == text
+    let tree = parse("7")?
+    for _ in 0..512 {
+        tree = .List { items: std.buf.one(move tree) }
+    }
+    let old = replace(mut tree, path, .Null)?
+    assert old.as_u64() == .Some(7)
+    assert pointer(tree, path)?.is_null()
 }
 
 test "pointer edits preserve sibling order and roll back on missing paths" {
@@ -161,4 +173,13 @@ test "pointer edits preserve sibling order and roll back on missing paths" {
     let prior = replace(mut root, "", move old)?
     assert prior.is_object()
     assert root.as_u64() == .Some(1)
+    let text = "{\"\": [[0, {\"\": 1.20e+3}], [2]]}"
+    let path = "//0/1/"
+    let doc = document(text, 4)?
+    let selected = select(doc.root(), path)?
+    let tree = parse(text)?
+    let removed = replace(mut tree, path, .Null)?
+    assert std.text.from_utf8_slice(selected.raw())? == "1.20e+3"
+    assert encode(removed) == "1.20e+3"
+    assert encode(tree) == "{\"\":[[0,{\"\":null}],[2]]}"
 }
