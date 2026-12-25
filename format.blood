@@ -37,15 +37,13 @@ priv fn merge_fields(mut dest: Vec<Attribute>, fields: [std.log.Field]) {
             .Bool(_, v) => std.json.encode(v),
         }
         let key = field.key()
-        let replaced = false
-        for attr in mut dest {
-            if attr.key == key {
-                attr.json = json.clone()
-                replaced = true
-                break
-            }
+        for i in 0..dest.len() {
+            if dest[i].key != key { continue }
+            dest[i].json = json.clone()
+            break
+        } else {
+            dest.push(Attribute { key: key.to_owned(), json })
         }
-        if !replaced { dest.push(Attribute { key: key.to_owned(), json }) }
     }
 }
 

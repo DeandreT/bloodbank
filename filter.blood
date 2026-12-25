@@ -158,16 +158,15 @@ pub fn Filter.env_lossy(key: str = "AUSCULT_LOG") -> Filter needs { std.sys.Env 
 
 priv fn satisfies(checks: Vec<Predicate>, fields: Vec<Attribute>) -> bool {
     for check in checks {
-        let found = false
         for field in fields {
             if field.key != check.key { continue }
             if check.expected is .Some(value) {
                 if value != field.json { return false }
             }
-            found = true
             break
+        } else {
+            return false
         }
-        if !found { return false }
     }
     true
 }
