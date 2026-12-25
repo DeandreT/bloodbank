@@ -2,6 +2,7 @@ namespace tunica
 
 priv struct Endpoints { priv client: Client, priv server: Server }
 priv struct Pair { priv left: Connection, priv right: Connection }
+@derive(Copy)
 priv struct UnexpectedFlight {}
 
 priv fn endpoints(host: str, trusted: bool, move protocols: Vec<str>) -> Endpoints
@@ -17,7 +18,7 @@ priv fn endpoints(host: str, trusted: bool, move protocols: Vec<str>) -> Endpoin
         not_after: std.time.Timestamp { ns: 86400000000000 }
     }
     let ca = tls.cert_ca_p256(tls.CertAuthority {
-        common_name: "Laboratory", key: issuer, serial: [1; 16], validity: validity.clone()
+        common_name: "Laboratory", key: issuer, serial: [1; 16], validity
     })?
     let cert = tls.cert_leaf_p256("lab.test", validity, ca, issuer, leaf, [2; 16])?
     let store = tls.TrustStore.new()

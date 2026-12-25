@@ -70,6 +70,7 @@ pub fn Connection.server_certificate(c: Connection) -> Option<tls.PeerInfo> { c.
 pub fn Connection.peer_closed(c: Connection) -> bool { c.session.peer_closed() }
 pub fn Connection.is_alive(c: Connection) -> bool { c.session.is_alive() }
 
+@derive(Copy)
 pub struct Closed {}
 
 /// Append a complete sequence of records; an empty write does nothing.

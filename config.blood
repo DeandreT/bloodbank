@@ -86,6 +86,7 @@ pub fn Server.close(move s: Server) {
     engine.close()
 }
 
+@derive(Copy)
 pub struct ShortRandomRead {}
 
 priv fn fresh() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno, ShortRandomRead } {
