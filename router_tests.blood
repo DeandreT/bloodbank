@@ -1,0 +1,270 @@
+namespace afferent
+
+@derive(std.Json)
+priv struct Reading { pub count: u64 }
+
+@derive(http.Query)
+priv struct Search { pub term: str }
+
+priv layer Observatory(site: str): Handlers {
+    fn enter(name: str, req: http.Request, mut ctx: Context) fails { http.Answered } {
+        if name == "guard" && req.bearer().is_none() { fail reject(401) }
+        let trace = ctx.extensions.get("trace") ?? ""
+        trace.push(name)
+        ctx.extensions.insert("trace", move trace)
+    }
+
+    fn leave(name: str, _ctx: Context, move result: http.Outcome) -> http.Outcome {
+        match move result {
+            .Reply(answer) => {
+                let trace = answer.header("X-Exit") ?? ""
+                trace.push(name)
+                .Reply(answer.with_header("X-Exit", trace))
+            },
+            other => move other,
+        }
+    }
+
+    fn handle(name: str, req: http.Request, ctx: Context) -> http.Outcome fails { http.Answered } {
+        if name == "put" {
+            let record = json<Reading>(req)?
+            return .Reply(http.Response.json(201, record))
+        }
+        if name == "search" {
+            let fields = form<Search>(req)?
+            return .Reply(http.Response.ok(fields.term.clone()))
+        }
+        if name == "detail" {
+            let n = ctx.number("id")?
+            return .Reply(http.Response.ok("$site/$n"))
+        }
+        if name == "file" { return .Reply(http.Response.ok(ctx.param("file")?)) }
+        if name == "echo" { return .Reply(http.Response.ok(text(req)?)) }
+        if name == "nested" {
+            let region = ctx.param("region")?
+            let id = ctx.param("id")?
+            return .Reply(http.Response.ok("$region:$id:${ctx.path}"))
+        }
+        if name == "trace" { return .Reply(http.Response.ok(ctx.extension("trace")?)) }
+        if name == "head" { return .Reply(http.Response.empty(202)) }
+        if name == "blocked" { return .Reply(http.Response.empty(405).with_header("Allow", ctx.allow)) }
+        if name == "updates" {
+            let rows = [http.SseEvent { event: "tick", id: "8", data: "red\nblue", retry: .Some(1000) }]
+            return .Reply(replay(rows)?)
+        }
+        .Reply(http.Response.ok(name.clone()))
+    }
+}
+
+test "path specificity precedes method and HEAD prefers an explicit endpoint" {
+    let app = Router.new()
+    app.route(.Get, "/stations/{id}", "detail")?
+    app.route(.Post, "/stations/new", "create")?
+    provide { Observatory("ridge") } {
+        assert app.call(http.TestReq.get("/unknown")).status == 404
+        let wrong = app.call(http.TestReq.get("/stations/new"))
+        assert wrong.status == 405
+        assert (wrong.header("allow") ?? "") == "POST"
+        assert app.call(http.TestReq.post("/stations/new")).body_text()? == "create"
+        let detail = app.call(http.TestReq.get("/stations/42?tag=moss"))
+        assert detail.body_text()? == "ridge/42"
+        let head = app.call(http.TestReq.head("/stations/42"))
+        assert head.status == 200
+        assert head.body.is_empty()
+        let denied = app.call(http.TestReq.delete("/stations/42"))
+        assert (denied.header("Allow") ?? "") == "GET, HEAD"
+        app.route(.Head, "/stations/{id}", "head")?
+        assert app.call(http.TestReq.head("/stations/42")).status == 202
+        assert app.call(http.TestReq.get("/stations/42/")).status == 404
+        assert app.call(http.TestReq.get("/stations/xx")).status == 400
+        assert app.call(http.TestReq.get("/stations/18446744073709551616")).status == 400
+    }
+}
+
+test "wildcards require a nonempty suffix and decode percent escapes exactly once" {
+    let app = Router.new()
+    app.shorthand(.Get, "/logs/*file", "file")?
+    app.shorthand(.Get, "/samples/:id", "detail")?
+    provide { Observatory("lake") } {
+        assert app.call(http.TestReq.get("/logs")).status == 404
+        assert app.call(http.TestReq.get("/logs/")).status == 404
+        assert app.call(http.TestReq.get("/logs/a+b/d%2Fe/%2520")).body_text()? == "a+b/d/e/%20"
+        assert app.call(http.TestReq.get("/logs/%FF")).status == 400
+        assert app.call(http.TestReq.get("/samples/%37")).body_text()? == "lake/7"
+    }
+}
+
+test "nested routes strip the mount, retain outer captures and scope fallback" {
+    let child = Router.new()
+    child.route(.Get, "/", "home")?
+    child.route(.Get, "/data/{id}", "nested")?
+    child.missing = .Some("local")
+    let app = Router.new()
+    app.missing = .Some("global")
+    app.disallowed = .Some("blocked")
+    app.nest("/zone/{region}", child)?
+    provide { Observatory("ridge") } {
+        assert app.call(http.TestReq.get("/zone/north")).body_text()? == "home"
+        assert app.call(http.TestReq.get("/zone/north/")).body_text()? == "local"
+        assert app.call(http.TestReq.get("/zone/north/data/r%2Fs?x=1")).body_text()? == "north:r/s:/data/r%2Fs"
+        assert app.call(http.TestReq.get("/outside")).body_text()? == "global"
+        assert app.call(http.TestReq.put("/zone/north")).status == 405
+    }
+}
+
+test "ambiguous registration and failed mounts are atomic" {
+    let app = Router.new()
+    app.route(.Get, "/bin/{id}", "detail")?
+    assert (try app.route(.Get, "/bin/{name}", "item")).is_err()
+    assert (try app.route(.Get, "/bin/{id}", "item")).is_err()
+    for bad in ["relative", "/{*rest}/more", "/{id}/{id}", "/{}", "/{*}", "/x/{bad", "/:a"] {
+        assert (try app.route(.Get, bad, "item")).is_err()
+    }
+    let child = Router.new()
+    child.route(.Get, "/fixed", "new")?
+    child.route(.Get, "/{id}", "item")?
+    assert (try app.nest("/bin", child)).is_err()
+    provide { Observatory("lake") } {
+        assert app.call(http.TestReq.get("/bin/fixed")).status == 400
+    }
+}
+
+test "middleware unwinds only entered layers and route guards leave misses alone" {
+    let app = Router.new()
+    app.route(.Get, "/locked", "trace")?
+    app.wrap_routes("guard")
+    app.route(.Get, "/open", "trace")?
+    app.wrap("A")
+    app.wrap("B")
+    provide { Observatory("lake") } {
+        let blocked = app.call(http.TestReq.get("/locked"))
+        assert blocked.status == 401
+        assert (blocked.header("X-Exit") ?? "") == "AB"
+        let allowed = app.call(http.TestReq.get("/locked").bearer("sample"))
+        assert allowed.body_text()? == "BAguard"
+        assert (allowed.header("X-Exit") ?? "") == "guardAB"
+        assert app.call(http.TestReq.get("/open")).body_text()? == "BA"
+        assert app.call(http.TestReq.get("/elsewhere")).status == 404
+    }
+}
+
+test "JSON distinguishes absent media, bad syntax, invalid data and structured suffixes" {
+    let app = Router.new()
+    app.route(.Post, "/readings", "put")?
+    provide { Observatory("lake") } {
+        assert app.call(http.TestReq.post("/readings").body_text("{}")).status == 415
+        assert app.call(http.TestReq.post("/readings").header("Content-Type", "text/json").body_text("{}")).status == 415
+        assert app.call(http.TestReq.post("/readings").body_json("{")).status == 400
+        assert app.call(http.TestReq.post("/readings").body_json(r#"{"count":2} false"#)).status == 400
+        assert app.call(http.TestReq.post("/readings").body_json(r#"{"count":"two"}"#)).status == 422
+        let request = http.TestReq.post("/readings").header("Content-Type", "Application/reading+JSON; charset=utf-8")
+        let saved = app.call(request.body_text(r#"{"count":2}"#))
+        assert saved.status == 201
+        assert saved.json<Reading>()?.count == 2
+    }
+}
+
+test "forms decode plus, reject duplicates and require content type for writes" {
+    let app = Router.new()
+    app.route(.Get, "/find", "search")?
+    app.route(.Post, "/find", "search")?
+    provide { Observatory("lake") } {
+        assert app.call(http.TestReq.get("/find?term=hot+rock")).body_text()? == "hot rock"
+        assert app.call(http.TestReq.get("/find?term=a&term=b")).status == 400
+        assert app.call(http.TestReq.post("/find").body_text("term=a")).status == 415
+        let req = http.TestReq.post("/find").header("Content-Type", "application/x-www-form-urlencoded")
+        assert app.call(req.body_text("term=a%2Bb")).body_text()? == "a+b"
+    }
+}
+
+test "collector checks each chunk before appending and preserves the exact boundary" {
+    let body = Collector.new(5)
+    body.append("ab")?
+    body.append("")?
+    body.append("cde")?
+    let status: u16 = try {
+        body.append("x")?
+        200
+    } catch {
+        http.Answered { answer } => answer.status,
+    }
+    assert status == 413
+    assert std.text.from_utf8(body.finish())? == "abcde"
+    let app = Router.new()
+    app.limit = 5
+    app.route(.Post, "/", "ok")?
+    provide { Observatory("lake") } {
+        assert app.call(http.TestReq.post("/").body_text("12345")).status == 200
+        assert app.call(http.TestReq.post("/").body_text("123456")).status == 413
+        app.route(.Post, "/echo", "echo")?
+        let exact = http.TestReq.post("/echo").header("Transfer-Encoding", "chunked")
+        let over = http.TestReq.post("/echo").header("Transfer-Encoding", "chunked")
+        assert app.call(exact.body_text("2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n")).body_text()? == "abcde"
+        assert app.call(over.body_text("2\r\nab\r\n4\r\ncdef\r\n0\r\n\r\n")).status == 413
+    }
+}
+
+test "events preserve multiline data and reject newline injection" {
+    let app = Router.new()
+    app.route(.Get, "/updates", "updates")?
+    provide { Observatory("lake") } {
+        let res = app.call(http.TestReq.get("/updates"))
+        assert res.status == 200
+        assert (res.header("cache-control") ?? "") == "no-cache"
+        let parser = http.SseParser.new()
+        let at: u64 = 0
+        let event = parser.step(res.body, mut at)? ?? http.SseEvent {}
+        assert event.data == "red\nblue"
+        assert event.id == "8"
+        assert event.event == "tick"
+    }
+    let bad = [http.SseEvent { id: "line\nid: x" }]
+    assert (try replay(bad)).is_err()
+    assert (try redirect("/here\r\nBad: yes")).is_err()
+}
+
+priv fn upgrade_request(key: str) -> http.Request fails { std.Malformed } {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("GET /listen HTTP/1.1\r\nHost: sample.local\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n")
+    wire.push_str("Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Protocol: a, b\r\n\r\n")
+    let at: u64 = 0
+    let .Whole { req } = http.next_request(wire.view_of(), mut at, 1024) else { fail std.Malformed { at } }
+    http.Request.from_wire(req, move wire)
+}
+
+test "upgrade validates nonce and selects by server preference" {
+    let key = "AAECAwQFBgcICQoLDA0ODw=="
+    let req = upgrade_request(key)?
+    let protocols = ["b", "a"]
+    let decision = websocket(req, http.FlightId.new(9), protocols)?
+    let .Upgrade { head, flight } = move decision else {
+        assert false
+        return
+    }
+    assert head.status == 101
+    assert (head.header("sec-websocket-accept") ?? "") == http.websocket_accept_key(key)
+    assert (head.header("sec-websocket-protocol") ?? "") == "b"
+    assert flight.raw() == 9
+    let bad = upgrade_request("YQ==")?
+    assert (try websocket(bad, http.FlightId.new(), protocols)).is_err()
+}
+
+test "buffered HTTP/2 dispatch keeps path semantics and refuses conflicting framing" {
+    let app = Router.new()
+    app.route(.Get, "/s/{id}", "detail")?
+    let message = http.H2Message { headers: [
+        http.H2Field.new(":method", "GET"),
+        http.H2Field.new(":scheme", "https"),
+        http.H2Field.new(":authority", "samples.local"),
+        http.H2Field.new(":path", "/s/12"),
+    ] }
+    provide { Observatory("cliff") } {
+        let reply = app.respond_h2(message)
+        assert std.text.from_utf8(reply.body)? == "cliff/12"
+        assert reply.headers[0].named(":status")
+        assert std.text.from_utf8(reply.headers[0].value)? == "200"
+        message.headers.push(http.H2Field.new("content-length", "5"))
+        let refused = app.respond_h2(message)
+        assert std.text.from_utf8(refused.headers[0].value)? == "400"
+    }
+}

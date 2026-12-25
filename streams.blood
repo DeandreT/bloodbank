@@ -1,0 +1,59 @@
+namespace afferent
+
+/// Subscribe on the current reactor. A missing hub or exhausted subscription budget rejects.
+pub fn events(ctx: Context, topic: str, config: http.SseConfig = http.SseConfig {})
+    -> http.Outcome needs { http.SseHub } fails { http.Answered } {
+    if !http.SseHub.subscribe(ctx.meta.conn_id, topic) { fail reject(503) }
+    .Sse { head: http.ResponseHead.sse(), config }
+}
+
+/// A finite event source, also useful for replaying a batch after reconnect.
+pub fn replay(batch: [http.SseEvent]) -> http.Response fails { http.Answered } {
+    let out = std.bytes.Bytes.new()
+    for item in batch {
+        if item.event.contains("\r") || item.event.contains("\n") || item.id.contains("\r")
+            || item.id.contains("\n") || std.bytes.find_byte(item.id, 0, item.id.len(), 0) < item.id.len() {
+            fail reject(500)
+        }
+        if item.retry is .Some(ms) {
+            out.push_str("retry: $ms\n")
+        }
+        http.sse_event(mut out, item.event, item.id, item.data)
+    }
+    http.Response.bytes(200, std.bytes.Bytes.into_vec(move out))
+        .with_content_type("text/event-stream; charset=utf-8")
+        .with_header("Cache-Control", "no-cache")
+}
+
+priv fn handshake(key: str, protocol: str) -> http.ResponseHead fails { http.InvalidHeader } {
+    let head = http.ResponseHead.new(101)
+    head = head.with_header("Connection", "Upgrade")?
+    head = head.with_header("Upgrade", "websocket")?
+    head = head.with_header("Sec-WebSocket-Accept", http.websocket_accept_key(key))?
+    if !protocol.is_empty() { head = head.with_header("Sec-WebSocket-Protocol", protocol)? }
+    head
+}
+
+/// Protocols are in server preference order. The flight tag reaches Handlers.upgraded.
+pub fn websocket(req: http.Request, flight: http.FlightId, protocols: [str]) -> http.Outcome fails { http.Answered } {
+    if !(req.method() is .Get) { fail http.Answered { answer: http.Response.wrong_method("GET") } }
+    let .Some(upgrade) = req.head.upgrade_protocol(req.rx.view_of()) else { fail reject(400) }
+    if std.text.ascii_lower_str(upgrade) != "websocket" || header(req, "sec-websocket-version")? != "13" {
+        fail reject(400)
+    }
+    let key = header(req, "sec-websocket-key")?
+    let nonce = std.enc.base64_decode_vec(key, .Standard) catch { _ => fail reject(400) }
+    if nonce.len() != 16 { fail reject(400) }
+    let selected = ""
+    if req.header("sec-websocket-protocol") is .Some(raw) {
+        let offers = raw.split(",")
+        for protocol in protocols {
+            for offer in offers {
+                if protocol == offer.trim() { selected = protocol.clone() }
+            }
+            if !selected.is_empty() { break }
+        }
+    }
+    let head = handshake(key, selected) catch { _ => fail reject(500) }
+    .Upgrade { head: move head, flight }
+}
