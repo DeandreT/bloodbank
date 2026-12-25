@@ -1,0 +1,197 @@
+namespace styptic
+
+pub linear struct Directory {
+    priv name: str,
+    priv id: std.sys.FileId,
+}
+
+/// A file name with an independent cleanup obligation.
+pub linear struct Path {
+    priv name: str,
+    priv id: std.sys.FileId,
+    priv temporary: bool,
+}
+
+pub linear struct File {
+    priv entry: Path,
+    priv fd: std.os.Fd,
+}
+
+priv fn identity(st: std.sys.Stat, kind: std.sys.FileKind, name: str) -> std.sys.FileId
+    fails { std.sys.IoError } {
+    if st.kind != kind { fail std.sys.io(.Denied, name) }
+    let .Some(id) = st.file_id() else { fail std.sys.io(.Invalid, name) }
+    id
+}
+
+priv fn own_directory(name: str) -> Directory needs { std.sys.Fs } fails { std.sys.IoError } {
+    errdefer { let _ = try std.sys.Fs.remove(name) }
+    let id = identity(std.sys.Fs.stat(name)?, .Dir, name)?
+    Directory { name: name.clone(), id }
+}
+
+pub fn Directory.path(d: Directory) -> str { d.name.clone() }
+
+pub fn Directory.keep(move d: Directory) -> str {
+    let Directory { name, id: _ } = d
+    name
+}
+
+pub fn Directory.close(move d: Directory) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Directory { name, id } = d
+    let st = std.sys.Fs.stat(name) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        e => fail e,
+    }
+    if identity(st, .Dir, name)? != id || std.sys.Fs.resolve(name)? != name {
+        fail std.sys.io(.Denied, name)
+    }
+    std.sys.Fs.remove_tree(name)?
+}
+
+pub fn Directory.close_quiet(move d: Directory) needs { std.sys.Fs } {
+    let _ = try Directory.close(move d)
+}
+
+priv fn own_file(name: str, move fd: std.os.Fd) -> File
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    errdefer { let _ = try std.sys.Fs.remove(name) }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let id = identity(std.sys.Fs.stat_fd(fd)?, .File, name)?
+    let entry = Path { name: name.clone(), id, temporary: true }
+    File { entry: move entry, fd: move fd }
+}
+
+pub fn Path.path(p: Path) -> str { p.name.clone() }
+
+pub fn Path.keep(move p: Path) -> str {
+    let Path { name, id: _, temporary: _ } = p
+    name
+}
+
+priv fn verify(name: str, id: std.sys.FileId) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if identity(std.sys.Fs.stat(name)?, .File, name)? != id {
+        fail std.sys.io(.Denied, name)
+    }
+}
+
+pub fn Path.close(move p: Path) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Path { name, id, temporary } = p
+    if temporary {
+        verify(name, id) catch {
+            std.sys.IoError { kind: .NotFound, .. } => return,
+            e => fail e,
+        }
+        std.sys.Fs.remove(name)?
+    }
+}
+
+pub fn Path.close_quiet(move p: Path) needs { std.sys.Fs } {
+    let _ = try Path.close(move p)
+}
+
+priv fn publishable(p: Path, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !p.temporary || dest.is_empty() || std.text.find_byte_in(dest, 0, dest.len(), 0) < dest.len() {
+        fail std.sys.io(.Invalid, dest)
+    }
+    verify(p.name, p.id)?
+}
+
+/// Publish by rename. A failed rename leaves the cleanup obligation unchanged.
+pub fn Path.persist(mut p: Path, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    publishable(p, dest)?
+    std.sys.Fs.rename(p.name, dest)?
+    p.name = dest.clone()
+    p.temporary = false
+}
+
+/// Publish by exclusive link. Some(error) means the new name is live but the old
+/// one still needs cleanup. The owner continues to track that old name.
+pub fn Path.persist_new(mut p: Path, dest: str) -> Option<std.sys.IoError>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    publishable(p, dest)?
+    std.sys.Fs.link_os(std.path.OsPath.from_str(p.name), std.path.OsPath.from_str(dest))?
+    std.sys.Fs.remove(p.name) catch { e => return .Some(e) }
+    p.name = dest.clone()
+    p.temporary = false
+    .None
+}
+
+pub fn File.path(f: File) -> str { f.entry.path() }
+
+pub fn File.write_all(f: File, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(f.fd, bytes)?
+}
+
+pub fn File.read_exact_at(f: File, offset: u64, len: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_exact_at(f.fd, offset, len)?
+}
+
+pub fn File.sync(f: File, mode: std.os.SyncMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync(f.fd, mode)?
+}
+
+/// An independent offset, checked against the original open file.
+pub fn File.reopen(f: File) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(f.entry.name, .ReadWriteNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if identity(std.sys.Fs.stat_fd(fd)?, .File, f.entry.name)? != f.entry.id {
+        fail std.sys.io(.Denied, f.entry.name)
+    }
+    move fd
+}
+
+pub fn File.persist(mut f: File, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    f.entry.persist(dest)?
+}
+
+pub fn File.persist_new(mut f: File, dest: str) -> Option<std.sys.IoError>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    f.entry.persist_new(dest)?
+}
+
+pub fn File.into_parts(move f: File) -> (Path, std.os.Fd) {
+    let File { entry, fd } = f
+    (move entry, move fd)
+}
+
+pub fn File.keep(move f: File) -> (str, std.os.Fd) {
+    let File { entry, fd } = f
+    (Path.keep(move entry), move fd)
+}
+
+/// Unlink a temporary name or release a published descriptor.
+pub fn File.into_fd(move f: File) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let File { entry, fd } = f
+    if entry.temporary {
+        // Retry cleanup after closing on hosts that forbid unlinking open files.
+        try {
+            verify(entry.name, entry.id)?
+            std.sys.Fs.remove(entry.name)?
+        } catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                Path.close_quiet(move entry)
+                fail e
+            },
+        }
+    }
+    let _ = Path.keep(move entry)
+    move fd
+}
+
+pub fn File.close(move f: File) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let File { entry, fd } = f
+    std.sys.Fs.close(move fd) catch {
+        e => {
+            Path.close_quiet(move entry)
+            fail e
+        },
+    }
+    Path.close(move entry)?
+}
+
+pub fn File.close_quiet(move f: File) needs { std.sys.Fs } {
+    let _ = try File.close(move f)
+}

@@ -1,0 +1,61 @@
+namespace styptic
+
+test "spool overwrites in memory then crosses its limit with the cursor intact" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/work")?
+        let s = Spool.new_in("/work", 4)
+        defer Spool.close_quiet(move s)
+        s.write_all("abcd")?
+        assert !s.rolled()
+        s.seek(2)?
+        s.write_all("X")?
+        s.write_all("YZ")?
+        assert s.rolled()
+        assert s.position() == 5
+        assert std.sys.Fs.list("/work")?.is_empty()
+        s.seek(0)?
+        let buf = std.bytes.Bytes.new()
+        assert s.read(3, mut buf)? == 3
+        assert s.read(9, mut buf)? == 2
+        assert s.read(1, mut buf)? == 0
+        assert buf.to_str()? == "abXYZ"
+        s.set_len(1)?
+        assert s.len()? == 1
+        assert s.position() == 5
+        assert s.rolled()
+    }
+}
+
+test "spool preserves data and cursor on failed roll" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = Spool.new_in("/missing", 3)
+        defer Spool.close_quiet(move s)
+        s.write_all("abc")?
+        assert (try s.write_all("d")).is_err()
+        assert !s.rolled()
+        assert s.position() == 3
+        s.seek(0)?
+        let out = std.bytes.Bytes.new()
+        assert s.read(8, mut out)? == 3
+        assert out.to_str()? == "abc"
+    }
+}
+
+test "sparse writes zero fill and an explicit roll is idempotent" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/work")?
+        let s = Spool.new_in("/work", 8)
+        defer Spool.close_quiet(move s)
+        s.seek(2)?
+        s.write_all("z")?
+        s.set_len(4)?
+        s.roll()?
+        s.roll()?
+        s.seek(0)?
+        let buf = std.bytes.Bytes.new()
+        assert s.read(10, mut buf)? == 4
+        assert buf.to_str()? == "\x00\x00z\x00"
+        assert (try s.seek(std.u64.MAX)).is_err()
+        assert s.position() == 4
+    }
+}
