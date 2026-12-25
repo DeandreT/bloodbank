@@ -1,0 +1,126 @@
+namespace efferent
+
+@derive(std.Json)
+priv struct Parcel {
+    pub count: u64,
+}
+
+test "canonical paths treat user input as one segment and append duplicate query keys" {
+    let base = Client.new().get("https://PINE.invalid:443/a?q=0#private")?
+    let r = base.with_segment("b/é?")?.with_query("q", "+ &").with_query("q", "")
+    assert r.wire.url == "https://pine.invalid/a/b%2F%C3%A9%3F?q=0&q=%2B+%26&q="
+}
+
+test "refuse unsupported destinations and path traversal" {
+    let c = Client.new()
+    for url in ["http://pine.invalid", "file:///tmp/a", "https://user:pass@pine.invalid", "https://pine.invalid:0", "/local"] {
+        let result = try c.get(url)
+        assert result.err() == .Some(Error.Url)
+    }
+    for segment in [".", "..", ""] {
+        let r = c.get("https://pine.invalid")?
+        let result = try r.with_segment(segment)
+        assert result.err() == .Some(Error.Url)
+    }
+}
+
+test "defaults stay on their origin and explicit headers replace or append" {
+    let c = Client.new().with_default("https://pine.invalid", "X-Note", "first")?
+    let r = c.get("https://pine.invalid/a")?.with_header("x-note", "next")?.with_added_header("X-Note", "last")?
+    let fields = r.wire.headers.get_all("X-NOTE")
+    assert fields.len() == 2
+    assert fields[0] == "next"
+    assert fields[1] == "last"
+    let other = c.get("https://pine.invalid:444/a")?
+    assert other.wire.headers.is_empty()
+    let signed = other.with_basic("a", "b")?
+    assert signed.wire.headers.get("authorization") == .Some("Basic YTpi")
+}
+
+test "reject injected values, framing overrides and ambiguous credentials" {
+    let c = Client.new()
+    for name in ["bad name", "HoSt", "content-length", "Transfer-Encoding", "Proxy-Authorization"] {
+        let r = c.get("https://pine.invalid")?
+        let result = try r.with_header(name, "x")
+        assert result.err() == .Some(Error.Header)
+    }
+    let a = c.get("https://pine.invalid")?
+    let b = c.get("https://pine.invalid")?
+    let d = c.get("https://pine.invalid")?
+    assert (try a.with_header("X-Test", "first\r\nsecond")).is_err()
+    assert (try b.with_bearer("bad token")).is_err()
+    assert (try d.with_basic("a:b", "c")).is_err()
+}
+
+test "forms preserve order and JSON bodies round trip through a synthetic responder" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let c = Client.new()
+        let fields = [std.url.Param { key: "a", value: "x y" }, std.url.Param { key: "a", value: "+" }]
+        let form = c.post("https://pine.invalid")?.with_form(fields)?
+        assert form.wire.body == http.ClientBody.Bytes(std.bytes.of_str("a=x+y&a=%2B"))
+        assert form.wire.headers.get("content-type") == .Some("application/x-www-form-urlencoded")
+        http.ClientStubCtrl.on_json(.Post, "/parcel", 201, Parcel { count: 7 })
+        let request = c.post("https://pine.invalid/parcel")?.with_json(Parcel { count: 4 })?
+        let response = request.send()?
+        let parcel: Parcel = response.json()?
+        assert parcel.count == 7
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("content-type") == .Some("application/json")
+        assert sent[0].body == http.ClientBody.Bytes(std.bytes.of_str("{\"count\":4}"))
+    }
+}
+
+test "multipart preserves two binary chunks and exact MIME framing" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/upload", 202, "queued")
+        let part = Part { name: "sample", filename: .Some("data.bin") }
+        let index: u64 = 0
+        let form = Multipart.new("pine_32")?.with_stream(part) {
+            index += 1
+            if index == 1 { .Some([0, 255]) }
+            else if index == 2 { .Some([128, 13, 10]) }
+            else { .None }
+        }?
+        let r = Client.new().post("https://pine.invalid/upload")?.with_multipart(move form)?
+        let response = r.send()?
+        assert response.head.status == 202
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("content-type") == .Some("multipart/form-data; boundary=pine_32")
+        let expected = std.bytes.of_str("--pine_32\r\nContent-Disposition: form-data; name=\"sample\"; filename=\"data.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+        expected.push_bytes([0, 255, 128, 13, 10])
+        expected.push_bytes(b"\r\n--pine_32--\r\n")
+        assert sent[0].body == http.ClientBody.Bytes(move expected)
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "multipart detects a delimiter split across chunks and rejects invalid metadata" {
+    let part = Part { name: "blob" }
+    let index: u64 = 0
+    let form = Multipart.new("branch")?
+    let collision = try form.with_stream(part) {
+        index += 1
+        if index == 1 { .Some(std.bytes.of_str("data\r\n--br")) }
+        else if index == 2 { .Some(std.bytes.of_str("anch")) }
+        else { .None }
+    }
+    assert collision.err() == .Some(Error.Multipart)
+    assert (try Multipart.new("a\rb")).is_err()
+    let bad = Part { name: "x", filename: .Some("a\"\r\nBad: yes") }
+    let f = Multipart.new("x")?
+    assert (try f.with_part(bad, b"abc")).is_err()
+    let small = Multipart.new("x", 9)?
+    assert (try small.with_part(part, b"x")).err() == .Some(Error.TooLarge)
+}
+
+test "stream upload stops reading when it exceeds its byte budget" {
+    let c = Client.new(Policy { max_upload_bytes: 3 })
+    let r = c.post("https://pine.invalid")?
+    let calls: u64 = 0
+    let result = try r.with_stream("application/octet-stream") {
+        calls += 1
+        .Some([0, 1])
+    }
+    assert result.err() == .Some(Error.TooLarge)
+    assert calls == 2
+}

@@ -1,0 +1,77 @@
+namespace efferent
+
+pub struct Multipart {
+    priv boundary: str,
+    priv limit: u64,
+    priv data: Vec<u8>,
+}
+
+pub struct Part {
+    pub name: str,
+    pub filename: Option<str> = .None,
+    pub media: str = "application/octet-stream",
+}
+
+/// Use a distinct ASCII token for each encoded form.
+pub fn Multipart.new(boundary: str, limit: u64 = 16_777_216) -> Multipart fails { Error } {
+    if boundary.is_empty() || boundary.len() > 70 { fail .Multipart }
+    for i in 0..boundary.len() {
+        let b = boundary.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_') {
+            fail .Multipart
+        }
+    }
+    Multipart { boundary: boundary.clone(), limit, data: [] }
+}
+
+priv fn valid_parameter(text: str) -> bool {
+    !text.is_empty() && !text.contains("\"") && !text.contains("\\") &&
+        !text.contains("\t") && http.is_valid_header("Content-Disposition", text)
+}
+
+/// The boundary check runs over the joined bytes, including chunk seams.
+priv fn start_part(mut form: Multipart, part: Part) fails { Error } {
+    if !valid_parameter(part.name) || !http.is_valid_header("Content-Type", part.media) || !part.media.contains("/") {
+        fail .Multipart
+    }
+    let head = "--${form.boundary}\r\nContent-Disposition: form-data; name=\"${part.name}\""
+    if part.filename is .Some(file) {
+        if !valid_parameter(file) { fail .Multipart }
+        head.push("; filename=\"$file\"")
+    }
+    head.push("\r\nContent-Type: ${part.media}\r\n\r\n")
+    append_limited(mut form.data, head, form.limit)?
+}
+
+priv fn finish_part(mut form: Multipart, start: u64) fails { Error } {
+    let delimiter = "--${form.boundary}"
+    if std.bytes.find(form.data, start, form.data.len(), delimiter) < form.data.len() {
+        fail .Multipart
+    }
+    append_limited(mut form.data, b"\r\n", form.limit)?
+}
+
+pub fn Multipart.with_part(move form: Multipart, part: Part, data: [u8]) -> Multipart fails { Error } {
+    start_part(mut form, part)?
+    let start = form.data.len()
+    append_limited(mut form.data, data, form.limit)?
+    finish_part(mut form, start)?
+    form
+}
+
+pub fn Multipart.with_stream(move form: Multipart, part: Part, next: () -> Option<Vec<u8>>) -> Multipart fails { Error } {
+    start_part(mut form, part)?
+    let start = form.data.len()
+    loop {
+        let .Some(chunk) = next() else { break }
+        append_limited(mut form.data, chunk, form.limit)?
+    }
+    finish_part(mut form, start)?
+    form
+}
+
+pub fn Request.with_multipart(move r: Request, move form: Multipart) -> Request fails { Error } {
+    let Multipart { boundary, limit, data } = move form
+    append_limited(mut data, "--$boundary--\r\n", limit)?
+    r.with_bytes(move data, "multipart/form-data; boundary=$boundary")?
+}
