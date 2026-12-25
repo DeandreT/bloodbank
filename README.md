@@ -28,7 +28,7 @@ exit, use `bloodfilm.bail("out of stock")?` or `fail bloodfilm.Error.new(text)`.
 ## Keep application data through recovery
 
 ```blood
-@derive(std.Show)
+@derive(Copy, Show)
 pub struct BadRow { pub line: u64 }
 
 pub fn decode(line: u64) -> str fails { BadRow } {

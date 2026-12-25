@@ -1,6 +1,6 @@
 namespace bloodfilm
 
-@derive(std.Show)
+@derive(Copy, Show)
 priv struct Rejected {
     priv row: u64,
 }
