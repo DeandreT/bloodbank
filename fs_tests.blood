@@ -158,3 +158,79 @@ test "raw names survive enumeration and append descriptors reject positional wri
         unlink_at(root, leaf, .Entry)?
     }
 }
+
+priv fn compete(src: std.os.DirFd, leaf: str, dst: std.os.DirFd) -> i32 needs { Unix } {
+    match try rename_noreplace_at(src, leaf, dst, "chosen") {
+        .Ok(_) => 0,
+        .Err(e) => e.code,
+    }
+}
+
+@target(os: "linux")
+test "concurrent create-only moves retain the losing file and publish exactly one winner" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, Unix, std.tasks.PoolTasks } {
+        let fixture = std.r#test.TempDir.with_prefix("intima-compete")?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let root = directory(fixture.path(), .No)?
+        defer std.os.DirFd.close_quiet(move root)
+        mkdir_at(root, "stage", 448)?
+        let stage = directory_at(root, "stage", .No)?
+        defer std.os.DirFd.close_quiet(move stage)
+        std.sys.write_text(fixture.join("stage/red")?, "first payload")?
+        std.sys.write_text(fixture.join("stage/blue")?, "second payload")?
+        let red = metadata_at(stage, "red", .No)?
+        let blue = metadata_at(stage, "blue", .No)?
+        let (a, b) = scope {
+            let left = fork { compete(stage, "red", root) }
+            let right = fork { compete(stage, "blue", root) }
+            let first = std.tasks.Task.join_ok(move left)
+            let second = std.tasks.Task.join_ok(move right)
+            (first, second)
+        }
+        assert (a == 0 && b == std.os.EEXIST) || (a == std.os.EEXIST && b == 0)
+        let published = metadata_at(root, "chosen", .No)?
+        let payload = std.sys.Fs.read_text(fixture.join("chosen")?)?
+        if a == 0 {
+            assert published.inode == red.inode
+            assert payload == "first payload"
+            assert open_error(stage, "red", Open {}) == std.os.ENOENT
+            assert metadata_at(stage, "blue", .No)?.inode == blue.inode
+            assert std.sys.Fs.read_text(fixture.join("stage/blue")?)? == "second payload"
+        } else {
+            assert published.inode == blue.inode
+            assert payload == "second payload"
+            assert open_error(stage, "blue", Open {}) == std.os.ENOENT
+            assert metadata_at(stage, "red", .No)?.inode == red.inode
+            assert std.sys.Fs.read_text(fixture.join("stage/red")?)? == "first payload"
+        }
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "create-only move preserves an existing destination and its source" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, Unix } {
+        let fixture = std.r#test.TempDir.with_prefix("intima-occupied")?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let root = directory(fixture.path(), .No)?
+        defer std.os.DirFd.close_quiet(move root)
+        std.sys.write_text(fixture.join("source")?, "candidate")?
+        std.sys.write_text(fixture.join("chosen")?, "existing")?
+        let source = metadata_at(root, "source", .No)?
+        let chosen = metadata_at(root, "chosen", .No)?
+        let expected = if std.os.target() is .Linux { std.os.EEXIST } else { std.os.ENOSYS }
+        assert compete(root, "source", root) == expected
+        assert metadata_at(root, "source", .No)?.inode == source.inode
+        assert metadata_at(root, "chosen", .No)?.inode == chosen.inode
+        assert std.sys.Fs.read_text(fixture.join("source")?)? == "candidate"
+        assert std.sys.Fs.read_text(fixture.join("chosen")?)? == "existing"
+        if std.os.target() is .Linux {
+            std.os.symlinkat("missing", root, "alias")?
+            let collision = try rename_noreplace_at(root, "source", root, "alias")
+            assert collision is .Err(e) && e.code == std.os.EEXIST
+            assert metadata_at(root, "alias", .No)?.kind is .Symlink
+            let invalid_name = try rename_noreplace_at(root, "source", root, "./nested")
+            assert invalid_name is .Err(e) && e.code == std.os.EINVAL
+            assert metadata_at(root, "source", .No)?.inode == source.inode
+        }
+    }
+}

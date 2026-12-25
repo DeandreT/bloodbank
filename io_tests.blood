@@ -33,10 +33,11 @@ test "ownership passes through a scope and the peer reaches EOF after release" {
     provide { std.os.Libc, std.sys.Clock.Fixed } {
         let (writer, reader) = socket_pair(.No)?
         defer std.os.close_quiet(move reader)
-        assert wait_until(reader.borrow(), .Read, 0)?.is_none()
+        let initial = try wait_until(reader.borrow(), .Read, 0)
         let sent = with_fd<u64>(move writer) { borrowed =>
             try write(borrowed, "x")
         }?
+        assert initial is .Ok(.None)
         assert sent == 1
         let state = poll(reader.borrow(), .Read, 100)?
         assert state is .Some(r) && r.readable

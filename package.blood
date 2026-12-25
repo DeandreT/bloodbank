@@ -3,8 +3,8 @@ Package {
     toolchain: "0.0.23"
     src: "."
     caps: [.Clock, .Random]
-    test_caps: [.Env, .Fs]
+    test_caps: [.Env, .Fs, .Scheduler]
     ffi: Ffi {
-        symbols: ["getrlimit", "getppid", "pthread_self", "sched_yield", "mkfifoat"]
+        symbols: ["getrlimit", "getppid", "pthread_self", "sched_yield", "mkfifoat", "renameat2"]
     }
 }

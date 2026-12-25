@@ -54,8 +54,14 @@ pub fn store(dir: std.os.DirFd, bytes: [u8]) needs { std.os.Libc } fails { std.o
 default creation mode is `0600` (decimal 384), filtered by the process umask.
 `truncate` and `append` require write access. `directory: true` requires
 read-only access and `.Existing`. `mkdir_at`, `rename_at` and `unlink_at`
-operate on directory handles; rename may replace a destination. Linux also
-offers `fifo_at`.
+operate on directory handles; `rename_at` may replace a destination.
+
+For create-only moves, `intima.rename_noreplace_at(staging, "draft", output, "final")?`
+asks Linux to move the entry atomically with `renameat2(RENAME_NOREPLACE)`.
+An existing entry, including a dangling symlink, causes `EEXIST` and leaves
+both names intact. This call requires libc with `renameat2` (glibc 2.28 or
+later) and a filesystem supporting the flag. Kernel and filesystem errors
+propagate directly; there is no fallback to a replacing rename.
 
 `with_fd` consumes the owner and closes once on success or typed failure. A
 body error takes precedence over a closing error. Traps bypass structured
@@ -83,9 +89,10 @@ sharing the offset and file status flags.
 
 Target 64-bit Linux or macOS. `duplicate`, `identity`, `limits`, `thread_id`
 and `yield_now` fail with `ENOSYS` outside these operating systems. `fifo_at`
-fails with `ENOSYS` outside Linux. Supply `std.os.Libc` at the application
+and `rename_noreplace_at` fail with `ENOSYS` outside Linux.
+Supply `std.os.Libc` at the application
 boundary for descriptor operations. Supply `intima.Unix` for `identity`,
-`limits`, `thread_id`, `yield_now` and `fifo_at`. An application using native
+`limits`, `thread_id`, `yield_now`, `fifo_at` and `rename_noreplace_at`. An application using native
 bindings needs `ffi: Ffi {}` and must grant `allow_ffi: true` to the dependency.
 Grant `.Clock` and `.Random` for the corresponding services.
 

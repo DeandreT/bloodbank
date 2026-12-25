@@ -16,6 +16,28 @@ pub shareable extern service Unix {
     priv fn sched_yield() -> i32 fails { std.os.Errno } = "sched_yield";
     @target(os: "linux")
     priv fn mkfifoat(dir: i32, name: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifoat";
+    @target(os: "linux")
+    priv fn renameat2(
+        src: i32, old: std.ffi.CStr, dst: i32, new_name: std.ffi.CStr, flags: u32,
+    ) -> i32 fails { std.os.Errno } = "renameat2";
+}
+
+/// Atomically move one entry only if the destination is absent. Never fall back
+/// to a replacing rename, even if the filesystem rejects the flag.
+pub fn rename_noreplace_at(src: std.os.DirFd, old: [u8], dst: std.os.DirFd, new_name: [u8])
+    needs { Unix } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: std.os.ENOSYS } }
+    check_name(old)?
+    check_name(new_name)?
+    provide { std.mem.Arena } {
+        let from_name = std.ffi.CStr.from_bytes(old) catch {
+            std.Malformed {} => fail invalid(),
+        }
+        let to_name = std.ffi.CStr.from_bytes(new_name) catch {
+            std.Malformed {} => fail invalid(),
+        }
+        let _ = Unix.renameat2(src.raw_fd(), from_name, dst.raw_fd(), to_name, std.os.RENAME_NOREPLACE)?
+    }
 }
 
 pub fn fifo_at(parent: std.os.DirFd, name: [u8], mode: u32) needs { Unix } fails { std.os.Errno } {
