@@ -1,0 +1,227 @@
+namespace serotype
+
+/// Maps keep every pair in wire order, including repeated and non-text keys.
+pub enum Value {
+    Null
+    Bool(bool)
+    Signed(i64)
+    Unsigned(u64)
+    Float(f64)
+    Text(str)
+    Bytes(Vec<u8>)
+    Sequence(Vec<Value>)
+    Map(Vec<Entry>)
+    Present(Box<Value>)
+}
+
+pub struct Entry {
+    pub key: Value
+    pub value: Value
+}
+
+pub struct Error {
+    pub path: str = ""
+    pub message: str
+    pub offset: Option<u64> = .None
+}
+
+pub fn invalid(message: str) -> Error {
+    Error { message: message.clone() }
+}
+
+pub fn Error.at(e: Error, prefix: str) -> Error {
+    Error { path: "$prefix${e.path}", message: e.message.clone(), offset: e.offset }
+}
+
+@deriver(serotype.derive_write, attrs: serotype.Attributes, uses: [serotype.member, serotype.omittable, serotype.record])
+pub trait Serialize {
+    fn serialize(x: Self) -> Value from {} fails { Error }
+}
+
+@deriver(serotype.derive_read, attr_owner: serotype.Serialize, uses: [serotype.required, serotype.defaulted, serotype.skipped, serotype.check_record])
+pub trait Deserialize {
+    fn deserialize(v: Value) -> Self from {} fails { Error }
+}
+
+pub fn to_value<T: Serialize>(x: T) -> Value fails { Error } {
+    Serialize.serialize(x)?
+}
+
+pub fn from_value<T: Deserialize>(v: Value) -> T from {} fails { Error } {
+    Deserialize.deserialize<T>(v)?
+}
+
+/// Implement either direction independently for a byte format.
+pub trait Serializer {
+    fn write_value(mut sink: Self, v: Value) fails { Error }
+}
+
+pub trait Deserializer {
+    fn read_value(mut source: Self) -> Value from {} fails { Error }
+}
+
+pub fn write<S: Serializer, T: Serialize>(mut sink: S, x: T) fails { Error } {
+    Serializer.write_value(mut sink, to_value(x)?)?
+}
+
+pub fn read<D: Deserializer, T: Deserialize>(mut source: D) -> T from {} fails { Error } {
+    from_value<T>(Deserializer.read_value(mut source)?)?
+}
+
+pub fn transcode<D: Deserializer, S: Serializer>(mut source: D, mut sink: S) fails { Error } {
+    Serializer.write_value(mut sink, Deserializer.read_value(mut source)?)?
+}
+
+impl Serialize for Value {
+    fn serialize(x: Value) -> Value fails { Error } { x.clone() }
+}
+
+impl Deserialize for Value {
+    fn deserialize(v: Value) -> Value fails { Error } { v.clone() }
+}
+
+pub struct Ignored {}
+
+impl Deserialize for Ignored {
+    fn deserialize(v: Value) -> Ignored fails { Error } {
+        let _ = v
+        Ignored {}
+    }
+}
+
+/// Encode the pointee. Each decode allocates a fresh linear handle.
+pub fn shared_value<T: std.Portable + std.Shareable + Serialize>(x: std.sync.Shared<T>) -> Value fails { Error } {
+    let result: Result<Value, Error> = std.sync.Shared.with(x) { item => try to_value(item) }
+    result?
+}
+
+pub fn from_shared_value<T: std.Portable + std.Shareable + Deserialize>(v: Value) -> std.sync.Shared<T> from {} fails { Error } {
+    std.sync.Shared.new(from_value<T>(v)?)
+}
+
+impl Serialize for () {
+    fn serialize(x: ()) -> Value fails { Error } {
+        let _ = x
+        .Null
+    }
+}
+
+impl Deserialize for () {
+    fn deserialize(v: Value) -> () fails { Error } {
+        if !(v is .Null) { fail invalid("expected unit") }
+    }
+}
+
+impl<A: Serialize, B: Serialize> Serialize for (A, B) {
+    fn serialize(x: Self) -> Value fails { Error } {
+        let (a, b) = x
+        .Sequence([to_value(a)?, to_value(b)?])
+    }
+}
+
+impl<A: Deserialize, B: Deserialize> Deserialize for (A, B) {
+    fn deserialize(v: Value) -> (A, B) fails { Error } {
+        let .Sequence(items) = v else { fail invalid("expected pair") }
+        if items.len() != 2 { fail invalid("expected two elements") }
+        (from_value<A>(items[0])?, from_value<B>(items[1])?)
+    }
+}
+
+pub struct Blob { pub bytes: Vec<u8> }
+
+impl Serialize for Blob {
+    fn serialize(x: Blob) -> Value fails { Error } { .Bytes(x.bytes.clone()) }
+}
+
+impl Deserialize for Blob {
+    fn deserialize(v: Value) -> Blob fails { Error } {
+        let .Bytes(bytes) = v else { fail invalid("expected bytes") }
+        Blob { bytes }
+    }
+}
+
+impl Serialize for str {
+    fn serialize(x: str) -> Value fails { Error } { .Text(x.clone()) }
+}
+
+impl Deserialize for str {
+    fn deserialize(v: Value) -> str fails { Error } {
+        let .Text(text) = v else { fail invalid("expected text") }
+        text
+    }
+}
+
+impl Serialize for bool {
+    fn serialize(x: bool) -> Value fails { Error } { .Bool(x) }
+}
+
+impl Deserialize for bool {
+    fn deserialize(v: Value) -> bool fails { Error } {
+        let .Bool(flag) = v else { fail invalid("expected boolean") }
+        flag
+    }
+}
+
+impl<T: Serialize> Serialize for Option<T> {
+    fn serialize(x: Self) -> Value fails { Error } {
+        let .Some(item) = x else { return .Null }
+        let v = to_value(item)?
+        if v is .Null | .Present(_) { return .Present(Box.new(move v)) }
+        v
+    }
+}
+
+impl<T: Deserialize> Deserialize for Option<T> {
+    fn deserialize(v: Value) -> Option<T> fails { Error } {
+        match v {
+            .Null => .None,
+            .Present(inner) => .Some(from_value<T>(inner.view())?),
+            _ => .Some(from_value<T>(v)?),
+        }
+    }
+}
+
+impl<T: Serialize> Serialize for Vec<T> {
+    fn serialize(x: Self) -> Value fails { Error } {
+        let items: Vec<Value> = []
+        for i in 0..x.len() {
+            let item = to_value(x[i]) catch { e => fail e.at("[$i]") }
+            items.push(move item)
+        }
+        .Sequence(move items)
+    }
+}
+
+impl<T: Deserialize> Deserialize for Vec<T> {
+    fn deserialize(v: Value) -> Vec<T> fails { Error } {
+        let .Sequence(items) = v else { fail invalid("expected sequence") }
+        let result: Vec<T> = []
+        for i in 0..items.len() {
+            result.push(from_value<T>(items[i]) catch { e => fail e.at("[$i]") })
+        }
+        result
+    }
+}
+
+impl<K: std.Eq + std.Hash + Serialize, V: Serialize> Serialize for Map<K, V> {
+    fn serialize(x: Self) -> Value fails { Error } {
+        let pairs: Vec<Entry> = []
+        let keys = x.keys_view()
+        let vals = x.values_view()
+        for i in 0..x.len() {
+            pairs.push(Entry { key: to_value(keys[i])?, value: to_value(vals[i])? })
+        }
+        .Map(move pairs)
+    }
+}
+
+impl<K: std.Eq + std.Hash + Deserialize, V: Deserialize> Deserialize for Map<K, V> {
+    fn deserialize(v: Value) -> Map<K, V> fails { Error } {
+        let .Map(pairs) = v else { fail invalid("expected map") }
+        let result: Map<K, V> = Map.new()
+        for pair in pairs {
+            result.insert(from_value<K>(pair.key)?, from_value<V>(pair.value)?)
+        }
+        result
+    }
+}

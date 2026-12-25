@@ -1,0 +1,58 @@
+namespace serotype
+
+priv struct Counter { pub total: u64 = 0 }
+
+impl Visitor<u64> for Counter {
+    fn scalar(mut state: Counter, v: Value) -> u64 fails { Error } {
+        state.total += from_value<u8>(v)?.to_u64()
+        state.total
+    }
+    fn sequence(mut state: Counter, mut items: SeqAccess) -> u64 fails { Error } {
+        while SeqAccess.next<u8>(mut items)? is .Some(n) { state.total += n.to_u64() }
+        state.total
+    }
+    fn mapping(mut state: Counter, mut pairs: MapAccess) -> u64 fails { Error } {
+        while MapAccess.next_key<str>(mut pairs)? is .Some(key) {
+            if key == "add" {
+                state.total += MapAccess.next_value<u8>(mut pairs)?.to_u64()
+            } else {
+                pairs.ignore()?
+            }
+        }
+        state.total
+    }
+}
+
+test "visitor folds repeated keys and skips a nested subtree" {
+    let counter = Counter {}
+    let v: Value = .Map([
+        field("add", .Unsigned(2)),
+        field("discard", .Map([field("add", .Unsigned(255))])),
+        field("add", .Signed(4)),
+    ])
+    assert visit<u64, Counter>(mut counter, v)? == 6
+    assert visit<u64, Counter>(mut counter, .Sequence([.Unsigned(5), .Signed(1)]))? == 12
+    assert visit<u64, Counter>(mut counter, .Unsigned(3))? == 15
+}
+
+test "map access rejects misordered calls and can retry failed conversions" {
+    let pairs: Vec<Entry> = [field("one", .Unsigned(4))]
+    let a = MapAccess.new(pairs)
+    assert (try MapAccess.next_value<u64>(mut a)).is_err()
+    assert MapAccess.next_key<str>(mut a)? is .Some(key) && key == "one"
+    assert (try MapAccess.next_key<str>(mut a)).is_err()
+    assert (try MapAccess.next_value<bool>(mut a)).is_err()
+    assert MapAccess.next_value<u8>(mut a)? == 4
+    assert MapAccess.next_key<str>(mut a)?.is_none()
+    assert (try a.ignore()).is_err()
+}
+
+test "sequence advances on success only" {
+    let items: Vec<Value> = [.Null, .Text("end")]
+    let a = SeqAccess.new(items)
+    assert (try SeqAccess.next<str>(mut a)).is_err()
+    assert a.remaining() == 2
+    assert SeqAccess.next<Ignored>(mut a)?.is_some()
+    assert SeqAccess.next<str>(mut a)? is .Some(s) && s == "end"
+    assert SeqAccess.next<str>(mut a)?.is_none()
+}

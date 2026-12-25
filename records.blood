@@ -1,0 +1,72 @@
+namespace serotype
+
+pub fn field(name: str, move value: Value) -> Entry {
+    Entry { key: .Text(name.clone()), value: move value }
+}
+
+pub fn member<T: Serialize>(name: str, x: T) -> Option<Entry> fails { Error } {
+    let v = to_value(x) catch { e => fail e.at(".$name") }
+    .Some(field(name, move v))
+}
+
+pub fn omittable<T: Serialize>(name: str, x: Option<T>) -> Option<Entry> fails { Error } {
+    if x.is_none() { return .None }
+    member(name, x)?
+}
+
+pub fn record(move members: Vec<Option<Entry>>) -> Value {
+    let pairs: Vec<Entry> = []
+    for item in members {
+        if item is .Some(pair) { pairs.push(move pair) }
+    }
+    .Map(move pairs)
+}
+
+pub fn check_record(v: Value) fails { Error } {
+    if !(v is .Map(_)) { fail invalid("expected record") }
+}
+
+pub fn lookup(v: Value, name: str, alias: str) -> Option<Value> fails { Error } {
+    let .Map(pairs) = v else { fail invalid("expected record") }
+    let result: Option<Value> = .None
+    for pair in pairs {
+        let .Text(key) = pair.key else { continue }
+        if key == name || (alias != "" && key == alias) {
+            if result.is_some() { fail invalid("duplicate field").at(".$name") }
+            result = .Some(pair.value.clone())
+        }
+    }
+    result
+}
+
+pub fn required<T: Deserialize>(v: Value, name: str, alias: str) -> T from {} fails { Error } {
+    let .Some(item) = lookup(v, name, alias)? else { fail invalid("missing field").at(".$name") }
+    from_value<T>(item) catch { e => fail e.at(".$name") }
+}
+
+pub fn defaulted<T: Deserialize + std.Default>(v: Value, name: str, alias: str) -> T from {} fails { Error } {
+    let .Some(item) = lookup(v, name, alias)? else { return std.Default.default<T>() }
+    from_value<T>(item) catch { e => fail e.at(".$name") }
+}
+
+pub fn skipped<T: std.Default>() -> T from {} { std.Default.default<T>() }
+
+/// Preserve additional fields, including duplicates, for later re-emission.
+pub fn extras(v: Value, known: Vec<str>) -> Vec<Entry> fails { Error } {
+    let .Map(pairs) = v else { fail invalid("expected record") }
+    let rest: Vec<Entry> = []
+    for pair in pairs {
+        if pair.key is .Text(name) {
+            if known.contains(name) { continue }
+        }
+        rest.push(pair.clone())
+    }
+    rest
+}
+
+pub fn deny_unknown(v: Value, known: Vec<str>) fails { Error } {
+    let rest = extras(v, known)?
+    if rest.is_empty() { return }
+    let .Text(name) = rest[0].key else { fail invalid("expected field name") }
+    fail invalid("unknown field").at(".$name")
+}

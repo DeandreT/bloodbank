@@ -1,0 +1,80 @@
+namespace serotype
+
+/// Borrow a sequence or a map for the duration of a visit.
+@derive(Copy)
+pub struct SeqAccess {
+    priv items: [Value]
+    priv pos: u64
+}
+
+pub fn SeqAccess.new(items: [Value]) -> SeqAccess {
+    SeqAccess { items, pos: 0 }
+}
+
+pub fn SeqAccess.remaining(a: SeqAccess) -> u64 { a.items.len() - a.pos }
+
+pub fn SeqAccess.next<T: Deserialize>(mut a: SeqAccess) -> Option<T> from {} fails { Error } {
+    if a.remaining() == 0 { return .None }
+    let i = a.pos
+    let item = from_value<T>(a.items[i]) catch { e => fail e.at("[$i]") }
+    a.pos += 1
+    .Some(move item)
+}
+
+@derive(Copy)
+pub struct MapAccess {
+    priv pairs: [Entry]
+    priv pos: u64
+    priv pending: bool
+}
+
+pub fn MapAccess.new(pairs: [Entry]) -> MapAccess {
+    MapAccess { pairs, pos: 0, pending: false }
+}
+
+pub fn MapAccess.remaining(a: MapAccess) -> u64 { a.pairs.len() - a.pos }
+
+pub fn MapAccess.next_key<K: Deserialize>(mut a: MapAccess) -> Option<K> from {} fails { Error } {
+    if a.pending { fail invalid("consume the previous value first") }
+    if a.remaining() == 0 { return .None }
+    let key = from_value<K>(a.pairs[a.pos].key) catch { e => fail e.at("[${a.pos}].key") }
+    a.pending = true
+    .Some(move key)
+}
+
+pub fn MapAccess.next_value<T: Deserialize>(mut a: MapAccess) -> T from {} fails { Error } {
+    if !a.pending { fail invalid("read a key first") }
+    let item = from_value<T>(a.pairs[a.pos].value) catch { e => fail e.at("[${a.pos}].value") }
+    a.pending = false
+    a.pos += 1
+    item
+}
+
+pub fn MapAccess.ignore(mut a: MapAccess) fails { Error } {
+    let _ = MapAccess.next_value<Ignored>(mut a)?
+}
+
+/// A visitor owns its result and can fold entries into existing state.
+pub trait Visitor<T> {
+    fn scalar(mut state: Self, v: Value) -> T from {} fails { Error }
+    fn sequence(mut state: Self, mut items: SeqAccess) -> T from {} fails { Error }
+    fn mapping(mut state: Self, mut pairs: MapAccess) -> T from {} fails { Error }
+}
+
+pub fn visit<T, V: Visitor<T>>(mut state: V, v: Value) -> T from {} fails { Error } {
+    match v {
+        .Sequence(items) => {
+            let access = SeqAccess.new(items)
+            let result: T = Visitor.sequence(mut state, mut access)?
+            if access.remaining() != 0 { fail invalid("unconsumed sequence elements") }
+            result
+        },
+        .Map(pairs) => {
+            let access = MapAccess.new(pairs)
+            let result: T = Visitor.mapping(mut state, mut access)?
+            if access.remaining() != 0 { fail invalid("unconsumed map entries") }
+            result
+        },
+        _ => Visitor.scalar(mut state, v)?,
+    }
+}

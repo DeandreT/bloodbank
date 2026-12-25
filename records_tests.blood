@@ -1,0 +1,172 @@
+namespace serotype
+
+@derive(serotype.Serialize, serotype.Deserialize)
+priv struct Route {
+    @serotype.Serialize(rename: "stationId", alias: "station")
+    pub id: u16
+    @serotype.Serialize(defaulted)
+    pub stops: Vec<str>
+    @serotype.Serialize(omit_none)
+    pub note: Option<str>
+    @serotype.Serialize(skip)
+    pub cached: bool
+}
+
+priv enum Bulletin {
+    RouteChanged(Route)
+    Quiet
+}
+
+impl Serialize for Bulletin {
+    fn serialize(x: Bulletin) -> Value fails { Error } {
+        let layout: Tag = .Adjacent("event", "data")
+        match x {
+            .Quiet => tagged(layout, Variant { name: "idle" })?,
+            .RouteChanged(route) => tagged(layout, Variant {
+                name: "route.changed", payload: .Some(to_value(route)?)
+            })?,
+        }
+    }
+}
+
+impl Deserialize for Bulletin {
+    fn deserialize(v: Value) -> Bulletin fails { Error } {
+        let found = variant_of(.Adjacent("event", "data"), v)?
+        if found.name == "route.changed" { return .RouteChanged(Variant.decode<Route>(found)?) }
+        if found.name == "idle" && found.payload.is_none() { return .Quiet }
+        fail invalid("unknown or malformed event")
+    }
+}
+
+test "derive applies defaults only to absent fields" {
+    let v: Value = .Map([
+        field("future", .Sequence([.Map([field("station", .Null)])])),
+        field("station", .Unsigned(14)),
+        field("future", .Null),
+        field("cached", .Bool(true)),
+    ])
+    let route = from_value<Route>(v)?
+    assert route.id == 14
+    assert route.stops.is_empty()
+    assert route.note.is_none()
+    assert !route.cached
+    let bad_list: Value = .Map([field("stationId", .Unsigned(14)), field("stops", .Null)])
+    let failure = try from_value<Route>(bad_list)
+    assert failure is .Err(e) && e.path == ".stops"
+}
+
+test "alias collision counts as a duplicate known field" {
+    let v: Value = .Map([field("stationId", .Unsigned(1)), field("station", .Unsigned(2))])
+    let result = try from_value<Route>(v)
+    assert result is .Err(e) && e.message == "duplicate field" && e.path == ".stationId"
+    let repeat: Value = .Map([field("stationId", .Null), field("stationId", .Unsigned(2))])
+    assert (try from_value<Route>(repeat)) is .Err(e) && e.message == "duplicate field"
+}
+
+test "missing fields and nested bad elements carry their paths" {
+    assert (try from_value<Route>(.Map([]))) is .Err(e) && e.path == ".stationId"
+    let bad: Value = .Map([field("stationId", .Signed(1)), field("stops", .Sequence([.Text("A"), .Null]))])
+    assert (try from_value<Route>(bad)) is .Err(e) && e.path == ".stops[1]"
+}
+
+test "custom event and renamed record round trip through bytes" {
+    let route = Route { id: 55, stops: ["East"], note: .None, cached: true }
+    let event: Bulletin = .RouteChanged(move route)
+    let v = to_value(event)?
+    assert required<str>(v, "event", "")? == "route.changed"
+    let body = required<Value>(v, "data", "")?
+    assert required<u16>(body, "stationId", "")? == 55
+    assert lookup(body, "note", "")?.is_none()
+    assert lookup(body, "cached", "")?.is_none()
+    let decoded = decode<Bulletin>(encode(event)?)?
+    assert decoded is .RouteChanged(r) && r.stops[0] == "East" && !r.cached
+    assert decode<Bulletin>(encode(Bulletin.Quiet)?)? is .Quiet
+}
+
+test "explicit some and strict field policy" {
+    let route = Route { id: 3, stops: [], note: .Some("late"), cached: false }
+    let v = to_value(route)?
+    assert required<str>(v, "note", "")? == "late"
+    assert (try deny_unknown(v, ["stationId", "stops"])) is .Err(e) && e.path == ".note"
+    assert extras(v, ["stationId", "stops"])?.len() == 1
+    deny_unknown(v, ["stationId", "stops", "note"])?
+}
+
+test "external and internal tags preserve payloads and reject collisions" {
+    let payload: Value = .Map([field("x", .Signed(-3))])
+    let variant = Variant { name: "shift", payload: .Some(move payload) }
+    let v = tagged(.Internal("op"), variant)?
+    let found = variant_of(.Internal("op"), v)?
+    assert found.name == "shift"
+    assert required<i64>(Variant.decode<Value>(found)?, "x", "")? == -3
+    assert (try tagged(.Internal("x"), variant)).is_err()
+    assert (try tagged(.Adjacent("x", "x"), variant)).is_err()
+    assert (try variant_of(.External, .Map([]))).is_err()
+    let outer = tagged(.External, variant)?
+    assert variant_of(.External, outer)?.name == "shift"
+    assert variant_of(.External, .Text("rest"))?.payload.is_none()
+    let dup: Value = .Map([field("op", .Text("x")), field("op", .Text("y"))])
+    assert (try variant_of(.Internal("op"), dup)).is_err()
+}
+
+test "untagged decode chooses first successful alternative" {
+    assert from_value<Choice<u8, u64>>(.Unsigned(99))? is .First(n) && n == 99
+    assert from_value<Choice<u8, u64>>(.Unsigned(256))? is .Second(n) && n == 256
+    assert (try from_value<Choice<u8, u64>>(.Text("1"))).is_err()
+}
+
+@derive(std.Name, std.FromName)
+priv enum Signal {
+    @std.Name(text: "go-ahead")
+    Proceed
+    Stop
+}
+
+test "named unit variants honor explicit spelling" {
+    let signal = Named<Signal> { item: .Proceed }
+    assert to_value(signal)? is .Text(name) && name == "go-ahead"
+    assert from_value<Named<Signal>>(.Text("go-ahead"))?.item is .Proceed
+    assert (try from_value<Named<Signal>>(.Text("missing"))).is_err()
+}
+
+priv struct Minute { pub n: u8 }
+
+impl Serialize for Minute {
+    fn serialize(x: Minute) -> Value fails { Error } {
+        if x.n >= 60 { fail invalid("minute out of range") }
+        .Text("${x.n}")
+    }
+}
+
+impl Deserialize for Minute {
+    fn deserialize(v: Value) -> Minute fails { Error } {
+        let text = from_value<str>(v)?
+        let n = std.num.parse_u64(text) catch {
+            std.Malformed { .. } => fail invalid("invalid digits"),
+            std.Overflow {} => fail invalid("minute out of range"),
+        }
+        if n >= 60 { fail invalid("minute out of range") }
+        Minute { n: n.to_u8() }
+    }
+}
+
+@derive(serotype.Serialize, serotype.Deserialize)
+priv struct Departure {
+    pub minute: Minute
+    @serotype.Serialize(skip_read)
+    pub calculated: bool
+    @serotype.Serialize(skip_write, defaulted)
+    pub local: str
+}
+
+test "derived fields delegate custom validation and independent skip policies" {
+    let departure = Departure { minute: Minute { n: 12 }, calculated: true, local: "West" }
+    let v = to_value(departure)?
+    assert required<str>(v, "minute", "")? == "12"
+    assert required<bool>(v, "calculated", "")?
+    assert lookup(v, "local", "")?.is_none()
+    let decoded = decode<Departure>(encode(departure)?)?
+    assert decoded.minute.n == 12 && !decoded.calculated && decoded.local == ""
+    let late: Value = .Map([field("minute", .Text("60"))])
+    assert (try from_value<Departure>(late)) is .Err(e) && e.path == ".minute"
+}
