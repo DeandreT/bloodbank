@@ -1,0 +1,85 @@
+namespace efferent
+
+/// Mark the last payload explicitly so END_STREAM never needs extra credit.
+pub struct Chunk {
+    pub data: Vec<u8>,
+    pub done: bool = false,
+}
+
+/// An optional buffered prefix, one producer and an optional MIME terminator.
+pub struct Upload {
+    priv media: str,
+    priv prefix: Vec<u8> = [],
+    priv suffix: Vec<u8> = [],
+    priv delimiter: str = "",
+    priv tail: Vec<u8> = [],
+    priv offset: u64 = 0,
+    priv producer_done: bool = false,
+    priv limit: u64 = std.u64.MAX,
+}
+
+pub fn Upload.raw(media: str) -> Upload fails { Error } {
+    if media.is_empty() || !http.is_valid_header("Content-Type", media) { fail .Header }
+    Upload { media: media.clone() }
+}
+
+/// Attach a final streamed part after any existing fixed parts.
+pub fn Multipart.stream_part(move form: Multipart, part: Part) -> Upload fails { Error } {
+    start_part(mut form, part)?
+    let Multipart { boundary, limit, data } = move form
+    let suffix = std.bytes.of_str("\r\n--$boundary--\r\n")
+    if suffix.len() > limit - data.len() { fail .TooLarge }
+    Upload {
+        media: "multipart/form-data; boundary=$boundary",
+        prefix: move data,
+        suffix: move suffix,
+        delimiter: "--$boundary",
+        limit,
+    }
+}
+
+priv fn check_delimiter(mut upload: Upload, data: [u8]) fails { Error } {
+    if upload.delimiter.is_empty() { return }
+    upload.tail.push_bytes(data)
+    let size = upload.tail.len()
+    if std.bytes.find(upload.tail, 0, size, upload.delimiter) < size { fail .Multipart }
+    let start = std.u64.saturating_sub(size, upload.delimiter.len() - 1)
+    upload.tail = upload.tail.slice(start, size)
+}
+
+priv fn upload_piece(data: [u8], mut offset: u64, ask: u64, final_piece: bool) -> Chunk {
+    let stop = offset + std.num.min(ask, data.len() - offset)
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(data[offset..stop])
+    offset = stop
+    Chunk { data: move bytes, done: final_piece && stop == data.len() }
+}
+
+/// None means wait for a WINDOW_UPDATE. Pull at most once per writable step.
+priv fn pull_upload(mut upload: Upload, credit: i64, next: u64 -> Result<Chunk, Error>) -> Option<Chunk> fails { Error } {
+    if credit <= 0 { return .None }
+    let ask = std.num.min<u64>(credit.to_u64(), 16_384)
+    if !upload.producer_done && upload.offset < upload.prefix.len() {
+        let piece = upload_piece(upload.prefix, mut upload.offset, ask, upload.delimiter.is_empty())
+        upload.limit -= piece.data.len()
+        return .Some(move piece)
+    }
+    if !upload.producer_done {
+        let piece = match next(ask) {
+            .Ok(value) => move value,
+            .Err(err) => fail err,
+        }
+        if piece.data.len() > ask || piece.data.len() > upload.limit - upload.suffix.len() { fail .TooLarge }
+        if piece.data.is_empty() && !piece.done { fail .Transport }
+        check_delimiter(mut upload, piece.data)?
+        upload.limit -= piece.data.len()
+        if !piece.done || upload.suffix.is_empty() { return .Some(move piece) }
+        upload.producer_done = true
+        upload.offset = 0
+        if !piece.data.is_empty() {
+            piece.done = false
+            return .Some(move piece)
+        }
+    }
+    .Some(upload_piece(upload.suffix, mut upload.offset, ask, true))
+}

@@ -1,0 +1,136 @@
+namespace efferent
+
+test "HTTP/2 exchanges multipart DATA under a three-byte receive window" {
+    let outbound = std.bytes.Bytes.new()
+    let inbound = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut outbound)
+    let server = http.H2Conn.open(.Server, http.H2Config { mode: .Streaming, initial_stream_window: 3 }, mut inbound)
+    let from_server: u64 = 0
+    let from_client: u64 = 0
+    let settings = client.receive_stream(inbound.view_of(), mut from_server, mut outbound)?
+    assert settings.is_none()
+
+    let part = Part { name: "sample", filename: .Some("a.bin") }
+    let upload = Multipart.new("twig")?.stream_part(part)?
+    let request = Client.new().post("https://pine.invalid/part")?.with_header("Content-Type", upload.media)?
+    let url = http.parse_url(request.wire.url)?
+    let fields = request_fields(request.wire, url)?
+    let id = client.open_stream(move fields, false, mut outbound)?
+    let received = server.receive_stream(outbound.view_of(), mut from_client, mut inbound)?
+    let .Some(event) = received else { fail Error.Transport }
+    let .Headers { headers, stream, end_stream } = event else { fail Error.Transport }
+    assert stream == id
+    assert !end_stream
+    assert http.h2_text(headers, ":method")? == "POST"
+    assert http.h2_text(headers, ":path")? == "/part"
+    assert http.h2_text(headers, "content-type")? == "multipart/form-data; boundary=twig"
+
+    let result: Vec<u8> = []
+    let calls: u64 = 0
+    loop {
+        let credit = client.send_credit(id)
+        assert credit == 3
+        let next = pull_upload(mut upload, credit) { _ask =>
+            calls += 1
+            if calls == 1 { .Ok(Chunk { data: [0, 255, 8] }) }
+            else { .Ok(Chunk { data: [128, 1], done: true }) }
+        }?
+        let .Some(piece) = next else { fail Error.Transport }
+        assert piece.data.len() <= 3
+        client.send_data(id, piece.data, piece.done, mut outbound)?
+        assert client.queued_out(id) == 0
+        let received_data = server.receive_stream(outbound.view_of(), mut from_client, mut inbound)?
+        let .Some(frame) = received_data else { fail Error.Transport }
+        let .Data { bytes, end_stream: done, .. } = frame else { fail Error.Transport }
+        result.push_bytes(bytes)
+        if done { break }
+        if client.send_credit(id) == 0 {
+            let blocked = pull_upload(mut upload, client.send_credit(id)) { _ask =>
+                calls += 1
+                .Err(Error.Transport)
+            }?
+            assert blocked.is_none()
+        }
+        server.release_stream_capacity(id, bytes.len(), mut inbound)?
+        let update = client.receive_stream(inbound.view_of(), mut from_server, mut outbound)?
+        assert update.is_none()
+    }
+    assert calls == 2
+    let expected = std.bytes.of_str("--twig\r\nContent-Disposition: form-data; name=\"sample\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    expected.push_bytes([0, 255, 8, 128, 1])
+    expected.push_bytes(b"\r\n--twig--\r\n")
+    assert result == expected
+
+    let reply = [http.H2Field.new(":status", "404"), http.H2Field.new("x-id", "a"), http.H2Field.new("x-id", "b")]
+    server.send_headers(id, move reply, true, mut inbound)?
+    let answer = client.receive_stream(inbound.view_of(), mut from_server, mut outbound)?
+    let .Some(reply_event) = answer else { fail Error.Transport }
+    let .Headers { headers: response_fields, end_stream: finished, .. } = reply_event else { fail Error.Transport }
+    let head = response_head(request.wire, response_fields)?
+    assert finished
+    assert head.status == 404
+    assert head.headers.get_all("X-Id").len() == 2
+    assert (try head.error_for_status()).err() == .Some(Error.Status(404))
+    assert client.active() == 0
+}
+
+test "HTTP/2 never indexes user headers and canonicalizes pseudo fields" {
+    let r = Client.new().get("https://pine.invalid:8443/search#private")?.with_query("name", "a b").with_bearer("example")?
+    let url = http.parse_url(r.wire.url)?
+    let fields = request_fields(r.wire, url)?
+    assert http.h2_text(fields, ":authority")? == "pine.invalid:8443"
+    assert http.h2_text(fields, ":scheme")? == "https"
+    assert http.h2_text(fields, ":path")? == "/search?name=a+b"
+    assert fields[3].never_index
+    assert fields[4].named("authorization")
+    assert fields[4].never_index
+}
+
+test "HTTP/2 enforces producer bounds, progress and cancellation" {
+    let upload = Upload.raw("application/octet-stream")?
+    let blocked = pull_upload(mut upload, -1) { _ask => .Err(Error.Transport) }?
+    assert blocked.is_none()
+    let too_many = try pull_upload(mut upload, 1) { _ask => .Ok(Chunk { data: [1, 2] }) }
+    assert too_many.err() == .Some(Error.TooLarge)
+    let stalled = try pull_upload(mut upload, 10) { _ask => .Ok(Chunk { data: [] }) }
+    assert stalled.err() == .Some(Error.Transport)
+    let cancelled = try pull_upload(mut upload, 65535) { ask =>
+        if ask == 16_384 { .Err(Error.Cancelled) } else { .Err(Error.Transport) }
+    }
+    assert cancelled.err() == .Some(Error.Cancelled)
+    upload.limit = 2
+    let large = try pull_upload(mut upload, 3) { _ask => .Ok(Chunk { data: [0, 1, 2] }) }
+    assert large.err() == .Some(Error.TooLarge)
+}
+
+test "streamed MIME rejects a boundary split across producer calls" {
+    let upload = Multipart.new("pine")?.stream_part(Part { name: "a" })?
+    let prefix = pull_upload(mut upload, 1024) { _ask => .Err(Error.Transport) }?
+    assert prefix.is_some()
+    let first = pull_upload(mut upload, 10) { _ask => .Ok(Chunk { data: std.bytes.of_str("--pi") }) }?
+    assert first.is_some()
+    let last = try pull_upload(mut upload, 10) { _ask =>
+        .Ok(Chunk { data: std.bytes.of_str("ne"), done: true })
+    }
+    assert last.err() == .Some(Error.Multipart)
+}
+
+test "HTTP/2 cancellation emits a stream reset" {
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut tx)
+    let server = http.H2Conn.open(.Server, http.H2Config.streaming(), mut rx)
+    let r = Client.new().get("https://pine.invalid")?
+    let fields = request_fields(r.wire, http.parse_url(r.wire.url)?)?
+    let id = client.open_stream(move fields, true, mut tx)?
+    let at: u64 = 0
+    let initial = server.receive_stream(tx.view_of(), mut at, mut rx)?
+    assert initial.is_some()
+    client.cancel(id, mut tx)
+    let reset = server.receive_stream(tx.view_of(), mut at, mut rx)?
+    let .Some(frame) = reset else { fail Error.Transport }
+    let .Reset { stream, code } = frame else { fail Error.Transport }
+    assert stream == id
+    assert code == 8
+    assert client.active() == 0
+}

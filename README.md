@@ -70,8 +70,9 @@ choosing the body if you need to override its default.
   Forms accept a slice of `std.url.Param`, including duplicate keys.
 - `with_segment` escapes one path component and rejects empty or dot segments.
   `with_query` appends an encoded field while preserving existing pairs.
-- `with_stream` pulls owned chunks until `None`. Uploads are buffered before
-  transmission. The default upload and response limits are each 16 MiB.
+- `with_stream` pulls owned chunks until `None` and buffers the body before
+  transmission. For incremental uploads use `upload_h2` below. The default
+  upload and response limits are each 16 MiB.
 
 ```blood
 namespace example
@@ -88,6 +89,49 @@ pub fn upload(url: str, boundary: str, next: () -> Option<Vec<u8>>)
 Supply a fresh boundary of 1–70 ASCII letters, digits, `_` or `-`. The
 encoder checks for delimiter collisions across chunk boundaries. Its byte
 limit includes MIME headers and framing. Use `with_part` for an existing slice.
+
+## Require HTTP/2
+
+`request.send_h2()` buffers a response. `request.stream_h2` accepts the same
+consumer as `stream`. Both send an existing request body. For an incremental
+upload, call `upload_h2` with `Upload.raw(media)` or a multipart form ending
+in `stream_part`. The latter can include fixed parts before its streamed part.
+
+```blood
+namespace example
+
+pub fn send_sample(url: str, boundary: str, sample: [u8]) -> efferent.Head
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { efferent.Error } {
+    let request = efferent.Client.new().post(url)?
+    let part = efferent.Part { name: "sample", filename: .Some("sample.bin") }
+    let body = efferent.Multipart.new(boundary)?.stream_part(part)?
+    let at: u64 = 0
+    request.upload_h2(move body, { ask =>
+        let stop = at + std.num.min(ask, sample.len() - at)
+        let data: Vec<u8> = []
+        data.push_bytes(sample[at..stop])
+        at = stop
+        .Ok(efferent.Chunk { data, done: at == sample.len() })
+    }) { _head, _bytes => true }?
+}
+```
+
+The root can supply these services with `provide { http.Client.Host }`.
+Each call dials one HTTPS origin with system roots, refuses private addresses
+and requires ALPN `h2`. Negotiation failure ends the call. This path makes
+one attempt on one connection and exposes redirects directly, regardless
+of the buffered client's retry and redirect settings. This prevents replay
+of producer data. Do not combine `upload_h2` with a preexisting body.
+
+The producer receives a positive byte allowance capped at 16 KiB and at the
+current connection and stream credit. Return `Chunk { data, done: true }`
+on the last call, including an empty final chunk for an empty source.
+Return `.Err(efferent.Error.Cancelled)` to abort. A nonfinal empty chunk is
+an error. Efferent flushes each piece before pulling another and returns
+response credit after the consumer accepts the bytes. Fixed parts and
+framing count toward both the form limit and the request upload limit.
+An error during streaming can leave the peer with a partial upload.
 
 ## Stream the response
 
@@ -133,12 +177,12 @@ fails with `Error.Decode`. `json` expects UTF-8.
   429, 500, 502, 503 and 504. The policy honors Retry-After by default.
   Non-idempotent methods always get one attempt. Body reads never trigger replay.
 
-The live path uses system roots. HTTP/2 negotiation, proxy configuration,
-custom trust stores and incremental socket uploads are outside this API.
+Both live paths use system roots. Proxy configuration, custom trust stores,
+shared HTTP/2 connections and incremental HTTP/1.1 uploads are outside this API.
 
 ## Development
 
-Use Blood 0.0.23 and its official `http` package. Resolve dependencies with
+Use Blood 0.0.23 and its official `http` and `tls` packages. Resolve dependencies with
 `blood pkg lock`, then run `blood test`. The tests inject deterministic
 services; they need no external hosts or credentials.
 

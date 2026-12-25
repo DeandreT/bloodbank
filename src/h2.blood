@@ -1,0 +1,207 @@
+namespace efferent
+
+priv fn request_fields(wire: http.ClientRequest, url: http.Url) -> Vec<http.H2Field> fails { Error } {
+    let message = http.H2Message.request(wire.method, url) catch { http.BadUrl { .. } => fail .Url }
+    let http.H2Message { headers, .. } = move message
+    for field in mut headers {
+        if field.named(":path") { field.never_index = true }
+    }
+    for field in wire.headers.entries() {
+        let name = std.text.ascii_lower_str(field.name)
+        let item = http.H2Field.new(name, field.value)
+        item.never_index = true
+        headers.push(move item)
+    }
+    headers
+}
+
+priv fn response_head(wire: http.ClientRequest, fields: Vec<http.H2Field>) -> Head fails { Error } {
+    let status: u16 = 0
+    let headers = http.ClientHeaders.new()
+    for field in fields {
+        if field.named(":status") {
+            if status != 0 { fail .Transport }
+            status = http.h2.parse_status_bytes(field.value) ?? fail .Transport
+        } else {
+            let name = std.text.from_utf8(field.name) catch { std.Malformed { .. } => fail .Header }
+            headers.append_bytes(name, field.value) catch { err => fail .Header }
+        }
+    }
+    if status < 200 { fail .Transport }
+    Head { status, headers, url: wire.url.clone(), method: wire.method, redirects: 0 }
+}
+
+priv fn until(now: u64, ms: u64) -> u64 {
+    if ms == 0 { std.u64.MAX } else { http.read_deadline(now, ms) }
+}
+
+priv fn dial_h2(url: http.Url, deadline: u64) -> http.H2Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let roots = tls.TrustStore.system() catch { err => fail .Tls(.UnknownCa) }
+    if roots.len() == 0 { fail .Tls(.UnknownCa) }
+    if std.sys.Clock.now() >= deadline { fail .Timeout(.Connect) }
+    let config = http.H2Config.streaming()
+    http.H2Socket.connect(url, http.H2Policy {}, roots, config, deadline) catch {
+        http.FetchError.Timeout {} => fail .Timeout(.Connect),
+        http.FetchError.Tls { .. } => fail .Tls(.Handshake),
+        http.FetchError.Cancelled {} => fail .Cancelled,
+        err => fail .Connect,
+    }
+}
+
+priv fn poll_h2(mut socket: http.H2Socket, deadline: u64, phase: http.TimeoutPhase) -> http.H2Poll
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    try { socket.poll_stream(deadline)? } catch {
+        http.FetchError.Timeout {} => fail .Timeout(phase),
+        http.FetchError.Cancelled {} => fail .Cancelled,
+        http.H2Error { .. } => fail .Transport,
+        err => fail .Transport,
+    }
+}
+
+priv fn flush_h2(mut socket: http.H2Socket, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if std.sys.Clock.now() >= deadline { fail .Timeout(.Idle) }
+    socket.flush(deadline) catch {
+        http.FetchError.Timeout {} => fail .Timeout(.Idle),
+        http.FetchError.Cancelled {} => fail .Cancelled,
+        err => fail .Transport,
+    }
+}
+
+priv fn cancel_h2(mut socket: http.H2Socket, id: u32, total: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !socket.has_stream(id) { return }
+    socket.cancel(id)
+    let now = std.sys.Clock.now()
+    if now < total {
+        let deadline = std.num.min(total, http.read_deadline(now, 50))
+        let _ = try socket.flush(deadline)
+    }
+}
+
+/// One stream per connection. No retry or redirect can re-enter the producer.
+priv fn exchange_h2(
+    wire: http.ClientRequest, limit: u64, mut upload: Upload, empty: bool,
+    next: u64 -> Result<Chunk, Error>, consume: (Head, [u8]) -> bool,
+) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let url = http.parse_url(wire.url) catch { http.BadUrl { .. } => fail .Url }
+    if !(url.scheme is .Https) { fail .Url }
+    let fields = request_fields(wire, url)?
+    let start = std.sys.Clock.now()
+    let total = until(start, wire.timeout.total_ms)
+    let connect = std.num.min(total, until(start, wire.timeout.connect_ms))
+    let socket = dial_h2(url, connect)?
+    defer socket.close()
+    let id = socket.open_stream(move fields, empty) catch { err => fail .Header }
+    errdefer cancel_h2(mut socket, id, total)
+    let sending = !empty
+    let head = Head { status: 0, headers: http.ClientHeaders.new(), url: wire.url.clone(), method: wire.method, redirects: 0 }
+    let seen: u64 = 0
+    let idle = until(std.sys.Clock.now(), wire.timeout.idle_ms)
+    let headers_due = until(std.sys.Clock.now(), wire.timeout.headers_ms)
+    flush_h2(mut socket, std.num.min(total, idle))?
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= total { fail .Timeout(.Total) }
+        if sending {
+            if now >= idle { fail .Timeout(.Idle) }
+            let credit = socket.send_credit(id)
+            if pull_upload(mut upload, credit, next)? is .Some(piece) {
+                if std.sys.Clock.now() >= total { fail .Timeout(.Total) }
+                socket.send_data(id, piece.data, piece.done) catch { err => fail .Transport }
+                flush_h2(mut socket, std.num.min(total, idle))?
+                idle = until(std.sys.Clock.now(), wire.timeout.idle_ms)
+                sending = !piece.done
+                if !sending { headers_due = until(std.sys.Clock.now(), wire.timeout.headers_ms) }
+                continue
+            }
+        }
+        let waiting_head = !sending && head.status == 0
+        let due = if waiting_head { headers_due } else { idle }
+        let phase: http.TimeoutPhase = if total <= due { .Total } else if waiting_head { .Header } else { .Idle }
+        if now >= due { fail .Timeout(phase) }
+        let poll = poll_h2(mut socket, std.num.min(total, due), phase)?
+        let event = match move poll {
+            .Progress => continue,
+            .Timeout => fail .Timeout(phase),
+            .Eof => fail .Transport,
+            .Event(value) => move value,
+        }
+        match move event {
+            .Headers { stream, headers, end_stream } => {
+                if stream != id || head.status != 0 { fail .Transport }
+                head = response_head(wire, headers)?
+                if end_stream { break }
+                if sending && head.status >= 300 {
+                    socket.send_data(id, b"", true) catch { err => fail .Transport }
+                    sending = false
+                }
+                idle = until(std.sys.Clock.now(), wire.timeout.idle_ms)
+            },
+            .Data { stream, bytes, end_stream } => {
+                if stream != id || head.status == 0 { fail .Transport }
+                if bytes.len() > limit - seen { fail .TooLarge }
+                if !bytes.is_empty() {
+                    seen += bytes.len()
+                    if !consume(head, bytes) { fail .Cancelled }
+                    socket.release_stream_capacity(id, bytes.len()) catch { err => fail .Transport }
+                    idle = until(std.sys.Clock.now(), wire.timeout.idle_ms)
+                }
+                if end_stream { break }
+            },
+            .Trailers { stream, .. } => {
+                if stream != id || head.status == 0 { fail .Transport }
+                break
+            },
+            .Informational { .. } => (),
+            .Reset { .. } => fail .Transport,
+            .GoAway { last, code } => {
+                if code != 0 || last < id { fail .Transport }
+            },
+        }
+    }
+    if sending { cancel_h2(mut socket, id, total) }
+    if std.sys.Clock.now() >= total { fail .Timeout(.Total) }
+    head
+}
+
+/// Require HTTP/2 over authenticated TLS, using an already built request.
+pub fn Request.stream_h2(move r: Request, consume: (Head, [u8]) -> bool) -> Head
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let body = std.mem.replace<http.ClientBody>(mut r.wire.body, .Empty)
+    let prefix: Vec<u8> = match move body {
+        .Empty => [],
+        .Bytes(data) => move data,
+        .Json(data) | .Text(data) => std.bytes.of_str(data),
+    }
+    let empty = prefix.is_empty()
+    let upload = Upload { media: "", prefix, limit: r.policy.max_upload_bytes }
+    exchange_h2(r.wire, r.policy.max_response_bytes, mut upload, empty, { _ask => .Err(Error.Transport) }, consume)?
+}
+
+pub fn Request.send_h2(move r: Request) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let body: Vec<u8> = []
+    let head = r.stream_h2 { _head, bytes =>
+        body.push_bytes(bytes)
+        true
+    }?
+    Response { head, body }
+}
+
+/// The producer must return at most the requested bytes, or a typed failure.
+pub fn Request.upload_h2(
+    move r: Request, move upload: Upload,
+    next: u64 -> Result<Chunk, Error>, consume: (Head, [u8]) -> bool,
+) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    if !(r.wire.body is .Empty) { fail .Header }
+    upload.limit = std.num.min(upload.limit, r.policy.max_upload_bytes)
+    if upload.prefix.len() > upload.limit || upload.suffix.len() > upload.limit - upload.prefix.len() { fail .TooLarge }
+    r.wire.headers.set("Content-Type", upload.media) catch { err => fail .Header }
+    exchange_h2(r.wire, r.policy.max_response_bytes, mut upload, false, next, consume)?
+}
