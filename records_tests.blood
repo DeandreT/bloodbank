@@ -249,18 +249,19 @@ test "interleaved pending and ready polls always restore the scheduler" {
     assert recorder.drain().len() == 2
 }
 
-priv fn emit_pulses(active: view Atomic<bool>, meta: Metadata) needs { Subscriber, Context } {
-    for i in 0..4 {
-        active.store(i % 2 == 0, .Release)
-        event(meta, [field("tick", .Unsigned(i))])
-    }
+priv fn emit_one(active: view Atomic<bool>, meta: Metadata, tick: u64) needs { Subscriber, Context } {
+    active.store(tick % 2 == 0, .Release)
+    event(meta, [field("tick", .Unsigned(tick))])
 }
 
 priv fn record_pulses(active: view Atomic<bool>) needs { Subscriber, Context } {
     let meta = site(.Error, "pump", "pulse")
     let s = span(meta, [])
     defer s.close()
-    emit_pulses(active, meta)
+    emit_one(active, meta, 0)
+    emit_one(active, meta, 1)
+    emit_one(active, meta, 2)
+    emit_one(active, meta, 3)
 }
 
 priv fn capture_pulses(active: view Atomic<bool>) -> Vec<Record> {
