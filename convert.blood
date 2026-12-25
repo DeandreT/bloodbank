@@ -68,7 +68,9 @@ pub fn derive_convert(s: std.meta.Schema) -> std.meta.DerivePlan {
         }
         let cause = std.meta.param(mut b, 0)
         let variant = selected.variant
-        let inits = [std.meta.FieldInit { name: selected.field.name.clone(), value: cause }]
+        let inits: Vec<std.meta.FieldInit> = [
+            std.meta.FieldInit { name: selected.field.name.clone(), value: cause },
+        ]
         let services: Vec<std.meta.Ty> = []
         if !selected.capture.is_empty() {
             let trace = std.meta.declared_use(s, "pathotype.Trace")?
@@ -79,7 +81,7 @@ pub fn derive_convert(s: std.meta.Schema) -> std.meta.DerivePlan {
         let body: std.meta.Expr = if variant.is_empty() {
             quote { $target { ..$inits } }
         } else if selected.positional {
-            let args = [std.meta.CallArg { convention: .Move, value: cause }]
+            let args: Vec<std.meta.CallArg> = [std.meta.CallArg { convention: .Move, value: cause }]
             quote { $target.$variant(..$args) }
         } else {
             quote { $target.$variant { ..$inits } }

@@ -96,13 +96,43 @@ test "quoted strings escape controls and never reinterpret field contents" {
 
 @derive(pathotype.Error)
 @pathotype.Error(message: "check {{β}} {0} = {value}")
+priv struct CheckMessage {
+    priv value: str,
+}
+
 priv struct Mismatch<T: Show + Discard> {
     priv value: T,
+}
+
+impl<T: Show> pathotype.Error for Mismatch<T> {
+    fn report(x: Self) -> Report from {} {
+        let text = CheckMessage { value: std.text.show(x.value) }
+        Report.new("Mismatch", display(text))
+    }
 }
 
 test "generic fields use their Show implementation" {
     let m = Mismatch<str> { value: "β" }
     assert display(m) == "check {β} β = β"
+    let count = Mismatch<u64> { value: 42 }
+    assert display(count) == "check {β} 42 = 42"
+    let r = Error.report(count)
+    assert r.current.tag == "Mismatch"
+    assert r.source().is_none()
+}
+
+@derive(pathotype.Error)
+@pathotype.Error(message: "batch: {source}")
+priv struct BatchFault<E: pathotype.Error + Discard> {
+    priv source: E,
+}
+
+test "generic causes preserve their report without a Show bound" {
+    let e = BatchFault<DecodeFault> { source: .Empty }
+    let r = Error.report(e)
+    assert r.current.message == "batch: no records"
+    assert r.len() == 2
+    assert r.root().tag == "DecodeFault.Empty"
 }
 
 @derive(pathotype.Error)

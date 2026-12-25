@@ -73,6 +73,6 @@ test "reject transparent messages and unexpected conversion payloads" {
     let msg = std.meta.AttrArg { key: "message", value: .Str { value: "hidden" } }
     assert invalid_shape([flag("transparent"), msg], [string_field("x", [])]).contains("no message")
     assert invalid_shape([flag("transparent")], []).contains("exactly one field")
-    let fields = [string_field("source", []), string_field("label", [])]
+    let fields: Vec<std.meta.Field> = [string_field("source", []), string_field("label", [])]
     assert invalid_shape([flag("convert")], move fields).starts_with("label: conversion only")
 }

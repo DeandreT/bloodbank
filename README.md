@@ -142,6 +142,28 @@ test "capture at the boundary" {
 outer frame has none. Each frame retains its own trace. Rendering never
 invokes the capture service.
 
+## Generic fields
+
+Blood 0.0.23 adds an `Error` bound to the type parameters of a generic
+`@derive(pathotype.Error)`. This fits a generic cause such as
+`BatchFault<E: pathotype.Error + Discard>`. For a value used only in the
+message, implement the trait with the narrower `Show` bound:
+
+```blood
+pub struct OutOfRange<T: Show + Discard> {
+    pub value: T,
+}
+
+impl<T: Show> pathotype.Error for OutOfRange<T> {
+    fn report(x: Self) -> pathotype.Report from {} {
+        pathotype.Report.new("OutOfRange", "unexpected value: ${x.value}")
+    }
+}
+```
+
+This accepts `OutOfRange<str>` and `OutOfRange<u64>`. A concrete struct
+can use `@derive(pathotype.Error)` directly with these display fields.
+
 ## Scope
 
 Use non-linear structs and enums. Template holes accept names and indices

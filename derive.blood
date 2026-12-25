@@ -15,6 +15,7 @@ priv fn is_trace(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
     false
 }
 
+@derive(Copy)
 priv struct Roles {
     priv source: Option<u64> = .None,
     priv trace: Option<u64> = .None,
