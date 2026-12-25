@@ -1,0 +1,156 @@
+namespace globin
+
+@derive(Eq, Show, Copy)
+pub enum DecodeError {
+    InvalidByte { at: u64, byte: u8 }
+    InvalidLength { symbols: u64 }
+    InvalidPadding
+    InvalidLastSymbol { at: u64, byte: u8 }
+}
+
+/// A padded group stays here until end of input confirms that it is last.
+pub struct Decoder {
+    priv engine: Engine
+    priv symbols: u64 = 0
+    priv pads: u64 = 0
+    priv bits: u64 = 0
+    priv last: u8 = 0
+}
+
+pub fn Engine.decoder(e: Engine) -> Decoder { Decoder { engine: e } }
+
+priv fn accept(mut d: Decoder, b: u8) -> bool fails { DecodeError } {
+    let count = d.symbols % 4
+    if b == '=' && count >= 2 && d.pads < 4 - count {
+        d.pads += 1
+        return false
+    }
+    if d.pads > 0 { fail .InvalidByte { at: d.symbols, byte: '=' } }
+    let digit = value(d.engine, b)
+    if digit == 255 { fail .InvalidByte { at: d.symbols, byte: b } }
+    if count == 0 { d.bits = 0 }
+    d.bits = (d.bits << 6) | digit.to_u64()
+    d.last = b
+    d.symbols += 1
+    count == 3
+}
+
+priv fn final_count(d: Decoder) -> u64 fails { DecodeError } {
+    let count = d.symbols % 4
+    if count == 0 { return 0 }
+    if count == 1 { fail .InvalidLength { symbols: d.symbols } }
+    let policy = d.engine.config.padding
+    if policy is .Canonical && count + d.pads != 4 { fail .InvalidPadding }
+    if policy is .Forbidden && d.pads != 0 { fail .InvalidPadding }
+    let unused: u64 = if count == 2 { 15 } else { 3 }
+    if !d.engine.config.allow_discarded_bits && (d.bits & unused) != 0 {
+        fail .InvalidLastSymbol { at: d.symbols - 1, byte: d.last }
+    }
+    count - 1
+}
+
+// Align the leading octet at bit 16, even for a two- or three-symbol suffix.
+priv fn unpack(bits: u64, n: u64, mut dst: [u8]) {
+    let word = bits << ((3 - n) * 6)
+    for i in 0..n { dst[i] = ((word >> (16 - i * 8)) & 255).to_u8() }
+}
+
+priv fn append_group(bits: u64, n: u64, mut dst: Vec<u8>) {
+    let group: [u8; 3] = [0; 3]
+    unpack(bits, n, mut group[0..3])
+    for i in 0..n { dst.push(group[i]) }
+}
+
+/// Complete triples are appended immediately. Discard the decoder on error.
+pub fn Decoder.feed(mut d: Decoder, src: [u8], mut dst: Vec<u8>) fails { DecodeError } {
+    for b in src {
+        if accept(mut d, b)? { append_group(d.bits, 3, mut dst) }
+    }
+}
+
+pub fn Decoder.finish(move d: Decoder, mut dst: Vec<u8>) fails { DecodeError } {
+    let n = final_count(d)?
+    if n > 0 { append_group(d.bits, n, mut dst) }
+}
+
+pub fn Engine.append_decoded(e: Engine, src: [u8], mut dst: Vec<u8>) fails { DecodeError } {
+    let d = e.decoder()
+    d.feed(src, mut dst)?
+    Decoder.finish(move d, mut dst)?
+}
+
+pub fn Engine.decode(e: Engine, src: [u8]) -> Vec<u8> fails { DecodeError } {
+    let dst = Vec.with_capacity<u8>(decoded_len_estimate(src.len))
+    e.append_decoded(src, mut dst)?
+    dst
+}
+
+/// On failure, the destination may contain complete groups from the valid prefix.
+pub fn Engine.decode_into(e: Engine, src: [u8], mut dst: [u8]) -> u64 fails { DecodeError, OutputTooSmall } {
+    let d = e.decoder()
+    let pos: u64 = 0
+    for b in src {
+        if accept(mut d, b)? {
+            if dst.len - pos < 3 { fail OutputTooSmall {} }
+            unpack(d.bits, 3, mut dst[pos..pos + 3])
+            pos += 3
+        }
+    }
+    let n = final_count(d)?
+    if dst.len - pos < n { fail OutputTooSmall {} }
+    if n > 0 { unpack(d.bits, n, mut dst[pos..pos + n]) }
+    pos + n
+}
+
+/// Append the next chunk, leaving the empty buffer unchanged at EOF.
+pub service Input {
+    fn receive(mut bytes: std.bytes.Bytes) fails { std.sys.IoError }
+}
+
+pub layer Stdin: Input needs { std.sys.Stdio } {
+    fn receive(mut bytes: std.bytes.Bytes) fails { std.sys.IoError } {
+        let _n = std.sys.Stdio.read_in_max(mut bytes, 1024)?
+    }
+}
+
+/// Pull decoder. Pending decoded bytes are retained across short reads.
+pub struct Reader {
+    priv decoder: Decoder
+    priv chunk: std.bytes.Bytes
+    priv pos: u64 = 0
+    priv ready: [u8; 3]
+    priv start: u64 = 0
+    priv end: u64 = 0
+    priv eof: bool = false
+}
+
+pub fn Engine.reader(e: Engine) -> Reader {
+    Reader { decoder: e.decoder(), chunk: std.bytes.Bytes.new(), ready: [0; 3] }
+}
+
+pub fn Reader.read(mut r: Reader, mut dst: [u8]) -> u64 needs { Input } fails { DecodeError, std.sys.IoError } {
+    if dst.len == 0 { return 0 }
+    while r.start == r.end {
+        if r.eof { return 0 }
+        if r.pos == r.chunk.len() {
+            r.chunk.clear()
+            r.pos = 0
+            Input.receive(mut r.chunk)?
+        }
+        if r.chunk.is_empty() {
+            r.end = final_count(r.decoder)?
+            r.eof = true
+        } else {
+            let b = r.chunk.view_of()[r.pos]
+            r.pos += 1
+            if !accept(mut r.decoder, b)? { continue }
+            r.end = 3
+        }
+        r.start = 0
+        if r.end > 0 { unpack(r.decoder.bits, r.end, mut r.ready[0..3]) }
+    }
+    let n = std.num.min(r.end - r.start, dst.len)
+    for i in 0..n { dst[i] = r.ready[r.start + i] }
+    r.start += n
+    n
+}

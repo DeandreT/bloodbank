@@ -1,0 +1,116 @@
+# globin
+
+Encode binary data as printable text with the six-bit alphabets from RFC 4648.
+The package targets Blood 0.0.23. It accepts byte slices, including strings
+and byte vectors. Decoding returns arbitrary bytes.
+
+```blood
+test "encode a short ticket" {
+    let ticket: Vec<u8> = [251, 255]
+    let e = globin.url_unpadded()
+    assert e.encode(ticket) == "-_8"
+    assert e.decode("-_8")? == ticket
+    assert globin.standard().encode(ticket) == "+/8="
+}
+```
+
+## Choose a format
+
+| Engine | Last two symbols | Padding on output and input |
+| --- | --- | --- |
+| `standard()` | `+/` | Canonical |
+| `url()` | `-_` | Canonical |
+| `standard_unpadded()` | `+/` | Absent |
+| `url_unpadded()` | `-_` | Absent |
+
+`Alphabet.parse` takes exactly 64 distinct bytes from ASCII 32 through 126,
+excluding `=`. The first symbol represents zero. `to_str()` gives the ordered
+symbols back. `Alphabet` also provides `standard`, `url`, `imap`, `bin_hex`,
+`crypt` and `bcrypt` tables. These select only the symbol order.
+
+```blood
+test "accept shorter suffixes but emit canonical padding" {
+    let a = globin.Alphabet.parse("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789~.")?
+    let e = globin.Engine {
+        alphabet: a
+        config: globin.Config { padding: .Optional }
+    }
+    assert e.encode(e.decode("aQ=")?) == "aQ=="
+}
+```
+
+`Config.pad` controls encoding. `Config.padding` controls decoding:
+`.Canonical` requires every necessary `=`, `.Forbidden` accepts none, and
+`.Optional` accepts any count up to the canonical count. All modes reject
+interior or excess padding. `allow_discarded_bits` defaults to false. Turning
+it on lets distinct strings decode to the same bytes.
+
+## Sizes and storage
+
+`e.encoded_len(n)` returns the exact size or `None` on overflow.
+`globin.decoded_len_estimate(n)` rounds up to whole triples. The actual
+decoded length suffices even if the estimate is larger.
+
+```blood
+test "write into caller storage" {
+    let dst: [u8; 8] = [0; 8]
+    let e = globin.standard()
+    let n = e.decode_into("aWNl", mut dst[0..3])?
+    assert e.encode(dst[0..n]) == "aWNl"
+}
+```
+
+`encode_into` and `decode_into` return a byte count and can fail with
+`OutputTooSmall`. Encoding checks capacity first. Decoding may have written
+complete triples before a failure. `append_encoded` extends a `str` and
+`append_decoded` extends a `Vec<u8>` without clearing its prefix.
+
+`DecodeError.InvalidByte` identifies a byte outside the alphabet or the first
+misplaced `=`. `InvalidLastSymbol` identifies nonzero discarded bits. Both
+carry a zero-based byte offset and the original byte. `InvalidLength` counts
+symbols when only one remains in the last group. `InvalidPadding` signals
+a policy mismatch. The decoder skips no whitespace.
+
+## Incremental input and output
+
+```blood
+test "split the last group" {
+    let d = globin.standard().decoder()
+    let dst: Vec<u8> = []
+    d.feed("aWNla", mut dst)?
+    d.feed("Q==", mut dst)?
+    globin.Decoder.finish(move d, mut dst)?
+    assert dst == std.bytes.of_str("icei")
+}
+
+test "send text in two writes" {
+    provide { std.sys.Stdio.Capture, globin.Stdout } {
+        let w = globin.standard().writer()
+        w.write_all("i")?
+        w.flush()?
+        w.write_all("c")?
+        w.finish()?
+        assert std.sys.Stdio.Capture.stdout_text()? == "aWM="
+    }
+}
+```
+
+`feed` emits complete triples. Always call `finish` to validate the suffix
+and emit any remaining bytes. Discard a decoder after a decoding error.
+For pull access, provide `globin.Stdin` over `std.sys.Stdio` or implement
+`globin.Input.receive`. Append a chunk to the supplied empty buffer and leave
+it empty at EOF. Call `e.reader().read` on a stored reader with a mutable
+slice. Each read returns up to three bytes; zero on a nonempty slice means EOF.
+
+Keep the same `Output` provider throughout a writer's lifetime. `write`
+returns the number of bytes accepted, up to three. Retry the same slice on
+an I/O error. `write_all` loops for convenience; use `write` when you need
+the precise input position after an error. `flush` preserves a partial
+triple. Explicit `finish` writes the suffix and closes the writer on success.
+Retry a failed `finish` to resume without resending accepted bytes.
+
+Custom `Output.send` implementations return `Some(n)` for a written prefix,
+`None` for an interruption with no progress, or fail with `std.sys.IoError`.
+The writer retries interruptions. Zero progress and impossible counts raise
+`WriteError.WriteZero` and `WriteError.InvalidCount`. The provider's `flush`
+operation should handle transient interruptions internally.

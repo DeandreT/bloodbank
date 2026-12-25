@@ -1,0 +1,79 @@
+namespace globin
+
+priv fn rejection(e: Engine, src: [u8]) -> Option<DecodeError> {
+    (try e.decode(src)).err()
+}
+
+test "padding policy controls missing, partial and full suffixes" {
+    let e = Engine { alphabet: Alphabet.standard(), config: Config { padding: .Optional } }
+    for text in ["aQ", "aQ=", "aQ=="] {
+        assert e.decode(text)? == std.bytes.of_str("i")
+    }
+    assert e.encode("i") == "aQ=="
+    assert rejection(standard(), "aQ") == .Some(DecodeError.InvalidPadding)
+    assert rejection(standard(), "aQ=") == .Some(DecodeError.InvalidPadding)
+    assert rejection(standard_unpadded(), "aQ==") == .Some(DecodeError.InvalidPadding)
+    assert rejection(e, "aQ===") == .Some(DecodeError.InvalidByte { at: 2, byte: '=' })
+    assert rejection(e, "aWM==") == .Some(DecodeError.InvalidByte { at: 3, byte: '=' })
+    assert rejection(e, "aWNl=") == .Some(DecodeError.InvalidByte { at: 4, byte: '=' })
+}
+
+test "discarded bits are independently configurable for both tail widths" {
+    let lenient = Engine { alphabet: Alphabet.standard(), config: Config { allow_discarded_bits: true } }
+    for text in ["aR==", "af=="] {
+        assert lenient.decode(text)? == std.bytes.of_str("i")
+        assert rejection(standard(), text) == .Some(DecodeError.InvalidLastSymbol { at: 1, byte: text.byte(1) })
+    }
+    for text in ["aWN=", "aWO=", "aWP="] {
+        assert lenient.decode(text)? == std.bytes.of_str("ic")
+        assert rejection(standard(), text) == .Some(DecodeError.InvalidLastSymbol { at: 2, byte: text.byte(2) })
+    }
+    assert rejection(url_unpadded(), "-_9") == .Some(DecodeError.InvalidLastSymbol { at: 2, byte: '9' })
+    assert rejection(lenient, "aR") == .Some(DecodeError.InvalidPadding)
+}
+
+test "invalid bytes and incomplete groups report absolute offsets" {
+    let e = standard()
+    assert rejection(e, "aWNlA") == .Some(DecodeError.InvalidLength { symbols: 5 })
+    assert rejection(e, "aWNl\n") == .Some(DecodeError.InvalidByte { at: 4, byte: '\n' })
+    assert rejection(e, "aW l") == .Some(DecodeError.InvalidByte { at: 2, byte: ' ' })
+    assert rejection(e, "a=AA") == .Some(DecodeError.InvalidByte { at: 1, byte: '=' })
+    assert rejection(e, "=AAA") == .Some(DecodeError.InvalidByte { at: 0, byte: '=' })
+    assert rejection(e, "aW=A") == .Some(DecodeError.InvalidByte { at: 2, byte: '=' })
+    assert rejection(e, "-_8=") == .Some(DecodeError.InvalidByte { at: 0, byte: '-' })
+    assert rejection(url(), "+/8=") == .Some(DecodeError.InvalidByte { at: 0, byte: '+' })
+    let bad: Vec<u8> = [65, 65, 255, 65]
+    assert rejection(e, bad) == .Some(DecodeError.InvalidByte { at: 2, byte: 255 })
+}
+
+priv fn split_decode(e: Engine, text: str, cut: u64) -> Vec<u8> fails { DecodeError } {
+    let d = e.decoder()
+    let bytes: Vec<u8> = []
+    d.feed(text[0..cut], mut bytes)?
+    d.feed("", mut bytes)?
+    d.feed(text[cut..text.len()], mut bytes)?
+    Decoder.finish(move d, mut bytes)?
+    bytes
+}
+
+test "every split keeps the same output or failure" {
+    let e = standard()
+    for text in ["", "aWNl", "aWNlaWM=", "aWNlaQ==", "aWNlaR==", "aWNlaQ==A", "aWNla", "aWNlaQ="] {
+        let expected = try e.decode(text)
+        for i in 0..=text.len() {
+            let got = try split_decode(e, text, i)
+            assert got == expected
+        }
+    }
+}
+
+test "the decoder holds padded input until finish" {
+    let d = standard().decoder()
+    let dst: Vec<u8> = []
+    d.feed("aWNlaQ=", mut dst)?
+    assert dst == std.bytes.of_str("ice")
+    d.feed("=", mut dst)?
+    assert dst == std.bytes.of_str("ice")
+    let extra = try d.feed("A", mut dst)
+    assert extra.err() == .Some(DecodeError.InvalidByte { at: 6, byte: '=' })
+}

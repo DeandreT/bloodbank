@@ -1,0 +1,91 @@
+namespace globin
+
+test "symbol pairs and padding are independent" {
+    let raw: Vec<u8> = [251, 255]
+    assert standard().encode(raw) == "+/8="
+    assert standard_unpadded().encode(raw) == "+/8"
+    assert url().encode(raw) == "-_8="
+    assert url_unpadded().encode(raw) == "-_8"
+    assert url_unpadded().decode("-_8")? == raw
+    assert standard().decode("+/8=")? == raw
+    assert standard().encode("") == ""
+    assert standard().decode("")?.is_empty()
+    assert standard().encode("ice") == "aWNl"
+    assert standard().encode("i") == "aQ=="
+    assert standard().encode("ic") == "aWM="
+}
+
+test "sizes include the exact tail and detect overflow" {
+    assert standard().encoded_len(0) == .Some(0)
+    assert url().encoded_len(4) == .Some(8)
+    assert url_unpadded().encoded_len(4) == .Some(6)
+    assert url_unpadded().encoded_len(5) == .Some(7)
+    let limit = std.u64.MAX / 4 * 3
+    assert standard().encoded_len(limit + 1).is_none()
+    assert standard_unpadded().encoded_len(limit + 2) == .Some(std.u64.MAX)
+    assert standard_unpadded().encoded_len(limit + 3).is_none()
+    assert decoded_len_estimate(0) == 0
+    assert decoded_len_estimate(3) == 3
+    assert decoded_len_estimate(5) == 6
+    assert decoded_len_estimate(std.u64.MAX) == limit + 3
+}
+
+test "custom tables accept space and preserve digit order" {
+    let symbols = " BCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let alphabet = Alphabet.parse(symbols)?
+    assert alphabet.to_str() == symbols
+    let e = Engine { alphabet: alphabet, config: Config {} }
+    let raw: Vec<u8> = [0]
+    assert e.encode(raw) == "  =="
+    assert e.decode("  ==")? == raw
+    let short = try Alphabet.parse("xyz")
+    assert short.is_err()
+    let prefix = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+"
+    let duplicate = try Alphabet.parse("${prefix}A")
+    assert duplicate.err() == .Some(AlphabetError.Duplicate { at: 63, byte: 'A' })
+    let reserved = try Alphabet.parse("${prefix}=")
+    assert reserved.err() == .Some(AlphabetError.Reserved { at: 63 })
+    let control = try Alphabet.parse("${prefix}\n")
+    assert control.err() == .Some(AlphabetError.NonPrintable { at: 63, byte: '\n' })
+}
+
+test "all built-in alphabets round trip every octet" {
+    let raw: Vec<u8> = []
+    for i in 0..256 { raw.push(i.to_u8()) }
+    for a in [Alphabet.standard(), Alphabet.url(), Alphabet.imap(), Alphabet.bin_hex(), Alphabet.crypt(), Alphabet.bcrypt()] {
+        let checked = Alphabet.parse(a.to_str())?
+        let e = Engine { alphabet: checked, config: Config.unpadded() }
+        assert e.decode(e.encode(raw))? == raw
+    }
+}
+
+test "caller storage accepts exact sizes and preserves guards" {
+    let text: [u8; 5] = [42; 5]
+    let e = standard_unpadded()
+    assert e.encode_into("ic", mut text[1..4])? == 3
+    assert text[0] == 42 && text[4] == 42
+    assert std.text.from_utf8_slice(text[1..4])? == "aWM"
+    let tiny = try e.encode_into("ice", mut text[0..3])
+    assert tiny.is_err()
+    assert text[0] == 42
+    let dst: [u8; 4] = [99; 4]
+    assert e.decode_into(text[1..4], mut dst[1..3])? == 2
+    assert dst[0] == 99 && dst[3] == 99
+    assert std.text.from_utf8_slice(dst[1..3])? == "ic"
+    let n = e.decode_into("aWM", mut dst[0..1]) catch {
+        OutputTooSmall {} => 0,
+        err => fail err
+    }
+    assert n == 0
+    assert dst[0] == 99
+    assert e.decode_into("", mut dst[0..0])? == 0
+}
+
+test "append APIs preserve the original prefix" {
+    let text = "row:"
+    standard().append_encoded("ice", mut text)
+    assert text == "row:aWNl"
+    let raw = std.bytes.of_str("row:")
+    standard().append_decoded("aWNl", mut raw)?
+    assert raw == std.bytes.of_str("row:ice")
+}

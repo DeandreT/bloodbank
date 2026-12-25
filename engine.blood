@@ -1,0 +1,153 @@
+namespace globin
+
+@derive(Eq, Show, Copy)
+pub enum Padding { Canonical, Forbidden, Optional }
+
+@derive(Eq, Show, Copy)
+pub struct Config {
+    pub pad: bool = true
+    pub padding: Padding = .Canonical
+    pub allow_discarded_bits: bool = false
+}
+
+pub fn Config.unpadded() -> Config { Config { pad: false, padding: .Forbidden } }
+
+@derive(Eq, Show, Copy)
+pub enum AlphabetError {
+    WrongLength { length: u64 }
+    Reserved { at: u64 }
+    Duplicate { at: u64, byte: u8 }
+    NonPrintable { at: u64, byte: u8 }
+}
+
+@derive(Copy)
+pub struct Alphabet {
+    priv digits: [u8; 64]
+    priv values: [u8; 256]
+}
+
+/// Symbols are ordered by value, starting at zero. Space is printable.
+pub fn Alphabet.parse(symbols: str) -> Alphabet fails { AlphabetError } {
+    if symbols.len() != 64 { fail .WrongLength { length: symbols.len() } }
+    let seen: [bool; 256] = [false; 256]
+    for i in 0..symbols.len() {
+        let b = symbols.byte(i)
+        if b == '=' { fail .Reserved { at: i } }
+        if b < 32 || b > 126 { fail .NonPrintable { at: i, byte: b } }
+        if seen[b.to_u64()] { fail .Duplicate { at: i, byte: b } }
+        seen[b.to_u64()] = true
+    }
+    known(symbols)
+}
+
+pub fn Alphabet.to_str(a: Alphabet) -> str {
+    let s = ""
+    for i in 0..64 { s.push_byte(a.digits[i]) }
+    s
+}
+
+priv fn known(symbols: str) -> Alphabet {
+    let a = Alphabet { digits: [0; 64], values: [255; 256] }
+    for i in 0..symbols.len() {
+        let b = symbols.byte(i)
+        a.digits[i] = b
+        a.values[b.to_u64()] = i.to_u8()
+    }
+    a
+}
+
+pub fn Alphabet.standard() -> Alphabet {
+    known("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+}
+
+pub fn Alphabet.url() -> Alphabet {
+    known("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+}
+
+pub fn Alphabet.imap() -> Alphabet {
+    known("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,")
+}
+
+pub fn Alphabet.crypt() -> Alphabet {
+    known("./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+}
+
+pub fn Alphabet.bcrypt() -> Alphabet {
+    known("./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+}
+
+pub fn Alphabet.bin_hex() -> Alphabet {
+    known("!\"#\u{24}%&'()*+,-012345689@ABCDEFGHIJKLMNPQRSTUVXYZ[`abcdefhijklmpqr")
+}
+
+@derive(Copy)
+pub struct Engine { pub alphabet: Alphabet, pub config: Config }
+
+pub fn standard() -> Engine { Engine { alphabet: Alphabet.standard(), config: Config {} } }
+pub fn url() -> Engine { Engine { alphabet: Alphabet.url(), config: Config {} } }
+pub fn standard_unpadded() -> Engine { Engine { alphabet: Alphabet.standard(), config: Config.unpadded() } }
+pub fn url_unpadded() -> Engine { Engine { alphabet: Alphabet.url(), config: Config.unpadded() } }
+
+/// Returns None if the encoded size cannot fit in a u64.
+pub fn Engine.encoded_len(e: Engine, n: u64) -> Option<u64> {
+    let rest = n % 3
+    let tail: u64 = if rest == 0 { 0 } else if e.config.pad { 4 } else { rest + 1 }
+    if n / 3 > (std.u64.MAX - tail) / 4 { return .None }
+    .Some(n / 3 * 4 + tail)
+}
+
+pub fn decoded_len_estimate(n: u64) -> u64 {
+    let groups = n / 4
+    if n % 4 == 0 { groups * 3 } else { (groups + 1) * 3 }
+}
+
+/// Pack a nonempty group, zero-extending the final partial group.
+priv fn pack(e: Engine, src: [u8], mut dst: [u8]) -> u64 {
+    let a = src[0].to_u64()
+    let b: u64 = if src.len > 1 { src[1].to_u64() } else { 0 }
+    let c: u64 = if src.len > 2 { src[2].to_u64() } else { 0 }
+    dst[0] = e.alphabet.digits[a >> 2]
+    dst[1] = e.alphabet.digits[((a & 3) << 4) | (b >> 4)]
+    if src.len > 1 {
+        dst[2] = e.alphabet.digits[((b & 15) << 2) | (c >> 6)]
+    } else if e.config.pad { dst[2] = '=' }
+    if src.len == 3 { dst[3] = e.alphabet.digits[c & 63] }
+    else if e.config.pad { dst[3] = '=' }
+    if e.config.pad { 4 } else { src.len + 1 }
+}
+
+@derive(Eq, Show, Copy)
+pub struct OutputTooSmall {}
+
+/// Check the full length before modifying the destination.
+pub fn Engine.encode_into(e: Engine, src: [u8], mut dst: [u8]) -> u64 fails { OutputTooSmall } {
+    let .Some(n) = e.encoded_len(src.len) else { fail OutputTooSmall {} }
+    if dst.len < n { fail OutputTooSmall {} }
+    let pos: u64 = 0
+    let written: u64 = 0
+    while pos < src.len {
+        let end = pos + std.num.min(src.len - pos, 3)
+        written += pack(e, src[pos..end], mut dst[written..n])
+        pos = end
+    }
+    written
+}
+
+pub fn Engine.append_encoded(e: Engine, src: [u8], mut text: str) {
+    let block: [u8; 4] = [0; 4]
+    let pos: u64 = 0
+    while pos < src.len {
+        let end = pos + std.num.min(src.len - pos, 3)
+        let n = pack(e, src[pos..end], mut block[0..4])
+        for i in 0..n { text.push_byte(block[i]) }
+        pos = end
+    }
+}
+
+pub fn Engine.encode(e: Engine, src: [u8]) -> str {
+    let text = ""
+    e.append_encoded(src, mut text)
+    text
+}
+
+priv fn value(e: Engine, b: u8) -> u8 { e.alphabet.values[b.to_u64()] }
