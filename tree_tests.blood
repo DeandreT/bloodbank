@@ -1,0 +1,104 @@
+namespace bloodwood
+
+test "mixed content preserves direct text, tails and preorder" {
+    let d = parse("<line>hot <b>tea</b> &amp; <i>ice</i>!</line>")?
+    let line = d.root_element()
+    assert d.root().kind is .Root
+    assert line.id == 1
+    assert d.children(line.id) == [2, 3, 5, 6, 8]
+    assert d.text(1) is .Some(v) && v == "hot "
+    assert d.tail(3) is .Some(v) && v == " & "
+    assert d.text_content(1) == "hot tea & ice!"
+    assert d.ancestors(4) == [4, 3, 1, 0]
+    assert d.first_element_child(1) is .Some(i) && i == 3
+    assert d.last_element_child(1) is .Some(i) && i == 6
+    assert d.parent_element(4) is .Some(i) && i == 3
+    assert d.parent_element(1).is_none()
+    assert d.next_element(3) is .Some(i) && i == 6
+    assert d.previous_element(6) is .Some(i) && i == 3
+    assert d.walk(3, .NextSibling) == [3, 5, 6, 8]
+    assert d.walk(5, .PreviousSibling) == [5, 3, 2]
+    assert d.walk(0, .FirstChild) == [0, 1, 2]
+    assert d.walk(0, .LastChild) == [0, 1, 8]
+    let subtree = d.descendants(3)
+    assert subtree.len() == 2
+    assert subtree[1].value == "tea"
+    assert subtree[0].named("", "b")
+    assert d.input()[subtree[0].span.start..subtree[0].span.end] == "<b>tea</b>"
+}
+
+test "comments and instructions around and within the root" {
+    let d = parse("<?xml version='1.0' encoding='utf-8' standalone='yes'?><?print   a ?><x><!--note--><?silent?></x><!--done-->")?
+    let nodes = d.descendants(0)
+    assert d.children(0) == [1, 2, 5]
+    assert nodes[1].kind is .Pi
+    assert nodes[1].name.local == "print"
+    assert nodes[1].value == "a "
+    assert d.text(1).is_none()
+    assert d.text(2).is_none()
+    assert nodes[3].kind is .Comment
+    assert d.text(3) is .Some(v) && v == "note"
+    assert nodes[4].value.is_empty()
+    assert d.text_content(0).is_empty()
+}
+
+test "default, prefixed, absent and empty attributes" {
+    let d = parse("<m:box id='' m:id='7' xmlns='urn:base' xmlns:m='urn:meta' xml:lang='fr'><item/></m:box>")?
+    let box_node = d.root_element()
+    assert box_node.named("urn:meta", "box")
+    assert box_node.attributes.len() == 3
+    assert box_node.attribute("", "id") is .Some(v) && v.is_empty()
+    assert box_node.attribute("urn:base", "id").is_none()
+    assert box_node.attribute("urn:meta", "id") is .Some(v) && v == "7"
+    assert box_node.attribute(XML_URI, "lang") is .Some(v) && v == "fr"
+    assert d.elements(0, "urn:base", "item") == [2]
+    assert d.namespace_uri(2, "m") is .Some(v) && v == "urn:meta"
+    assert d.prefix(2, "urn:meta") is .Some(v) && v == "m"
+    assert d.namespaces(2).len() == 2
+    let a = box_node.attributes[1]
+    assert d.input()[a.name_span.start..a.name_span.end] == "m:id"
+    assert d.input()[a.value_span.start..a.value_span.end] == "7"
+    assert d.input()[a.span.start..a.span.end] == "m:id='7'"
+}
+
+test "prefix shadowing ends at the matching close and default namespace can be cleared" {
+    let d = parse("<z xmlns='A' xmlns:p='B'><z xmlns='' xmlns:p='C'><p:z/><z/></z><p:z/><z/></z>")?
+    assert d.elements(0, "A", "z") == [1, 6]
+    assert d.elements(0, "", "z") == [2, 4]
+    assert d.elements(0, "C", "z") == [3]
+    assert d.elements(0, "B", "z") == [5]
+    assert d.namespace_uri(4, "").is_none()
+    assert d.prefix(4, "B").is_none()
+    assert d.namespaces(3).len() == 1
+}
+
+test "documents own input and lend nodes; indices are local and checked" {
+    let a = parse("<a><x/></a>")?
+    let b = parse("<b/>")?
+    let x = a.root_element()
+    assert b.root_element().id == x.id
+    assert x.named("", "a")
+    assert b.root_element().named("", "b")
+    assert b.node(2).is_none()
+    assert a.node(2) is .Some(n) && n.named("", "x")
+    assert b.descendants(std.u64.MAX).len() == 0
+    assert a.children(std.u64.MAX).is_empty()
+}
+
+test "scalar columns, CRLF, lone CR and bounded offsets" {
+    let d = parse("<雪>é\r\n🐝\rX</雪>")?
+    assert d.position(2).column == 2
+    assert d.position(7).column == 5
+    assert d.position(9).row == 2
+    assert d.position(13).column == 2
+    assert d.position(14).row == 3
+    assert d.position(std.u64.MAX) == d.position(d.input().len())
+    assert d.text_content(0) == "é\n🐝\nX"
+}
+
+test "CDATA coalesces with character references but keeps ampersands literal" {
+    let d = parse("<a x='a\tb\r\nc&#10;d'>&lt;&amp;<![CDATA[&gt;]]>&#x1F41D;&#13;</a>")?
+    assert d.len() == 3
+    assert d.text_content(0) == "<&&gt;🐝\r"
+    assert d.root_element().attribute("", "x") is .Some(v) && v == "a b c\nd"
+}

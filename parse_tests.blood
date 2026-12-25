@@ -1,0 +1,118 @@
+namespace bloodwood
+
+priv fn rejection(s: str, options: Options) -> Option<Error> {
+    try {
+        let _ = parse_with(s, options)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+}
+
+priv fn rejected(s: str, fault: Fault) -> bool {
+    rejection(s, Options {}) is .Some(e) && e.fault == fault
+}
+
+test "closing tag diagnostic covers the complete offending tag" {
+    let s = "<a>\r\n  <b>ø</a>"
+    let err = rejection(s, Options {})
+    assert err.is_some()
+    if err is .Some(e) {
+        assert e.fault is .MismatchedClose
+        assert e.position.row == 2
+        assert e.position.column == 7
+        assert s[e.span.start..e.span.end] == "</a>"
+    }
+    assert rejected("<a xmlns:q='x' xmlns:p='x'><p:b></q:b></a>", .MismatchedClose)
+}
+
+test "document boundaries and malformed markup" {
+    assert rejected("", .MissingRoot)
+    assert rejected("<!--empty-->", .MissingRoot)
+    assert rejected("<x/> <y/>", .MultipleRoots)
+    assert rejected("<x/>x", .UnexpectedText)
+    assert rejected("&#32;<x/>", .UnexpectedText)
+    assert rejected("<![CDATA[x]]><x/>", .UnexpectedText)
+    assert rejected("</x>", .MismatchedClose)
+    assert rejected("<x><b/>", .Unclosed)
+    for s in ["<a x=1/>", "<a a='1'b='2'/>", "<a x='<'/>", "<a>]]></a>", "<a><!--x--y--></a>", "<a", "<a></b", "<1/>"] {
+        assert rejection(s, Options {}).is_some()
+    }
+}
+
+test "XML declarations require the initial position, UTF-8 and ordered fields" {
+    for s in [" <?xml version='1.0'?><x/>", "<?XML version='1.0'?><x/>", "<?xml?><x/>", "<?xml encoding='UTF-8'?><x/>", "<?xml version='1.0' encoding='other'?><x/>", "<x><?xml version='1.0'?></x>"] {
+        assert rejected(s, .Declaration)
+    }
+    let d = parse("<?xml version = '1.0' ?> <x/>")?
+    assert d.len() == 2
+}
+
+test "duplicate fields include namespace aliases and duplicate declarations" {
+    assert rejected("<r x='1' x='2'/>", .DuplicateAttribute)
+    assert rejected("<r xmlns:a='A' xmlns:a='B'/>", .DuplicateAttribute)
+    assert rejected("<r xmlns:a='A' xmlns:b='A' a:x='1' b:x='2'/>", .DuplicateAttribute)
+    let d = parse("<r xmlns:a='A' xmlns:b='B' a:x='1' b:x='2'/>")?
+    assert d.root_element().attributes.len() == 2
+}
+
+test "unbound prefixes, malformed qualified names and reserved namespace bindings" {
+    for s in ["<p:x/>", "<x p:y='1'/>", "<x xmlns:p=''/>", "<x xmlns:xml='wrong'/>", "<x xmlns:xmlns='A'/>", "<x xmlns='http://www.w3.org/XML/1998/namespace'/>", "<x xmlns:p='http://www.w3.org/2000/xmlns/'/>", "<xmlns:x/>"] {
+        assert rejected(s, .BadNamespace)
+    }
+    for s in ["<:a/>", "<a:/>", "<a:b:c/>", "<a:1/>", "<a xmlns:p:q='a'/>"] {
+        assert rejected(s, .BadName)
+    }
+}
+
+test "unknown and malformed references never silently become text" {
+    for s in ["<x>&bogus;</x>", "<x>&#0;</x>", "<x>&#xD800;</x>", "<x>&#1114112;</x>", "<x>&#xFFFF;</x>", "<x>&#x;</x>", "<x>&bad&amp;</x>", "<x>&</x>", "<x y='&amp'/>", "<x>&;</x>"] {
+        assert rejected(s, .BadReference)
+    }
+    let d = parse("<x>&apos;&quot;&gt;&#65;&#x42;</x>")?
+    assert d.text_content(1) == "'\">AB"
+}
+
+test "DTD requires opt-in and rejects external and parameter declarations" {
+    assert rejected("<!DOCTYPE r><r/>", .DtdDenied)
+    let allow = Options { allow_dtd: true }
+    for s in ["<!DOCTYPE r SYSTEM 'urn:unused'><r/>", "<!DOCTYPE r [<!ENTITY a SYSTEM 'urn:unused'>]><r/>", "<!DOCTYPE r [<!ENTITY % a 'b'>]><r/>", "<!DOCTYPE r [<!ENTITY a '%b;'>]><r/>", "<!DOCTYPE a><r/>", "<!DOCTYPE r><!DOCTYPE r><r/>"] {
+        assert rejection(s, allow).is_some()
+    }
+    let d = parse_with("<!DOCTYPE r><r/>", allow)?
+    assert d.root_element().named("", "r")
+}
+
+test "nested internal entities in attributes, text and balanced markup" {
+    let s = "<!DOCTYPE r [<!-- note --><!ENTITY word 'rose'><!ENTITY label '&word;!'><!ENTITY row '<p:item>&label;</p:item>'>]><r xmlns:p='urn:f' f='&label;'>a&row;b</r>"
+    let d = parse_with(s, Options { allow_dtd: true })?
+    assert d.root_element().attribute("", "f") is .Some(v) && v == "rose!"
+    assert d.text_content(0) == "arose!b"
+    assert d.elements(0, "urn:f", "item") == [3]
+    assert d.tail(3) is .Some(v) && v == "b"
+}
+
+test "entity boundaries, recursion and cumulative expansion charges" {
+    let allow = Options { allow_dtd: true }
+    for s in ["<!DOCTYPE r [<!ENTITY a '</r>'>]><r>&a;", "<!DOCTYPE r [<!ENTITY a '<i>'>]><r>&a;</i></r>", "<!DOCTYPE r [<!ENTITY a '<i/>'>]><r x='&a;'/>"] {
+        assert rejection(s, allow).is_some()
+    }
+    let cycle = "<!DOCTYPE r [<!ENTITY a '&b;'><!ENTITY b '&a;'>]><r>&a;</r>"
+    assert rejection(cycle, allow) is .Some(e) && e.fault is .Limit
+    let s = "<!DOCTYPE r [<!ENTITY a 'abc'>]><r>&a;&a;</r>"
+    assert rejection(s, Options { allow_dtd: true, max_expansion_bytes: 5 }) is .Some(e) && e.fault is .Limit
+    assert rejection(s, Options { allow_dtd: true, max_entities: 0 }) is .Some(e) && e.fault is .Limit
+    let d = parse_with(s, Options { allow_dtd: true, max_expansion_bytes: 6 })?
+    assert d.text_content(0) == "abcabc"
+}
+
+test "byte, node, nesting, attribute, namespace and reference limits" {
+    assert rejection("<x/>", Options { max_bytes: 3 }) is .Some(e) && e.fault is .Limit
+    assert rejection("<x/>", Options { max_nodes: 1 }) is .Some(e) && e.fault is .Limit
+    assert rejection("<x><y/></x>", Options { max_depth: 1 }) is .Some(e) && e.fault is .Limit
+    assert rejection("<x a='b'/>", Options { max_attributes: 0 }) is .Some(e) && e.fault is .Limit
+    assert rejection("<x xmlns='abcd'><y/></x>", Options { max_namespace_bytes: 7 }) is .Some(e) && e.fault is .Limit
+    assert rejection("<x a='&amp;'>&gt;</x>", Options { max_references: 1 }) is .Some(e) && e.fault is .Limit
+    let d = parse_with("<x/>", Options { max_nodes: 2, max_bytes: 4, max_depth: 1 })?
+    assert d.len() == 2
+}

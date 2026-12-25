@@ -1,0 +1,112 @@
+namespace bloodwood
+
+priv fn has_bom(s: str) -> bool {
+    s.len() >= 3 && s.byte(0) == 0xEF && s.byte(1) == 0xBB && s.byte(2) == 0xBF
+}
+
+priv fn space(c: u8) -> bool {
+    c == ' ' || c == '\n' || c == '\r' || c == '\t'
+}
+
+priv fn skip_space(s: str, start: u64, end: u64) -> u64 {
+    let at = start
+    while at < end && space(s.byte(at)) { at += 1 }
+    at
+}
+
+priv fn quoted(s: str, at: u64, end: u64) -> Option<Span> {
+    if at >= end { return .None }
+    let quote = s.byte(at)
+    if quote != '"' && quote != '\'' { return .None }
+    let i = at + 1
+    while i < end && s.byte(i) != quote { i += 1 }
+    if i == end { return .None }
+    .Some(Span { start: at + 1, end: i })
+}
+
+priv fn valid_declaration(s: str, body: Span) -> bool {
+    let at = body.start
+    let stage: u64 = 0
+    while at < body.end {
+        let start = skip_space(s, at, body.end)
+        if start == at { return false }
+        if start == body.end { break }
+        at = start
+        while at < body.end && !space(s.byte(at)) && s.byte(at) != '=' { at += 1 }
+        let key = s[start..at]
+        at = skip_space(s, at, body.end)
+        if at >= body.end || s.byte(at) != '=' { return false }
+        let .Some(span) = quoted(s, skip_space(s, at + 1, body.end), body.end) else { return false }
+        let value = s[span.start..span.end]
+        if stage == 0 && key == "version" && value == "1.0" {
+            stage = 1
+        } else if stage == 1 && key == "encoding" && std.text.eq_ignore_ascii_case(value, "UTF-8") {
+            stage = 2
+        } else if (stage == 1 || stage == 2) && key == "standalone" && (value == "yes" || value == "no") {
+            stage = 3
+        } else {
+            return false
+        }
+        at = span.end + 1
+    }
+    stage != 0
+}
+
+priv fn entity_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { continue }
+        if i > 0 && (c == '-' || c == '.' || (c >= '0' && c <= '9')) { continue }
+        return false
+    }
+    true
+}
+
+/// Accept only internal general entities. Unrecognized declarations never
+/// reach a system identifier, a file handle or a network capability.
+priv fn read_subset(s: str, start: u64, end: u64, limit: u64, mut entities: Map<str, Span>) -> str fails { Error } {
+    let first = skip_space(s, start, end)
+    let at = first
+    while at < end && !space(s.byte(at)) && s.byte(at) != '[' { at += 1 }
+    if first == start || first == at { fail problem(s, .Declaration, start, end) }
+    let name = s[first..at].clone()
+    at = skip_space(s, at, end)
+    if at == end { return name }
+    if s.byte(at) != '[' { fail problem(s, .UnsupportedDtd, at, end) }
+    at += 1
+    loop {
+        at = skip_space(s, at, end)
+        if at == end { fail problem(s, .Declaration, start, end) }
+        if s.byte(at) == ']' {
+            if skip_space(s, at + 1, end) != end { fail problem(s, .Declaration, at, end) }
+            break
+        }
+        if s[at..end].starts_with("<!--") {
+            let close = s.find_from("--", at + 4) ?? end
+            if close + 2 >= end || s.byte(close + 2) != '>' { fail problem(s, .Declaration, at, end) }
+            at = close + 3
+            continue
+        }
+        if !s[at..end].starts_with("<!ENTITY") || at + 8 >= end || !space(s.byte(at + 8)) {
+            fail problem(s, .UnsupportedDtd, at, end)
+        }
+        let key_start = skip_space(s, at + 8, end)
+        at = key_start
+        while at < end && !space(s.byte(at)) { at += 1 }
+        let key = s[key_start..at]
+        if !entity_name(key) || entities.contains(key) || key == "amp" || key == "lt" || key == "gt" || key == "apos" || key == "quot" {
+            fail problem(s, .UnsupportedDtd, key_start, at)
+        }
+        let .Some(value) = quoted(s, skip_space(s, at, end), end) else {
+            fail problem(s, .UnsupportedDtd, at, end)
+        }
+        if s[value.start..value.end].contains("%") { fail problem(s, .UnsupportedDtd, value.start, value.end) }
+        at = skip_space(s, value.end + 1, end)
+        if at >= end || s.byte(at) != '>' { fail problem(s, .Declaration, at, end) }
+        if entities.len() >= limit { fail problem(s, .Limit, key_start, at) }
+        entities.insert(key.clone(), value)
+        at += 1
+    }
+    name
+}
