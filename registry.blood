@@ -20,6 +20,7 @@ pub fn Config.add(mut config: Config, channel: str, filter: Filter, format: Form
     config.outputs.push(Output { channel: channel.clone(), filter: filter.clone(), format })
 }
 
+@derive(Copy)
 pub enum RegistrationError { AlreadyInstalled, Uninitialized }
 
 priv struct Entry { owner: u64, active: bool, children: u64, frame: Frame }
@@ -221,7 +222,7 @@ priv fn retire(mut state: State, index: u64) {
     let i = index
     while !state.entries[i].active && state.entries[i].children == 0 {
         let parent = state.entries[i].frame.parent
-        let _ = state.entries.remove(i) catch { _ => return }
+        let _ = state.entries.remove(i) catch { NotFound { .. } => return }
         let .Some(ctx) = parent else { return }
         let .Some(previous) = locate(state, ctx) else { return }
         if state.entries[previous].children == 0 { return }

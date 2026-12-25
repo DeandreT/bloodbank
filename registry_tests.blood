@@ -157,7 +157,10 @@ test "failed registration and invalid refilter leave existing settings intact" {
         let bad = try {
             reg.refilter("x=typo")?
             false
-        } catch { _ => true }
+        } catch {
+            FilterError.Invalid(text) => text == "x=typo",
+            _ => ?,
+        }
         assert bad
         std.Log.warn("kept")
         reg.reload(single(Format { style: .Compact, ansi: true, timestamp: false }))?

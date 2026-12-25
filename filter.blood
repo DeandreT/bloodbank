@@ -80,7 +80,7 @@ priv fn predicate(item: str) -> Option<Predicate> {
     let raw = item[pos + 1..item.len()].trim()
     if raw.is_empty() { return .None }
     if raw.starts_with("\"") {
-        let decoded = std.json.decode<str>(raw) catch { _ => return .None }
+        let decoded = std.json.decode<str>(raw) catch { std.json.Bad { .. } => return .None }
         return .Some(Predicate { key, expected: .Some(std.json.encode(decoded)) })
     }
     let number = try std.num.parse_f64(raw)

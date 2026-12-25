@@ -32,7 +32,8 @@ priv fn release_buffer(move cell: std.sync.Shared<std.sync.Mutex<Buffer>>) {
 
 /// Retain the first `capacity` deliveries between drains. Count excess writes.
 pub layer Capture(capacity: u64): Writer, Records {
-    let cell = std.sync.Shared.new_mutex<Buffer>(Buffer { items: [], lost: 0 })
+    let cell: std.sync.Shared<std.sync.Mutex<Buffer>> =
+        std.sync.Shared.new_mutex<Buffer>(Buffer { items: [], lost: 0 })
     defer release_buffer(move cell)
 
     fn write(channel: str, text: str) {
