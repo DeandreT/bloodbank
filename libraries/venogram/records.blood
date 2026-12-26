@@ -523,3 +523,102 @@ pub fn SharedSpan.close(move s: SharedSpan) {
         finish_live(move live)
     }
 }
+
+/// The destination travels with the task. Each poll only borrows it.
+pub linear struct LogPoll<D> {
+    priv adapter: LogAdapter,
+    priv target: D,
+}
+
+pub linear struct LogBound<S, D> {
+    priv ctx: LogPoll<D>,
+    priv task: Instrumented<S>,
+}
+
+priv layer Track(adapter: LogAdapter): Subscriber {
+    fn enabled(kind: Kind, _metadata: Metadata) -> bool { kind == .Span }
+    fn observe(record: Record) { let _ = adapter.capture(record) }
+}
+
+pub fn LogAdapter.bind<S, D: ?Discard + LogTarget>(adapter: LogAdapter, move target: D,
+    metadata: Metadata, move fields: Vec<Field>, move state: S,
+    parent: Parent = .Current) -> LogBound<S, D> needs { Context } {
+    provide { Track(adapter) } {
+        let work = span(metadata, move fields, parent)
+        let ctx = LogPoll<D> { adapter: adapter.share(), target: move target }
+        LogBound<S, D> { ctx: move ctx, task: instrument(move work, move state) }
+    }
+}
+
+pub fn LogBound.id<S, D: ?Discard>(bound: LogBound<S, D>) -> Option<Id> { bound.task.id() }
+
+pub fn LogPoll.event_lazy<D: ?Discard + LogTarget>(ctx: LogPoll<D>, metadata: Metadata, parent: Parent,
+    build: () -> Vec<Field> fails E) needs { Context } fails E {
+    if !LogTarget.accepts(ctx.target, metadata) { return }
+    let fields = build()?
+    ctx.adapter.dispatch(ctx.target, Record {
+        action: .Event, metadata: metadata.clone(), id: .None,
+        parent: resolve(parent), fields: move fields,
+    })
+}
+
+priv fn scoped_child<R>(adapter: LogAdapter, metadata: Metadata, move fields: Vec<Field>,
+    body: () -> R fails E) -> R needs { Context } fails E {
+    provide { Track(adapter) } {
+        let child = span(metadata, move fields)
+        defer child.close()
+        child.in_scope(body)?
+    }
+}
+
+/// The child exits and closes before the caller receives a failure.
+pub fn LogPoll.child<D: ?Discard, R>(ctx: LogPoll<D>, metadata: Metadata, move fields: Vec<Field>,
+    body: () -> R fails E) -> R needs { Context } fails E {
+    scoped_child(ctx.adapter, metadata, move fields, body)?
+}
+
+priv fn update_log<S>(adapter: LogAdapter, mut task: Instrumented<S>,
+    key: str, move value: Value) fails { Undeclared } {
+    provide { Track(adapter) } {
+        task.record(key, move value)?
+    }
+}
+
+pub fn LogBound.record<S, D: ?Discard>(mut bound: LogBound<S, D>, key: str, move value: Value) fails { Undeclared } {
+    update_log(bound.ctx.adapter, mut bound.task, key, move value)?
+}
+
+priv fn poll_log<S, D: ?Discard, R>(ctx: LogPoll<D>, mut task: Instrumented<S>,
+    step: (mut S, LogPoll<D>) -> Option<R> from {} fails E)
+    -> Option<R> from {} needs { Context } fails E {
+    provide { Track(ctx.adapter) } {
+        let previous = Context.replace(task.scope.id())
+        defer leave(task.scope, previous)
+        notify(task.scope, .Enter, [])
+        step(mut task.state, ctx)?
+    }
+}
+
+/// Return an owned outcome. The state and destination are lent for this step only.
+pub fn LogBound.poll_with<S, D: ?Discard, R>(mut bound: LogBound<S, D>,
+    step: (mut S, LogPoll<D>) -> Option<R> from {} fails E)
+    -> Option<R> from {} needs { Context } fails E {
+    poll_log(bound.ctx, mut bound.task, step)?
+}
+
+/// Close the span and recover both the final state and the original destination.
+pub fn LogBound.close_with_target<S, D: ?Discard>(move bound: LogBound<S, D>) -> (S, D) {
+    let LogBound { ctx, task } = move bound
+    let LogPoll { adapter, target } = move ctx
+    defer adapter.close()
+    let state = provide { Track(adapter) } {
+        task.close()
+    }
+    (move state, move target)
+}
+
+/// Use this when the destination needs no explicit cleanup.
+pub fn LogBound.close<S, D>(move bound: LogBound<S, D>) -> S {
+    let (state, _) = bound.close_with_target()
+    state
+}

@@ -312,3 +312,76 @@ reach the nearest visible parent. Causal links have no log equivalent and
 increment `links_omitted`. `emitted` counts calls to the destination, which
 may independently discard output. Capacity limits the span count; callers
 should bound individual field sizes.
+
+## Bind a task to an explicit log destination
+
+`LogAdapter.bind` retains the adapter and takes a concrete `LogTarget`.
+Use owned configuration or shared handles for a task you poll repeatedly.
+Stored views can keep a borrow live across polls or prevent closing the task.
+Implement `accepts` by checking the desired provider's interest and `send`
+by installing that same provider and calling
+`snapshot.emit()`. A target can also consume the structured snapshot directly.
+
+```blood
+pub fn run_sheet<D: ?Discard + venogram.LogTarget>(adapter: venogram.LogAdapter,
+    move target: D) -> (u64, D) needs { venogram.Context } {
+    let task = adapter.bind(move target, venogram.site(.Info, "press", "sheet"),
+        [venogram.field("step", .Unsigned(1))], 0u64, .Root)
+    let ready: Option<u64> = task.poll_with { turn, ctx =>
+        turn += 1
+        ctx.child(venogram.site(.Info, "press", "fold"), []) {
+            ctx.event_lazy(venogram.site(.Debug, "press", "done"), .Current) {
+                [venogram.field("step", .Unsigned(turn))]
+            }
+        }
+        .Some(turn)
+    }
+    assert ready == .Some(1)
+    task.close_with_target()
+}
+```
+
+`close_with_target` closes the span and returns the final state and the
+original target. Release any shared handles in that target when finished.
+Use `close` to return only the state when the target satisfies `Discard`.
+
+Use `ctx.event_lazy` for task output. Ordinary `std.Log` calls still use
+their caller's provider. The task captures no ambient service. Each poll
+enters the task once; `ctx.child` opens, enters, exits and closes a child
+within its callback. Both scopes restore the previous local parent on
+failure. The step borrows the state and destination for one call. Return
+an owned result in `.Some`, copying or cloning any data you need to keep.
+Return `.None` to yield, call `task.record` between polls, and
+close once on completion or cancellation. Serialize access to the task.
+Use a fresh `Context.Local` per worker. `ctx.event_lazy` checks target
+interest before building fields. If you call `LogAdapter.dispatch` directly,
+check interest yourself before building the record. Missing parents and
+capacity refusals are reported through the same adapter counters as ordinary
+delivery.
+
+## Take an owned path in a subscriber
+
+Feed every lifecycle and event record to the same adapter once. For example,
+a subscriber can use this body in `observe` with a borrowed `adapter`:
+
+```blood
+let .Some(snapshot) = adapter.capture(record) else { return }
+for frame in snapshot.path {
+    inspect_span(frame.record, frame.follows, frame.omitted)
+}
+inspect_event(snapshot.event)
+```
+
+Here `inspect_span` and `inspect_event` are application callbacks. The
+snapshot owns the original event and up to 32 spans in root-to-leaf order.
+Span records keep their opening identity and latest typed fields. Bytes,
+errors and empty values retain their variants. Each frame stores the first
+32 causal IDs in observation order and counts further links in `omitted`.
+Links never change parenting or keep a span alive. Field sizes are caller
+controlled. The registry lock is released before inspection or delivery.
+
+`capture` returns `.None` for lifecycle records and unresolved or overlong
+paths. A root event has an empty path. Closed ancestors remain visible only
+through existing descendants. Raw capture does not count a delivery.
+`Subscriber.Log` continues to omit links and count them in `links_omitted`.
+Use a single lifecycle observer per span so each open and close is seen once.
