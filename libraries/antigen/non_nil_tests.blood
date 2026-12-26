@@ -1,0 +1,62 @@
+namespace antigen
+
+test "the nonzero constraint preserves both endpoints and unsigned order" {
+    assert (try NonNil.new(Id.nil())).err() == .Some(.Nil)
+    let first = NonNil.new(Id { hi: 0, lo: 1 })?
+    let middle = NonNil.new(Id { hi: 1, lo: 0 })?
+    let last = NonNil.new(Id.max())?
+    assert first < middle && middle < last
+    assert first.id().version().is_none()
+    assert last.id().is_max()
+    assert std.enc.hex_str(first.bytes()) == "00000000000000000000000000000001"
+    assert std.enc.hex_str(last.bytes()) == "ffffffffffffffffffffffffffffffff"
+    assert std.text.show(first) == first.id().text()
+}
+
+test "fixed and delimited payloads reject nil separately from incorrect lengths" {
+    let modes: [Encoding; 2] = [.Fixed, .Binary]
+    for mode in modes {
+        assert mode.decode([0u8; 16])?.is_nil()
+        assert (try mode.decode_non_nil([0u8; 15])).err() == .Some(.Length)
+        assert (try mode.decode_non_nil([0u8; 17])).err() == .Some(.Length)
+        assert (try mode.decode_non_nil([0u8; 16])).err() == .Some(.Nil)
+        let raw = [0u8; 16]
+        raw[15] = 1
+        let item = mode.decode_non_nil(raw)?
+        raw[15] = 0
+        assert item.id().hi == 0 && item.id().lo == 1
+        assert mode.decode_non_nil([255u8; 16])?.id() == Id.max()
+    }
+}
+
+test "required text validates every wrapper before excluding nil" {
+    let forms: [Format; 4] = [.Simple, .Hyphenated, .Braced, .Urn]
+    for form in forms {
+        let zero = Id.nil().format(form)
+        assert parse(zero)?.is_nil()
+        assert Encoding.Readable.decode(zero)?.is_nil()
+        assert (try NonNil.parse(zero)).err() == .Some(.Nil)
+        assert (try Encoding.Readable.decode_non_nil(zero)).err() == .Some(.Nil)
+        let high = Id.max().format(form, .Upper)
+        assert NonNil.parse(high)?.id() == Id.max()
+        assert Encoding.Readable.decode_non_nil(high)?.id() == Id.max()
+    }
+    assert (try NonNil.parse("0000000000000000000000000000000x")).err() == .Some(.Digit)
+    assert (try NonNil.parse("")).err() == .Some(.Length)
+}
+
+@derive(Copy, std.Json)
+priv struct Ticket { pub key: NonNil }
+
+test "required JSON fields reject missing null and zero values" {
+    let key = NonNil.new(Id.max())?
+    let json = std.json.encode(Ticket { key })
+    assert std.json.decode<Ticket>(json)?.key == key
+    assert std.json.encode(key) == std.json.encode(Id.max())
+    assert (try std.json.decode<Ticket>("{}")).is_err()
+    assert (try std.json.decode<Ticket>("{\"key\":null}")).is_err()
+    assert (try std.json.decode<Ticket>("{\"key\":\"00000000000000000000000000000000\"}")).is_err()
+    let zero = std.json.encode(Id.nil())
+    assert (try std.json.decode<NonNil>(zero)).is_err()
+    assert std.json.decode<Id>(zero)?.is_nil()
+}

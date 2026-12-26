@@ -14,7 +14,9 @@ let encoded = std.json.encode(item)
 assert std.json.decode<antigen.Id>(encoded)? == item
 ```
 
-`parse` takes a string; `parse_ascii` takes a byte slice. Both accept `.Simple`, `.Hyphenated`, `.Braced` and `.Urn` output, including mixed-case hex digits. Braces and the lowercase URN prefix require the hyphenated body. Whitespace, partial separators and trailing data fail with `antigen.Error`. `std.Show` and `std.Json` write lowercase hyphenated text. JSON input requires a string.
+`parse` takes a string; `parse_ascii` takes a byte slice. Both accept `.Simple`, `.Hyphenated`, `.Braced` and `.Urn` output, including mixed-case hex digits. Braces and the URN prefix require the hyphenated body. URN prefix letters accept any ASCII case. Formatting always emits the lowercase prefix, even with uppercase hex digits. Use `parse_strict` or `parse_ascii_strict` to require the lowercase prefix on input. Both strict parsers still accept mixed-case hex digits.
+
+Whitespace, partial separators and trailing data fail with `antigen.Error`. `std.Show` and `std.Json` write lowercase hyphenated text for `Id`. JSON input requires a string.
 
 | Storage | Write | Read |
 | --- | --- | --- |
@@ -27,6 +29,23 @@ assert std.json.decode<antigen.Id>(encoded)? == item
 Mixed endian reverses the first three fields independently. The last eight bytes stay in network order. Slice inputs must contain exactly 16 bytes.
 
 `Id.nil()` and `Id.max()` are the minimum and maximum values. Use `is_nil()`, `is_max()`, `variant()` and `version()` for inspection. `version()` recognizes both sentinels and versions 1–8. `version_num()` always returns the raw four bits, even for unassigned versions.
+
+## Required identifiers
+
+Use `NonNil` when a record requires an identifier with at least one bit set. `NonNil.new(id)?` checks an existing value. `NonNil.parse` accepts the same forms as `parse`. To enforce a lowercase URN prefix as well, pass the result of `parse_strict` to `NonNil.new`.
+
+```blood
+let key = antigen.NonNil.parse("00000000-0000-0000-0000-000000000001")?
+let data = key.bytes()
+assert antigen.Encoding.Fixed.decode_non_nil(data)? == key
+assert antigen.Encoding.Binary.decode_non_nil(data)? == key
+assert antigen.Encoding.Readable.decode_non_nil(key.id().text())? == key
+assert std.json.decode<antigen.NonNil>(std.json.encode(key))? == key
+```
+
+`decode_non_nil` takes the payload after the reader validates the token and removes framing. Both binary modes require exactly 16 network-order bytes. Incorrect lengths fail with `.Length`; a valid all-zero value fails with `.Nil`. Every other bit pattern is allowed, including the maximum value. Ordering follows `Id`. Use `key.id()` to retrieve the original value. Ordinary `Id` fields continue to accept zero.
+
+Use `NonNil` directly in JSON records. Missing, null, malformed and all-zero fields fail with `std.json.Bad`. `key.write_field` selects canonical text or length-delimited bytes. Use `key.compact()` for a fixed field or `key.as_text(form)` to select a text layout. These produce ordinary output adapters; validate incoming fields with `decode_non_nil`.
 
 ## Records and field encodings
 
@@ -49,7 +68,7 @@ Implement `antigen.FieldWriter` on an in-memory encoder and call `value.write_fi
 
 | Field type | Readable writer | Binary writer |
 | --- | --- | --- |
-| `Id` | `string_field`, lowercase hyphenated | `byte_field`, length-delimited 16-byte payload |
+| `Id` or `NonNil` | `string_field`, lowercase hyphenated | `byte_field`, length-delimited 16-byte payload |
 | `Text` | `string_field`, selected form | `string_field`, selected form |
 | `Compact` | `fixed_field`, array of 16 octets | `fixed_field`, exactly 16 octets without a length prefix |
 

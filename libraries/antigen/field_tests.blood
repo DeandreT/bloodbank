@@ -80,3 +80,22 @@ test "text wrappers preserve the selected form across JSON and binary records" {
     assert (try std.json.decode<Text>("\"invalid\"")).is_err()
     assert (try std.json.decode<Text>("16")).is_err()
 }
+
+test "required identifiers select text delimited and fixed tokens" {
+    let item = NonNil.new(Id { hi: 0, lo: 1 })?
+    let w = RecordWriter { readable: false, out: std.bytes.Bytes.new() }
+    item.write_field(mut w)
+    item.compact().write_field(mut w)
+    let record = w.out.view_of()
+    assert record.len() == 33 && record[0] == 16
+    assert record[16] == 1 && record[32] == 1
+    assert Encoding.Binary.decode_non_nil(record[1..17])? == item
+    assert Encoding.Fixed.decode_non_nil(record[17..33])? == item
+    assert (try Encoding.Binary.decode_non_nil(record[0..17])).err() == .Some(.Length)
+    let human = RecordWriter { readable: true, out: std.bytes.Bytes.new() }
+    item.write_field(mut human)
+    assert human.out.to_str()? == "\"00000000-0000-0000-0000-000000000001\""
+    let forced = RecordWriter { readable: false, out: std.bytes.Bytes.new() }
+    item.as_text(.Simple).write_field(mut forced)
+    assert forced.out.to_str()? == "\"00000000000000000000000000000001\""
+}

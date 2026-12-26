@@ -43,3 +43,42 @@ test "JSON emits one canonical string and rejects invalid tokens" {
     assert (try std.json.decode<Id>("\"bad\"")).is_err()
     assert (try std.json.decode<Id>("[]")).is_err()
 }
+
+test "ASCII URN prefix case normalizes while strict parsing retains its boundary" {
+    let x = Id { hi: 0xabcdef0123456789, lo: 0xbcd0011223344556 }
+    let canonical = x.format(.Urn)
+    let upper = std.text.ascii_upper_str(canonical)
+    let mixed = std.bytes.of_str(canonical)
+    mixed[1] = 'R'
+    mixed[4] = 'U'
+    let input = std.bytes.to_str(mixed)?
+    assert parse(upper)? == x
+    assert parse_ascii(mixed)? == x
+    assert NonNil.parse(input)?.id() == x
+    assert Encoding.Readable.decode(upper)? == x
+    assert parse(input)?.format(.Urn) == canonical
+    assert std.json.decode<Text>(std.json.encode(upper))? == x.as_text(.Urn)
+    assert std.json.decode<Id>(std.json.encode(input))? == x
+    assert (try parse_strict(upper)).err() == .Some(.Wrapper)
+    assert (try parse_ascii_strict(mixed)).err() == .Some(.Wrapper)
+    assert parse_strict(x.format(.Urn, .Upper))? == x
+    assert parse_ascii_strict(canonical)? == x
+}
+
+test "prefix folding rejects altered letters punctuation and non-ASCII octets" {
+    let upper = std.text.ascii_upper_str(DNS.format(.Urn))
+    for i in 0..9 {
+        let bytes = std.bytes.of_str(upper)
+        bytes[i] = 'X'
+        assert (try parse_ascii(bytes)).err() == .Some(.Wrapper)
+        bytes[i] = 255
+        assert (try parse_ascii(bytes)).err() == .Some(.Wrapper)
+    }
+    let bad = std.bytes.of_str(upper)
+    bad[3] = 0x1a
+    assert (try parse_ascii(bad)).err() == .Some(.Wrapper)
+    bad[3] = ':'
+    bad[17] = '_'
+    assert (try parse_ascii(bad)).err() == .Some(.Separator)
+    assert (try parse(upper[0..44])).err() == .Some(.Length)
+}
