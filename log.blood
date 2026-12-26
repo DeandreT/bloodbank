@@ -2,7 +2,6 @@
 namespace venogram;
 
 /// Counts describe accepted spans and calls handed to std.Log.
-@derive(Copy)
 pub struct LogCounts {
     pub live: u64 = 0,
     pub opened: u64 = 0,
@@ -36,7 +35,7 @@ pub fn LogAdapter.new(capacity: u64) -> LogAdapter {
 }
 
 pub fn LogAdapter.counts(adapter: LogAdapter) -> LogCounts {
-    std.sync.Shared.with_mutex<LogState, LogCounts>(adapter.state) { state => state.counts }
+    std.sync.Shared.with_mutex<LogState, LogCounts>(adapter.state) { state => state.counts.clone() }
 }
 
 pub fn LogAdapter.close(move adapter: LogAdapter) {
