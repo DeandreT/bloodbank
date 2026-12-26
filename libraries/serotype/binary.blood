@@ -3,6 +3,8 @@ namespace serotype
 /// Each binary item starts with a one-byte type. Words are little-endian.
 pub const MAX_DEPTH: u64 = 64
 
+/// Appends one complete item per successful write. After an error, earlier
+/// bytes are unchanged and the encoder can accept another item.
 pub struct Encoder {
     priv out: std.bytes.Writer
 }
@@ -16,7 +18,18 @@ pub fn Encoder.finish(move enc: Encoder) -> Vec<u8> {
 
 impl Serializer for Encoder {
     fn write_value(mut sink: Encoder, v: Value) fails { Error } {
-        put_value(mut sink.out, v, 0)?
+        // Only recursive items can fail after emitting a prefix.
+        if v is .Sequence(_) | .Map(_) | .Present(_) {
+            let item = std.bytes.Writer.new()
+            put_value(mut item, v, 0)?
+            if sink.out.view_of().len == 0 {
+                sink.out = move item
+            } else {
+                sink.out.push_bytes(item.view_of())
+            }
+        } else {
+            put_value(mut sink.out, v, 0)?
+        }
     }
 }
 

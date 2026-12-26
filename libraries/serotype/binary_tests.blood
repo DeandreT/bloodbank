@@ -114,3 +114,54 @@ test "shared values decode into independent handles" {
     std.sync.Shared.release(move b)
     assert count == 1 && n == 8
 }
+
+test "a rejected first sequence child cannot consume the following item" {
+    let data = decode_json_bytes<Retained>("[18446744073709551616]")?
+    let enc = Encoder.new()
+    let pair: (bool, ()) = (true, ())
+    write(mut enc, pair)?
+    let bad = try write(mut enc, data.value)
+    assert bad is .Err(e) && e.numeric_range && e.message == "number outside supported range" &&
+        e.path.is_empty() && e.offset.is_none()
+    write(mut enc, false)?
+    let expected: Vec<u8> = [8, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1]
+    assert Encoder.finish(move enc) == expected
+}
+
+test "a late map value failure leaves no keys or earlier pairs behind" {
+    let data = decode_json_bytes<Retained>(r#"{"a":1,"b":1e99999}"#)?
+    let enc = Encoder.new()
+    write(mut enc, true)?
+    let bad = try Serializer.write_value(mut enc, data.value)
+    assert bad is .Err(e) && e.numeric_range && e.message == "number outside supported range" &&
+        e.path.is_empty() && e.offset.is_none()
+    Serializer.write_value(mut enc, .Map([Entry { key: .Bool(false), value: .Null }]))?
+    let expected: Vec<u8> = [2, 9, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+    assert Encoder.finish(move enc) == expected
+}
+
+test "a failed present child leaves the next present item independent" {
+    let data = decode_json_bytes<Retained>("18446744073709551616")?
+    let enc = Encoder.new()
+    write(mut enc, false)?
+    let bad = try Serializer.write_value(mut enc, .Present(Box.new(data.value.clone())))
+    assert bad is .Err(e) && e.numeric_range && e.message == "number outside supported range" &&
+        e.path.is_empty() && e.offset.is_none()
+    Serializer.write_value(mut enc, .Present(Box.new(Value.Null)))?
+    let expected: Vec<u8> = [1, 10, 0]
+    assert Encoder.finish(move enc) == expected
+}
+
+test "a failed depth beyond the boundary preserves the complete boundary item" {
+    let expected: Vec<u8> = Vec.filled(MAX_DEPTH, 10)
+    expected.push(0)
+    let boundary = decode<Value>(expected)?
+    let enc = Encoder.new()
+    Serializer.write_value(mut enc, boundary)?
+    let bad = try Serializer.write_value(mut enc, .Present(Box.new(move boundary)))
+    assert bad is .Err(e) && !e.numeric_range && e.message == "nesting limit exceeded" &&
+        e.path.is_empty() && e.offset.is_none()
+    write(mut enc, true)?
+    expected.push(2)
+    assert Encoder.finish(move enc) == expected
+}

@@ -29,7 +29,7 @@ test "retained number tokens preserve exact bytes and native cases stay distinct
     assert values[4] is .Unsigned(z) && z == 0
     assert values[5] is .Signed(n) && n == -1
     assert values[6] is .Float(f) && f == 0.25
-    assert (try encode(data)).is_err()
+    assert (try encode(data)) is .Err(e) && e.numeric_range
     assert (try from_value<Value>(data.value)) is .Err(e) && e.numeric_range && e.path == "[0]"
 }
 

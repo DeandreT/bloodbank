@@ -1,0 +1,76 @@
+namespace serotype
+
+/// These entry points also serve generated codecs in other namespaces.
+pub fn write_adjacent<T: Serialize>(tag: str, content: str, name: str, item: T) -> Value fails { Error } {
+    let c = AdjacentCase { tag: tag.clone(), content: content.clone(), name: name.clone() }
+    AdjacentCase.encode(c, item)?
+}
+
+pub fn matches_adjacent(v: Value, tag: str, name: str) -> bool fails { Error } {
+    required<str>(v, tag, "")? == name
+}
+
+pub fn read_adjacent<T: Deserialize>(v: Value, tag: str, content: str, name: str) -> T from {} fails { Error } {
+    let c = AdjacentCase { tag: tag.clone(), content: content.clone(), name: name.clone(), strict: true }
+    AdjacentCase.decode<T>(c, v)?
+}
+
+priv fn adjacent_plan(s: std.meta.Schema, writing: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_linear(s)?
+    let target = s.target
+    let attrs = std.meta.def_attrs(s, target)
+    let tag = std.meta.attr_str(attrs, "tag", "")?
+    let content = std.meta.attr_str(attrs, "content", "")?
+    if attrs.len() != 2 || tag.is_empty() || content.is_empty() || tag == content {
+        fail std.meta.Refused { field: "", reason: "expected distinct nonempty tag and content keys" }
+    }
+    let b = std.meta.builder(s)
+    let arg = std.meta.param(mut b, 0)
+    let names: Vec<str> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    let dispatch: Option<std.meta.Expr> = .None
+    let variants = s.variants()
+    for v in variants {
+        if v.fields.len() != 1 || !std.meta.is_positional(v.fields.view_of()) || !v.fields[0].attrs.is_empty() {
+            fail std.meta.Refused { field: v.name.clone(), reason: "expected one unannotated positional payload" }
+        }
+        let name = std.meta.attr_str(v.attrs, "rename", v.name)?
+        if name.is_empty() || (!v.attrs.is_empty() && (v.attrs.len() != 1 || !std.meta.has_attr(v.attrs, "rename")?)) {
+            fail std.meta.Refused { field: v.name.clone(), reason: "only a nonempty variant rename is supported" }
+        }
+        reserve_name(mut names, name, v.name)?
+        if writing {
+            let put = std.meta.declared_use(s, "serotype.write_adjacent")?
+            let pat = std.meta.variant_bind_pat(mut b, target, v.name, "p_", v.fields)
+            let ops = std.meta.local_ops("p_", v.fields)
+            let item = std.meta.read_op(mut b, ops[0])
+            let body = quote { $put($tag, $content, $name, $item)? }
+            arms.push(std.meta.arm(mut b, pat, body))
+        } else {
+            let read = std.meta.declared_use(s, "serotype.read_adjacent")?
+            let ty = v.fields[0].ty
+            let payload = quote { $read::<$(ty)>($arg, $tag, $content, $name)? }
+            let local = std.meta.local(mut b, "payload")
+            let args: Vec<std.meta.CallArg> = [std.meta.CallArg { convention: .Move, value: local }]
+            let variant = v.name
+            let make = quote { $target.$variant(..$args) }
+            let branch = std.meta.let_expr(mut b, "payload", ty, payload, make)
+            // The final branch also checks its tag, so unknown names cannot fall through.
+            if dispatch is .Some(rest) {
+                let check = std.meta.declared_use(s, "serotype.matches_adjacent")?
+                let matches = quote { $check($arg, $tag, $name)? }
+                let next = quote { if $matches { $branch } else { $rest } }
+                dispatch = .Some(next)
+            } else {
+                dispatch = .Some(branch)
+            }
+        }
+    }
+    if names.is_empty() { fail std.meta.Refused { field: "", reason: "expected at least one variant" } }
+    if writing {
+        let body = quote { match $arg { ..$arms } }
+        return std.meta.emit_one(b, "serialize", .Default, body)
+    }
+    let .Some(body) = dispatch else { fail std.meta.Refused { field: "", reason: "missing variant decoder" } }
+    std.meta.emit_one(b, "deserialize", .Default, body)
+}
