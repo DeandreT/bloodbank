@@ -39,12 +39,16 @@ pub fn Multipart.stream_part(move form: Multipart, part: Part) -> Upload fails {
 }
 
 priv fn check_delimiter(mut upload: Upload, data: [u8]) fails { Error } {
-    if upload.delimiter.is_empty() { return }
-    upload.tail.push_bytes(data)
-    let size = upload.tail.len()
-    if std.bytes.find(upload.tail, 0, size, upload.delimiter) < size { fail .Multipart }
-    let start = std.u64.saturating_sub(size, upload.delimiter.len() - 1)
-    upload.tail = upload.tail.slice(start, size)
+    check_boundary(mut upload.tail, upload.delimiter, data)?
+}
+
+priv fn check_boundary(mut tail: Vec<u8>, delimiter: str, data: [u8]) fails { Error } {
+    if delimiter.is_empty() { return }
+    tail.push_bytes(data)
+    let size = tail.len()
+    if std.bytes.find(tail, 0, size, delimiter) < size { fail .Multipart }
+    let start = std.u64.saturating_sub(size, delimiter.len() - 1)
+    tail = tail.slice(start, size)
 }
 
 priv fn upload_piece(data: [u8], mut offset: u64, ask: u64, final_piece: bool) -> Chunk {

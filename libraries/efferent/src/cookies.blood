@@ -1,0 +1,113 @@
+namespace efferent
+
+/// One origin per jar, including the scheme and effective port.
+pub struct CookieStore {
+    priv origin: str,
+    priv jar: http.CookieJar,
+}
+
+@derive(Copy)
+pub struct CookieReport {
+    pub applied: u64 = 0,
+    pub rejected: u64 = 0,
+}
+
+priv fn cookie_url(text: str) -> std.url.Url fails { Error } {
+    let url = parse_url(text)?
+    if url.scheme != "https" && url.scheme != "http" { fail .Url }
+    if url.host.is_empty() || url.host.len() > 253 || !url.userinfo.is_empty() || url.port == .Some(0) {
+        fail .Url
+    }
+    url
+}
+
+pub fn CookieStore.new(url: str, key: std.crypto.SipKey, capacity: u64 = 32) -> CookieStore fails { Error } {
+    if capacity == 0 || capacity > 64 { fail .TooLarge }
+    let origin = cookie_url(url)?.origin()
+    let limits = http.CookieJarLimits { max_cookies: capacity, max_per_domain: capacity }
+    CookieStore { origin, jar: http.CookieJar.with_key(key, limits) }
+}
+
+pub fn CookieStore.clear(mut store: CookieStore) {
+    store.jar.clear()
+}
+
+// Validate every scope attribute before the jar can apply a replacement or deletion.
+priv fn scoped_cookie(host: str, field: str) -> bool {
+    let parts = field.split(";")
+    if parts.is_empty() { return false }
+    let pair = parts[0]
+    let eq = std.text.find(pair, "=") ?? pair.len()
+    if eq == pair.len() { return false }
+    let name = pair[0..eq].trim()
+    let value = pair[eq + 1..pair.len()].trim()
+    if http.Cookie.format(name, value, http.CookieOptions {}).is_none() { return false }
+    let explicit = false
+    for i in 1..parts.len() {
+        let part = parts[i]
+        let split = std.text.find(part, "=") ?? part.len()
+        let attr = std.text.ascii_lower_str(part[0..split].trim())
+        if attr == "partitioned" { return false }
+        if split < part.len() && part.len() - split - 1 > 1024 { return false }
+        if attr == "domain" {
+            if explicit || split == part.len() { return false }
+            explicit = true
+            let domain = part[split + 1..part.len()].trim()
+            let start: u64 = if domain.starts_with(".") { 1 } else { 0 }
+            if !std.text.eq_ignore_ascii_case(domain[start..domain.len()], host) { return false }
+        }
+    }
+    true
+}
+
+/// Apply fields in wire order at a caller-supplied Unix second.
+pub fn CookieStore.observe(mut store: CookieStore, url: str, headers: http.ClientHeaders, now: i64)
+    -> CookieReport fails { Error } {
+    let source = cookie_url(url)?
+    if source.origin() != store.origin { fail .Url }
+    if source.path.len() > 1024 { fail .TooLarge }
+    let count: u64 = 0
+    for field in headers.entries() {
+        if std.text.eq_ignore_ascii_case(field.name, "Set-Cookie") {
+            count += 1
+            if count > 64 { fail .TooLarge }
+        }
+    }
+    store.jar.prune_expired(now)
+    let report = CookieReport {}
+    for field in headers.entries() {
+        if !std.text.eq_ignore_ascii_case(field.name, "Set-Cookie") { continue }
+        if field.value.len() > 4096 {
+            report.rejected += 1
+            continue
+        }
+        let text = field.value.to_str_ascii() ?? ""
+        if scoped_cookie(source.host, text) &&
+            store.jar.store_set_cookie(source.host, source.path, source.scheme == "https", text, now) {
+            report.applied += 1
+        } else {
+            report.rejected += 1
+        }
+    }
+    report
+}
+
+pub fn CookieStore.header(store: CookieStore, url: str, now: i64) -> Option<str> fails { Error } {
+    let target = cookie_url(url)?
+    if target.origin() != store.origin { return .None }
+    let value = store.jar.cookie_header(target.host, target.path, target.scheme == "https", now)
+    if value is .Some(text) && text.len() > 8192 { fail .TooLarge }
+    value
+}
+
+/// Prepare one HTTPS hop. A new path or origin requires another explicit lookup.
+pub fn Request.with_cookies(move request: Request, store: CookieStore, now: i64) -> Request fails { Error } {
+    if request.wire.headers.contains("Cookie") { fail .Header }
+    let target = cookie_url(request.wire.url)?
+    if target.scheme != "https" || target.origin() != store.origin { fail .Url }
+    request.policy.redirects = 0
+    if store.header(request.wire.url, now)? is .Some(value) {
+        request.wire.headers.set("Cookie", value) catch { err => fail .Header }
+    }
+    request
+}

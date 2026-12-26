@@ -1,0 +1,145 @@
+namespace efferent
+
+priv fn cookie_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([7u8; 16])
+}
+
+test "cookies replace in wire order and keep creation order within a path" {
+    let url = "https://pine.invalid/a/page"
+    let store = CookieStore.new(url, cookie_key())?
+    let headers = http.ClientHeaders.new()
+    headers.append("Set-Cookie", "a=old; Path=/")?
+    headers.append("set-cookie", "b=two; Path=/")?
+    headers.append("Set-Cookie", "a=local")?
+    headers.append("Set-Cookie", "a=new; Path=/")?
+    let report = store.observe(url, headers, 10)?
+    assert report.applied == 4 && report.rejected == 0
+    assert store.header("https://pine.invalid/a?x=1", 10)? == .Some("a=local; a=new; b=two")
+    assert store.header("https://pine.invalid/ab", 10)? == .Some("a=new; b=two")
+    let remove = http.ClientHeaders.new()
+    remove.append("Set-Cookie", "a=gone; Max-Age=0")?
+    let _ = store.observe(url, remove, 11)?
+    assert store.header(url, 11)? == .Some("a=new; b=two")
+    store.clear()
+    assert store.header(url, 11)?.is_none()
+}
+
+test "exact domain and host-only cookies stay on one canonical origin" {
+    let url = "https://api.pine.invalid/"
+    let store = CookieStore.new(url, cookie_key())?
+    let fields = http.ClientHeaders.new()
+    fields.append("Set-Cookie", "local=1")?
+    fields.append("Set-Cookie", "named=2; Domain=.API.PINE.INVALID; Secure")?
+    fields.append("Set-Cookie", "local=; Domain=pine.invalid; Max-Age=0")?
+    fields.append("Set-Cookie", "other=3; Domain=fir.invalid")?
+    fields.append("Set-Cookie", "double=4; Domain=pine.invalid; Domain=api.pine.invalid")?
+    fields.append("Set-Cookie", "empty=5; Domain=")?
+    fields.append("Set-Cookie", "site=6; Secure; Partitioned")?
+    let report = store.observe(url, fields, 1)?
+    assert report.applied == 2 && report.rejected == 5
+    assert store.header("https://API.PINE.INVALID:443/", 1)? == .Some("local=1; named=2")
+    for other in ["https://x.api.pine.invalid/", "https://pine.invalid/", "https://api.pine.invalid:444/", "http://api.pine.invalid/"] {
+        assert store.header(other, 1)?.is_none()
+        assert (try store.observe(other, fields, 1)).err() == .Some(Error.Url)
+    }
+    assert store.header(url, 1)? == .Some("local=1; named=2")
+}
+
+test "secure cookies require a secure source and valid prefixes" {
+    let url = "http://pine.invalid/"
+    let store = CookieStore.new(url, cookie_key())?
+    let fields = http.ClientHeaders.new()
+    fields.append("Set-Cookie", "plain=yes")?
+    fields.append("Set-Cookie", "locked=no; Secure")?
+    fields.append("Set-Cookie", "__Secure-key=no")?
+    fields.append("Set-Cookie", "__Host-key=no; Secure; Path=/")?
+    let report = store.observe(url, fields, 20)?
+    assert report.applied == 1 && report.rejected == 3
+    assert store.header(url, 20)? == .Some("plain=yes")
+    assert store.header("https://pine.invalid/", 20)?.is_none()
+    assert (try CookieStore.new("https://user@pine.invalid/", cookie_key())).err() == .Some(Error.Url)
+    assert (try CookieStore.new("file:///notes", cookie_key())).err() == .Some(Error.Url)
+}
+
+test "caller time controls expiry and Max-Age overrides Expires" {
+    let url = "https://pine.invalid/"
+    let store = CookieStore.new(url, cookie_key())?
+    let fields = http.ClientHeaders.new()
+    fields.append("Set-Cookie", "a=1; Max-Age=3; Expires=Thu, 01 Jan 1970 00:00:00 GMT")?
+    fields.append("Set-Cookie", "b=2; Expires=Thu, 01 Jan 1970 00:00:15 GMT")?
+    fields.append("Set-Cookie", "c=3")?
+    let _ = store.observe(url, fields, 10)?
+    assert store.header(url, 12)? == .Some("a=1; b=2; c=3")
+    assert store.header(url, 13)? == .Some("b=2; c=3")
+    assert store.header(url, 15)? == .Some("c=3")
+    let expired = http.ClientHeaders.new()
+    expired.append("Set-Cookie", "c=4; Max-Age=-1")?
+    let _ = store.observe(url, expired, 15)?
+    assert store.header(url, 15)?.is_none()
+}
+
+test "cookie capacity and per-field limits reject excess without flushing healthy entries" {
+    let url = "https://pine.invalid/"
+    assert (try CookieStore.new(url, cookie_key(), 0)).err() == .Some(Error.TooLarge)
+    assert (try CookieStore.new(url, cookie_key(), 65)).err() == .Some(Error.TooLarge)
+    let store = CookieStore.new(url, cookie_key(), 2)?
+    let fields = http.ClientHeaders.new()
+    fields.append("Set-Cookie", "a=1")?
+    fields.append("Set-Cookie", "b=2")?
+    fields.append("Set-Cookie", "c=3")?
+    let long = Vec.filled<u8>(4097, 'x')
+    fields.append_bytes("Set-Cookie", long)?
+    fields.append("Set-Cookie", "bad=one,two")?
+    let report = store.observe(url, fields, 0)?
+    assert report.applied == 3 && report.rejected == 2
+    assert store.header(url, 0)? == .Some("b=2; c=3")
+}
+
+test "too many fields fail before mutating the cookie store" {
+    let url = "https://pine.invalid/"
+    let store = CookieStore.new(url, cookie_key())?
+    let fields = http.ClientHeaders.new()
+    for _index in 0..65 { fields.append("Set-Cookie", "a=1")? }
+    assert (try store.observe(url, fields, 0)).err() == .Some(Error.TooLarge)
+    assert store.header(url, 0)?.is_none()
+}
+
+test "an oversize cookie header fails as a whole" {
+    let url = "https://pine.invalid/"
+    let store = CookieStore.new(url, cookie_key())?
+    let fields = http.ClientHeaders.new()
+    let payload = Vec.filled<u8>(3000, 'x')
+    for name in ["a", "b", "c"] {
+        let pair = std.bytes.of_str("$name=")
+        pair.push_bytes(payload)
+        fields.append_bytes("Set-Cookie", pair)?
+    }
+    let report = store.observe(url, fields, 0)?
+    assert report.applied == 3
+    assert (try store.header(url, 0)).err() == .Some(Error.TooLarge)
+}
+
+test "cookie attachment is explicit and ends at the first redirect" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let url = "https://pine.invalid/start"
+        let store = CookieStore.new(url, cookie_key())?
+        let fields = http.ClientHeaders.new()
+        fields.append("Set-Cookie", "id=leaf; Path=/start; Secure")?
+        let _ = store.observe(url, fields, 5)?
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "https://fir.invalid/end")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/start"), 302, move headers, []))
+        let client = Client.new(Policy { cross_origin: true })
+        let request = client.get(url)?.with_cookies(store, 5)?
+        let reply = request.send()?
+        assert reply.head.status == 302 && reply.head.redirects == 0
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].headers.get("Cookie") == .Some("id=leaf")
+        let manual = client.get(url)?.with_header("cookie", "explicit=1")?
+        assert (try manual.with_cookies(store, 5)).err() == .Some(Error.Header)
+        let other = client.get("https://fir.invalid/end")?
+        assert (try other.with_cookies(store, 5)).err() == .Some(Error.Url)
+        let plain = client.get(url)?
+        assert !plain.wire.headers.contains("Cookie")
+    }
+}

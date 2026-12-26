@@ -1,5 +1,105 @@
 namespace efferent
 
+test "redirect decisions observe the visited chain and keep a stopped reply" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let first = http.ClientHeaders.new()
+        first.set("Location", "/b")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/a"), 302, move first, [1]))
+        let second = http.ClientHeaders.new()
+        second.set("Location", "/c#mark")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/b"), 302, move second, [0, 255, 65]))
+        http.ClientStubCtrl.on_get("/c", 200, "unexpected")
+        let calls: u64 = 0
+        let valid = true
+        let request = Client.new().get("https://pine.invalid/a")?
+        let response = request.send_redirects { status, history, target =>
+            calls += 1
+            valid = valid && status == 302 && history.len() == calls && history[0] == "https://pine.invalid/a"
+            if calls == 1 {
+                valid = valid && target == "https://pine.invalid/b"
+                .Follow
+            } else {
+                valid = valid && history[1] == "https://pine.invalid/b" && target == "https://pine.invalid/c"
+                .Stop
+            }
+        }?
+        assert valid && calls == 2
+        assert response.head.status == 302 && response.head.redirects == 1
+        assert response.head.url == "https://pine.invalid/b"
+        assert response.head.headers.get("Location") == .Some("/c#mark")
+        assert std.bytes.eq(response.body, [0, 255, 65])
+        assert http.ClientStubCtrl.request_count() == 2
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "stopping a POST redirect preserves the method before rewriting" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        redirect(.Post, 303, "/end")?
+        let request = Client.new().post("https://pine.invalid/start")?.with_text("ink")?
+        let reply = request.send_redirects { _status, _history, _target => .Stop }?
+        assert reply.head.method == .Post
+        assert reply.head.redirects == 0
+        assert reply.text()? == "moved"
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "custom follow keeps cross-origin rewriting and credential removal" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        redirect(.Post, 302, "https://fir.invalid/end")?
+        http.ClientStubCtrl.on_get("/end", 200, "ok")
+        let c = Client.new(Policy { cross_origin: true })
+        let request = c.post("https://pine.invalid/start")?.with_bearer("sample")?.with_text("ink")?
+        let reply = request.send_redirects { _status, _history, _target => .Follow }?
+        assert reply.head.method == .Get
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        assert sent[1].headers.is_empty() && sent[1].body.is_empty()
+    }
+}
+
+test "invalid destinations and unsafe replay never reach a redirect callback" {
+    for location in ["http://pine.invalid/end", "https://u@pine.invalid/end", "https://fir.invalid/end"] {
+        provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            redirect(.Post, 307, location)?
+            let c = Client.new(Policy { cross_origin: true })
+            let request = c.post("https://pine.invalid/start")?.with_text("ink")?
+            let calls: u64 = 0
+            let result = try request.send_redirects { _status, _history, _target =>
+                calls += 1
+                .Follow
+            }
+            assert result.err() == .Some(Error.Redirect)
+            assert calls == 0 && http.ClientStubCtrl.request_count() == 1
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+test "custom decisions cannot extend the hop or elapsed budget" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        redirect(.Get, 302, "/start")?
+        let c = Client.new(Policy { redirects: 1 })
+        let calls: u64 = 0
+        let first = c.get("https://pine.invalid/start")?
+        let looped = try first.send_redirects { _status, _history, _target =>
+            calls += 1
+            .Follow
+        }
+        assert looped.err() == .Some(Error.Redirect)
+        assert calls == 1 && http.ClientStubCtrl.request_count() == 2
+        let second = c.get("https://pine.invalid/start")?.with_timeout(http.ClientTimeout { total_ms: 2 })
+        let expired = try second.send_redirects { _status, _history, _target =>
+            std.sys.Clock.TestControl.advance(std.time.millis(2))
+            .Follow
+        }
+        assert expired.err() == .Some(Error.Timeout(.Total))
+        assert http.ClientStubCtrl.request_count() == 3
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
 priv fn display_fixture(label: str, move body: Vec<u8>) -> Response fails { http.InvalidHeader } {
     let headers = http.ClientHeaders.new()
     headers.set("Content-Type", "text/plain; charset=\"$label\"")?
@@ -222,5 +322,398 @@ test "timeout during consumption includes callback time" {
         }
         assert result.err() == .Some(Error.Timeout(.Total))
         assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+@derive(Copy)
+priv struct BodyTrace {
+    priv reads: u64 = 0,
+    priv closes: u64 = 0,
+    priv accepted: u64 = 0,
+    priv premature: bool = false,
+}
+
+// The first handle must close unread. Each read on the second handle
+// requires the preceding chunk to have reached the consumer.
+priv layer WatchBodies(trace: std.sync.Shared<std.sync.Mutex<BodyTrace>>): http.Client needs { http.Client } {
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let ready = std.sync.Shared.with_mutex<BodyTrace, bool>(trace, |mut log: BodyTrace| -> bool {
+            let allowed = log.closes == 1 && log.reads == log.accepted
+            log.reads += 1
+            if !allowed { log.premature = true }
+            allowed
+        })
+        if !ready {
+            fail http.ClientError.Request { method: .Get, url: "https://pine.invalid/b", kind: .BodyRead("early read") }
+        }
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        std.sync.Shared.with_mutex<BodyTrace, ()>(trace, |mut log: BodyTrace| { log.closes += 1 })
+        http.Client.close_body(move handle)?
+    }
+
+    ..
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum StreamCase { Complete, Cancel, Excess, Broken, Deadline }
+
+priv struct StreamRun {
+    priv result: Result<Head, Error>,
+    priv data: Vec<u8>,
+    priv trace: BodyTrace,
+    priv decisions: u64,
+    priv valid: bool,
+}
+
+priv fn selected_stream(mode: StreamCase) -> StreamRun
+    needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Clock.TestControl }
+    fails { Error, http.InvalidHeader } {
+    let a = http.ClientHeaders.new()
+    a.set("Location", "/b")?
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/a"), 302, move a, std.bytes.of_str("skip")))
+    let b = http.ClientHeaders.new()
+    b.set("Location", "/c#note")?
+    if mode == .Broken {
+        let reply = http.StubReply.BodyErr {
+            status: 302, headers: move b, prefix: std.bytes.of_str("ab"), kind: .BodyRead("interrupted"),
+        }
+        http.ClientStubCtrl.add_route(http.StubRoute.any(.Exact("/b"), move reply))
+    } else {
+        let body = if mode == .Excess { "abcde" } else { "abcd" }
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/b"), 302, move b, std.bytes.of_str(body)))
+    }
+    http.ClientStubCtrl.on_get("/c", 200, "unexpected")
+    http.ClientStubCtrl.set_chunk_size(2)
+    let client = Client.new(Policy {
+        max_response_bytes: 4, retry: http.BackoffOptions { attempts: 3 },
+        timeout: http.ClientTimeout { total_ms: 5 },
+    })
+    let request = client.get("https://pine.invalid/a")?
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    let trace = std.sync.Shared.new_mutex<BodyTrace>(BodyTrace {})
+    defer std.sync.Shared.release_mutex<BodyTrace>(move trace)
+    let decisions: u64 = 0
+    let valid = true
+    let chunks_ok = true
+    let data: Vec<u8> = []
+    let result = provide { WatchBodies(trace) } {
+        try request.stream_redirects_until(stop, { status, history, target =>
+            decisions += 1
+            valid = valid && status == 302 && history.len() == decisions && history[0] == "https://pine.invalid/a"
+            if mode == .Deadline { std.sys.Clock.TestControl.advance(std.time.millis(2)) }
+            if decisions == 1 {
+                valid = valid && target == "https://pine.invalid/b"
+                .Follow
+            } else {
+                valid = valid && history[1] == "https://pine.invalid/b" && target == "https://pine.invalid/c"
+                .Stop
+            }
+        }) { head, bytes =>
+            chunks_ok = chunks_ok && head.status == 302 && head.redirects == 1 &&
+                head.url == "https://pine.invalid/b" && head.headers.get("Location") == .Some("/c#note")
+            if data.is_empty() { chunks_ok = chunks_ok && std.bytes.eq(bytes, b"ab") }
+            else { chunks_ok = chunks_ok && std.bytes.eq(bytes, b"cd") }
+            data.push_bytes(bytes)
+            if mode == .Cancel { stop.cancel() }
+            if mode == .Deadline { std.sys.Clock.TestControl.advance(std.time.millis(1)) }
+            std.sync.Shared.with_mutex<BodyTrace, ()>(trace, |mut log: BodyTrace| { log.accepted += 1 })
+            true
+        }
+    }
+    let snapshot = std.sync.Shared.with_mutex<BodyTrace, BodyTrace>(trace, |mut log: BodyTrace| -> BodyTrace { log })
+    let clean = http.ClientStubCtrl.request_count() == 2 && http.ClientStubCtrl.open_body_count() == 0
+    StreamRun { result, data, trace: snapshot, decisions, valid: valid && chunks_ok && clean }
+}
+
+test "stream a stopped redirect in two acknowledged chunks at the exact limit" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let run = selected_stream(.Complete)?
+        assert run.valid && run.decisions == 2
+        assert run.trace.closes == 2 && !run.trace.premature
+        assert run.trace.reads == 2 && run.trace.accepted == 2
+        assert std.bytes.eq(run.data, b"abcd")
+        let .Ok(head) = run.result else { fail Error.Transport }
+        assert head.status == 302 && head.url == "https://pine.invalid/b"
+        assert head.headers.get("Location") == .Some("/c#note")
+    }
+}
+
+test "cancel after the first redirect chunk without a second read" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let run = selected_stream(.Cancel)?
+        assert run.valid && run.decisions == 2
+        let .Err(err) = run.result else { fail Error.Header }
+        assert err == Error.Cancelled
+        assert run.trace.closes == 2 && !run.trace.premature
+        assert run.trace.reads == 1 && run.trace.accepted == 1
+        assert std.bytes.eq(run.data, b"ab")
+    }
+}
+
+test "a separate fifth byte fails before redirect delivery" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let run = selected_stream(.Excess)?
+        assert run.valid && run.decisions == 2
+        let .Err(err) = run.result else { fail Error.Header }
+        assert err == Error.TooLarge
+        assert run.trace.closes == 2 && !run.trace.premature
+        assert run.trace.reads == 3 && run.trace.accepted == 2
+        assert std.bytes.eq(run.data, b"abcd")
+    }
+}
+
+test "a failed redirect read never replays a delivered prefix" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let run = selected_stream(.Broken)?
+        assert run.valid && run.decisions == 2
+        let .Err(err) = run.result else { fail Error.Header }
+        assert err == Error.Transport
+        assert run.trace.closes == 2 && !run.trace.premature
+        assert run.trace.reads == 2 && run.trace.accepted == 1
+        assert std.bytes.eq(run.data, b"ab")
+    }
+}
+
+test "two redirect decisions and consumption share one total deadline" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let run = selected_stream(.Deadline)?
+        assert run.valid && run.decisions == 2
+        let .Err(err) = run.result else { fail Error.Header }
+        assert err == Error.Timeout(.Total)
+        assert run.trace.closes == 2 && !run.trace.premature
+        assert run.trace.reads == 1 && run.trace.accepted == 1
+        assert std.bytes.eq(run.data, b"ab")
+    }
+}
+
+test "duplicate Location fails before streaming decisions or delivery" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.append("Location", "/b")?
+        headers.append("location", "/c")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/a"), 302, move headers, [1]))
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let decisions: u64 = 0
+        let chunks: u64 = 0
+        let request = Client.new().get("https://pine.invalid/a")?
+        let result = try request.stream_redirects_until(stop, { _status, _history, _target =>
+            decisions += 1
+            .Stop
+        }) { _head, _bytes =>
+            chunks += 1
+            true
+        }
+        assert result.err() == .Some(Error.Redirect)
+        assert decisions == 0 && chunks == 0
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum InspectCase { Text, Empty, Binary, Excess, Cancel, Expired }
+
+priv fn inspect_selected(mode: InspectCase) -> StreamRun
+    needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Clock.TestControl }
+    fails { Error, http.InvalidHeader } {
+    redirect(.Get, 302, "/selected")?
+    let fields = http.ClientHeaders.new()
+    let media = if mode == .Text { "text/plain" } else { "application/octet-stream" }
+    fields.set("Content-Type", media)?
+    let status: u16 = if mode == .Empty { 204 } else { 200 }
+    let payload: Vec<u8> = if mode == .Empty { [] } else { [0, 255, 128, 1] }
+    if mode == .Excess { payload.push(2) }
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/selected"), status, move fields, move payload))
+    http.ClientStubCtrl.set_chunk_size(2)
+    let client = Client.new(Policy { max_response_bytes: 4, timeout: http.ClientTimeout { total_ms: 5 } })
+    let request = client.get("https://pine.invalid/start")?
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    let trace = std.sync.Shared.new_mutex<BodyTrace>(BodyTrace {})
+    defer std.sync.Shared.release_mutex<BodyTrace>(move trace)
+    let inspections: u64 = 0
+    let ordered = false
+    let chunks_ok = true
+    let data: Vec<u8> = []
+    let result = provide { WatchBodies(trace) } {
+        try request.stream_if_until(stop, { head =>
+            inspections += 1
+            let before = std.sync.Shared.with_mutex<BodyTrace, BodyTrace>(trace, |mut log: BodyTrace| -> BodyTrace { log })
+            ordered = before.closes == 1 && before.reads == 0 && head.status == status &&
+                head.redirects == 1 && head.url == "https://pine.invalid/selected"
+            if mode == .Cancel { stop.cancel() }
+            if mode == .Expired { std.sys.Clock.TestControl.advance(std.time.millis(5)) }
+            if head.headers.get("Content-Type") == .Some("application/octet-stream") { .Read } else { .Skip }
+        }) { head, bytes =>
+            chunks_ok = chunks_ok && head.status == status && bytes.len() == 2
+            data.push_bytes(bytes)
+            std.sync.Shared.with_mutex<BodyTrace, ()>(trace, |mut log: BodyTrace| { log.accepted += 1 })
+            true
+        }
+    }
+    let snapshot = std.sync.Shared.with_mutex<BodyTrace, BodyTrace>(trace, |mut log: BodyTrace| -> BodyTrace { log })
+    let clean = http.ClientStubCtrl.request_count() == 2 && http.ClientStubCtrl.open_body_count() == 0
+    StreamRun { result, data, trace: snapshot, decisions: inspections, valid: ordered && chunks_ok && clean }
+}
+
+test "skip a selected text response before its first read" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let run = inspect_selected(.Text)?
+        assert run.valid && run.decisions == 1
+        assert run.trace.closes == 2 && run.trace.reads == 0 && run.trace.accepted == 0
+        let .Ok(head) = run.result else { fail Error.Transport }
+        assert head.status == 200 && head.headers.get("Content-Type") == .Some("text/plain")
+        assert run.data.is_empty()
+    }
+}
+
+test "inspect an empty selected 204 exactly once without a chunk callback" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let run = inspect_selected(.Empty)?
+        assert run.valid && run.decisions == 1
+        assert run.trace.closes == 2 && run.trace.accepted == 0
+        let .Ok(head) = run.result else { fail Error.Transport }
+        assert head.status == 204 && run.data.is_empty()
+    }
+}
+
+test "inspection admits two binary chunks at the byte limit" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let run = inspect_selected(.Binary)?
+        assert run.valid && run.decisions == 1 && run.result.is_ok()
+        assert run.trace.reads == 2 && run.trace.accepted == 2 && !run.trace.premature
+        assert run.trace.closes == 2 && std.bytes.eq(run.data, [0, 255, 128, 1])
+    }
+}
+
+test "inspection preserves the limit before a fifth binary byte" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let run = inspect_selected(.Excess)?
+        let .Err(err) = run.result else { fail Error.Transport }
+        assert run.valid && run.decisions == 1 && err == Error.TooLarge
+        assert run.trace.reads == 3 && run.trace.accepted == 2 && !run.trace.premature
+        assert run.trace.closes == 2 && std.bytes.eq(run.data, [0, 255, 128, 1])
+    }
+}
+
+test "cancellation inside inspection prevents the first body read" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let run = inspect_selected(.Cancel)?
+        let .Err(err) = run.result else { fail Error.Transport }
+        assert run.valid && run.decisions == 1 && err == Error.Cancelled
+        assert run.trace.reads == 0 && run.trace.closes == 2
+        assert run.data.is_empty()
+    }
+}
+
+test "inspection time counts against the request deadline" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let run = inspect_selected(.Expired)?
+        let .Err(err) = run.result else { fail Error.Transport }
+        assert run.valid && run.decisions == 1 && err == Error.Timeout(.Total)
+        assert run.trace.reads == 0 && run.trace.closes == 2
+        assert run.data.is_empty()
+    }
+}
+
+test "refusing a cycle closes both hops unread while stopping delivers the second 302" {
+    for refuse in [true, false] {
+        provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let a = http.ClientHeaders.new()
+            a.set("Location", "/b")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/a"), 302, move a, [9]))
+            let b = http.ClientHeaders.new()
+            b.set("Location", "/a")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/b"), 302, move b, [0, 255]))
+            let client = Client.new(Policy { retry: http.BackoffOptions { attempts: 3 } })
+            let request = client.get("https://pine.invalid/a")?
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let trace = std.sync.Shared.new_mutex<BodyTrace>(BodyTrace {})
+            defer std.sync.Shared.release_mutex<BodyTrace>(move trace)
+            let decisions: u64 = 0
+            let valid = true
+            let data: Vec<u8> = []
+            let selected: Option<Head> = provide { WatchBodies(trace) } {
+                try {
+                    let head = request.try_stream_redirects_until(stop, { status, history, target =>
+                        decisions += 1
+                        valid = valid && status == 302 && history.len() == decisions && history[0] == "https://pine.invalid/a"
+                        if decisions == 1 {
+                            valid = valid && target == "https://pine.invalid/b"
+                            .Ok(.Follow)
+                        } else {
+                            let cycle = history.len() == 2 && history[1] == "https://pine.invalid/b" && target == history[0]
+                            valid = valid && cycle
+                            if refuse && cycle { .Err(RedirectRefused {}) } else { .Ok(.Stop) }
+                        }
+                    }) { _head, bytes =>
+                        data.push_bytes(bytes)
+                        std.sync.Shared.with_mutex<BodyTrace, ()>(trace, |mut log: BodyTrace| { log.accepted += 1 })
+                        true
+                    }?
+                    .Some(move head)
+                } catch {
+                    RedirectRefused {} => .None,
+                    _ => ?,
+                }
+            }
+            let snapshot = std.sync.Shared.with_mutex<BodyTrace, BodyTrace>(trace, |mut log: BodyTrace| -> BodyTrace { log })
+            assert valid && decisions == 2
+            assert http.ClientStubCtrl.request_count() == 2 && http.ClientStubCtrl.open_body_count() == 0
+            assert snapshot.closes == 2 && !snapshot.premature
+            if refuse {
+                assert selected.is_none() && data.is_empty()
+                assert snapshot.reads == 0 && snapshot.accepted == 0
+            } else {
+                let .Some(head) = selected else { fail Error.Redirect }
+                assert head.status == 302 && head.redirects == 1 && head.url == "https://pine.invalid/b"
+                assert head.headers.get("Location") == .Some("/a")
+                assert snapshot.reads == 1 && snapshot.accepted == 1 && std.bytes.eq(data, [0, 255])
+            }
+        }
+    }
+}
+
+test "mandatory redirect validation precedes a fallible policy" {
+    for mode in ["duplicate", "opaque duplicate", "downgrade", "origin"] {
+        provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let fields = http.ClientHeaders.new()
+            if mode == "downgrade" { fields.set("Location", "http://pine.invalid/b")? }
+            else if mode == "origin" { fields.set("Location", "https://fir.invalid/b")? }
+            else {
+                fields.set("Location", "/b")?
+                if mode == "duplicate" { fields.append("location", "/c")? }
+                else { fields.append_bytes("location", [255])? }
+            }
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/a"), 302, move fields, [1]))
+            let request = Client.new().get("https://pine.invalid/a")?
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let trace = std.sync.Shared.new_mutex<BodyTrace>(BodyTrace {})
+            defer std.sync.Shared.release_mutex<BodyTrace>(move trace)
+            let decisions: u64 = 0
+            let invalid = provide { WatchBodies(trace) } {
+                try {
+                    let _ = request.try_stream_redirects_until(stop, { _status, _history, _target =>
+                        decisions += 1
+                        .Err(RedirectRefused {})
+                    }) { _head, _bytes => false }?
+                    false
+                } catch {
+                    Error.Redirect => true,
+                    _ => ?,
+                }
+            }
+            let snapshot = std.sync.Shared.with_mutex<BodyTrace, BodyTrace>(trace, |mut log: BodyTrace| -> BodyTrace { log })
+            assert invalid && decisions == 0
+            assert snapshot.reads == 0 && snapshot.closes == 1
+            assert http.ClientStubCtrl.request_count() == 1 && http.ClientStubCtrl.open_body_count() == 0
+        }
     }
 }
