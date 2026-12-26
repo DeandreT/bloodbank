@@ -125,7 +125,9 @@ priv fn present<S: App<M> + ChildView<M>, M: std.Storable>(mut r: Windowless<S, 
     for pane in mut panes {
         if rebuild { pane.session.invalidate() }
         if pane.session.window == ROOT_SESSION || r.host.frame.child.is_visible() {
-            let _ = pane.session.scene.step(r, mut pane.shell, ui.OutlineText {})
+            let shell = pane.shell
+            let _ = pane.session.scene.step(r, mut shell, ui.OutlineText {})
+            pane.shell = shell
             pane.session.dirty = false
         }
     }
