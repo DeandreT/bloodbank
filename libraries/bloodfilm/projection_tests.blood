@@ -369,3 +369,146 @@ test "explicit splitting records the wrapper and source exactly once" {
     assert r.diagnostic().ends_with("Stack backtrace:\ninner stack")
     if r.root_cause() is .Inner(leaf) { assert leaf.id == 17 } else { assert false }
 }
+
+test "two unrelated contexts forward only the retained source path" {
+    let base = Report.new(Load { causes: [Block { id: 17 }] }).attach("root", "one")
+    let traced = base.capture() { .Some("initial") }
+    let inner = traced.wrap(Block { id: 31 }).attach("inner", "two")
+    let r = inner.wrap("blocked").attach("outer", "three")
+    let ids: Vec<u64> = []
+    Report.visit_sources<Layer<Layer<Load, Block>, str>, Block>(r) { source => ids.push(source.id) }
+    assert ids == [17]
+    let end: Option<view Block> = SourceChain.source_at(r.root, 1)
+    assert end.is_none()
+    assert r.len() == 3
+    assert r.chain() == ["blocked", "blocked", "blocked"]
+    let lines = Report.chain_with_sources<Layer<Layer<Load, Block>, str>, Block>(r)
+    assert lines == ["blocked", "blocked", "blocked", "blocked"]
+    assert r.attachments()[0].depth == 0
+    assert r.attachments()[1].depth == 1
+    assert r.attachments()[2].depth == 2
+    assert r.diagnostic().ends_with("Stack backtrace:\ninitial")
+}
+
+test "outer values and empty inner roots contribute no embedded sources" {
+    let other: Layer<Load, Load> = .Outer(Load { causes: [Block { id: 99 }] })
+    let none: Option<view Block> = SourceChain.source_at(other, 0)
+    assert none.is_none()
+    let empty = Report.new(Load { causes: [] }).wrap(Load { causes: [Block { id: 99 }] })
+    let lines = Report.chain_with_sources<Layer<Load, Load>, Block>(empty)
+    assert lines == ["blocked", "blocked"]
+}
+
+priv struct ReadFailure {
+    priv label: str,
+    priv cause: Report<Load>,
+}
+
+priv fn split_read(move failure: ReadFailure) -> (str, Report<Load>) {
+    (move failure.label, move failure.cause)
+}
+
+test "explicit splitting leaves the wrapper outside the source path" {
+    let cause = Report.new(Load { causes: [Block { id: 17 }] }).attach("key", "value")
+    let failure = ReadFailure { label: "read", cause: move cause }
+    let r = from_source(move failure, split_read)
+    let lines = Report.chain_with_sources<Layer<Load, str>, Block>(r)
+    assert lines == ["read", "blocked", "blocked"]
+    assert r.attachments()[0].depth == 0
+}
+
+priv struct Packet {
+    priv bytes: Vec<u8>,
+}
+
+priv enum Dispatch {
+    PacketData { packet: Packet },
+    Deferred,
+}
+
+impl std.Show for Packet {
+    fn show(_x: Self, mut s: str) { s.push("blocked") }
+}
+
+impl std.Show for Dispatch {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .PacketData(packet) => std.Show.show(packet, mut s),
+            .Deferred => s.push("deferred"),
+        }
+    }
+}
+
+test "mapping moves equal looking typed slots once and keeps the outer buffer after a miss" {
+    let bytes: Vec<u8> = Vec.with_capacity(128)
+    bytes.push(83)
+    bytes.push(7)
+    let base = Report.new(Packet { bytes: [19, 2] }).attach("id", "source")
+    let inner = base.context("sending").attach("id", "route")
+    let outer = inner.typed_context(Packet { bytes: move bytes }).attach("id", "destination")
+    let captures: u64 = 0
+    let original = outer.capture() {
+        captures += 1
+        Option.Some("initial")
+    }
+    let before = original.structure()
+    let moved: Vec<u8> = []
+    let mapped: Report<Dispatch> = original.map_typed { move packet =>
+        moved.push(packet.bytes[0])
+        Dispatch.PacketData(move packet)
+    }
+    assert moved == [19, 83]
+    let saved = mapped.capture() {
+        captures += 1
+        Option.Some("later")
+    }
+    assert captures == 1
+    let miss = saved.extract { item => item is .Deferred }
+    let kept = miss.err().get()?
+    assert kept.structure() == before
+    assert kept.chain() == ["blocked", "sending", "blocked"]
+    assert kept.attachments()[0].depth == 0
+    assert kept.attachments()[1].depth == 1
+    assert kept.attachments()[2].depth == 2
+    assert kept.diagnostic().ends_with("Stack backtrace:\ninitial")
+    if kept.root_cause() is .PacketData(root) { assert root.bytes == [19, 2] } else { assert false }
+    let hit = kept.extract { item => item is .PacketData }
+    let value = hit.ok().get()?
+    match move value {
+        .PacketData(packet) => {
+            let taken = move packet.bytes
+            assert taken == [83, 7]
+            for _ in 2..128 {
+                assert taken.try_push(0).is_ok()
+            }
+            assert taken.len() == 128
+        }
+        .Deferred => { assert false }
+    }
+}
+
+priv struct Opaque {
+    priv name: str,
+}
+
+test "mapping a root needs no display and leaves text frames alone" {
+    let original = Report.new(Opaque { name: "batch" }).context("").context("retry")
+    let mapped: Report<str> = original.map_typed { move item => move item.name }
+    assert mapped.chain() == ["retry", "", "batch"]
+    assert mapped.backtrace().is_none()
+    assert mapped.attachments().len() == 0
+}
+
+test "multiple typed frames map in insertion order without touching plain text" {
+    let base = Report.new(7u64).typed_context(8).context("9").typed_context(9)
+    let calls: Vec<u64> = []
+    let r: Report<str> = base.map_typed { move n =>
+        calls.push(n)
+        "slot $n"
+    }
+    assert calls == [7, 8, 9]
+    assert r.chain() == ["slot 9", "9", "slot 8", "slot 7"]
+    assert r.len() == 4
+    let result = r.extract { item => item == "slot 8" }
+    assert result.ok().get()? == "slot 8"
+}
