@@ -1,0 +1,78 @@
+name: Report a bug
+description: Show how to reproduce unexpected behavior in bloodbank.
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Keep sensitive security details out of public issues and pull requests.
+        Use synthetic data. Remove secrets, personal details, and private URLs
+        from the title, description, examples, logs, screenshots, attachments,
+        and any commit history you share.
+  - type: dropdown
+    id: library
+    attributes:
+      label: Library
+      description: For cross-package bugs, name the affected libraries in the reproduction.
+      options:
+        - afferent
+        - aliquot
+        - antigen
+        - auscult
+        - bloodfilm
+        - bloodwood
+        - cannula
+        - carmine
+        - citrate
+        - crossmatch
+        - efferent
+        - globin
+        - graft
+        - hematocrit
+        - hilum
+        - intima
+        - ligature
+        - pathotype
+        - perfusion
+        - porta
+        - serotype
+        - styptic
+        - tetramer
+        - tunica
+        - venogram
+        - cross-package
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Library version or bloodbank commit
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: Target
+      description: Include the operating system, architecture, and Blood compiler version.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Give the smallest example, synthetic input, and steps that trigger the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened?
+      description: Include the exact result or relevant error message.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+      description: Give the expected result for the same input.
+    validations:
+      required: true

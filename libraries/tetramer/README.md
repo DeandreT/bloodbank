@@ -89,9 +89,12 @@ the standard runtime throughout; it has no separate allocator-free profile.
 
 ## Workspace
 
-`lib/` contains package `tetramer`. The separate `demo/` member depends on it
-by workspace name. A local dependency can point at `--path lib` from the
-repository root. Workspace commands:
+For a Git dependency, use the package name `tetramer` and the path
+`libraries/tetramer/lib` relative to the bloodbank repository root.
+
+For local development, `workspace.blood` lists `lib/` and `demo/` as
+members. The demo depends on `tetramer` by name. Run these commands
+from `libraries/tetramer/`:
 
 ```sh
 blood test
