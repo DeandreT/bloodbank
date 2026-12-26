@@ -1,0 +1,95 @@
+namespace graft
+
+@derive(Copy)
+priv struct LabelChunks { priv step: u64 = 0 }
+
+impl Source<Vec<u8>> for LabelChunks {
+    fn pull(mut s: Self) -> Poll<Vec<u8>> fails { Error } {
+        s.step += 1
+        match s.step {
+            1 => .Item([112, 195]),
+            2 => .Pending,
+            3 => .Item([169, 13]),
+            4 => fail .Rejected(41),
+            5 => .Item([]),
+            6 => .Item([10, 10, 65, 13]),
+            _ => .End,
+        }
+    }
+}
+
+test "a split scalar and split delimiter survive pending cancellation and an input error" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let live = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move live)
+    let chunks: Stream<LabelChunks, Vec<u8>> = stream(LabelChunks {})
+    let lines = reader(move chunks).lines(3)?
+    assert lines.poll(stop)? is .Idle
+    stop.cancel()
+    let paused = try lines.poll(stop)
+    assert paused == .Err(.Aborted)
+    let broken = try lines.poll(live)
+    assert broken == .Err(.Input(.Rejected(41)))
+    assert lines.poll(live)? == .Item("pé")
+    assert lines.poll(live)? == .Item("")
+    assert lines.poll(live)? == .Item("A\r")
+    assert lines.poll(live)? is .End
+    assert lines.poll(stop)? is .End
+}
+
+test "invalid lines consume exactly one record including an incomplete final scalar" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let input = items<Vec<u8>>([[65, 255, 10, 66, 10, 195]])
+    let lines = reader(move input).lines(2)?
+    let bad = try lines.poll(stop)
+    assert bad == .Err(.InvalidUtf8(1))
+    assert lines.poll(stop)? == .Item("B")
+    let tail = try lines.poll(stop)
+    assert tail == .Err(.InvalidUtf8(1))
+    assert lines.poll(stop)? is .End
+}
+
+test "oversized records skip in bounded turns and resume after the delimiter" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let block: Vec<u8> = []
+    for i in 0..300 { block.push(65) }
+    let input = items<Vec<u8>>([block, [10, 66, 13], [10, 67, 13]])
+    let lines = reader(move input).lines(1)?
+    let overflow = try lines.poll(stop)
+    assert overflow == .Err(.TooLong)
+    assert lines.poll(stop)? is .Yield
+    assert lines.poll(stop)? == .Item("B")
+    let final_cr = try lines.poll(stop)
+    assert final_cr == .Err(.TooLong)
+    assert lines.poll(stop)? is .End
+}
+
+test "line reading starts at the unread suffix and a trailing LF adds no tail" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let invalid = try reader(items<Vec<u8>>([])).lines(0)
+    assert invalid is .Err(.InvalidLimit)
+    let r = reader(items<Vec<u8>>([[65, 13, 66, 10]]))
+    let prefix: Vec<u8> = []
+    assert r.read(mut prefix, 1)? == .Item(1)
+    let lines = r.lines(2)?
+    assert lines.poll(stop)? == .Item("\rB")
+    assert lines.poll(stop)? is .End
+}
+
+priv fn keep_chunk(chunk: Vec<u8>) -> bool { !chunk.is_empty() }
+
+test "a buffered filter can deliver a line on the next turn without a device wake" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let chunks: Vec<Vec<u8>> = []
+    for i in 0..64 { chunks.push([]) }
+    chunks.push([65, 10])
+    let lines = reader(items<Vec<u8>>(move chunks).filter(keep_chunk)).lines(1)?
+    assert lines.poll(stop)? is .Idle
+    assert lines.poll(stop)? == .Item("A")
+    assert lines.poll(stop)? is .End
+}

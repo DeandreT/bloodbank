@@ -132,15 +132,27 @@ pub fn WakeQueue.len<J, T>(q: WakeQueue<J, T>) -> u64 { q.jobs.len() - q.free.le
 
 pub fn WakeQueue.polls<J, T>(q: WakeQueue<J, T>) -> u64 { q.polls }
 
-pub fn WakeQueue.close<J, T>(move q: WakeQueue<J, T>) {
-    let WakeQueue { hub, receiver, .. } = move q
+priv fn invalidate(hub: std.sync.Shared<std.sync.Mutex<Dispatch>>) {
     std.sync.Shared.with_mutex(hub, |mut d: Dispatch| {
         d.closed = true
         d.slots = []
         d.ready = std.VecDeque.new<u64>()
     })
+}
+
+pub fn WakeQueue.close<J, T>(move q: WakeQueue<J, T>) {
+    let WakeQueue { hub, receiver, .. } = move q
+    invalidate(hub)
     std.sync.Channel.release(move receiver)
     release_hub(move hub)
+}
+
+// The driver remains closeable after terminal failure, with no live jobs.
+priv fn stop_queue<J, T>(mut q: WakeQueue<J, T>) {
+    invalidate(q.hub)
+    q.receiver.close()
+    q.jobs.clear()
+    q.free.clear()
 }
 
 /// Refusal returns the untouched job. Never recycle a generation.

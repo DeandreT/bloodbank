@@ -1,0 +1,83 @@
+namespace graft
+
+priv struct Tape {
+    priv bytes: Vec<u8> = [],
+    priv calls: u64 = 0,
+    priv reply: Poll<u64> = .Item(1),
+}
+
+impl ByteOutput for Tape {
+    fn write_some(mut d: Self, bytes: [u8]) -> Poll<u64> fails { Error } {
+        d.calls += 1
+        if bytes.len() == 0 { fail .Rejected(1) }
+        if d.reply is .Item(n) {
+            if n <= bytes.len() {
+                for i in 0..n { d.bytes.push(bytes[i]) }
+            }
+        }
+        d.reply
+    }
+}
+
+test "short writes resume at the correct segment and byte after pending and cancellation" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let live = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move live)
+    let tape = Tape {}
+    let send = write_all_vectored([[], [65, 66], [], [67, 68], []])
+    assert send.poll(mut tape, stop)? is .Yield
+    tape.reply = .Pending
+    assert send.poll(mut tape, stop)? is .Idle
+    assert tape.bytes == [65]
+    stop.cancel()
+    let aborted = try send.poll(mut tape, stop)
+    assert aborted == .Err(.Aborted)
+    assert tape.calls == 2
+    tape.reply = .Item(1)
+    assert send.poll(mut tape, live)? is .Yield
+    assert send.poll(mut tape, live)? is .Yield
+    assert send.poll(mut tape, live)? is .Yield
+    assert send.poll(mut tape, live)? is .Item
+    assert send.poll(mut tape, stop)? is .End
+    assert tape.calls == 5
+    assert tape.bytes == [65, 66, 67, 68]
+}
+
+test "invalid progress and closure stop after one attempt and retain the suffix" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let tape = Tape {}
+    let send = write_all_vectored([[1, 2], [3]])
+    assert send.poll(mut tape, stop)? is .Yield
+    tape.reply = .Item(0)
+    let zero = try send.poll(mut tape, stop)
+    assert zero == .Err(.InvalidLimit)
+    assert tape.calls == 2
+    tape.reply = .Item(2)
+    let excess = try send.poll(mut tape, stop)
+    assert excess == .Err(.InvalidLimit)
+    tape.reply = .End
+    let closed = try send.poll(mut tape, stop)
+    assert closed == .Err(.Closed)
+    assert tape.calls == 4 && tape.bytes == [1]
+    tape.reply = .Item(1)
+    assert send.poll(mut tape, stop)? is .Yield
+    assert send.poll(mut tape, stop)? is .Item
+    assert tape.bytes == [1, 2, 3]
+}
+
+test "empty vectors complete without device calls and long empty runs yield" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let tape = Tape {}
+    let none = write_all_vectored([])
+    assert none.poll(mut tape, stop)? is .Item
+    assert none.poll(mut tape, stop)? is .End
+    let gaps: Vec<Vec<u8>> = []
+    for i in 0..65 { gaps.push([]) }
+    let send = write_all_vectored(move gaps)
+    assert send.poll(mut tape, stop)? is .Yield
+    assert send.poll(mut tape, stop)? is .Item
+    assert tape.calls == 0
+}

@@ -152,6 +152,67 @@ defer graft.OrderedWake.close(move q)
 
 If B fails before A finishes, its registration retires immediately. At capacity two, `offer` still returns C intact in `.Err`. After A wakes, delivering A frees one place. You can resubmit C then. The next poll reports B's error once and frees the second place before running C. Cancellation follows the same ordering. Keep draining after an error to receive later results. `.Yield` requests another turn and `.Idle` waits for a wake; neither restores capacity. Close the driver to discard remaining work.
 
+## Stop a group on its first error
+
+`graft.consume(move input, limit)?` takes a stream of `Runnable<()>` jobs. The driver interleaves them on the caller's thread. It requires a positive limit and holds at most that many jobs. Each `poll` tries at most one input pull when there is room and resumes at most one notified job. A successful admission returns `.Item(registration)` before the first resume. Transfer that owning registration to the producer or close it if the job schedules itself.
+
+```blood
+namespace orchard
+
+pub struct Inspect { pub score: u64 }
+
+impl graft.Runnable<()> for Inspect {
+    fn resume(mut job: Self, wake: graft.Registration) -> graft.Turn<()> fails { graft.Error } {
+        if job.score == 0 { fail .Rejected(0) }
+        .Item(())
+    }
+}
+
+pub fn inspect<S: graft.Source<Inspect>>(move input: graft.Stream<S, Inspect>)
+    -> bool fails { graft.Error } {
+    let driver = graft.consume(move input, 2)?
+    defer graft.Consume.close(move driver)
+    let driving = true
+    while driving {
+        let step = driver.poll()?
+        match move step {
+            .Item(r) => graft.Registration.close(move r),
+            .Yield => {},
+            .Idle => { driving = false },
+            .End => return true,
+        }
+    }
+    false
+}
+```
+
+This example stops and releases the group if the input stalls. For a resumable input, retain the driver on `.Idle` and arrange another poll when the input or a job signals readiness. `.Yield` requests another turn. `pulls()` counts input checks, including pending and end; `polls()` counts job resumes. On the first observed input or job error, the driver drops the remaining input and jobs, invalidates their registrations, reports the error once and then returns `.End`. `cancel()` stops the group without reporting an error. Always `close` the driver. Cleanup costs O(limit) plus dropping the input. Completed effects remain in place; separately started work needs its own cancellation and join.
+
+## Share one completion
+
+`share_job` returns the sole polling owner and an independent wake registration. Subscribers read the same published success or error without polling the job. For example, this reads a vector after the owner has finished:
+
+```blood
+namespace orchard
+
+pub fn readings() -> graft.Poll<Vec<u64>> fails { graft.Error } {
+    let work = graft.ready<Vec<u64>>([8, 13])
+    let (owner, wake) = graft.share_job<graft.Future<graft.Items<Vec<u64>>, Vec<u64>>, Vec<u64>>(move work)?
+    defer graft.SharedJob.close(move owner)
+    defer graft.Registration.close(move wake)
+    let early = owner.subscribe()?
+    defer graft.Subscription.close(move early)
+    let _ = owner.poll()?
+    let late = owner.subscribe()?
+    defer graft.Subscription.close(move late)
+    late.read()?
+}
+```
+
+Drive the owner on `.Yield` or after waking an idle job. Its terminal turn is `.Item(())` or the original error, followed by `.End`. `read()` returns `.Pending` until publication; `wait(timeout_ns)` checks, parks and rechecks. Keep the driver running while another task waits. For a scoped task, bind `let reader = sub.reader()` before the fork and join before closing `sub`. Closing a subscription withdraws only that waiter. Closing an unfinished owner publishes `.Aborted`; completed subscriptions retain the cached result after owner close. Close each subscription, registration and owner exactly once.
+
+Outputs must implement `Payload` and `std.Portable`. The job stays local. The shared mutex protects the outcome and pending listeners. Publication and each successful read copy the payload under the lock, so keep `Payload.owned` short and avoid calling back into the same cell. Each pending subscriber uses one buffered notification channel. Registration takes amortized O(1); withdrawal and publication take O(number of pending listeners) plus payload copying. Late subscribers need no notification. The cache lives until the last owner or subscriber closes.
+
 ## Run scoped work
 
 ```blood
@@ -187,16 +248,58 @@ Create `graft.Sink.new<str>(8)?` and `feed` owned strings. `.None` means queued;
 
 For custom output implement `Destination<T>`. `writable` gates `accept`; failed acceptance must leave the item unconsumed. Keep the same destination throughout a flush and close sequence. `forward` stops pulling at capacity, flushes on pending input and closes on end. Once `close` starts, new feeds are refused. On interruption resume with a live cancellation source or use `recover` for unsent values. Already accepted values stay with the destination.
 
+### Schedule forwarding turns
+
+`forward` returns `true` on completion. For a driver that needs to decide when to run again, use `forward_step` throughout a transfer. Keep the same sink, stream and destination across turns.
+
+```blood
+let next = sink.forward_step(mut input, mut dest, stop)?
+match next {
+    .Again => schedule_turn(),
+    .WaitInput => await_input(),
+    .WaitOutput => await_output(),
+    .Done => finish_transfer(),
+}
+```
+
+These handlers belong to the caller. `.Again` means a full batch drained before the next input check. Schedule one more turn even if no producer wakes you. `.WaitInput` means the source returned pending and the batch flushed. `.WaitOutput` means writing, flushing or finishing blocked. Resume output first. `.Done` means close succeeded and later calls leave both endpoints alone.
+
+Arm both readiness notifications before polling and retain signals until handled. For example, a producer can publish data and call `graft.Signal.wake` on a caller-owned one-shot signal. Keep an input wake received during an output wait for the next `.WaitInput`. Wake a parked driver on cancellation too. A cooperative filter can return pending after a bounded search; arrange a later turn in that case. Park on a blocked device only with a reliable wake, and use a delayed retry when the source mixes both behaviors. The sink never registers a wake itself.
+
 For bytes, `reader` adapts a chunk stream to bounded reads. `write_all` keeps its position through partial writes to a `ByteOutput`. `transfer` copies one bounded read at a time and reports progress through `count`. These adapters rely on the caller's device readiness and wake mechanism. They do not close the underlying device.
 
 See the sibling `*_tests.blood` files for controlled delays, interrupted flushes, partial byte transfers and task providers.
+
+## Read lines and write byte segments
+
+```blood
+namespace orchard
+
+pub fn next_label() -> graft.Turn<str> fails { graft.LineError } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let input = graft.items<Vec<u8>>([[112, 195], [169, 13], [10]])
+    let labels = graft.reader(move input).lines(32)?
+    labels.poll(stop)?
+}
+```
+
+`Reader.lines(max_bytes)` takes over at the current byte position. A positive limit counts payload bytes, excluding LF and the CR in CRLF. A bare CR is data. `.Item` carries one owned UTF-8 line, including an empty line. A nonempty final tail is delivered once. `.End` is permanent. The reader holds at most the limit in accumulated bytes, a possible CR and the current source chunk. Bound chunk sizes upstream if total memory must be capped.
+
+`.InvalidUtf8(at)` reports a zero-based byte offset in the consumed payload. A missing continuation byte gives the end offset, equal to the payload length. `.TooLong` reports once when the payload exceeds the limit; subsequent polls skip to LF or EOF before resuming. Size takes precedence over decoding. `.Input(cause)` preserves the partial line for a retry. Each poll spends at most 256 steps on bytes and chunk pulls, plus validation and copying of one line.
+
+`let send = graft.write_all_vectored([[], [65, 66], [67]])` takes ownership of the byte vectors. Call `send.poll(mut dest, stop)?` with the same `ByteOutput` throughout. It skips empty segments and offers one contiguous suffix per call. `.Item(())` marks completion once, then `.End`. No flush or close is implied. A zero or excessive count fails with `.InvalidLimit`; destination end fails with `.Closed`. An error or pending write must accept no bytes. Keep the vectors alive by retaining `send` until completion.
+
+Keep both cursors across calls. Schedule another turn on `.Yield`. The writer may need extra turns to skip empty segments. `.Idle` forwards a pending read or write without arranging a wake. A cooperative source can still have buffered data: after 64 misses a filter returns pending even if the next chunk matches. Schedule a bounded later turn for such sources.
+
+Park only when the device guarantees a readiness notification. Arm that notification before checking readiness, and wake the driver on cancellation too. Avoid tight polling loops on blocked devices. If pending can mean either a cooperative pause or a device stall, combine readiness notifications with a delayed retry. `.Aborted` preserves the cursor position; pass a fresh cancellation source to resume.
 
 ## Verification
 
 Run the stream, future, I/O and sink fixtures natively. Run the scoped task fixtures on VM fibers for deterministic scheduling.
 
 ```sh
-blood test adapters_tests.blood future_tests.blood io_tests.blood sink_tests.blood stream_tests.blood wake_tests.blood --engine native
+blood test adapters_tests.blood future_tests.blood io_tests.blood lines_tests.blood segments_tests.blood sink_tests.blood stream_tests.blood wake_tests.blood workflows_tests.blood --engine native
 blood test --engine vm tasks_tests.blood
 ```
 

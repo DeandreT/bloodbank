@@ -131,3 +131,109 @@ test "zero capacity cannot silently produce an unbounded queue" {
     let invalid = try Sink.new<u64>(0)
     assert invalid.err() == .Some(.InvalidLimit)
 }
+
+priv struct ParcelSource {
+    priv pulls: u64 = 0,
+    priv ready: Signal,
+}
+
+impl Source<u64> for ParcelSource {
+    fn pull(mut s: Self) -> Poll<u64> fails { Error } {
+        s.pulls += 1
+        if s.pulls == 1 { return .Item(11) }
+        if !s.ready.is_ready() { return .Pending }
+        .End
+    }
+}
+
+test "two ready batches schedule themselves and finish exactly once" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let s = Sink.new<u64>(1)?
+    let input = items<u64>([11, 22])
+    let d = Recorder { open: true, values: [] }
+    assert s.forward_step(mut input, mut d, stop)? == .Again
+    assert d.values == [11] && d.flushes == 1
+    assert s.forward_step(mut input, mut d, stop)? == .Again
+    assert d.values == [11, 22] && d.flushes == 2
+    assert s.forward_step(mut input, mut d, stop)? == .Done
+    assert s.forward_step(mut input, mut d, stop)? == .Done
+    assert d.finishes == 1 && d.flushes == 2
+}
+
+test "a full batch flushes once before waiting for a producer signal" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let s = Sink.new<u64>(1)?
+    let input: Stream<ParcelSource, u64> = stream(ParcelSource { ready: Signal.new() })
+    let d = Recorder { open: true, values: [] }
+    assert s.forward_step(mut input, mut d, stop)? == .Again
+    assert input.source.pulls == 1
+    assert s.forward_step(mut input, mut d, stop)? == .WaitInput
+    assert input.source.pulls == 2 && d.flushes == 1
+    assert !input.source.ready.is_ready()
+    input.source.ready.wake()
+    assert input.source.ready.is_ready()
+    assert s.forward_step(mut input, mut d, stop)? == .Done
+    assert input.source.pulls == 3 && d.values == [11]
+    assert d.flushes == 1 && d.finishes == 1
+}
+
+test "a queued item blocks further pulls and a pending finish resumes only close" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let s = Sink.new<u64>(1)?
+    let input = items<u64>([11, 22])
+    let d = Recorder { values: [], finishing: true }
+    assert s.forward_step(mut input, mut d, stop)? == .WaitOutput
+    assert s.len() == 1 && input.source.reversed == [22]
+    assert s.forward_step(mut input, mut d, stop)? == .WaitOutput
+    assert input.source.reversed == [22] && d.values.is_empty()
+    d.open = true
+    assert s.forward_step(mut input, mut d, stop)? == .Again
+    assert d.values == [11] && input.source.reversed == [22]
+    assert s.forward_step(mut input, mut d, stop)? == .Again
+    assert s.forward_step(mut input, mut d, stop)? == .WaitOutput
+    assert d.values == [11, 22] && d.finishes == 1
+    d.finishing = false
+    assert s.forward_step(mut input, mut d, stop)? == .Done
+    assert d.finishes == 2 && d.flushes == 2
+}
+
+test "cancelling a pending flush preserves acceptance and a concurrent input wake" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let live = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move live)
+    let s = Sink.new<u64>(2)?
+    let input: Stream<ParcelSource, u64> = stream(ParcelSource { ready: Signal.new() })
+    let d = Recorder { open: true, draining: true, values: [] }
+    assert s.forward_step(mut input, mut d, stop)? == .WaitOutput
+    assert d.values == [11] && s.len() == 0
+    assert input.source.pulls == 2
+    input.source.ready.wake()
+    stop.cancel()
+    let paused = try s.forward_step(mut input, mut d, stop)
+    assert paused == .Err(.Aborted)
+    assert d.flushes == 1 && input.source.pulls == 2
+    d.draining = false
+    assert s.forward_step(mut input, mut d, live)? == .WaitInput
+    assert input.source.pulls == 2 && input.source.ready.is_ready()
+    assert s.forward_step(mut input, mut d, live)? == .Done
+    assert input.source.pulls == 3 && d.values == [11]
+    assert d.flushes == 2 && d.finishes == 1
+}
+
+test "a refused forward item is recoverable exactly once" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let s = Sink.new<u64>(1)?
+    let input = items<u64>([11, 22])
+    let d = Recorder { open: true, reject: true, values: [] }
+    let refused = try s.forward_step(mut input, mut d, stop)
+    assert refused == .Err(.Rejected(11))
+    assert d.values.is_empty() && input.source.reversed == [22]
+    assert s.recover() == .Some(11)
+    assert s.recover().is_none()
+    assert input.poll()? == .Item(22)
+}

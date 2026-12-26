@@ -1,0 +1,213 @@
+namespace graft
+
+priv struct Chore { priv name: str, priv started: bool = false }
+
+impl Runnable<()> for Chore {
+    fn resume(mut job: Self, wake: Registration) -> Turn<()> fails { Error } {
+        if job.name == "reject" { fail .Rejected(22) }
+        if job.name == "park" && !job.started {
+            job.started = true
+            return .Idle
+        }
+        .Item(())
+    }
+}
+
+priv struct WorkList { priv names: Vec<str> }
+
+impl Source<Chore> for WorkList {
+    fn pull(mut s: Self) -> Poll<Chore> fails { Error } {
+        let .Some(name) = s.names.try_pop() else { return .End }
+        if name == "broken input" { fail .Rejected(31) }
+        .Item(Chore { name: name.clone() })
+    }
+}
+
+priv fn chores(move names: Vec<str>) -> Stream<WorkList, Chore> {
+    names.reverse()
+    stream(WorkList { names })
+}
+
+priv fn next_chore(mut c: Consume<WorkList, Chore>) -> Registration fails { Error } {
+    let step = c.poll()?
+    match move step {
+        .Item(r) => r,
+        .Idle | .Yield | .End => fail .MissingValue,
+    }
+}
+
+priv fn drive_chore(mut c: Consume<WorkList, Chore>) -> Turn<()> fails { Error } {
+    let step = c.poll()?
+    match move step {
+        .Item(r) => {
+            Registration.close(move r)
+            fail .InvalidLimit
+        },
+        .Idle => .Idle,
+        .Yield => .Yield,
+        .End => .End,
+    }
+}
+
+test "the first child failure retires a parked sibling and leaves the third input untouched" {
+    let c = consume(chores(["park", "reject", "unused"]), 2)?
+    defer Consume.close(move c)
+    let a = next_chore(mut c)?
+    defer Registration.close(move a)
+    let b = next_chore(mut c)?
+    defer Registration.close(move b)
+    assert c.len() == 2
+    assert drive_chore(mut c)? is .Yield
+    assert c.polls() == 1
+    let failure = try drive_chore(mut c)
+    assert failure == .Err(.Rejected(22))
+    assert !a.wake()
+    assert !a.abort()
+    assert !b.wake()
+    assert c.len() == 0
+    assert drive_chore(mut c)? is .End
+    assert drive_chore(mut c)? is .End
+    assert c.pulls() == 2
+    assert c.polls() == 2
+}
+
+test "input failure and explicit cancellation invalidate registrations before further work" {
+    let c = consume(chores(["park", "broken input", "unused"]), 2)?
+    defer Consume.close(move c)
+    let a = next_chore(mut c)?
+    defer Registration.close(move a)
+    let failed = try drive_chore(mut c)
+    assert failed == .Err(.Rejected(31))
+    assert !a.wake()
+    assert drive_chore(mut c)? is .End
+    assert c.pulls() == 2 && c.polls() == 0
+    let other = consume(chores(["park", "unused"]), 1)?
+    defer Consume.close(move other)
+    let r = next_chore(mut other)?
+    defer Registration.close(move r)
+    assert drive_chore(mut other)? is .Idle
+    other.cancel()
+    assert !r.wake()
+    assert drive_chore(mut other)? is .End
+    assert other.pulls() == 1
+}
+
+test "a positive bounded consumer waits for credit then drains and ends" {
+    let invalid = try consume(chores([]), 0)
+    match move invalid {
+        .Err(e) => { assert e == .InvalidLimit },
+        .Ok(unexpected) => {
+            Consume.close(move unexpected)
+            assert false
+        },
+    }
+    let c = consume(chores(["park", "finish"]), 1)?
+    defer Consume.close(move c)
+    let a = next_chore(mut c)?
+    defer Registration.close(move a)
+    assert drive_chore(mut c)? is .Idle
+    assert drive_chore(mut c)? is .Idle
+    assert c.polls() == 1 && c.pulls() == 1
+    assert a.wake()
+    assert drive_chore(mut c)? is .Yield
+    assert c.len() == 0 && !a.wake()
+    let b = next_chore(mut c)?
+    defer Registration.close(move b)
+    assert drive_chore(mut c)? is .Yield
+    assert drive_chore(mut c)? is .End
+    assert c.polls() == 3 && c.pulls() == 3
+}
+
+priv struct ReportJob { priv values: Vec<u64>, priv started: bool = false }
+
+impl Runnable<Vec<u64>> for ReportJob {
+    fn resume(mut job: Self, wake: Registration) -> Turn<Vec<u64>> fails { Error } {
+        if !job.started {
+            job.started = true
+            return .Idle
+        }
+        if job.values.is_empty() { fail .Rejected(73) }
+        .Item(job.values.clone())
+    }
+}
+
+test "withdrawal leaves one waiter and late reads copy a single successful result" {
+    let (s, wake) = share_job<ReportJob, Vec<u64>>(ReportJob { values: [8, 13] })?
+    defer SharedJob.close(move s)
+    defer Registration.close(move wake)
+    let second = s.subscribe()?
+    defer Subscription.close(move second)
+    let first = s.subscribe()?
+    let initial = try s.poll()
+    assert initial is .Ok(.Idle)
+    assert s.waiting() == 2
+    Subscription.close(move first)
+    assert s.waiting() == 1
+    assert second.wait(0)? is .Pending
+    assert s.poll()? is .Idle
+    assert s.polls() == 1
+    assert wake.wake()
+    assert !wake.wake()
+    assert s.poll()? is .Item
+    assert s.waiting() == 0
+    assert !wake.wake() && !wake.abort()
+    let copy = second.read()?
+    match move copy {
+        .Item(values) => {
+            values.push(21)
+            assert values == [8, 13, 21]
+        },
+        .Pending | .End => { assert false },
+    }
+    let late = s.subscribe()?
+    defer Subscription.close(move late)
+    assert late.wait(0)? == .Item([8, 13])
+    assert second.read()? == .Item([8, 13])
+    assert s.poll()? is .End
+    assert s.polls() == 2 && s.waiting() == 0
+}
+
+test "a failed shared job publishes its exact error once to present and late readers" {
+    let (s, wake) = share_job<ReportJob, Vec<u64>>(ReportJob { values: [] })?
+    defer SharedJob.close(move s)
+    defer Registration.close(move wake)
+    let second = s.subscribe()?
+    defer Subscription.close(move second)
+    let first = s.subscribe()?
+    let initial = try s.poll()
+    assert initial is .Ok(.Idle)
+    assert s.waiting() == 2
+    Subscription.close(move first)
+    assert s.waiting() == 1
+    assert second.read()? is .Pending
+    assert wake.wake()
+    let failure = try s.poll()
+    assert failure == .Err(.Rejected(73))
+    let active = try second.read()
+    assert active == .Err(.Rejected(73))
+    let late = s.subscribe()?
+    defer Subscription.close(move late)
+    let cached = try late.wait(0)
+    assert cached == .Err(.Rejected(73))
+    assert !wake.wake()
+    assert s.poll()? is .End
+    assert s.polls() == 2 && s.waiting() == 0
+}
+
+priv fn abandoned() -> (Subscription<Vec<u64>>, Registration) fails { Error } {
+    let (s, wake) = share_job<ReportJob, Vec<u64>>(ReportJob { values: [1] })?
+    defer SharedJob.close(move s)
+    errdefer Registration.close(move wake)
+    let sub = s.subscribe()?
+    (sub, wake)
+}
+
+test "closing an unfinished owner releases subscribers with cancellation" {
+    let (sub, wake) = abandoned()?
+    defer Subscription.close(move sub)
+    defer Registration.close(move wake)
+    let outcome = try sub.wait(0)
+    assert outcome == .Err(.Aborted)
+    assert !wake.wake()
+    assert !wake.abort()
+}

@@ -88,6 +88,35 @@ test "a scoped producer cancels the parked head and releases a held success" {
     }
 }
 
+test "a scoped reader wakes on publication while only the owner drives the job" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (s, wake) = share_job<Mailbox, u64>(Mailbox { messages: [] })?
+        defer SharedJob.close(move s)
+        defer Registration.close(move wake)
+        let sub = s.subscribe()?
+        defer Subscription.close(move sub)
+        assert s.poll()? is .Idle
+        let reader = sub.reader()
+        let entered = Signal.new()
+        scope {
+            let waiter = fork {
+                entered.wake()
+                try reader.wait(100_000_000)
+            }
+            let started = entered.wait(100_000_000)
+            let scheduled = wake.wake()
+            let published = try s.poll()
+            let observed = std.tasks.Task.join_ok(move waiter)
+            assert started && scheduled
+            assert published is .Ok(.Item)
+            assert observed == .Ok(.Item(17))
+        }
+        assert s.waiting() == 0
+        assert sub.read()? == .Item(17)
+        assert s.polls() == 2
+    }
+}
+
 test "scoped joins keep input order and support empty batches" {
     provide { std.tasks.Tasks.Deterministic } {
         let pair = join<u64, bool>({ => 21 }, { => true })
