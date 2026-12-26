@@ -59,6 +59,53 @@ the whole report on a miss. Use a domain enum for heterogeneous errors and
 `Frame.Text` or `Frame.Typed`, starting with the outermost context at zero.
 The root is separate and always present. `len()` includes it.
 
+## Compose different cause types
+
+`wrap` adds a typed context of any new type. The result stores earlier
+typed values in `Layer.Inner` and the added context in `Layer.Outer`.
+Use `from_source` to split an existing wrapper into its own data and an
+embedded report. For example, using `BadRow` above:
+
+```blood
+@derive(Copy, Show)
+pub struct Sheet { pub number: u64 }
+
+pub struct ImportFailure {
+    pub sheet: Sheet,
+    pub cause: bloodfilm.Report<BadRow>,
+}
+
+pub fn split_import(move x: ImportFailure) -> (Sheet, bloodfilm.Report<BadRow>) {
+    (x.sheet, move x.cause)
+}
+
+pub fn row_of(item: bloodfilm.Layer<BadRow, Sheet>) -> Option<BadRow> {
+    if item is .Inner(row) { return .Some(row) }
+    .None
+}
+
+pub fn locate(move failure: ImportFailure) -> Option<BadRow> {
+    let r = bloodfilm.from_source(move failure, split_import).context("loading")
+    r.project(row_of)
+}
+```
+
+`project` visits typed contexts from newest to oldest, then the root. It
+skips plain context strings and stops at the first `Some`. A selector
+borrows each value and returns an owned result; clone any owned fields you
+need. `r.recover(row_of)` consumes the report and returns `Ok(row)` on a
+match or `Err(original_report)` on a miss. Assign a replacement to `r.root`
+to persist edits. The text-only `Error` path cannot recover application data.
+
+For a source stored directly as a value, return `Report.new(move value)`
+as the second part of the split. Give each layer a `Show` implementation
+that describes only its own fields. This keeps each cause in the chain
+once, even when unrelated causes render identically. Each `wrap` moves
+the existing frames into a wider type in linear time. Further wraps nest
+`Layer` types; selectors follow the corresponding `Inner` and `Outer`
+variants. Projection uses explicit type composition without runtime type
+inspection or automatic discovery of source fields.
+
 ## Render at the boundary
 
 ```blood
@@ -92,9 +139,14 @@ Treat both as potentially sensitive.
 Blood 0.0.23 has no public stack collector in `std`. Supply one with
 `r.capture() { host_trace() }`, returning `Option<str>`. `None` leaves the
 report eligible for a later attempt. The first successful capture wins.
-`backtrace()` borrows the stored option.
+`backtrace()` borrows the stored option. `r.capture_if(enabled) { host_trace() }`
+skips collection when disabled and always preserves an existing trace.
+The caller supplies the policy and collector.
 
 `r.into_boxed()` moves everything into `Box<Report<E>>`.
 `bloodfilm.from_boxed(move slot)?` restores the report or fails with
-`NotFound` if the caller already took the contents. To retain only the
-original value in a new box, use `Box.new(r.into_root())`.
+`NotFound` if the caller already took the contents. `r.into_boxed_root()`
+exports just `Box<E>`, dropping context, notes and trace. A widened root
+keeps its nested `Inner` tags. `bloodfilm.from_boxed_root(move slot)?`
+starts a fresh report from that value and fails with `NotFound` for an
+empty box. Both conversions keep their concrete types.

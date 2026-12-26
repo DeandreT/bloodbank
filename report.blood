@@ -56,6 +56,62 @@ pub fn Report.typed_context<E>(move r: Report<E>, move cause: E) -> Report<E> {
     out
 }
 
+/// Each wrap adds one type without requiring a shared application enum.
+pub enum Layer<E, C> {
+    Inner { value: E },
+    Outer { value: C },
+}
+
+impl<E: std.Show, C: std.Show> std.Show for Layer<E, C> {
+    fn show(item: Self, mut s: str) {
+        match item {
+            .Inner(value) => std.Show.show(value, mut s),
+            .Outer(value) => std.Show.show(value, mut s),
+        }
+    }
+}
+
+/// Widen every typed slot, preserving text, attachment depths and the first trace.
+pub fn Report.wrap<E, C>(move r: Report<E>, move context: C) -> Report<Layer<E, C>> {
+    let frames: Vec<Frame<Layer<E, C>>> = Vec.with_capacity(r.len())
+    for frame in move r.frames {
+        match move frame {
+            .Text(text) => frames.push(.Text(move text)),
+            .Typed(value) => frames.push(.Typed(Layer<E, C>.Inner(move value))),
+        }
+    }
+    frames.push(.Typed(Layer<E, C>.Outer(move context)))
+    Report<Layer<E, C>> {
+        root: .Inner(move r.root),
+        frames: move frames,
+        notes: move r.notes,
+        trace: move r.trace,
+    }
+}
+
+/// Separate a wrapper's own data from its source, composing the source just once.
+pub fn from_source<W, C, E>(move wrapper: W, split: (move W) -> (C, Report<E>)) -> Report<Layer<E, C>> {
+    let (context, source) = split(move wrapper)
+    source.wrap(move context)
+}
+
+/// Select an owned value from the first matching typed slot, outermost first.
+/// Plain context strings are skipped. A text root still has its declared type.
+pub fn Report.project<E, T>(r: Report<E>, select: E -> Option<T>) -> Option<T> {
+    for i in 0..r.frames.len() {
+        if r.frames[r.frames.len() - 1 - i] is .Typed(value) {
+            if select(value) is .Some(found) { return .Some(move found) }
+        }
+    }
+    select(r.root)
+}
+
+/// Consume only on success; a miss returns the original owner with all metadata.
+pub fn Report.recover<E, T>(move r: Report<E>, select: E -> Option<T>) -> Result<T, Report<E>> {
+    if r.project(select) is .Some(found) { return .Ok(move found) }
+    .Err(move r)
+}
+
 /// Count the root as well as every context, including empty and repeated messages.
 pub fn Report.len<E>(r: Report<E>) -> u64 {
     r.frames.len() + 1
@@ -87,12 +143,30 @@ pub fn Report.capture<E>(move r: Report<E>, collect: () -> Option<str>) -> Repor
     out
 }
 
+/// Apply the host's capture policy without touching a previously supplied trace.
+pub fn Report.capture_if<E>(move r: Report<E>, enabled: bool, collect: () -> Option<str>) -> Report<E> {
+    if !enabled { return r }
+    Report.capture(move r, collect)
+}
+
 pub fn Report.backtrace<E>(r: Report<E>) -> view Option<str> from { r } {
     r.trace
 }
 
 pub fn Report.into_boxed<E>(move r: Report<E>) -> Box<Report<E>> {
     Box.new(move r)
+}
+
+/// Export just the typed root. All context, notes and trace are discarded.
+pub fn Report.into_boxed_root<E>(move r: Report<E>) -> Box<E> {
+    Box.new(move r.root)
+}
+
+/// Import a standalone boxed cause as a new single-element report.
+pub fn from_boxed_root<E>(move boxed: Box<E>) -> Report<E> fails { NotFound } {
+    let slot = move boxed
+    if slot.is_empty() { fail NotFound {} }
+    Report.new(slot.take())
 }
 
 /// A caller may have already taken the contents of a box.
