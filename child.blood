@@ -52,7 +52,7 @@ priv fn child_spec(f: Frame) -> ui.app.WindowSpec {
 
 /// Embed a parent and optional child with distinct scenes and a shared application model.
 /// Widget messages use the application's M. Use separate variants for window-specific actions.
-pub fn next_pair<S: std.Storable, M: std.Clone + std.Storable>(
+pub fn next_pair<S: App<M> + std.Storable, M: std.Clone + std.Storable>(
     mut runner: ui.app.Runner<WindowId, Event<M>>, mut h: Host<S, M>,
     draw_child: fn(S, Frame, mut ui.View<Event<M>>) -> (),
 ) -> bool needs { ui.WindowHost } fails { Error } {

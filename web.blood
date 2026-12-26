@@ -1,6 +1,6 @@
 namespace carmine
 
-impl<S, M> ui.App<Event<M>> for Host<S, M> {
+impl<S: App<M>, M> ui.App<Event<M>> for Host<S, M> {
     fn draw(h: Host<S, M>, mut v: ui.View<Event<M>>) {
         h.paint(mut v)
     }
@@ -29,12 +29,12 @@ pub fn WebRunner.open<S, M>(move h: Host<S, M>) -> WebRunner<S, M> fails { Error
 }
 
 /// Change application state outside a browser input callback.
-pub fn WebRunner.send<S, M>(mut r: WebRunner<S, M>, now_ns: u64, event: Event<M>) {
+pub fn WebRunner.send<S: App<M>, M>(mut r: WebRunner<S, M>, now_ns: u64, event: Event<M>) {
     if r.host.dispatch(now_ns, event) { r.surface.win.invalidate() }
 }
 
 /// Feed one raw host event. A canceled quit becomes a tick on the live surface.
-pub fn WebRunner.step<S, M: std.Clone>(
+pub fn WebRunner.step<S: App<M>, M: std.Clone>(
     mut r: WebRunner<S, M>, now_ns: u64, kind: u32, mods: u32 = 0, a: i32 = 0, b: i32 = 0,
 ) -> ui.web.FrameHeader fails { Error } {
     if r.host.frame.is_closed() { fail .Closed }

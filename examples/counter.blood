@@ -3,24 +3,29 @@ namespace carmine.counter
 @derive(Copy)
 priv enum Action { Add, Done }
 
-priv fn create(f: carmine.Frame) -> Result<u64, carmine.Error> {
-    .Ok(f.storage.value<u64>("count") ?? 0)
+@derive(Copy)
+priv struct Counter { count: u64 }
+
+priv fn create(f: carmine.Frame) -> Result<Counter, carmine.Error> {
+    .Ok(Counter { count: f.storage.value<u64>("count") ?? 0 })
 }
 
-priv fn update(mut count: u64, event: carmine.Event<Action>, mut f: carmine.Frame) {
-    match event {
-        .Message(.Add) => count = std.u64.saturating_add(count, 1)
-        .Message(.Done) => f.close()
-        .Save => f.storage.put_value("count", count)
-        _ => {}
+impl carmine.App<Action> for Counter {
+    fn update(mut model: Counter, event: carmine.Event<Action>, mut f: carmine.Frame) {
+        match event {
+            .Message(.Add) => model.count = std.u64.saturating_add(model.count, 1)
+            .Message(.Done) => f.close()
+            .Save => f.storage.put_value("count", model.count)
+            _ => {}
+        }
     }
-}
 
-priv fn draw(count: u64, _f: carmine.Frame, mut v: ui.View<carmine.Event<Action>>) {
-    v.col("counter", ui.Box { gap: 12.0 }) { mut v =>
-        v.text("value", "Count: $count", ui.StyleId.none())
-        v.button("add", "Add one", .Message(.Add))
-        v.button("done", "Done", .Message(.Done))
+    fn draw(model: Counter, _f: carmine.Frame, mut v: ui.View<carmine.Event<Action>>) {
+        v.col("counter", ui.Box { gap: 12.0 }) { mut v =>
+            v.text("value", "Count: ${model.count}", ui.StyleId.none())
+            v.button("add", "Add one", .Message(.Add))
+            v.button("done", "Done", .Message(.Done))
+        }
     }
 }
 
@@ -30,8 +35,7 @@ pub fn main() fails { carmine.Error } {
             title: "Click counter"
             viewport: ui.app.WindowSpec.standard(360.0, 220.0)
         }
-        let app = carmine.App<u64, Action> { update, draw }
-        let host = carmine.start(move options, carmine.Storage.new(), ui.WindowHost.now_ns(), move app, create)?
+        let host = carmine.start<Counter, Action>(move options, carmine.Storage.new(), ui.WindowHost.now_ns(), create)?
         carmine.run(mut host)?
     }
 }

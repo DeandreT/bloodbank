@@ -2,7 +2,7 @@ namespace carmine
 
 /// Supply an open runner for embedding, font registration or display-free turns.
 /// Caller owns the runner and closes it even if opening the window fails.
-pub fn next<S: std.Storable, M: std.Clone + std.Storable>(
+pub fn next<S: App<M> + std.Storable, M: std.Clone + std.Storable>(
     mut runner: ui.app.Runner<ui.app.Main, Event<M>>, mut h: Host<S, M>,
 ) -> bool needs { ui.WindowHost } fails { Error } {
     if h.frame.options.platform == .Web { fail .WrongPlatform }
@@ -36,7 +36,7 @@ pub fn next<S: std.Storable, M: std.Clone + std.Storable>(
 }
 
 /// Own the desktop loop, retaining final application state for the caller.
-pub fn run<S: std.Storable, M: std.Clone + std.Storable>(
+pub fn run<S: App<M> + std.Storable, M: std.Clone + std.Storable>(
     mut h: Host<S, M>,
 ) needs { ui.WindowHost } fails { Error } {
     if h.frame.options.platform != .Desktop { fail .WrongPlatform }
@@ -46,12 +46,12 @@ pub fn run<S: std.Storable, M: std.Clone + std.Storable>(
 }
 
 /// Load before creation, publish each completed save, and close on every return.
-pub fn run_file<S: std.Storable, M: std.Clone + std.Storable>(
-    path: str, move options: Options, move app: App<S, M>, create: Frame -> Result<S, Error> from {},
+pub fn run_file<S: App<M> + std.Storable, M: std.Clone + std.Storable>(
+    path: str, move options: Options, create: Frame -> Result<S, Error> from {},
 ) -> Host<S, M> needs { ui.WindowHost, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
     if options.platform != .Desktop { fail .WrongPlatform }
     let data = if options.persist { load(path)? } else { Storage.new() }
-    let h = start(move options, move data, ui.WindowHost.now_ns(), move app, create)?
+    let h = start<S, M>(move options, move data, ui.WindowHost.now_ns(), create)?
     let runner = ui.app.Runner.open<ui.app.Main, Event<M>>()
     defer runner.close()
     errdefer h.finish()

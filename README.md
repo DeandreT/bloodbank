@@ -13,7 +13,9 @@ default fonts and keeps its snapshot in memory.
 
 ## Lifecycle
 
-`App<S, M>` stores two noncapturing functions. Put long-lived state in `S`.
+Implement `carmine.App<M>` on the application model `S`. The host owns
+the model and frame. `update` can mutate both; copy any borrowed message
+data you need to keep. `draw` reads the model and builds the view.
 Wrap widget actions in `Event.Message` and keep draw repeatable: the toolkit
 can declare the view again for layout without delivering a new message.
 
@@ -23,7 +25,7 @@ to stop before opening a window. The creator can read `Frame.storage`,
 `Frame.options.platform`, `Frame.options.viewport.theme` and `Frame.window`.
 `Frame.updates` counts delivered updates, excluding save and exit.
 
-For example, using the counter callbacks:
+For example, using the counter model and its creator:
 
 ```blood
 let opts = carmine.Options {
@@ -31,8 +33,7 @@ let opts = carmine.Options {
     platform: .Headless
     save_interval_ns: 0
 }
-let app = carmine.App<u64, Action> { update, draw }
-let h = carmine.start(move opts, carmine.Storage.new(), 0, move app, create)?
+let h = carmine.start<Counter, Action>(move opts, carmine.Storage.new(), 0, create)?
 assert h.tick(0)
 assert h.dispatch(4, .Message(.Add))
 h.frame.request_repaint(10)
@@ -73,7 +74,7 @@ executable and grant filesystem access. In the counter, replace startup and
 the run call with:
 
 ```blood
-let h = carmine.run_file("counter.json", move options, move app, create)?
+let h = carmine.run_file<Counter, Action>("counter.json", move options, create)?
 ```
 
 Use a private, application-specific path in an existing directory. A missing
@@ -94,10 +95,10 @@ desktop window. The runner creates separate scenes for `.Parent` and
 update function. For example, add this view beside the counter's `draw`:
 
 ```blood
-priv fn details(count: u64, f: carmine.Frame, mut v: ui.View<carmine.Event<Action>>) {
+priv fn details(model: Counter, f: carmine.Frame, mut v: ui.View<carmine.Event<Action>>) {
     let label = if f.child.window.focused { "Active" } else { "Details" }
     v.col("details", ui.Box { gap: 8.0 }) { mut v =>
-        v.text("value", "$label: $count", ui.StyleId.none())
+        v.text("value", "$label: ${model.count}", ui.StyleId.none())
         v.button("add", "Add one", .Message(.Add))
     }
 }

@@ -36,18 +36,21 @@ priv fn record(mut p: Probe, event: Event<u64>, mut f: Frame) {
         .Save => {
             p.trace.push("s")
             f.storage.put_value("count", p.count)
+            f.storage.set("trace", p.trace)
         }
         .Exit => p.trace.push("x")
         .Wake => {}
     }
 }
 
-priv fn display(p: Probe, _f: Frame, mut v: ui.View<Event<u64>>) {
-    v.text("count", "Count: ${p.count}", ui.StyleId.none())
-}
+impl App<u64> for Probe {
+    fn update(mut p: Probe, event: Event<u64>, mut f: Frame) {
+        record(mut p, event, mut f)
+    }
 
-priv fn callbacks() -> App<Probe, u64> {
-    App<Probe, u64> { update: record, draw: display }
+    fn draw(p: Probe, _f: Frame, mut v: ui.View<Event<u64>>) {
+        v.text("count", "Count: ${p.count}", ui.StyleId.none())
+    }
 }
 
 priv fn fixture() -> Options {
@@ -55,7 +58,7 @@ priv fn fixture() -> Options {
 }
 
 priv fn fresh() -> Host<Probe, u64> fails { Error } {
-    start(fixture(), Storage.new(), 10, callbacks(), restore)?
+    start<Probe, u64>(fixture(), Storage.new(), 10, restore)?
 }
 
 test "one creation and two scheduled frames preserve application state" {
@@ -105,7 +108,15 @@ test "save deadlines coalesce missed intervals, clamp clocks and saturate" {
     assert h.frame.deadline() == .Some(400)
     assert h.dispatch(400, .Message(3))
     assert h.frame.storage.value<u64>("count")? == 3
+    let saved = h.frame.storage.clone()
+    assert h.dispatch(401, .Message(2))
+    assert h.state.count == 5
+    assert h.frame.storage.get("trace") == .Some("irsms")
+    assert h.frame.storage.value<u64>("count")? == 3
     assert !h.tick(std.u64.MAX - 1)
+    assert h.frame.storage.value<u64>("count")? == 5
+    assert saved.value<u64>("count")? == 3
+    assert saved.get("trace") == .Some("irsms")
     h.frame.request_repaint(80)
     assert h.frame.deadline() == .Some(std.u64.MAX)
     assert h.tick(std.u64.MAX)
@@ -117,7 +128,7 @@ test "disabled persistence ignores supplied data and never invokes save" {
     data.put_value("count", 12u64)
     let opts = fixture()
     opts.persist = false
-    let h = start(move opts, move data, 0, callbacks(), restore)?
+    let h = start<Probe, u64>(move opts, move data, 0, restore)?
     assert h.state.count == 0
     assert h.tick(1000)
     assert h.frame.deadline().is_none()
@@ -133,7 +144,7 @@ test "restore observes saved values and standard size; minimized sizes are ignor
     let _ = h.dispatch(13, .Theme(.Light))
     assert h.frame.options.viewport.theme is .Light
     h.finish()
-    let restored = start(fixture(), h.frame.storage.clone(), 20, callbacks(), restore)?
+    let restored = start<Probe, u64>(fixture(), h.frame.storage.clone(), 20, restore)?
     assert restored.state.count == 13
     assert restored.frame.window.w == 490.0
     assert restored.frame.window.h == 330.0
@@ -144,7 +155,7 @@ test "broken persisted geometry falls back as a pair" {
     let data = Storage.new()
     data.width = 9_999_999.0
     data.height = 60.0
-    let h = start(fixture(), move data, 0, callbacks(), restore)?
+    let h = start<Probe, u64>(fixture(), move data, 0, restore)?
     assert h.frame.window.w == 800.0
     assert h.frame.window.h == 600.0
 }
@@ -152,14 +163,14 @@ test "broken persisted geometry falls back as a pair" {
 priv fn reject(_f: Frame) -> Result<Probe, Error> { .Err(.Initialization("no model")) }
 
 test "factory failure propagates before first update" {
-    let result = try start(fixture(), Storage.new(), 0, callbacks(), reject)
+    let result = try start<Probe, u64>(fixture(), Storage.new(), 0, reject)
     assert result is .Err(.Initialization(_))
 }
 
 test "file startup propagates rejection without opening a window or writing state" {
     provide { ui.WindowHost, std.sys.MemFs } {
         let failed = try {
-            let _ = run_file("never.json", Options { title: "Rejected" }, callbacks(), reject)?
+            let _ = run_file<Probe, u64>("never.json", Options { title: "Rejected" }, reject)?
             false
         } catch {
             Error.Initialization(_) => true
@@ -173,11 +184,11 @@ test "file startup propagates rejection without opening a window or writing stat
 test "invalid requests fail before invoking the factory" {
     let opts = fixture()
     opts.renderer = .OpenGl
-    let bad_backend = try start(move opts, Storage.new(), 0, callbacks(), reject)
+    let bad_backend = try start<Probe, u64>(move opts, Storage.new(), 0, reject)
     assert bad_backend is .Err(.UnsupportedRenderer)
     let invalid = fixture()
     invalid.viewport = ui.app.WindowSpec.standard(-1.0, 40.0)
-    let bad_size = try start(move invalid, Storage.new(), 0, callbacks(), reject)
+    let bad_size = try start<Probe, u64>(move invalid, Storage.new(), 0, reject)
     assert bad_size is .Err(.InvalidViewport)
 }
 
@@ -208,7 +219,7 @@ test "headless desktop runner opens, redraws and cleans up" {
     provide { ui.WindowHost } {
         let opts = fixture()
         opts.save_interval_ns = 0
-        let h = start(move opts, Storage.new(), ui.WindowHost.now_ns(), callbacks(), restore)?
+        let h = start<Probe, u64>(move opts, Storage.new(), ui.WindowHost.now_ns(), restore)?
         let runner = ui.app.Runner.open_headless<ui.app.Main, Event<u64>>()
         defer runner.close()
         assert next(mut runner, mut h)?
@@ -236,11 +247,22 @@ priv fn post_child(mut runner: ui.app.Runner<WindowId, Event<u64>>, kind: u32) -
     found && posted
 }
 
+priv fn rendered(mut runner: ui.app.Runner<WindowId, Event<u64>>, id: WindowId, text: str) -> bool {
+    let .Some(ix) = runner.find_slot(id) else { return false }
+    let leased = runner.take_slot(ix)
+    if move leased is .Some(slot) {
+        defer runner.restore_slot(ix, move slot)
+        let declared = std.text.from_utf8_lossy(slot.session.scene.slab.v.decl.bytes.view_of())
+        return declared.contains(text)
+    }
+    false
+}
+
 test "child inbox routes focus and close independently while parent repaints and saves" {
     provide { ui.WindowHost } {
         let opts = fixture()
         opts.save_interval_ns = 0
-        let h = start(move opts, Storage.new(), ui.WindowHost.now_ns(), callbacks(), restore)?
+        let h = start<Probe, u64>(move opts, Storage.new(), ui.WindowHost.now_ns(), restore)?
         let runner = ui.app.Runner.open_headless<WindowId, Event<u64>>()
         defer runner.close()
         runner.set_idle_wait_ms(0)
@@ -266,6 +288,10 @@ test "child inbox routes focus and close independently while parent repaints and
         }
         assert sent
         assert h.state.count == 4
+        h.frame.request_repaint()
+        assert next_pair(mut runner, mut h, detail)?
+        assert rendered(mut runner, .Parent, "Count: 4")
+        assert rendered(mut runner, .Child, "Total: 4")
         h.state.veto = true
         assert post_child(mut runner, ui.engine.EV_QUIT)
         assert next_pair(mut runner, mut h, detail)?
@@ -287,6 +313,7 @@ test "child inbox routes focus and close independently while parent repaints and
         h.frame.request_repaint()
         assert next_pair(mut runner, mut h, detail)?
         assert h.state.paints == before + 1
+        assert rendered(mut runner, .Parent, "Count: 4")
         h.save()
         assert h.frame.storage.value<u64>("count")? == 4
         assert !h.frame.is_closed()
