@@ -1,0 +1,378 @@
+namespace afferent
+
+pub enum RouteError { Invalid(str), Conflict(str) }
+
+priv struct Route {
+    priv method: http.Method,
+    priv pattern: str,
+    priv parts: Vec<str>,
+    priv rank: str,
+    priv strip: u64,
+    priv name: str,
+    priv fallback: bool,
+    priv hooks: Vec<str> = [],
+    priv limit: u64 = std.u64.MAX,
+    priv disallowed: Option<str> = .None,
+}
+
+pub struct Router {
+    priv routes: Vec<Route> = [],
+    priv hooks: Vec<str> = [],
+    pub limit: u64 = 2097152,
+    pub missing: Option<str> = .None,
+    pub disallowed: Option<str> = .None,
+}
+
+pub struct Context {
+    pub meta: http.RequestMeta,
+    pub pattern: str = "",
+    pub path: str,
+    pub params: Map<str, str> = Map.new(),
+    pub extensions: Map<str, str> = Map.new(),
+    pub allow: str = "",
+}
+
+pub fn Router.new() -> Router { Router {} }
+
+priv fn compile_route(method: http.Method, pattern: str, name: str, strip: u64, fallback: bool) -> Route fails { RouteError } {
+    if !pattern.starts_with("/") || pattern.contains("?") || pattern.contains("#") || name.is_empty() {
+        fail .Invalid(pattern.clone())
+    }
+    let parts = pattern.split("/")
+    let rank = ""
+    let names: Set<str> = Set.new()
+    for i in 1..parts.len() {
+        let part = parts[i].clone()
+        if part.starts_with("{") && part.ends_with("}") {
+            let tail = part.starts_with("{*")
+            let start: u64 = if tail { 2 } else { 1 }
+            if part.len() <= start + 1 || (tail && i + 1 != parts.len()) {
+                fail .Invalid(pattern.clone())
+            }
+            let key = part[start..part.len() - 1].clone()
+            if key.contains("{") || key.contains("}") || key.contains("*") {
+                fail .Invalid(pattern.clone())
+            }
+            if !names.insert(move key) { fail .Invalid(pattern.clone()) }
+            rank.push(if tail { "0" } else { "1" })
+        } else {
+            if part.contains("{") || part.contains("}") || part.starts_with(":") || part.starts_with("*") {
+                fail .Invalid(pattern.clone())
+            }
+            rank.push("2")
+        }
+    }
+    Route { method, pattern: pattern.clone(), parts, rank, strip, name: name.clone(), fallback }
+}
+
+priv fn same_shape(a: Route, b: Route) -> bool {
+    if a.rank != b.rank || a.fallback != b.fallback { return false }
+    for i in 1..a.parts.len() {
+        if !a.parts[i].starts_with("{") && a.parts[i] != b.parts[i] { return false }
+    }
+    true
+}
+
+priv fn check_route(router: Router, route: Route) fails { RouteError } {
+    for old in router.routes {
+        if same_shape(old, route) && (old.method == route.method || old.pattern != route.pattern || route.fallback) {
+            fail .Conflict(route.pattern.clone())
+        }
+    }
+}
+
+pub fn Router.route(mut router: Router, method: http.Method, pattern: str, name: str) fails { RouteError } {
+    let route = compile_route(method, pattern, name, 0, false)?
+    check_route(router, route)?
+    router.routes.push(move route)
+}
+
+/// Translate colon parameters and terminal star captures explicitly.
+pub fn Router.shorthand(mut router: Router, method: http.Method, pattern: str, name: str) fails { RouteError } {
+    let parts = pattern.split("/")
+    let expanded: Vec<str> = []
+    for part in parts {
+        if part.starts_with(":") {
+            expanded.push("{${part[1..]}}")
+        } else if part.starts_with("*") {
+            expanded.push("{$part}")
+        } else {
+            expanded.push(part.clone())
+        }
+    }
+    router.route(method, std.text.join(expanded, "/"), name)?
+}
+
+/// Last installed middleware enters first. Runs on misses as well.
+pub fn Router.wrap(mut router: Router, name: str) {
+    router.hooks.push(name.clone())
+}
+
+/// Wrap only endpoints already registered, leaving subsequent routes and misses alone.
+pub fn Router.wrap_routes(mut router: Router, name: str) {
+    for route in mut router.routes {
+        if !route.fallback { add_hook(mut route, name) }
+    }
+}
+
+priv fn add_hook(mut route: Route, name: str) {
+    route.hooks.push(name.clone())
+}
+
+priv fn inherit(mut route: Route, child: Router, entry: Route) {
+    route.limit = std.num.min(child.limit, entry.limit)
+    route.disallowed = entry.disallowed.clone()
+    if route.disallowed.is_none() { route.disallowed = child.disallowed.clone() }
+    route.hooks = entry.hooks.clone()
+    for hook in child.hooks { route.hooks.push(hook.clone()) }
+}
+
+priv fn mount_fallback(prefix: str, name: str, depth: u64, child: Router) -> Route fails { RouteError } {
+    let route = compile_route(.Get, prefix, name, depth, true)?
+    route.limit = child.limit
+    route.hooks = child.hooks.clone()
+    route
+}
+
+/// Mount a table under a prefix. A failed mount leaves the parent intact.
+pub fn Router.nest(mut router: Router, prefix: str, child: Router) fails { RouteError } {
+    let base = compile_route(.Get, prefix, "mount", 0, false)?
+    if prefix == "/" || base.rank.contains("0") { fail .Invalid(prefix.clone()) }
+    let depth = base.parts.len() - 1
+    if prefix.ends_with("/") { depth -= 1 }
+    let staged: Vec<Route> = []
+    for entry in child.routes {
+        let pattern = prefix.clone()
+        if entry.pattern != "/" {
+            if prefix.ends_with("/") { pattern.push(entry.pattern[1..]) }
+            else { pattern.push(entry.pattern) }
+        }
+        let route = compile_route(entry.method, pattern, entry.name, depth + entry.strip, entry.fallback)?
+        check_route(router, route)?
+        inherit(mut route, child, entry)
+        staged.push(move route)
+    }
+    if child.missing is .Some(name) {
+        let route = mount_fallback(prefix, name, depth, child)?
+        check_route(router, route)?
+        staged.push(move route)
+    }
+    for item in move staged { router.routes.push(move item) }
+}
+
+priv fn matches(route: Route, parts: Vec<str>) -> bool {
+    for i in 1..route.parts.len() {
+        if i >= parts.len() { return false }
+        if route.parts[i].starts_with("{*") {
+            return i + 1 < parts.len() || !parts[i].is_empty()
+        }
+        if route.parts[i].starts_with("{") {
+            if parts[i].is_empty() { return false }
+        } else if route.parts[i] != parts[i] {
+            if route.fallback && i + 1 == route.parts.len() && route.parts[i].is_empty() { return true }
+            return false
+        }
+    }
+    route.fallback || route.parts.len() == parts.len()
+}
+
+priv fn capture(route: Route, parts: Vec<str>, mut ctx: Context) fails { std.Malformed } {
+    ctx.pattern = route.pattern.clone()
+    if route.strip > 0 {
+        ctx.path = "/"
+        if route.strip + 1 < parts.len() {
+            ctx.path.push(std.text.join(parts.slice(route.strip + 1, parts.len()), "/"))
+        }
+    }
+    for i in 1..route.parts.len() {
+        let part = route.parts[i].clone()
+        if !part.starts_with("{") { continue }
+        let tail = part.starts_with("{*")
+        let start: u64 = if tail { 2 } else { 1 }
+        let value = ""
+        if tail {
+            std.enc.push_percent_decode(mut value, std.text.join(parts.slice(i, parts.len()), "/"))?
+        } else {
+            std.enc.push_percent_decode(mut value, parts[i])?
+        }
+        let key = part[start..part.len() - 1].clone()
+        ctx.params.insert(move key, move value)
+    }
+}
+
+priv struct Selection {
+    priv name: Option<str> = .None,
+    priv hooks: Vec<str> = [],
+    priv status: u16 = 200,
+    priv limit: u64 = std.u64.MAX,
+}
+
+priv fn select_route(router: Router, method: http.Method, mut ctx: Context) -> Selection {
+    let parts = ctx.path.split("/")
+    let best = router.routes.len()
+    for i in 0..router.routes.len() {
+        let .Some(route) = router.routes.get_view(i) else { continue }
+        if !matches(route, parts) { continue }
+        if best == router.routes.len() || (router.routes[best].fallback && !route.fallback)
+            || (router.routes[best].fallback == route.fallback && route.rank > router.routes[best].rank) {
+            best = i
+        }
+    }
+    if best == router.routes.len() { return Selection { name: router.missing.clone(), status: 404 } }
+    let .Some(winner) = router.routes.get_view(best) else { return Selection { status: 500 } }
+    capture(winner, parts, mut ctx) catch { std.Malformed { .. } => return Selection { status: 400 } }
+    if winner.fallback {
+        return Selection { name: .Some(winner.name.clone()), hooks: winner.hooks.clone(), status: 404, limit: winner.limit }
+    }
+    let allowed: Vec<str> = []
+    let selected = router.routes.len()
+    for i in 0..router.routes.len() {
+        let .Some(route) = router.routes.get_view(i) else { continue }
+        if route.fallback || route.pattern != winner.pattern { continue }
+        if route.method == method || (method is .Head && route.method is .Get && selected == router.routes.len()) {
+            selected = i
+        }
+        let verb = http.method_name(route.method)
+        if !allowed.contains(verb) { allowed.push(move verb) }
+        if route.method is .Get && !allowed.contains("HEAD") { allowed.push("HEAD") }
+    }
+    if selected == router.routes.len() {
+        ctx.allow = std.text.join(allowed, ", ")
+        let name = if winner.disallowed.is_some() { winner.disallowed.clone() } else { router.disallowed.clone() }
+        return Selection { name, status: 405, limit: winner.limit }
+    }
+    Selection {
+        name: .Some(router.routes[selected].name.clone()),
+        hooks: router.routes[selected].hooks.clone(),
+        limit: router.routes[selected].limit,
+    }
+}
+
+/// Supply a layer with typed state and whatever effects its endpoints need.
+pub service Handlers {
+    fn handle(name: str, req: http.Request, ctx: Context) -> http.Outcome fails { http.Answered }
+
+    fn enter(_name: str, _req: http.Request, mut _ctx: Context) fails { http.Answered } {}
+
+    fn leave(_name: str, _ctx: Context, move result: http.Outcome) -> http.Outcome { result }
+
+    fn upgraded(_meta: http.RequestMeta, _flight: http.FlightId, move conn: http.DetachedConn) -> Option<http.DetachedConn> {
+        .Some(move conn)
+    }
+}
+
+priv fn invoke(pick: Selection, req: http.Request, ctx: Context) -> http.Outcome needs { Handlers } {
+    if pick.name is .Some(name) {
+        let outcome = Handlers.handle(name, req, ctx) catch { http.Answered { answer } => return .Reply(move answer) }
+        return outcome
+    }
+    if pick.status == 405 { return .Reply(http.Response.wrong_method(ctx.allow)) }
+    .Reply(http.Response.empty(pick.status))
+}
+
+/// Match the raw path before decoding. HTTP framing and HEAD suppression belong to the host.
+pub fn Router.dispatch(router: Router, req: http.Request, meta: http.RequestMeta) -> http.Outcome needs { Handlers } {
+    let path = std.text.from_utf8_slice(req.path()) catch { std.Malformed { .. } => return .Reply(http.Response.empty(400)) }
+    let ctx = Context { meta, path }
+    let pick = select_route(router, req.method(), mut ctx)
+    let chain = pick.hooks.clone()
+    for hook in router.hooks { chain.push(hook.clone()) }
+    let at = chain.len()
+    let stopped: Option<http.Response> = .None
+    while at > 0 {
+        Handlers.enter(chain[at - 1], req, mut ctx) catch {
+            http.Answered { answer } => {
+                stopped = .Some(move answer)
+                break
+            },
+        }
+        at -= 1
+    }
+    let result: http.Outcome = match move stopped {
+        .Some(answer) => .Reply(move answer),
+        .None => {
+            if req.body_bytes().len() > std.num.min(router.limit, pick.limit) {
+                .Reply(http.Response.empty(413))
+            } else {
+                invoke(pick, req, ctx)
+            }
+        },
+    }
+    for i in at..chain.len() {
+        result = Handlers.leave(chain[i], ctx, move result)
+    }
+    result
+}
+
+// The HTTP host validates the target before calling handle. Its encoded-slash
+// policy applies only to named parameters, with 16 slots per pattern.
+priv const HOST_SLOTS: u64 = 16
+
+priv fn admit_pattern(mut builder: http.RouterBuilder, mut seen: Set<str>, method: http.Method, path: str)
+    fails { http.RouteConflict } {
+    if !seen.insert("${http.method_name(method)} $path") { return }
+    let id = builder.len().to_u32()
+    builder.add(method, path, id, http.RoutePolicy { encoding: .Encoded })?
+}
+
+priv fn admit_captures(mut builder: http.RouterBuilder, mut seen: Set<str>, route: Route)
+    fails { http.RouteConflict } {
+    if route.fallback { return }
+    let path = ""
+    let slots: u64 = 0
+    for i in 1..route.parts.len() {
+        if route.parts[i].starts_with("{*") {
+            // A host wildcard rejects encoded slashes. Admit each supported
+            // depth as raw segments; capture() still joins the original tail.
+            while slots < HOST_SLOTS {
+                path.push("/{p$slots}")
+                slots += 1
+                admit_pattern(mut builder, mut seen, route.method, path)?
+            }
+            return
+        }
+        if route.parts[i].starts_with("{") {
+            if slots == HOST_SLOTS { return }
+            // Canonical names let different endpoints share a host trie prefix.
+            path.push("/{p$slots}")
+            slots += 1
+        } else {
+            if route.parts[i] == ".." || route.parts[i].contains("*") { return }
+            path.push("/")
+            path.push(route.parts[i])
+        }
+    }
+    if slots > 0 { admit_pattern(mut builder, mut seen, route.method, path)? }
+}
+
+/// Host patterns control target admission. Dispatch always matches the original raw path.
+pub layer Host(router: Router): http.Exchange needs { Handlers } {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        let seen: Set<str> = Set.new()
+        for route in router.routes {
+            admit_captures(mut builder, mut seen, route)?
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        router.dispatch(req, meta)
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move conn: http.DetachedConn) -> Option<http.DetachedConn> {
+        Handlers.upgraded(meta, flight, move conn)
+    }
+}
+
+pub fn Router.call(router: Router, req: http.TestReq, config: http.Config = http.Config {}) -> http.TestRes needs { Handlers } {
+    provide { Host(router) } {
+        http.call_exchange(req, config)
+    }
+}
+
+pub fn Router.serve(router: Router, port: u16, options: http.ServeOptions = http.ServeOptions {})
+    needs { Handlers, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, http.RouteConflict } {
+    provide { Host(router) } {
+        http.serve_exchange(port, options)?
+    }
+}
