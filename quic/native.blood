@@ -1,5 +1,6 @@
 namespace tunica.quic
 
+@derive(Copy)
 @repr(C)
 priv struct Output {
     kind: u64 = 0
