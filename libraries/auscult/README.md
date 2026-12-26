@@ -222,6 +222,84 @@ records. The registry never sends an update to `Writer` or `Observer`.
 Only explicit `record_observed` calls trigger this service; updates made
 outside the registry cannot be inferred from a later event.
 
+## Layer state on spans
+
+Create one `Extension<T>` key per layer and reuse it across the registry's
+spans. Two calls to `Extension.new<u64>(registry)` produce independent
+counters even for the same span. A copy of a key shares its values.
+
+```blood
+pub fn count(registry: auscult.Registry, key: auscult.Extension<u64>,
+    ctx: std.log.SpanContext) -> Option<u64> fails { std.Overflow } {
+    registry.increment(key, ctx, 1)?
+}
+
+pub fn label(registry: auscult.Registry, key: auscult.Extension<str>,
+    ctx: std.log.SpanContext) -> Option<str> fails { std.json.Bad } {
+    if !key.put(registry, ctx, "east")? { return .None }
+    key.get(registry, ctx)?
+}
+```
+
+Keys belong to the registry that created them. `put` validates a snapshot
+before replacing an active span's value. It returns `false` for a foreign
+key, a missing span or a closed span. `get` returns an owned copy or `.None`.
+For a retained parent, use the parent's context from `registry.scope(child)`
+where `child` is `Some(child_context)`. The value remains readable until
+the final child releases that parent. Removing a frame frees its values.
+Reloading output policy leaves them intact.
+
+Use types that round-trip through `std.Json`. Storage holds private encoded
+snapshots; no extension appears in filters, event fields or built-in output.
+Encoding and decoding can allocate, and invalid representations can fail
+with `std.json.Bad`. Registry capacity limits frames, not the number or size
+of values on a frame. Allocate keys once per layer. A separate `get` and
+`put` can race; `registry.increment` updates a `u64` atomically, starts at
+zero, returns `.None` for an unavailable span or key, and leaves the old
+value intact on overflow.
+
+## Custom output formatting
+
+Use `Formatted` with a `Formatter` and an `Observer` (`Ignore` if unused).
+Return `.Some(text)` to replace one record or `.None` to keep that output's
+built-in format. The writer supplies the final newline. Custom renderers
+must escape untrusted text themselves.
+
+```blood
+pub layer Brief: auscult.Formatter {
+    fn render(destination: auscult.Destination, _format: auscult.Format,
+        event: auscult.Event) -> Option<str> {
+        if destination.channel != "stderr" { return .None }
+        let message = std.json.encode(event.message)
+        .Some("${event.level.as_str()}: $message")
+    }
+}
+
+pub fn main() fails { auscult.RegistrationError } {
+    let registry = auscult.Registry.new()
+    defer auscult.Registry.close(move registry)
+    let config = auscult.Config.new()
+    config.add("stderr", auscult.Filter.at(.Warn), auscult.Format {})
+    config.add("stdout", auscult.Filter.at(.Info), auscult.Format { style: .Json })
+    registry.install(config)?
+    provide { std.sys.Host, auscult.Console, auscult.Ignore, Brief,
+        auscult.Formatted(registry, .Ambient) } {
+        std.Log.warn("low pressure")
+    }
+}
+```
+
+For each selected destination, the observer runs once, then the formatter,
+then the writer. A denied event invokes none of them. The formatter receives
+the original output index, channel, format and filtered event, including the
+timestamp in `event.time`. Each output sees only its accepted span path.
+Display switches affect built-in rendering; the formatter decides which
+visible fields to include. The registry snapshots all destinations before
+calling out. A reentrant lookup, field update or reload cannot change pending
+records. Extension lookups read live state separately; a close callback may
+already find its frame reclaimed. `Subscriber` and `Observed` retain their
+existing wiring and never request a formatter.
+
 ## Writers and tests
 
 Implement `auscult.Writer.write(channel: str, text: str)` in a shareable

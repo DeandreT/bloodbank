@@ -23,14 +23,21 @@ pub fn Config.add(mut config: Config, channel: str, filter: Filter, format: Form
 @derive(Copy)
 pub enum RegistrationError { AlreadyInstalled, Uninitialized }
 
-priv struct Entry { owner: u64, active: bool, children: u64, frame: Frame }
-priv struct State { installed: bool, config: Config, entries: Vec<Entry>, dropped: u64 }
+priv struct Attachment { key: u64, data: str }
+priv struct Entry {
+    owner: u64,
+    active: bool,
+    children: u64,
+    frame: Frame,
+    attachments: Vec<Attachment>,
+}
+priv struct State { id: u64, installed: bool, config: Config, entries: Vec<Entry>, dropped: u64 }
 
 /// Share a single registry across application scopes. Release it after the last provider exits.
 pub struct Registry { priv cell: std.sync.Shared<std.sync.Mutex<State>> }
 
 pub fn Registry.new() -> Registry {
-    let state = State { installed: false, config: Config.new(), entries: [], dropped: 0 }
+    let state = State { id: std.sync.next_unique_id(), installed: false, config: Config.new(), entries: [], dropped: 0 }
     Registry { cell: std.sync.Shared.new_mutex<State>(move state) }
 }
 
@@ -138,6 +145,87 @@ pub fn Registry.lookup(registry: Registry, ctx: std.log.SpanContext) -> Option<F
     })
 }
 
+/// An opaque, registry-specific key. Copy it to share the same layer's state.
+@derive(Copy)
+pub struct Extension<T> { priv registry_id: u64, priv key: u64 }
+
+pub fn Extension.new<T: std.Json>(registry: Registry) -> Extension<T> {
+    let registry_id = std.sync.Shared.with_mutex<State, u64>(registry.cell, |mut state: State| -> u64 {
+        state.id
+    })
+    Extension { registry_id, key: std.sync.next_unique_id() }
+}
+
+priv fn attachment_index(entry: Entry, key: u64) -> Option<u64> {
+    for i in 0..entry.attachments.len() {
+        if entry.attachments[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn store_attachment(mut entry: Entry, key: u64, data: str) {
+    if attachment_index(entry, key) is .Some(slot) {
+        entry.attachments[slot].data = data.clone()
+    } else {
+        entry.attachments.push(Attachment { key, data: data.clone() })
+    }
+}
+
+/// Validate the owned representation outside the registry lock before replacement.
+pub fn Extension.put<T: std.Json>(ext: Extension<T>, registry: Registry, ctx: std.log.SpanContext, value: T)
+    -> bool fails { std.json.Bad } {
+    let data = std.json.encode(value)
+    let _ = std.json.decode<T>(data)?
+    std.sync.Shared.with_mutex<State, bool>(registry.cell, |mut state: State| -> bool {
+        if state.id != ext.registry_id { return false }
+        let .Some(i) = locate(state, ctx) else { return false }
+        if !state.entries[i].active { return false }
+        store_attachment(mut state.entries[i], ext.key, data)
+        true
+    })
+}
+
+/// Read a snapshot, including a closed parent still retained by a child.
+pub fn Extension.get<T: std.Json>(ext: Extension<T>, registry: Registry, ctx: std.log.SpanContext)
+    -> Option<T> fails { std.json.Bad } {
+    let snapshot = std.sync.Shared.with_mutex<State, Option<str>>(registry.cell, |mut state: State| -> Option<str> {
+        if state.id != ext.registry_id { return .None }
+        let .Some(i) = locate(state, ctx) else { return .None }
+        let .Some(slot) = attachment_index(state.entries[i], ext.key) else { return .None }
+        .Some(state.entries[i].attachments[slot].data.clone())
+    })
+    let .Some(data) = snapshot else { return .None }
+    .Some(std.json.decode<T>(data)?)
+}
+
+@derive(Copy)
+priv enum CounterResult { Missing, Overflow, Value(u64) }
+
+/// Increment a counter under the registry lock, starting from zero. Overflow leaves it intact.
+pub fn Registry.increment(registry: Registry, counter: Extension<u64>, ctx: std.log.SpanContext, delta: u64)
+    -> Option<u64> fails { std.Overflow } {
+    let result = std.sync.Shared.with_mutex<State, CounterResult>(registry.cell, |mut state: State| -> CounterResult {
+        if state.id != counter.registry_id { return .Missing }
+        let .Some(i) = locate(state, ctx) else { return .Missing }
+        if !state.entries[i].active { return .Missing }
+        let current: u64 = 0
+        if attachment_index(state.entries[i], counter.key) is .Some(slot) {
+            current = std.json.decode<u64>(state.entries[i].attachments[slot].data) catch {
+                std.json.Bad { .. } => return .Missing,
+            }
+        }
+        if delta > std.u64.MAX - current { return .Overflow }
+        let next = current + delta
+        store_attachment(mut state.entries[i], counter.key, std.json.encode(next))
+        .Value(next)
+    })
+    match result {
+        .Missing => .None,
+        .Overflow => fail std.Overflow {},
+        .Value(value) => .Some(value),
+    }
+}
+
 pub fn Registry.record(registry: Registry, ctx: std.log.SpanContext, fields: [std.log.Field]) -> bool {
     std.sync.Shared.with_mutex<State, bool>(registry.cell, |mut state: State| -> bool {
         let .Some(i) = locate(state, ctx) else { return false }
@@ -216,12 +304,13 @@ priv fn interested(config: Config, level: std.log.Level, target: str) -> bool {
 
 pub struct Delivery { pub channel: str, pub text: str }
 
-priv struct Pending { channel: str, format: Format, event: Event }
+priv struct Pending { destination: Destination, format: Format, event: Event }
 
 priv fn select_outputs(config: Config, event: Event) -> Vec<Pending> {
     let result: Vec<Pending> = []
     if !accepts(config.filter, event.level, event.target, event.fields, event.scope) { return result }
-    for output in config.outputs {
+    for index in 0..config.outputs.len() {
+        let .Some(output) = config.outputs.get_view(index) else { continue }
         if event.lifecycle && !output.format.lifecycle { continue }
         if accepts(output.filter, event.level, event.target, event.fields, event.scope) {
             // A verbose destination may have opened spans a quieter one excludes.
@@ -233,7 +322,8 @@ priv fn select_outputs(config: Config, event: Event) -> Vec<Pending> {
                     visible.scope.push(frame.clone())
                 }
             }
-            result.push(Pending { channel: output.channel.clone(), format: output.format, event: visible })
+            let destination = Destination { index, channel: output.channel.clone() }
+            result.push(Pending { destination, format: output.format, event: visible })
         }
     }
     result
@@ -280,7 +370,7 @@ priv fn begin(mut state: State, level: std.log.Level, target: str, parent: Optio
     let ctx = std.log.SpanContext { trace_id, span_id, flags }
     let frame = Frame { context: ctx, parent: actual, name: name.clone(), target: target.clone(), level, fields: [] }
     merge_fields(mut frame.fields, fields)
-    state.entries.push(Entry { owner: owner(), active: true, children: 0, frame })
+    state.entries.push(Entry { owner: owner(), active: true, children: 0, frame, attachments: [] })
     let lines = lifecycle(state, state.entries[state.entries.len() - 1].frame, "enter", time, [])
     .Some(Started { ctx, parent: parent_id, lines })
 }
@@ -314,7 +404,7 @@ priv fn finish(mut state: State, ctx: std.log.SpanContext, status: std.log.SpanS
 }
 
 priv fn deliver(lines: Vec<Pending>) needs { Writer } {
-    for item in lines { Writer.write(item.channel, line(item.format, item.event)) }
+    for item in lines { Writer.write(item.destination.channel, line(item.format, item.event)) }
 }
 
 priv fn enabled_for(registry: Registry, level: std.log.Level, target: str) -> bool {
@@ -385,8 +475,8 @@ pub layer Ignore: Observer {
 
 priv fn notify(lines: Vec<Pending>) needs { Observer, Writer } {
     for item in lines {
-        Observer.observe(item.channel, item.event)
-        Writer.write(item.channel, line(item.format, item.event))
+        Observer.observe(item.destination.channel, item.event)
+        Writer.write(item.destination.channel, line(item.format, item.event))
     }
 }
 
@@ -405,5 +495,37 @@ pub layer Observed(registry: Registry, mode: ParentMode): std.Log needs { Observ
     }
     fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
         notify(prepare_close(registry, move open, status, fields))
+    }
+}
+
+/// Replace a selected destination's record, or return None to use its configured format.
+pub shareable service Formatter {
+    fn render(destination: Destination, format: Format, event: Event) -> Option<str>;
+}
+
+priv fn render_selected(lines: Vec<Pending>) needs { Observer, Formatter, Writer } {
+    for item in lines {
+        Observer.observe(item.destination.channel, item.event)
+        let replacement = Formatter.render(item.destination, item.format, item.event)
+        let text = replacement ?? line(item.format, item.event)
+        Writer.write(item.destination.channel, text)
+    }
+}
+
+/// Dispatch the filtered snapshots after unlocking, including selected lifecycle events.
+pub layer Formatted(registry: Registry, mode: ParentMode): std.Log needs { Observer, Formatter, Writer, std.sys.Clock } {
+    fn enabled(level: std.log.Level, target: str) -> bool { enabled_for(registry, level, target) }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        render_selected(prepare_event(registry, mode, level, target, ctx, msg, fields))
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>,
+        name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        let start = std.sys.Clock.now()
+        let .Some(opened) = prepare_open(registry, mode, level, target, parent, name, fields) else { return .None }
+        render_selected(opened.lines)
+        .Some(std.log.SpanOpen.new(opened.ctx, opened.parent, start))
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        render_selected(prepare_close(registry, move open, status, fields))
     }
 }
