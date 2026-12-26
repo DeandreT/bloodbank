@@ -1,0 +1,254 @@
+namespace bloodfilm
+
+priv struct Sensor {
+    priv serial: str,
+}
+
+@derive(Copy)
+priv struct Station {
+    priv number: u64,
+}
+
+@derive(Copy)
+priv struct Run {
+    priv batch: u64,
+}
+
+impl std.Show for Sensor {
+    fn show(_x: Self, mut s: str) { s.push("offline") }
+}
+
+impl std.Show for Station {
+    fn show(_x: Self, mut s: str) { s.push("offline") }
+}
+
+impl std.Show for Run {
+    fn show(_x: Self, mut s: str) { s.push("offline") }
+}
+
+priv struct Outage {
+    priv site: Station,
+    priv cause: Report<Sensor>,
+}
+
+priv fn split_outage(move x: Outage) -> (Station, Report<Sensor>) {
+    (x.site, move x.cause)
+}
+
+priv fn sensor_of(x: Layer<Layer<Sensor, Station>, Run>) -> Option<Sensor> {
+    if x is .Inner(inner) {
+        if inner is .Inner(sensor) { return .Some(sensor.clone()) }
+    }
+    .None
+}
+
+priv fn station_of(x: Layer<Layer<Sensor, Station>, Run>) -> Option<Station> {
+    if x is .Inner(inner) {
+        if inner is .Outer(site) { return .Some(site) }
+    }
+    .None
+}
+
+priv fn run_of(x: Layer<Layer<Sensor, Station>, Run>) -> Option<Run> {
+    if x is .Outer(run) { return .Some(run) }
+    .None
+}
+
+priv fn outage_report() -> Report<Layer<Layer<Sensor, Station>, Run>> {
+    let cause = Report.new(Sensor { serial: "B7" }).attach("probe", "north").context("sample")
+    let outage = Outage { site: Station { number: 8 }, cause: move cause }
+    let embedded = from_source(move outage, split_outage)
+    embedded.context("check").wrap(Run { batch: 5 }).context("offline")
+}
+
+test "equal messages identify distinct typed contexts and a nested source" {
+    let r = outage_report()
+    assert r.chain() == ["offline", "offline", "check", "offline", "sample", "offline"]
+    assert r.alternate() == "offline: offline: check: offline: sample: offline"
+    assert r.project(run_of).get()?.batch == 5
+    assert r.project(station_of).get()?.number == 8
+    assert r.project(sensor_of).get()?.serial == "B7"
+    let plain = Error.new("offline")
+    assert std.text.show(plain) == std.text.show(r)
+    assert plain.report.len() == 1
+    assert plain.report.context_at(0).is_none()
+}
+
+test "failed recovery retains the report for successful owned extraction" {
+    let r = outage_report().capture() { .Some("probe stack") }
+    let before = r.structure()
+    let miss: Result<Station, Report<Layer<Layer<Sensor, Station>, Run>>> = r.recover { item =>
+        match station_of(item) {
+            .Some(site) => if site.number == 99 { Option.Some(site) } else { Option.None },
+            .None => Option.None,
+        }
+    }
+    let saved = miss.err().get()?
+    assert saved.structure() == before
+    assert saved.attachments()[0].depth == 0
+    assert saved.attachments()[0].value == "north"
+    assert saved.project(station_of).get()?.number == 8
+    let sensor = saved.recover(sensor_of).ok().get()?
+    assert sensor.serial == "B7"
+    sensor.serial.push("-recovered")
+    assert sensor.serial == "B7-recovered"
+}
+
+test "embedded trace survives widening and editing a projected root" {
+    let cause = Report.new(Sensor { serial: "A1" }).capture() { .Some("inner stack") }
+    let outage = Outage { site: Station { number: 4 }, cause: move cause }
+    let embedded = from_source(move outage, split_outage)
+    let r = embedded.wrap(Run { batch: 6 }).capture() { .Some("later") }
+    let sensor = r.project(sensor_of).get()?
+    sensor.serial.push("-fixed")
+    assert r.project(sensor_of).get()?.serial == "A1"
+    r.root = .Inner(Layer<Sensor, Station>.Inner(move sensor))
+    assert r.project(sensor_of).get()?.serial == "A1-fixed"
+    assert r.project(station_of).get()?.number == 4
+    assert r.diagnostic() == "offline\n\nCaused by:\n   0: offline\n   1: offline\n\nStack backtrace:\ninner stack"
+}
+
+test "projection skips plain frames and stops at the first typed match" {
+    let r = Report.new(Sensor { serial: "root" }).typed_context(Sensor { serial: "inner" }).context("offline").typed_context(Sensor { serial: "outer" }).wrap(Station { number: 1 })
+    let calls: u64 = 0
+    let found: Option<str> = r.project { item =>
+        calls += 1
+        match item {
+            .Inner(sensor) => .Some(sensor.serial.clone()),
+            .Outer(_) => .None,
+        }
+    }
+    assert found.get()? == "outer"
+    assert calls == 2
+    let visited: Vec<str> = []
+    let absent: Option<u64> = r.project { item =>
+        if item is .Inner(sensor) { visited.push(sensor.serial.clone()) }
+        Option.None
+    }
+    assert absent.is_none()
+    assert visited == ["outer", "inner", "root"]
+}
+
+test "host policy and complete boxing preserve the first available trace" {
+    let calls: u64 = 0
+    let disabled = outage_report().capture_if(false) {
+        calls += 1
+        Option.Some("disabled")
+    }
+    assert disabled.backtrace().is_none()
+    assert calls == 0
+    let unavailable = disabled.capture_if(true) {
+        calls += 1
+        Option.None
+    }
+    assert unavailable.backtrace().is_none()
+    let recorded = unavailable.capture_if(true) {
+        calls += 1
+        Option.Some("first")
+    }
+    let saved = recorded.structure()
+    let restored = from_boxed(recorded.into_boxed())?
+    let retained = restored.capture_if(true) {
+        calls += 1
+        Option.Some("second")
+    }
+    assert calls == 2
+    assert retained.structure() == saved
+    assert retained.diagnostic().ends_with("Stack backtrace:\nfirst")
+    assert retained.project(run_of).get()?.batch == 5
+    assert retained.project(sensor_of).get()?.serial == "B7"
+}
+
+test "root boxing removes metadata but retains the declared root variant" {
+    let r = outage_report().capture() { .Some("source stack") }
+    let root = from_boxed_root(r.into_boxed_root())?
+    assert root.len() == 1
+    assert root.backtrace().is_none()
+    assert root.attachments().len() == 0
+    assert root.project(run_of).is_none()
+    assert root.project(station_of).is_none()
+    assert root.project(sensor_of).get()?.serial == "B7"
+    let empty = root.into_boxed_root()
+    let _ = empty.take()
+    let missing: Result<Report<Layer<Layer<Sensor, Station>, Run>>, NotFound> = try from_boxed_root(move empty)
+    assert missing.is_err()
+}
+
+priv fn station_id(item: Layer<Layer<Sensor, Station>, Station>) -> Option<u64> {
+    match item {
+        .Outer(site) => .Some(site.number),
+        .Inner(inner) => match inner {
+            .Outer(site) => .Some(site.number),
+            .Inner(_) => .None,
+        },
+    }
+}
+
+test "mutable lookup edits the outer station only and a later miss leaves every slot intact" {
+    let base = Report.new(Sensor { serial: "B7" }).attach("probe", "north")
+    let inner = base.wrap(Station { number: 8 }).attach("site", "local").context("relay")
+    let outer = inner.wrap(Station { number: 12 }).attach("site", "remote").context("offline")
+    let r = outer.capture() { .Some("probe stack") }
+    let before = r.structure()
+    let depths: Vec<u64> = []
+    let edited = r.visit_mut({ item, depth =>
+        depths.push(depth)
+        station_id(item).is_some()
+    }) { mut item =>
+        item = .Outer(Station { number: 17 })
+    }
+    assert edited
+    assert depths == [3]
+    assert r.project(station_id).get()? == 17
+    let ids: Vec<u64> = []
+    let missed = r.visit_mut({ item, depth =>
+        depths.push(depth)
+        if station_id(item) is .Some(id) {
+            ids.push(id)
+            id == 12
+        } else {
+            false
+        }
+    }) { mut item =>
+        item = .Outer(Station { number: 99 })
+    }
+    assert !missed
+    assert depths == [3, 3, 1, 0]
+    assert ids == [17, 8]
+    assert r.structure() == before
+    assert r.attachments()[0].depth == 0
+    assert r.attachments()[1].depth == 1
+    assert r.attachments()[2].depth == 3
+    assert r.diagnostic().ends_with("Stack backtrace:\nprobe stack")
+    if r.root_cause() is .Inner(source) {
+        if source is .Inner(sensor) { assert sensor.serial == "B7" } else { assert false }
+    } else {
+        assert false
+    }
+    assert r.recover(station_id).ok().get()? == 17
+}
+
+test "mutable lookup reaches an owned root after rejecting contexts" {
+    let r = Report.new(Sensor { serial: "root" }).typed_context(Sensor { serial: "inner" }).context("offline")
+    let changed = r.visit_mut({ _item, depth => depth == 0 }) { mut sensor =>
+        sensor.serial.push("-updated")
+    }
+    assert changed
+    assert r.root_cause().serial == "root-updated"
+    let first: Option<str> = r.project { sensor => Option.Some(sensor.serial.clone()) }
+    assert first.get()? == "inner"
+}
+
+test "editing an owned context updates rendering and skips text with the same value" {
+    let r = message("closed").typed_context("relay").context("relay")
+    let changed = r.visit_mut({ _item, depth => depth > 0 }) { mut value =>
+        value.push(" 7")
+    }
+    assert changed
+    assert r.alternate() == "relay: relay 7: closed"
+    let absent = r.visit_mut({ _item, depth => depth == 2 }) { mut value =>
+        value.push(" unexpected")
+    }
+    assert !absent
+    assert r.chain() == ["relay", "relay 7", "closed"]
+}

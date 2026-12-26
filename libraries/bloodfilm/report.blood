@@ -1,0 +1,285 @@
+namespace bloodfilm
+
+/// Use an application enum for E when several kinds of cause need to travel together.
+pub enum Frame<E> {
+    Text { message: str },
+    Typed { cause: E },
+}
+
+/// Supplementary information recorded at the current depth from the root.
+pub struct Attachment {
+    pub depth: u64,
+    pub label: str,
+    pub value: str,
+}
+
+/// The root is always present. Context grows outwards at the end of the vector.
+pub struct Report<E> {
+    pub root: E,
+    priv frames: Vec<Frame<E>>,
+    priv notes: Vec<Attachment>,
+    priv trace: Option<str>,
+}
+
+pub fn Report.new<E>(move cause: E) -> Report<E> {
+    Report<E> { root: move cause, frames: [], notes: [], trace: .None }
+}
+
+pub fn message(move text: str) -> Report<str> {
+    Report.new(move text)
+}
+
+pub fn Report.root_cause<E>(r: Report<E>) -> view E from { r } {
+    r.root
+}
+
+/// Consume the report and deliberately discard the surrounding diagnostics.
+pub fn Report.into_root<E>(move r: Report<E>) -> E {
+    move r.root
+}
+
+/// Recover a matching root. A miss gives the caller back the entire report.
+pub fn Report.take_if<E>(move r: Report<E>, accepts: E -> bool) -> Result<E, Report<E>> {
+    if accepts(r.root) { return .Ok(move r.root) }
+    .Err(move r)
+}
+
+pub fn Report.context<E>(move r: Report<E>, move text: str) -> Report<E> {
+    let out = move r
+    out.frames.push(.Text(move text))
+    out
+}
+
+pub fn Report.typed_context<E>(move r: Report<E>, move cause: E) -> Report<E> {
+    let out = move r
+    out.frames.push(.Typed(move cause))
+    out
+}
+
+/// Each wrap adds one type without requiring a shared application enum.
+@derive(Copy)
+pub enum Layer<E, C> {
+    Inner { value: E },
+    Outer { value: C },
+}
+
+impl<E: std.Show, C: std.Show> std.Show for Layer<E, C> {
+    fn show(item: Self, mut s: str) {
+        match item {
+            .Inner(value) => std.Show.show(value, mut s),
+            .Outer(value) => std.Show.show(value, mut s),
+        }
+    }
+}
+
+/// Widen every typed slot, preserving text, attachment depths and the first trace.
+pub fn Report.wrap<E, C>(move r: Report<E>, move context: C) -> Report<Layer<E, C>> {
+    let frames: Vec<Frame<Layer<E, C>>> = Vec.with_capacity(r.len())
+    for frame in move r.frames {
+        match move frame {
+            .Text(text) => frames.push(.Text(move text)),
+            .Typed(value) => frames.push(.Typed(Layer<E, C>.Inner(move value))),
+        }
+    }
+    frames.push(.Typed(Layer<E, C>.Outer(move context)))
+    Report<Layer<E, C>> {
+        root: .Inner(move r.root),
+        frames: move frames,
+        notes: move r.notes,
+        trace: move r.trace,
+    }
+}
+
+/// Separate a wrapper's own data from its source, composing the source just once.
+pub fn from_source<W, C, E>(move wrapper: W, split: (move W) -> (C, Report<E>)) -> Report<Layer<E, C>> {
+    let (context, source) = split(move wrapper)
+    source.wrap(move context)
+}
+
+/// Select an owned value from the first matching typed slot, outermost first.
+/// Plain context strings are skipped. A text root still has its declared type.
+pub fn Report.project<E, T>(r: Report<E>, select: E -> Option<T>) -> Option<T> {
+    for i in 0..r.frames.len() {
+        if r.frames[r.frames.len() - 1 - i] is .Typed(value) {
+            if select(value) is .Some(found) { return .Some(move found) }
+        }
+    }
+    select(r.root)
+}
+
+/// Edit the first accepted typed slot, outermost first. Depth zero is the root.
+/// Plain text frames contribute to depth but never reach the selector.
+pub fn Report.visit_mut<E: std.Storable>(mut r: Report<E>, accepts: (E, u64) -> bool, edit: (mut E) -> ()) -> bool {
+    for i in 0..r.frames.len() {
+        let index = r.frames.len() - 1 - i
+        let selected = match r.frames[index] {
+            .Text(_) => false,
+            .Typed(value) => accepts(value, index + 1),
+        }
+        if selected {
+            // Move the payload out of its frame so the editor receives the owner.
+            let frame = std.mem.replace(mut r.frames[index], .Text(""))
+            match move frame {
+                .Typed(value) => {
+                    let item = move value
+                    edit(mut item)
+                    r.frames[index] = .Typed(move item)
+                    return true
+                }
+                .Text(text) => r.frames[index] = .Text(move text),
+            }
+        }
+    }
+    if !accepts(r.root, 0) { return false }
+    edit(mut r.root)
+    true
+}
+
+/// Consume only on success; a miss returns the original owner with all metadata.
+pub fn Report.recover<E, T>(move r: Report<E>, select: E -> Option<T>) -> Result<T, Report<E>> {
+    if r.project(select) is .Some(found) { return .Ok(move found) }
+    .Err(move r)
+}
+
+/// Count the root as well as every context, including empty and repeated messages.
+pub fn Report.len<E>(r: Report<E>) -> u64 {
+    r.frames.len() + 1
+}
+
+/// Index zero is the outermost context. The root has its own accessor.
+pub fn Report.context_at<E>(r: Report<E>, index: u64) -> Option<view Frame<E>> {
+    if index >= r.frames.len() { return .None }
+    r.frames.get_view(r.frames.len() - 1 - index)
+}
+
+pub fn Report.attach<E>(move r: Report<E>, move label: str, move value: str) -> Report<E> {
+    let out = move r
+    let depth = out.frames.len()
+    out.notes.push(Attachment { depth, label: move label, value: move value })
+    out
+}
+
+pub fn Report.attachments<E>(r: Report<E>) -> [Attachment] from { r } {
+    r.notes.view_of()
+}
+
+/// Ask a host for stack text only while no trace has been recorded.
+pub fn Report.capture<E>(move r: Report<E>, collect: () -> Option<str>) -> Report<E> {
+    let out = move r
+    if out.trace.is_none() {
+        out.trace = collect()
+    }
+    out
+}
+
+/// Apply the host's capture policy without touching a previously supplied trace.
+pub fn Report.capture_if<E>(move r: Report<E>, enabled: bool, collect: () -> Option<str>) -> Report<E> {
+    if !enabled { return r }
+    Report.capture(move r, collect)
+}
+
+pub fn Report.backtrace<E>(r: Report<E>) -> view Option<str> from { r } {
+    r.trace
+}
+
+pub fn Report.into_boxed<E>(move r: Report<E>) -> Box<Report<E>> {
+    Box.new(move r)
+}
+
+/// Export just the typed root. All context, notes and trace are discarded.
+pub fn Report.into_boxed_root<E>(move r: Report<E>) -> Box<E> {
+    Box.new(move r.root)
+}
+
+/// Import a standalone boxed cause as a new single-element report.
+pub fn from_boxed_root<E>(move boxed: Box<E>) -> Report<E> fails { NotFound } {
+    let slot = move boxed
+    if slot.is_empty() { fail NotFound {} }
+    Report.new(slot.take())
+}
+
+/// A caller may have already taken the contents of a box.
+pub fn from_boxed<E>(move boxed: Box<Report<E>>) -> Report<E> fails { NotFound } {
+    let slot = move boxed
+    if slot.is_empty() { fail NotFound {} }
+    slot.take()
+}
+
+impl<E: std.Show> std.Show for Frame<E> {
+    fn show(frame: Self, mut s: str) {
+        match frame {
+            .Text(text) => s.push(text),
+            .Typed(cause) => std.Show.show(cause, mut s),
+        }
+    }
+}
+
+/// Interpolation shows only the outermost message.
+impl<E: std.Show> std.Show for Report<E> {
+    fn show(r: Self, mut s: str) {
+        if r.frames.is_empty() {
+            std.Show.show(r.root, mut s)
+        } else {
+            std.Show.show(r.frames[r.frames.len() - 1], mut s)
+        }
+    }
+}
+
+/// Own a snapshot, ordered from outermost context to root.
+pub fn Report.chain<E: std.Show>(r: Report<E>) -> Vec<str> {
+    let parts: Vec<str> = Vec.with_capacity(r.len())
+    for i in 0..r.frames.len() {
+        parts.push(std.text.show(r.frames[r.frames.len() - 1 - i]))
+    }
+    parts.push(std.text.show(r.root))
+    parts
+}
+
+pub fn Report.alternate<E: std.Show>(r: Report<E>) -> str {
+    std.text.join(r.chain(), ": ")
+}
+
+/// Indent continuation lines under the first character of each message.
+pub fn Report.diagnostic<E: std.Show>(r: Report<E>) -> str {
+    let parts = r.chain()
+    let out = parts[0].clone()
+    if parts.len() > 1 {
+        out.push("\n\nCaused by:")
+        for i in 1..parts.len() {
+            let prefix = if parts.len() == 2 { "    " } else { "   ${i - 1}: " }
+            out.push("\n")
+            out.push(prefix)
+            let indent = "\n"
+            for _ in 0..prefix.len() {
+                indent.push(" ")
+            }
+            out.push(parts[i].replace("\n", indent))
+        }
+    }
+    for note in r.notes {
+        out.push("\n${note.label}: ${note.value}")
+    }
+    if r.trace is .Some(trace) {
+        out.push("\n\nStack backtrace:\n")
+        out.push(trace)
+    }
+    out
+}
+
+/// Escape each message separately so embedded separators and line breaks stay distinct.
+pub fn Report.structure<E: std.Show>(r: Report<E>) -> str {
+    let parts = r.chain()
+    let out = "Report {\n"
+    for i in 0..parts.len() {
+        let key = if i == parts.len() - 1 { "root" } else { "context" }
+        out.push("    $key: ${std.json.encode(parts[i])},\n")
+    }
+    for note in r.notes {
+        out.push("    attachment[${note.depth}]: ${std.json.encode(note.label)} = ${std.json.encode(note.value)},\n")
+    }
+    if r.trace is .Some(trace) {
+        out.push("    backtrace: ${std.json.encode(trace)},\n")
+    }
+    out.push("}")
+    out
+}
