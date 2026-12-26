@@ -102,3 +102,51 @@ test "CDATA coalesces with character references but keeps ampersands literal" {
     assert d.text_content(0) == "<&&gt;🐝\r"
     assert d.root_element().attribute("", "x") is .Some(v) && v == "a b c\nd"
 }
+
+test "element tails preserve raw text after comments and instructions" {
+    let d = parse("<r><!--c-->a<?p?>b<x/>c<?q   ?><?note  hi\r\nthere ?></r>")?
+    let nodes = d.descendants(0)
+    assert d.tail(2) is .Some(v) && v == "a"
+    assert d.tail(4) is .Some(v) && v == "b"
+    assert d.element_tail(2).is_none()
+    assert d.element_tail(4).is_none()
+    assert d.element_tail(6) is .Some(v) && v == "c"
+    assert d.element_tail(0).is_none()
+    assert d.element_tail(99).is_none()
+    assert nodes[2].pi_data().is_none()
+    assert nodes[4].pi_data().is_none()
+    assert nodes[4].value.is_empty()
+    assert nodes[8].pi_data() is .Some(v) && v.is_empty()
+    assert nodes[9].pi_data() is .Some(v) && v == "hi\nthere "
+    assert d.walk(2, .NextSibling) == [2, 3, 4, 5, 6, 7, 8, 9]
+}
+
+test "raw positions count only LF and round down within a scalar" {
+    let d = parse("<r>a\rb\r\n雪🐝</r>")?
+    assert d.position(5).row == 2
+    assert d.raw_position(5).row == 1
+    assert d.raw_position(5).column == 6
+    assert d.raw_position(7).column == 8
+    assert d.raw_position(8).row == 2
+    assert d.position(8).row == 3
+    assert d.raw_position(10).column == 1
+    assert d.raw_position(14).column == 2
+    assert d.raw_position(15).column == 3
+    assert d.raw_position(std.u64.MAX) == d.raw_position(d.input().len())
+    let s = "<r>é\r</x>"
+    let err = try parse(s)
+    assert err.is_err()
+    if err is .Err(e) {
+        assert e.position.row == 2
+        assert raw_position(s, e.span.start).column == 6
+    }
+}
+
+test "the same element index resolves a different tail per document" {
+    let a = parse("<r><x/>left</r>")?
+    let b = parse("<s><y/>right</s>")?
+    let id = a.children(1)[0]
+    assert b.children(1)[0] == id
+    assert a.element_tail(id) is .Some(v) && v == "left"
+    assert b.element_tail(id) is .Some(v) && v == "right"
+}

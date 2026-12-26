@@ -55,6 +55,7 @@ pub struct Node {
     pub attributes: Vec<Attribute> = []
     pub declarations: Vec<Binding> = []
     priv past: u64 = 0
+    priv has_pi_data: bool = false
 }
 
 pub struct Document {
@@ -87,25 +88,44 @@ pub fn Document.position(d: Document, offset: u64) -> Position {
     locate(d.source, offset)
 }
 
+/// Raw source coordinates: only LF starts a new row.
+pub fn Document.raw_position(d: Document, offset: u64) -> Position {
+    raw_position(d.source, offset)
+}
+
+/// Also usable on malformed input at an error's byte offset.
+pub fn raw_position(source: str, offset: u64) -> Position {
+    coordinates(source, offset, false)
+}
+
 priv fn locate(s: str, offset: u64) -> Position {
+    coordinates(s, offset, true)
+}
+
+priv fn coordinates(s: str, offset: u64, xml_lines: bool) -> Position {
     let stop = if offset > s.len() { s.len() } else { s.floor_char_boundary(offset) }
     let row: u64 = 1
     let column: u64 = 1
     let cr = false
     for c in s[0..stop].chars() {
-        if c == 13 || c == 10 {
+        if (xml_lines && c == 13) || c == 10 {
             if c != 10 || !cr { row += 1 }
             column = 1
         } else {
             column += 1
         }
-        cr = c == 13
+        cr = xml_lines && c == 13
     }
     Position { row, column }
 }
 
 pub fn Node.named(n: Node, uri: str, local: str) -> bool {
     n.kind is .Element && n.name.uri == uri && n.name.local == local
+}
+
+/// A separator with no remaining data denotes an explicitly empty payload.
+pub fn Node.pi_data(n: Node) -> Option<view str> from { n } {
+    if n.has_pi_data { .Some(n.value) } else { .None }
 }
 
 pub fn Node.attribute_node(n: Node, uri: str, local: str) -> Option<view Attribute> from { n } {
@@ -134,6 +154,11 @@ pub fn Document.tail(d: Document, id: u64) -> Option<view str> from { d } {
     let .Some(n) = d.node(id) else { return .None }
     let .Some(next) = n.next else { return .None }
     if d.nodes[next].kind is .Text { .Some(d.nodes[next].value) } else { .None }
+}
+
+pub fn Document.element_tail(d: Document, id: u64) -> Option<view str> from { d } {
+    let .Some(n) = d.node(id) else { return .None }
+    if n.kind is .Element { d.tail(id) } else { .None }
 }
 
 pub fn Document.children(d: Document, id: u64) -> Vec<u64> {

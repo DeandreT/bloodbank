@@ -50,7 +50,8 @@ priv struct Builder {
     priv depth: u64 = 0
     priv element: u64 = 0
     priv doctype: str = ""
-    priv entities: Map<str, Span>
+    priv entities: Map<str, Replacement>
+    priv catalog: Vec<EntityText>
     priv references: u64 = 0
     priv expanded: u64 = 0
     priv uri_bytes: u64 = 0
@@ -61,11 +62,22 @@ pub fn parse(source: str) -> Document fails { Error } {
 }
 
 pub fn parse_with(source: str, options: Options) -> Document fails { Error } {
+    parse_with_entities(source, options, [])?
+}
+
+/// Resolve only exact SYSTEM identifiers in the supplied text catalog.
+pub fn parse_with_entities(source: str, options: Options, catalog: Vec<EntityText>) -> Document fails { Error } {
     let size = source.len()
     if size > options.max_bytes || options.max_nodes == 0 {
         fail problem(source, .Limit, 0, size)
     }
-    let b = Builder { options: options.clone(), xml_uri: XML_URI.clone(), entities: Map.new() }
+    check_catalog(source, options, catalog)?
+    let b = Builder {
+        options: options.clone()
+        xml_uri: XML_URI.clone()
+        entities: Map.new()
+        catalog: catalog.clone()
+    }
     b.nodes.push(new_node(0, .Root, Span { start: 0, end: size }))
     scan(mut b, source, Span { start: 0, end: size }, 0)?
     if b.element == 0 { fail problem(source, .MissingRoot, size, size) }
@@ -173,6 +185,7 @@ priv fn scan(mut b: Builder, s: str, fragment: Span, nesting: u64) fails { Error
                     let raw = s[data..body.end].clone()
                     let id = append(mut b, s, .Pi, span, normalize(raw, false))?
                     b.nodes[id].name.local = name.clone()
+                    b.nodes[id].has_pi_data = body.start < body.end
                 }
             },
             .Declaration => {
@@ -180,7 +193,7 @@ priv fn scan(mut b: Builder, s: str, fragment: Span, nesting: u64) fails { Error
                     fail problem(s, .Declaration, start, end)
                 }
                 if !b.options.allow_dtd { fail problem(s, .DtdDenied, start, end) }
-                b.doctype = read_subset(s, base + t.name_end, end - 1, b.options.max_entities, mut b.entities)?
+                b.doctype = read_subset(s, base + t.name_end, end - 1, b.options.max_entities, b.catalog, mut b.entities)?
             },
         }
     }
@@ -346,7 +359,20 @@ priv fn expand(mut b: Builder, s: str, fragment: Span, attr: bool, nesting: u64)
             else { add_text(mut b, s, Span { start: amp, end: at }, decoded)? }
             continue
         }
-        let .Some(replacement) = b.entities.lookup(key) else { fail problem(s, .BadReference, amp, at) }
+        let .Some(entry) = b.entities.lookup(key) else { fail problem(s, .BadReference, amp, at) }
+        if entry is .Literal { index } {
+            if attr { fail problem(s, .BadReference, amp, at) }
+            let bytes = b.catalog[index].text.len()
+            if nesting >= 16 || bytes > b.options.max_expansion_bytes - b.expanded {
+                fail problem(s, .Limit, amp, at)
+            }
+            b.expanded += bytes
+            let raw_text = b.catalog[index].text.clone()
+            let text = normalize(raw_text, false)
+            add_text(mut b, s, Span { start: amp, end: at }, text)?
+            continue
+        }
+        let .Internal { replacement } = entry else { fail problem(s, .BadReference, amp, at) }
         let size = replacement.end - replacement.start
         if nesting >= 16 || size > b.options.max_expansion_bytes - b.expanded {
             fail problem(s, .Limit, amp, at)

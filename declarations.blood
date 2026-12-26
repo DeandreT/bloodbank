@@ -63,9 +63,79 @@ priv fn entity_name(s: str) -> bool {
     true
 }
 
-/// Accept only internal general entities. Unrecognized declarations never
-/// reach a system identifier, a file handle or a network capability.
-priv fn read_subset(s: str, start: u64, end: u64, limit: u64, mut entities: Map<str, Span>) -> str fails { Error } {
+/// Caller-supplied plain text. Identifiers are opaque, case-sensitive strings.
+pub struct EntityText {
+    pub system_id: str
+    pub text: str
+}
+
+@derive(Copy)
+priv enum Replacement {
+    Internal { replacement: Span }
+    Literal { index: u64 }
+}
+
+priv fn valid_xml_text(s: str) -> bool {
+    for c in s.chars() {
+        if c < 32 && c != 9 && c != 10 && c != 13 { return false }
+        if c == 0xFFFE || c == 0xFFFF { return false }
+    }
+    true
+}
+
+// Bound the snapshot before copying it. Catalog text is charged again on
+// every use, even when the same identifier has multiple declarations.
+priv fn check_catalog(s: str, options: Options, catalog: Vec<EntityText>) fails { Error } {
+    if catalog.is_empty() { return }
+    if !options.allow_dtd { fail problem(s, .DtdDenied, 0, 0) }
+    if catalog.len() > options.max_entities { fail problem(s, .Limit, 0, 0) }
+    let remaining = options.max_bytes - s.len()
+    for i in 0..catalog.len() {
+        let entry = catalog[i]
+        if entry.system_id.len() > remaining { fail problem(s, .Limit, 0, 0) }
+        remaining -= entry.system_id.len()
+        if entry.text.len() > remaining { fail problem(s, .Limit, 0, 0) }
+        remaining -= entry.text.len()
+        if entry.system_id.is_empty() || !valid_xml_text(entry.system_id) || !valid_xml_text(entry.text) {
+            fail problem(s, .BadReference, 0, 0)
+        }
+        for j in 0..i {
+            if catalog[j].system_id == entry.system_id { fail problem(s, .BadReference, 0, 0) }
+        }
+    }
+}
+
+priv fn replacement_for(s: str, value: Span, external_id: bool, catalog: Vec<EntityText>) -> Replacement fails { Error } {
+    if !external_id {
+        if s[value.start..value.end].contains("%") { fail problem(s, .UnsupportedDtd, value.start, value.end) }
+        return .Internal { replacement: value }
+    }
+    if catalog.is_empty() { fail problem(s, .UnsupportedDtd, value.start, value.end) }
+    for i in 0..catalog.len() {
+        if catalog[i].system_id == s[value.start..value.end] { return .Literal { index: i } }
+    }
+    fail problem(s, .BadReference, value.start, value.end)
+}
+
+// Recognize a small non-validating grammar with no nested content models.
+priv fn element_end(s: str, start: u64, end: u64) -> u64 fails { Error } {
+    let first = skip_space(s, start, end)
+    let at = first
+    while at < end && !space(s.byte(at)) { at += 1 }
+    if first == start || !entity_name(s[first..at]) { fail problem(s, .Declaration, start, at) }
+    let model_start = skip_space(s, at, end)
+    at = model_start
+    while at < end && !space(s.byte(at)) && s.byte(at) != '>' { at += 1 }
+    let content = s[model_start..at]
+    if content != "EMPTY" && content != "ANY" && content != "(#PCDATA)" {
+        fail problem(s, .UnsupportedDtd, model_start, at)
+    }
+    at = skip_space(s, at, end)
+    if at >= end || s.byte(at) != '>' { fail problem(s, .Declaration, at, end) }
+    at + 1
+}
+
+priv fn read_subset(s: str, start: u64, end: u64, limit: u64, catalog: Vec<EntityText>, mut entities: Map<str, Replacement>) -> str fails { Error } {
     let first = skip_space(s, start, end)
     let at = first
     while at < end && !space(s.byte(at)) && s.byte(at) != '[' { at += 1 }
@@ -75,6 +145,7 @@ priv fn read_subset(s: str, start: u64, end: u64, limit: u64, mut entities: Map<
     if at == end { return name }
     if s.byte(at) != '[' { fail problem(s, .UnsupportedDtd, at, end) }
     at += 1
+    let count: u64 = 0
     loop {
         at = skip_space(s, at, end)
         if at == end { fail problem(s, .Declaration, start, end) }
@@ -88,6 +159,12 @@ priv fn read_subset(s: str, start: u64, end: u64, limit: u64, mut entities: Map<
             at = close + 3
             continue
         }
+        if count >= limit { fail problem(s, .Limit, at, end) }
+        count += 1
+        if s[at..end].starts_with("<!ELEMENT") {
+            at = element_end(s, at + 9, end)?
+            continue
+        }
         if !s[at..end].starts_with("<!ENTITY") || at + 8 >= end || !space(s.byte(at + 8)) {
             fail problem(s, .UnsupportedDtd, at, end)
         }
@@ -98,14 +175,19 @@ priv fn read_subset(s: str, start: u64, end: u64, limit: u64, mut entities: Map<
         if !entity_name(key) || entities.contains(key) || key == "amp" || key == "lt" || key == "gt" || key == "apos" || key == "quot" {
             fail problem(s, .UnsupportedDtd, key_start, at)
         }
-        let .Some(value) = quoted(s, skip_space(s, at, end), end) else {
+        at = skip_space(s, at, end)
+        let external_id = s[at..end].starts_with("SYSTEM")
+        if external_id {
+            if at + 6 >= end || !space(s.byte(at + 6)) { fail problem(s, .Declaration, at, end) }
+            at = skip_space(s, at + 6, end)
+        }
+        let .Some(value) = quoted(s, at, end) else {
             fail problem(s, .UnsupportedDtd, at, end)
         }
-        if s[value.start..value.end].contains("%") { fail problem(s, .UnsupportedDtd, value.start, value.end) }
         at = skip_space(s, value.end + 1, end)
         if at >= end || s.byte(at) != '>' { fail problem(s, .Declaration, at, end) }
-        if entities.len() >= limit { fail problem(s, .Limit, key_start, at) }
-        entities.insert(key.clone(), value)
+        let entry = replacement_for(s, value, external_id, catalog)?
+        entities.insert(key.clone(), entry)
         at += 1
     }
     name

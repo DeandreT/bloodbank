@@ -40,10 +40,26 @@ starting at `id`; other axes are `.PreviousSibling`, `.FirstChild` and
 `parent_element`, `previous_element` and `next_element` for element links.
 
 `text` reads a text or comment node, or an element's first child when it
-is text. `tail` reads the immediately following text sibling. `text_content`
+is text. `tail` reads the immediately following text sibling for any node.
+`element_tail` does so only for an element. `text_content`
 joins all descendant text in order. CDATA and adjacent character data
 coalesce. A `.Pi` node stores its target in `name.local` and data in `value`
-(empty when absent). The XML declaration produces no node.
+(empty when absent). `pi_data()` distinguishes an absent payload from
+an empty payload after a whitespace separator. Leading separator whitespace
+is skipped; trailing whitespace after data remains. The XML declaration
+produces no node.
+
+```blood
+test "inspect processing instructions and surrounding text" {
+    let d = bloodwood.parse("<r><?hint?>a<?hint ?>b<x/>c</r>")?
+    let nodes = d.descendants(0)
+    assert nodes[2].pi_data().is_none()
+    assert nodes[4].pi_data() is .Some(v) && v.is_empty()
+    assert d.element_tail(2).is_none()
+    assert d.tail(2) is .Some(v) && v == "a"
+    assert d.element_tail(6) is .Some(v) && v == "c"
+}
+```
 
 ## Namespaces and duplicate fields
 
@@ -83,7 +99,11 @@ test "locate a mismatched close" {
 byte offsets into `input()`. `attribute_node` provides the whole attribute,
 name and unquoted value spans. `position(offset)` counts rows and Unicode
 scalar columns from one, treats CRLF as one line break, clamps to EOF and
-rounds down inside a scalar. Markup expanded from an entity points into its
+rounds down inside a scalar. `raw_position(offset)` counts only LF as a
+line break and counts CR as one column. For example, byte 5 in
+`"<r>a\rb</r>"` is row 1, column 6 in raw coordinates and row 2, column 1
+in XML coordinates. Use `bloodwood.raw_position(source, e.span.start)` for
+raw coordinates when parsing fails. Markup expanded from an entity points into its
 declaration. A merged text span covers its contributing source ranges.
 
 `Options` defaults to 32 MiB input, 500,000 nodes including the synthetic
@@ -94,12 +114,39 @@ messages. The parser accepts XML 1.0 with an optional UTF-8 declaration.
 
 DTD processing defaults to disabled, including empty document types.
 `Options { allow_dtd: true }` accepts a matching document type with
-internal general entities and comments. Entity names use ASCII letters,
+internal general entities, comments and simple `ELEMENT` declarations
+(`EMPTY`, `ANY` or `(#PCDATA)`). The parser checks declaration syntax
+without enforcing a content model. Entity and declared element names use ASCII letters,
 digits, `_`, `-` and `.`, starting with a letter or `_`. The defaults
-allow 256 declarations and 4 MiB of cumulative replacement bytes, charged
+allow 256 combined entity and element declarations and 4 MiB of cumulative replacement bytes, charged
 at every expansion; nesting stops at 16. Replacement markup must balance
-within the entity. References are checked on use. External identifiers,
-parameter entities, other DTD declaration kinds and schema validation are
-outside this interface. No resolver performs external I/O.
+within the entity. Internal references are checked on use.
+
+## Supply literal text for a SYSTEM identifier
+
+```blood
+test "resolve a label from memory" {
+    let source = "<!DOCTYPE r [<!ENTITY label SYSTEM 'urn:label'>]><r>&label;</r>"
+    let catalog = [bloodwood.EntityText { system_id: "urn:label", text: "Tea & fruit" }]
+    let opts = bloodwood.Options { allow_dtd: true, max_nodes: 3 }
+    let d = bloodwood.parse_with_entities(source, opts, catalog)?
+    assert d.text_content(1) == "Tea & fruit"
+}
+```
+
+Only `parse_with_entities` with DTD processing enabled and a nonempty
+catalog accepts `SYSTEM` general entities. Each identifier must match one
+entry exactly at declaration time, even for unused entities. Duplicate or
+empty identifiers and illegal XML characters fail. Values are literal text
+with XML line endings normalized. Markup and references in a value stay
+literal. Source spans point to the reference. Attribute use is rejected.
+
+The parser checks the catalog before copying it. Its entry count is
+independently capped by `max_entities`. Input, identifiers and values share
+`max_bytes`. Each use consumes a reference and charges the original UTF-8
+value length against the expansion budget. Node and nesting limits still
+apply. The library performs no external I/O. External subsets, `PUBLIC`
+identifiers, parameter entities, other DTD declaration kinds and schema
+validation remain unsupported.
 
 See `tree_tests.blood` and `parse_tests.blood` for additional examples.
