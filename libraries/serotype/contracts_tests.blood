@@ -166,3 +166,14 @@ test "ignored data still observes document byte and nesting limits" {
     body.push(' ')
     assert (try decode_json_bytes<Meter>(body)) is .Err(e) && e.kind == .Limit
 }
+
+test "derived required lists distinguish null and missing from empty and populated arrays" {
+    let cleared = try decode_json_bytes<SampleSet>(r#"{"samples":null}"#)
+    assert cleared is .Err(e) && e.kind == .Data && e.detail.path == ".samples" && e.detail.message == "expected sequence"
+    let missing = try decode_json_bytes<SampleSet>("{}")
+    assert missing is .Err(e) && e.kind == .Data && e.detail.path == ".samples" && e.detail.message == "missing field"
+    let empty = decode_json_bytes<SampleSet>(r#"{"samples":[]}"#)?
+    assert empty.samples.is_empty()
+    let populated = decode_json_bytes<SampleSet>(r#"{"samples":[7,0,7]}"#)?
+    assert populated.samples.len() == 3 && populated.samples[0] == 7 && populated.samples[1] == 0 && populated.samples[2] == 7
+}
