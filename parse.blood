@@ -155,7 +155,7 @@ priv fn information(c: Command, raw: cli.Matches) fails { cli.Usage } {
 pub fn Command.parse_with(c: Command, args: Vec<str>, env: Vec<cli.EnvVal>) -> Matches fails { cli.Usage } {
     let prepared = if c.scan { prepare(c, args)? } else { Prepared {} }
     let raw = try {
-        if c.scan { cli.matches(c.spec.clone(), prepared.args)? } else { cli.matches(c.spec.clone(), args)? }
+        if c.scan { cli.matches(matching_spec(c), prepared.args)? } else { cli.matches(matching_spec(c), args)? }
     } catch {
         u => {
             if u.kind is .Help { .. } {

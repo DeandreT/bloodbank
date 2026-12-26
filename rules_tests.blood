@@ -151,3 +151,136 @@ test "generated completion scripts quote spaces and apostrophes for each shell" 
     assert fish.contains("sky\\\\ blue")
     assert fish.contains("bee\\\\\\'s")
 }
+
+priv fn relay() -> Command {
+    let c = Command.new(cli.Header { name: "relay" })
+    c.arg(cli.ROOT_CMD, Arg { id: "tag", range: .Some(CountRange { max: 2 }) })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "tail", positional: true, action: .Append, trailing: true, allow_hyphens: true,
+    })
+    c
+}
+
+test "absorbing operands preserve option-shaped words with or without a terminator" {
+    let c = relay()
+    let tail: Vec<str> = ["run", "--tag", "a", "b"]
+    let direct = c.parse(tail)?
+    assert direct.values(cli.ROOT_CMD, "tail") == tail
+    assert direct.indices(cli.ROOT_CMD, "tail") == [1, 2, 3, 4]
+    assert direct.source(cli.ROOT_CMD, "tag").is_none()
+    let marked = c.parse(["--", "run", "--tag", "a", "b"])?
+    assert marked.values(cli.ROOT_CMD, "tail") == tail
+    assert marked.source(cli.ROOT_CMD, "tag").is_none()
+    let literal = c.parse(["run", "--", "--tag", "a", "b"])?
+    assert literal.values(cli.ROOT_CMD, "tail") == ["run", "--", "--tag", "a", "b"]
+    assert literal.occurrences(cli.ROOT_CMD, "tag") == 0
+}
+
+test "only the ranged occurrence before the first absorbing operand is decoded" {
+    let c = relay()
+    let m = c.parse(["--tag", "red", "blue", "run", "--tag", "a", "b", "--tag"])?
+    assert m.values(cli.ROOT_CMD, "tag") == ["red", "blue"]
+    assert m.values(cli.ROOT_CMD, "tail") == ["run", "--tag", "a", "b", "--tag"]
+    assert m.indices(cli.ROOT_CMD, "tail") == [4, 5, 6, 7, 8]
+    let negative = c.parse(["-7", "--tag", "a", "b"])?
+    assert negative.values(cli.ROOT_CMD, "tail") == ["-7", "--tag", "a", "b"]
+    assert negative.source(cli.ROOT_CMD, "tag").is_none()
+    assert stop(c, ["--tag"]).kind is .Error { err: .MissingValue { .. } }
+}
+
+test "a scalar operand and named child precede the absorbing slot" {
+    let c = Command.new(cli.Header { name: "runner" })
+    let run = c.sub(cli.ROOT_CMD, "run", [], "Run a tool")
+    c.arg(run, Arg { id: "target", positional: true, required: true })
+    c.arg(run, Arg { id: "tag", range: .Some(CountRange { max: 2 }) })
+    c.arg(run, Arg { id: "rest", positional: true, action: .Append, trailing: true })
+    let m = c.parse(["run", "board", "--tag", "a", "b", "tool", "--tag", "c", "d"])?
+    assert m.values(run, "target") == ["board"]
+    assert m.values(run, "tag") == ["a", "b"]
+    assert m.values(run, "rest") == ["tool", "--tag", "c", "d"]
+}
+
+priv fn destination(on_path: bool, path_first: bool) -> Command {
+    let c = Command.new(cli.Header { name: "sheet" })
+    let path = Arg {
+        id: "path", required: true, parser: .NonEmpty,
+        overrides: if on_path { ["auto"] } else { [] },
+    }
+    let auto = Arg {
+        id: "auto", action: .SetTrue,
+        overrides: if on_path { [] } else { ["path"] },
+    }
+    if path_first {
+        c.arg(cli.ROOT_CMD, move path)
+        c.arg(cli.ROOT_CMD, move auto)
+    } else {
+        c.arg(cli.ROOT_CMD, move auto)
+        c.arg(cli.ROOT_CMD, move path)
+    }
+    c
+}
+
+test "required override pairs are symmetric across rule declaration and argument order" {
+    let choices: Vec<bool> = [true, false]
+    for on_path in choices {
+        for path_first in choices {
+            let c = destination(on_path, path_first)
+            assert stop(c, []).kind is .Error { err: .MissingRequired { .. } }
+            assert c.parse(["--auto"])?.present(cli.ROOT_CMD, "auto")
+            assert c.parse(["--path=x"])?.values(cli.ROOT_CMD, "path") == ["x"]
+            let explicit = c.parse(["--auto", "--path=x"])?
+            assert explicit.values(cli.ROOT_CMD, "path") == ["x"]
+            assert !explicit.present(cli.ROOT_CMD, "auto")
+            let automatic = c.parse(["--path=", "--auto"])?
+            assert automatic.source(cli.ROOT_CMD, "path").is_none()
+            assert automatic.present(cli.ROOT_CMD, "auto")
+            assert stop(c, ["--auto", "--path="]).kind is .Error { err: .InvalidValue { .. } }
+        }
+    }
+}
+
+priv fn inventory(scope: Scope) -> Command {
+    let c = Command.new(cli.Header { name: "forest" })
+    c.arg(cli.ROOT_CMD, Arg { id: "trace", short: "t", action: .SetTrue, scope })
+    c.arg(cli.ROOT_CMD, Arg { id: "name", short: "n", scope })
+    let walk = c.sub(cli.ROOT_CMD, "walk", [], "Inspect the grove")
+    c.arg(walk, Arg { id: "quiet", short: "q", action: .SetTrue })
+    c.arg(walk, Arg {
+        id: "items", short: "i", range: .Some(CountRange { max: 2 }), allow_hyphens: true,
+    })
+    c
+}
+
+test "child ranges stop at inherited short flags clusters and attached values" {
+    let c = inventory(.Global)
+    let m = c.parse(["walk", "--items", "oak", "-t"])?
+    let walk = m.child(cli.ROOT_CMD) ?? cli.ROOT_CMD
+    assert m.values(walk, "items") == ["oak"]
+    assert m.present(cli.ROOT_CMD, "trace")
+    let cluster = c.parse(["walk", "-ioak", "-tq"])?
+    assert cluster.values(walk, "items") == ["oak"]
+    assert cluster.present(walk, "quiet")
+    assert cluster.present(cli.ROOT_CMD, "trace")
+    let attached = c.parse(["walk", "--items=oak", "-nfir"])?
+    assert attached.values(walk, "items") == ["oak"]
+    assert attached.values(cli.ROOT_CMD, "name") == ["fir"]
+    let mixed = c.parse(["walk", "-i", "oak", "-qtnfir"])?
+    assert mixed.values(cli.ROOT_CMD, "name") == ["fir"]
+    assert mixed.present(cli.ROOT_CMD, "trace")
+    assert mixed.present(walk, "quiet")
+    assert stop(c, ["walk", "--items", "-t"]).kind is .Error { err: .MissingValue { .. } }
+}
+
+test "reserved local shorts cannot hide in a child range or cluster" {
+    let c = inventory(.Local)
+    let bad: Vec<str> = ["-t", "-tq", "-qt", "-nfir", "-qnfir"]
+    for spelling in bad {
+        let u = stop(c, ["walk", "--items", "oak", spelling.clone()])
+        assert u.kind is .Error { err: .UnknownFlag { .. } }
+    }
+    let m = c.parse(["-t", "walk", "-i", "-3", "-5", "-q"])?
+    let walk = m.child(cli.ROOT_CMD) ?? cli.ROOT_CMD
+    assert m.values(walk, "items") == ["-3", "-5"]
+    assert m.present(cli.ROOT_CMD, "trace")
+    assert m.present(walk, "quiet")
+}

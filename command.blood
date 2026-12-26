@@ -106,6 +106,7 @@ pub struct Command {
     priv groups: Vec<Selection> = [],
     priv policies: Vec<Branch> = [],
     priv names: Vec<ChildName> = [],
+    priv unnamed: Vec<(cli.CmdId, cli.CmdId)> = [],
     priv scan: bool = false,
 }
 
@@ -137,7 +138,7 @@ pub fn Command.sub(mut c: Command, parent: cli.CmdId, move name: str, move alias
 
 /// Set the child policy once per parent. Exact names and aliases win over prefixes.
 pub fn Command.children(mut c: Command, parent: cli.CmdId, policy: Children, infer: bool, external: bool) {
-    if policy is .Optional || external { let _ = cli.default_sub(mut c.spec, parent, "") }
+    if policy is .Optional || external { let _ = c.optional_sub(parent) }
     c.policies.push(Branch { parent, policy, infer, external })
     c.scan = true
 }
@@ -149,7 +150,9 @@ pub fn Command.wrap(mut c: Command, width: u64) {
 
 /// Permit a parent to run without a named child.
 pub fn Command.optional_sub(mut c: Command, parent: cli.CmdId) -> cli.CmdId {
-    cli.default_sub(mut c.spec, parent, "")
+    let child = cli.default_sub(mut c.spec, parent, "")
+    c.unnamed.push((parent, child))
+    child
 }
 
 pub fn Command.group(mut c: Command, scope: cli.CmdId, move group: Group) {
@@ -187,9 +190,7 @@ priv fn role(a: Arg) -> cli.ArgRole {
     }
 }
 
-/// Declare fields in positional order, with a repeating positional last.
-pub fn Command.arg(mut c: Command, scope: cli.CmdId, move a: Arg) {
-    if a.scope is .Local || a.range.is_some() { c.scan = true }
+priv fn register(mut spec: cli.Spec, scope: cli.CmdId, a: Arg, cardinality: cli.Kind) -> cli.ArgId {
     let choices: Vec<str> = match a.parser {
         .Choices { names, .. } | .UnicodeChoices { names } => names.clone(),
         _ => [],
@@ -204,8 +205,34 @@ pub fn Command.arg(mut c: Command, scope: cli.CmdId, move a: Arg) {
             early_exit: info,
         },
     }
-    let key = cli.arg(mut c.spec, scope, a.id.clone(), kind(a), move attrs)
+    cli.arg(mut spec, scope, a.id.clone(), cardinality, move attrs)
+}
+
+/// Declare fields in positional order, with a repeating positional last.
+pub fn Command.arg(mut c: Command, scope: cli.CmdId, move a: Arg) {
+    if a.scope is .Local || a.range.is_some() { c.scan = true }
+    let key = register(mut c.spec, scope, a, kind(a))
     c.fields.push(Field { scope, arg: a, key })
+}
+
+/// A later declaration can make an earlier required scalar conditional.
+/// Keep argument ids stable by registering in the same order for matching.
+priv fn matching_spec(c: Command) -> cli.Spec {
+    let deferred: Vec<cli.ArgId> = []
+    for f in c.fields {
+        for id in f.arg.overrides {
+            if c.spec.find_arg(f.scope, id) is .Some(key) { deferred.push(key) }
+        }
+    }
+    let spec = c.spec.clone()
+    if deferred.is_empty() { return spec }
+    spec.args.clear()
+    for f in c.fields {
+        let cardinality = kind(f.arg)
+        if cardinality is .One && deferred.contains(f.key) { cardinality = .Maybe }
+        let _ = register(mut spec, f.scope, f.arg, cardinality)
+    }
+    spec
 }
 
 pub fn Command.help(c: Command, scope: cli.CmdId, level: cli.HelpLevel) -> str {

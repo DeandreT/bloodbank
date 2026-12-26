@@ -80,10 +80,10 @@ priv fn named(c: Command, path: Vec<cli.CmdId>, token: str) -> Option<Named> fai
     }
     let at: u64 = 1
     while at < token.len() {
-        if token.byte(at) >= 128 { return .None }
-        let spelling = "-${token[at..at + 1]}"
+        let next = at + std.text.decode_char(token, at).len
+        let spelling = "-${token[at..next]}"
         let .Some(i) = lookup(c, path, spelling)? else { return .None }
-        at += 1
+        at = next
         if takes_text(c.fields[i].arg) {
             if at == token.len() { return .Some(Named { index: i }) }
             if token.byte(at) == '=' { at += 1 }
@@ -98,7 +98,19 @@ priv fn keep(mut p: Prepared, args: Vec<str>, i: u64) {
     p.positions.push(i + 1)
 }
 
-priv fn option_words(c: Command, mut p: Prepared, args: Vec<str>, at: u64, opt: Named, scope: cli.CmdId) -> u64 fails { cli.Usage } {
+/// A recognized first short unit reserves the entire cluster. The normal
+/// option pass resolves later units and any attached value.
+priv fn reserved(c: Command, path: Vec<cli.CmdId>, word: str) -> bool fails { cli.Usage } {
+    if lookup(c, path, word)?.is_some() { return true }
+    if word.starts_with("--") || word.len() < 2 { return false }
+    let first = std.text.decode_char(word, 1)
+    let short = word[0..1 + first.len]
+    if lookup(c, path, short)?.is_some() { return true }
+    short == "-h" || (short == "-V" && !c.spec.version.is_empty())
+}
+
+priv fn option_words(c: Command, mut p: Prepared, args: Vec<str>, at: u64, opt: Named, path: Vec<cli.CmdId>) -> u64 fails { cli.Usage } {
+    let scope = path[path.len() - 1]
     let f = c.fields[opt.index]
     let a = f.arg
     let next = at + 1
@@ -113,7 +125,7 @@ priv fn option_words(c: Command, mut p: Prepared, args: Vec<str>, at: u64, opt: 
             let word = args[next]
             if word == "--" || c.spec.find_child(scope, word).is_some() { break }
             if word.starts_with("-") && word != "-" {
-                if !a.allow_hyphens || word.starts_with("--") || c.spec.find_option(scope, word).is_some() { break }
+                if !a.allow_hyphens || word.starts_with("--") || reserved(c, path, word)? { break }
             }
             if words.is_empty() { keep(mut p, args, next) }
             words.push(word.clone())
@@ -139,10 +151,32 @@ priv fn option_words(c: Command, mut p: Prepared, args: Vec<str>, at: u64, opt: 
     next
 }
 
+/// Native matching fills a parent's operands before its unnamed action.
+priv fn operands(c: Command, scope: cli.CmdId) -> Vec<u64> {
+    let slots: Vec<u64> = []
+    let current = scope
+    loop {
+        for i in 0..c.fields.len() {
+            if c.fields[i].scope == current && c.fields[i].arg.positional { slots.push(i) }
+        }
+        let prior = current
+        for pair in c.unnamed {
+            if pair.0 == current {
+                current = pair.1
+                break
+            }
+        }
+        if current == prior { break }
+    }
+    slots
+}
+
 priv fn prepare(c: Command, args: Vec<str>) -> Prepared fails { cli.Usage } {
     let p = Prepared {}
     let path: Vec<cli.CmdId> = [cli.ROOT_CMD]
     let scope = cli.ROOT_CMD
+    let slots = operands(c, scope)
+    let slot: u64 = 0
     let i: u64 = 0
     while i < args.len() {
         let word = args[i]
@@ -150,31 +184,44 @@ priv fn prepare(c: Command, args: Vec<str>) -> Prepared fails { cli.Usage } {
             for k in i..args.len() { keep(mut p, args, k) }
             break
         }
-        if word.starts_with("-") && word != "-" {
+        let hyphen = word.starts_with("-") && word != "-"
+        let operand = hyphen && slot < slots.len() && c.fields[slots[slot]].arg.allow_hyphens
+            && !word.starts_with("--") && !reserved(c, path, word)?
+        if hyphen && !operand {
             keep(mut p, args, i)
             if word == "--completions" && i + 1 < args.len() && c.spec.find_option(scope, word).is_none() {
                 keep(mut p, args, i + 1)
                 i += 2
             } else if named(c, path, word)? is .Some(opt) {
-                i = option_words(c, mut p, args, i, opt, scope)?
+                i = option_words(c, mut p, args, i, opt, path)?
             } else {
                 i += 1
             }
             continue
         }
-        if child_name(c, scope, word)? is .Some(name) {
+        if child_name(c, scope, word)? is .Some(name) && !operand {
             if c.spec.find_child(scope, name) is .Some(child) {
                 scope = child
                 path.push(child)
+                slots = operands(c, scope)
+                slot = 0
             }
             p.args.push(name.clone())
             p.positions.push(i + 1)
-        } else if branch(c, scope) is .Some(b) && b.external {
+        } else if branch(c, scope) is .Some(b) && b.external && !operand {
             p.external = .Some(External {
                 parent: scope, name: word.clone(), tail: args.slice(i + 1, args.len()),
             })
             break
         } else {
+            if slot < slots.len() {
+                let a = c.fields[slots[slot]].arg
+                if a.trailing {
+                    for k in i..args.len() { keep(mut p, args, k) }
+                    break
+                }
+                if !(kind(a) is .Many) { slot += 1 }
+            }
             keep(mut p, args, i)
         }
         i += 1
