@@ -1,0 +1,43 @@
+namespace porta
+
+@derive(std.Json)
+priv struct Link {
+    pub id: str,
+    pub destination: Url,
+}
+
+test "a URL field preserves encoded segment boundaries and ordered query pairs" {
+    let u = parse("HTTPS://Catalog.Example:443/")?
+    u.push_segment("a/b")?
+    u.set_pairs(parse_form("k=+&k=%2B"))?
+    let canonical = "https://catalog.example/a%2Fb?k=+&k=%2B"
+    assert u.to_field(.Readable) == .Text(canonical.clone())
+    assert u.to_field(.Binary) == .Utf8(std.bytes.of_str(canonical))
+    let formats: Vec<Format> = [.Readable, .Binary]
+    for format in formats {
+        let restored = from_field(u.to_field(format))?
+        assert restored == u
+        let segments = restored.path_segments() ?? []
+        assert segments.len() == 1
+        assert decode(segments[0])? == "a/b"
+        let pairs = restored.query_pairs()
+        assert pairs.len() == 2
+        assert pairs[0].key == "k" && pairs[0].value == " "
+        assert pairs[1].key == "k" && pairs[1].value == "+"
+    }
+    let link = Link { id: "84126f6e-597b-4eda-a08c-21775d068e65", destination: move u }
+    let encoded = std.json.encode(link)
+    assert encoded.contains(canonical)
+    let decoded = std.json.decode<Link>(encoded)?
+    assert decoded.id == link.id
+    assert decoded.destination == link.destination
+}
+
+test "typed fields normalize absolute text and reject relative and invalid bytes" {
+    let normalized = from_field(.Text("https://LAB.example:443/a/../b"))?
+    assert normalized.as_str() == "https://lab.example/b"
+    assert (try from_field(.Text("../b"))).is_err()
+    assert (try from_field(.Utf8(std.bytes.of_str("../b")))).is_err()
+    assert (try from_field(.Utf8([97, 58, 255]))).is_err()
+    assert (try std.json.decode<Link>("{\"id\":\"x\",\"destination\":\"../b\"}")).is_err()
+}

@@ -1,0 +1,67 @@
+namespace porta
+
+test "distinguish a missing base from malformed ports in absolute and relative inputs" {
+    assert (try parse_detailed("../work:90")).err() == .Some(ParseError.MissingBase)
+    let bad = "https://note:key@[::1]:12x/next"
+    let at = bad.find("x/")?
+    assert (try parse_detailed(bad)).err() == .Some(ParseError.InvalidPort { at })
+    let base = parse("https://lab.example/list")?
+    let reference = "//other.example:65536/"
+    let overflow = reference.find("6/")?
+    assert (try base.join_detailed(reference)).err() == .Some(ParseError.InvalidPort { at: overflow })
+    let opaque = parse("urn:catalog:index")?
+    assert (try opaque.join_detailed("record")).err() == .Some(ParseError.OpaqueBase)
+    assert (try parse_detailed("https://bad%zz.example/")).err() == .Some(ParseError.InvalidHost { at: 8 })
+}
+
+test "percent warnings preserve byte offsets and do not discard a usable result" {
+    let input = "https://lab.example/é%zz?x=%2B#%"
+    let parsed = parse_detailed(input)?
+    assert parsed.url == parse(input)?
+    assert parsed.warnings.len() == 2
+    assert parsed.warnings[0] == .InvalidPercent { at: input.find("%zz")? }
+    assert parsed.warnings[1] == .InvalidPercent { at: input.len() - 1 }
+    let joined = parsed.url.join_detailed("next%?q=%20")?
+    assert joined.url.path() == "/next%"
+    assert joined.warnings.len() == 1
+    assert joined.warnings[0] == .InvalidPercent { at: 4 }
+    let u = joined.url.clone()
+    let seen = u.set_detailed(.Query, "x=%&y=%2b")?
+    assert seen.len() == 1
+    assert seen[0] == .InvalidPercent { at: 2 }
+    assert u.query() == .Some("x=%&y=%2b")
+}
+
+test "invalid text edits leave the full serialization unchanged" {
+    let u = parse("https://user:pw@lab.example:81/file?q#end")?
+    let original = u.clone()
+    assert (try u.set_detailed(.Port, "65536")).err() == .Some(ParseError.InvalidPort { at: 4 })
+    assert (try u.set_detailed(.Port, "4x")).err() == .Some(ParseError.InvalidPort { at: 1 })
+    assert (try u.set_detailed(.Host, "bad/path")).err() == .Some(ParseError.InvalidHost { at: 0 })
+    assert u == original
+    let changes = u.set_detailed(.Port, "00443")?
+    assert changes.is_empty()
+    assert u.port().is_none()
+    assert u.as_str() == "https://user:pw@lab.example/file?q#end"
+}
+
+test "special hosts share A-label and joiner validation across entry points" {
+    let u = parse("https://lab.example/item")?
+    let valid = parse("https://bücher.example/item")?
+    assert u.join("//bücher.example/item")? == valid
+    u.set_host(.Some("bücher.example"))?
+    assert u == valid
+    let invalid: Vec<str> = [
+        "xn--.example", "%78n--.example", "a%E2%80%8Db.example", "a%E2%80%8Cb.example",
+        decode("a%E2%80%8Db.example")?, decode("a%E2%80%8Cb.example")?,
+    ]
+    for name in invalid {
+        let input = "https://$name/item"
+        assert (try parse(input)).is_err()
+        assert (try parse_bytes(input)).is_err()
+        assert (try u.join("//$name/item")).is_err()
+        assert (try u.set_host(.Some(name.clone()))).is_err()
+        assert (try u.set_detailed(.Host, name)).err() == .Some(ParseError.InvalidHost { at: 0 })
+        assert u == valid
+    }
+}

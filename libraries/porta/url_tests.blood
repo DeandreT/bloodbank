@@ -1,0 +1,129 @@
+namespace porta
+
+test "canonical special URL removes the default port and both kinds of dot segments" {
+    let u = parse(" HTTPS://LAB.Example:443/p/./q/%2E%2e/r s?# ")?
+    assert u.as_str() == "https://lab.example/p/r%20s?#"
+    assert u.scheme() == "https"
+    assert u.port().is_none()
+    assert u.port_or_known_default() == .Some(443)
+    assert u.query() == .Some("")
+    assert u.fragment() == .Some("")
+    assert u.domain() == .Some("lab.example")
+    assert parse_bytes(u.as_str())? == u
+}
+
+test "borrowed syntax keeps original spelling alongside canonical parsing" {
+    let input = "HTTPS://LAB.Example:443/a/../b%2fc?#"
+    let raw = parse_view(input)?
+    assert raw.text == input
+    assert raw.scheme == "HTTPS"
+    assert raw.host == "LAB.Example"
+    assert raw.port == .Some(443)
+    assert raw.path == "/a/../b%2fc"
+    let owned = parse(input)?
+    assert owned.has_host()
+    assert owned.as_str() == "https://lab.example/b%2fc?#"
+}
+
+test "numeric hosts expose address values and retain brackets only in URL text" {
+    let u = parse("https://[2001:0db8:0:0:0:0:0:7]:8443/x")?
+    assert u.host_str() == "[2001:db8::7]"
+    assert u.unicode_host()? == "[2001:db8::7]"
+    assert u.origin() == "https://[2001:db8::7]:8443"
+    assert u.domain().is_none()
+    let ip = std.sys.Ipv6Addr.parse("2001:db8::7")?
+    assert u.host() == .Some(Host.Ipv6(ip))
+    let v = parse("http://0x7f.1:0")?
+    assert v.host() == .Some(Host.Ipv4(std.sys.Ipv4Addr.LOCALHOST))
+    assert v.port_or_known_default() == .Some(0)
+    assert parse_host("[::1]")? == .Ipv6(std.sys.Ipv6Addr.LOCALHOST)
+}
+
+test "internationalized name has separate ASCII and human readable spellings" {
+    let u = parse("https://Bücher.example/tea")?
+    assert u.host_str() == "xn--bcher-kva.example"
+    assert u.unicode_host()? == "bücher.example"
+    assert u.same_origin(parse("https://someone@xn--bcher-kva.example:443/")?)
+    assert !u.same_origin(parse("https://xn--bcher-kva.example:444/")?)
+    assert parse("blob:https://lab.example/id")?.origin() == "https://lab.example"
+}
+
+test "reject invalid authority port and byte input" {
+    let bad: Vec<str> = [
+        "../notes", "https://", "http://[::1", "https://lab.example:65536/",
+        "http://bad%2Fname.example/", "https://256.0.0.1/", "http://lab.example:abc",
+    ]
+    for input in bad { assert (try parse(input)).is_err() }
+    let invalid: Vec<u8> = [104, 58, 255]
+    assert (try parse_bytes(invalid)).is_err()
+    assert (try parse_host("lab.example:80")).is_err()
+}
+
+test "all ordered component ranges include their own delimiters only when crossed" {
+    let u = parse("https://a:b%3Ac@[::1]:42/k?x=#tag")?
+    assert u.slice(.BeforeScheme, .AfterScheme)? == "https"
+    assert u.slice(.BeforeUsername, .AfterUsername)? == "a"
+    assert u.slice(.BeforePassword, .AfterPassword)? == "b%3Ac"
+    assert u.slice(.BeforeHost, .AfterHost)? == "[::1]"
+    assert u.slice(.BeforePort, .AfterPort)? == "42"
+    assert u.slice(.BeforePath, .AfterPath)? == "/k"
+    assert u.slice(.BeforeQuery, .AfterQuery)? == "x="
+    assert u.slice(.BeforeFragment, .AfterFragment)? == "tag"
+    assert u.authority() == "a:b%3Ac@[::1]:42"
+    assert u.slice(.AfterHost, .BeforePath)? == ":42"
+    assert (try u.slice(.AfterPath, .BeforePath)).is_err()
+    let bare = parse("https://lab.example/#")?
+    assert bare.position(.BeforePassword) == bare.position(.BeforeHost)
+    assert bare.position(.AfterHost) == bare.position(.BeforePath)
+    assert bare.position(.AfterPath) == bare.position(.AfterQuery)
+    assert bare.position(.BeforeFragment) == bare.as_str().len()
+}
+
+test "opaque values carry payload and never share a tuple origin" {
+    let u = parse("urn:catalog:part+42?mark")?
+    assert u.cannot_be_a_base()
+    assert u.path_segments().is_none()
+    assert u.host().is_none()
+    assert !u.has_authority()
+    assert u.origin() == "null"
+    assert !u.same_origin(u)
+    assert (try u.join("child")).is_err()
+    assert u.join("#ok")?.as_str() == "urn:catalog:part+42?mark#ok"
+    assert (try u.push_segment("child")).is_err()
+    assert (try u.set_host(.Some("site.example"))).is_err()
+}
+
+test "snapshot and JSON round trips validate encoded components" {
+    let inputs: Vec<str> = [
+        "https://a:b@LAB.example:443/a%2Fb?x=1&x=2#",
+        "file:///a%20b", "custom:/path?", "custom://host", "urn:sample:123",
+    ]
+    for input in inputs {
+        let u = parse(input)?
+        let snapshot = u.parts()
+        assert from_parts(snapshot)? == u
+        let serialized = std.json.encode(u)
+        assert serialized == std.json.encode(u.as_str())
+        assert std.json.decode<Url>(serialized)? == u
+        snapshot.path = "/changed"
+        assert (try from_parts(snapshot)).is_err()
+    }
+    assert (try std.json.decode<Url>("\"relative\"")).is_err()
+    assert (try std.json.decode<Url>("null")).is_err()
+}
+
+test "resolve domains through the caller and handle address literals locally" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("svc.example", ["192.0.2.8", "2001:db8::1"])
+        let u = parse("https://svc.example/")?
+        let addresses = u.socket_addrs()?
+        assert addresses.len() == 2
+        assert addresses[0].text() == "192.0.2.8:443"
+        assert addresses[1].text() == "[2001:db8::1]:443"
+        let custom = parse("demo://[::1]/")?
+        let missing = custom.socket_addrs() ?? []
+        assert missing.is_empty()
+        let local = custom.socket_addrs(.Some(123))?
+        assert local[0].text() == "[::1]:123"
+    }
+}

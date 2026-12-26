@@ -1,0 +1,78 @@
+namespace porta
+
+test "relative references are checked against the target" {
+    let base = parse("https://lab.example/a/b/list?old#old")?
+    let page = base.join("../books/first?lang=fi#title")?
+    assert page.as_str() == "https://lab.example/a/books/first?lang=fi#title"
+    assert base.make_relative(page) == .Some("../books/first?lang=fi#title")
+    let refs: Vec<str> = ["", "#top", "?", "./", "/", "list", "./a:b", "../", "a//b", "?#"]
+    for reference in refs {
+        let target = base.join(reference)?
+        let relative = base.make_relative(target)
+        assert relative.is_some()
+        assert base.join(relative ?? "")? == target
+    }
+    assert base.make_relative(base.join("//other.example/")?).is_none()
+}
+
+test "file path text preserves literal separators percent signs and Unicode" {
+    let path = "/assets/a b/北%20?#.txt"
+    let u = from_file_path(path)?
+    assert u.as_str() == "file:///assets/a%20b/%E5%8C%97%2520%3F%23.txt"
+    assert u.to_file_path()? == path
+    let dir = from_directory_path("/assets")?
+    assert dir.join("note")?.to_file_path()? == "/assets/note"
+    assert parse("file://localhost/tmp/log")?.to_file_path()? == "/tmp/log"
+    assert (try from_file_path("assets")).is_err()
+    assert (try from_directory_path("")).is_err()
+    let invalid: Vec<str> = ["file://remote/share", "file:///a%2Fb", "file:///%00", "file:///%FF", "https://lab.example/"]
+    for input in invalid {
+        let bad = parse(input)?
+        assert (try bad.to_file_path()).is_err()
+    }
+}
+
+test "drive and UNC conversions keep share and drive boundaries" {
+    let drive = from_windows_path(r"D:\drafts\a b.txt")?
+    assert drive.as_str() == "file:///D:/drafts/a%20b.txt"
+    assert drive.to_windows_path()? == r"D:\drafts\a b.txt"
+    let share = from_windows_path(r"\\files.example\public\readme")?
+    assert share.as_str() == "file://files.example/public/readme"
+    assert share.to_windows_path()? == r"\\files.example\public\readme"
+    assert (try from_windows_path("D:relative")).is_err()
+    assert (try from_windows_path(r"\\files.example")).is_err()
+}
+
+test "POSIX raw bytes remain distinct from percent text" {
+    let raw: Vec<u8> = ['/', 't', 'm', 'p', '/', 255]
+    let u = from_file_bytes(raw)?
+    assert u.as_str() == "file:///tmp/%FF"
+    assert u.to_file_bytes()? == raw
+    assert (try u.to_file_path()).is_err()
+    let literal = from_file_bytes(b"/tmp/%FF")?
+    assert literal.as_str() == "file:///tmp/%25FF"
+    assert literal.to_file_path()? == "/tmp/%FF"
+    let mixed: Vec<u8> = ['/', 'a', '/', '/', '+', 254, '%', '#', '?', '\\', 9, '/']
+    let mixed_url = from_file_bytes(mixed)?
+    assert mixed_url.as_str() == "file:///a//+%FE%25%23%3F%5C%09/"
+    assert mixed_url.to_file_bytes()? == mixed
+    let lower = parse("file:///tmp/%ff?ignored#ignored")?
+    assert lower.to_file_bytes()? == raw
+}
+
+test "POSIX conversion rejects boundary changes and incomplete escapes" {
+    let nul: Vec<u8> = ['/', 'a', 0, 'b']
+    assert (try from_file_bytes(nul)).is_err()
+    assert (try from_file_bytes(b"relative")).is_err()
+    assert (try from_file_bytes(b"")).is_err()
+    let invalid: Vec<str> = [
+        "file:///a%2fb", "file:///a%2Fb", "file:///a%00", "file:///a%", "file:///a%FG",
+        "file://remote.example/a", "https://files.example/path",
+    ]
+    for input in invalid {
+        let u = parse(input)?
+        assert (try u.to_file_bytes()).is_err()
+    }
+    let root = from_file_bytes(b"/")?
+    assert std.bytes.eq(root.to_file_bytes()?, b"/")
+}

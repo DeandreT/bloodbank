@@ -1,0 +1,189 @@
+namespace porta
+
+priv fn checked(text: str) -> Url fails { Error } {
+    parse(text) catch { std.Malformed { .. } => fail .InvalidComponent }
+}
+
+/// Reparse before replacing the original, including when normalization removes a field.
+priv fn splice(mut u: Url, first: Position, last: Position, replacement: str) fails { Error } {
+    let text = u.as_str()[0..u.position(first)].clone()
+    text.push(replacement)
+    text.push(u.as_str()[u.position(last)..u.as_str().len()])
+    u = checked(text)?
+}
+
+/// Escape structural bytes before reparsing. The parser handles the remaining encode set.
+priv fn protect(input: str, delimiters: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if b <= 32 || b == 127 || (b < 128 && delimiters.contains(input[i..i + 1])) {
+            out.push(input[start..i])
+            std.url.encode_component(mut out, input[i..i + 1])
+            start = i + 1
+        }
+    }
+    out.push(input[start..input.len()])
+    out
+}
+
+pub fn Url.set_scheme(mut u: Url, scheme: str) fails { Error } {
+    if scheme.is_empty() { fail .InvalidComponent }
+    for i in 0..scheme.len() {
+        let b = scheme.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { continue }
+        if i == 0 || !((b >= '0' && b <= '9') || b == '-' || b == '+' || b == '.') {
+            fail .InvalidComponent
+        }
+    }
+    let next = checked("${scheme}${u.as_str()[u.scheme().len()..u.as_str().len()]}")?
+    if next.is_special() != u.is_special() { fail .InvalidComponent }
+    if next.scheme() == "file" && (!u.username().is_empty() || u.password().is_some() || u.port().is_some()) {
+        fail .InvalidComponent
+    }
+    if u.scheme() == "file" && next.scheme() != "file" && u.host_str().is_empty() {
+        fail .MissingHost
+    }
+    u = move next
+}
+
+priv fn require_server(u: Url) fails { Error } {
+    if u.host_str().is_empty() || u.scheme() == "file" { fail .MissingHost }
+}
+
+pub fn Url.set_port(mut u: Url, port: Option<u16>) fails { Error } {
+    require_server(u)?
+    let field = if port is .Some(n) { ":${n.to_u64()}" } else { "" }
+    splice(mut u, .AfterHost, .AfterPort, field)?
+}
+
+priv fn validate_host(name: str) fails { Error } {
+    let bracketed = name.starts_with("[") && name.ends_with("]")
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c <= 32 || c == 127 || c == '/' || c == '\\' || c == '?' || c == '#' || c == '@'
+            || (c == ':' && !bracketed) { fail .InvalidComponent }
+    }
+    if bracketed {
+        let .Ok(_) = try std.sys.Ipv6Addr.parse_bytes(name[1..name.len() - 1]) else {
+            fail .InvalidComponent
+        }
+    }
+}
+
+pub fn parse_host(name: str) -> Host fails { Error } {
+    validate_host(name)?
+    if name.is_empty() { fail .MissingHost }
+    let parsed = checked("https://$name/")?
+    let .Some(host) = parsed.host() else { fail .MissingHost }
+    host
+}
+
+pub fn Url.set_host(mut u: Url, host: Option<str>) fails { Error } {
+    if u.cannot_be_a_base() { fail .OpaquePath }
+    let .Some(name) = host else {
+        if u.is_special() && u.scheme() != "file" { fail .MissingHost }
+        let prefix = if u.scheme() == "file" { "://" } else if u.path().starts_with("//") { ":/." } else { ":" }
+        let path = if u.path().is_empty() { "/" } else { "" }
+        splice(mut u, .AfterScheme, .BeforePath, "$prefix$path")?
+        return
+    }
+    validate_host(name)?
+    if name.is_empty() && (u.port().is_some() || !u.username().is_empty() || u.password().is_some()
+        || (u.is_special() && u.scheme() != "file")) { fail .MissingHost }
+    if u.has_authority() {
+        splice(mut u, .BeforeHost, .AfterHost, name)?
+    } else {
+        splice(mut u, .AfterScheme, .BeforePath, "://$name")?
+    }
+}
+
+pub fn Url.set_ip_host(mut u: Url, address: std.sys.IpAddr) fails { Error } {
+    let name = match address {
+        .V4(ip) => ip.text(),
+        .V6(ip) => "[${ip.text()}]",
+    }
+    u.set_host(.Some(move name))?
+}
+
+priv fn credentials(mut u: Url, user: str, pass: str) fails { Error } {
+    require_server(u)?
+    let text = user.clone()
+    if !pass.is_empty() { text.push(":$pass") }
+    if !text.is_empty() { text.push("@") }
+    splice(mut u, .BeforeUsername, .BeforeHost, text)?
+}
+
+pub fn Url.set_username(mut u: Url, username: str) fails { Error } {
+    let pass = if u.password() is .Some(p) { p.to_owned() } else { "" }
+    credentials(mut u, protect(username, "/:;=@[\\]|?#"), pass)?
+}
+
+pub fn Url.set_password(mut u: Url, password: Option<str>) fails { Error } {
+    let user = u.username().to_owned()
+    let pass = if password is .Some(p) { protect(p, "/:;=@[\\]|?#") } else { "" }
+    credentials(mut u, user, pass)?
+}
+
+pub fn Url.set_query(mut u: Url, query: Option<str>) fails { Error } {
+    let field = ""
+    if query is .Some(q) {
+        field.push("?")
+        field.push(protect(q, "#"))
+    }
+    splice(mut u, .AfterPath, .AfterQuery, field)?
+}
+
+pub fn Url.set_fragment(mut u: Url, fragment: Option<str>) fails { Error } {
+    let field = ""
+    if fragment is .Some(f) {
+        field.push("#")
+        field.push(protect(f, ""))
+    }
+    splice(mut u, .AfterQuery, .AfterFragment, field)?
+}
+
+pub fn Url.set_path(mut u: Url, path: str) fails { Error } {
+    let encoded = protect(path, "?#")
+    if u.cannot_be_a_base() {
+        if encoded.starts_with("/") { encoded = "%2F${encoded[1..encoded.len()]}" }
+    } else {
+        if !encoded.starts_with("/") && (!encoded.is_empty() || !u.has_authority()) {
+            encoded = "/$encoded"
+        }
+        if !u.has_authority() && encoded.starts_with("//") { encoded = "/.$encoded" }
+    }
+    splice(mut u, .AfterPort, .AfterPath, encoded)?
+}
+
+pub fn Url.path_segments(u: Url) -> Option<Vec<str>> {
+    if u.cannot_be_a_base() { return .None }
+    let path = u.path()
+    if path.is_empty() { return .Some([]) }
+    let tail: str = path[1..path.len()].clone()
+    .Some(tail.split("/"))
+}
+
+/// Append one literal segment. A final empty segment is significant.
+pub fn Url.push_segment(mut u: Url, segment: str) fails { Error } {
+    if u.cannot_be_a_base() { fail .OpaquePath }
+    if segment == "." || segment == ".." { return }
+    let path = u.path().to_owned()
+    if path != "/" { path.push("/") }
+    path.push(protect(segment, "%/\\?#"))
+    u.set_path(path)?
+}
+
+pub fn Url.pop_segment(mut u: Url) fails { Error } {
+    let .Some(segments) = u.path_segments() else { fail .OpaquePath }
+    if segments.is_empty() { return }
+    let _ = segments.pop() ?? ""
+    let path = std.text.join(segments, "/")
+    u.set_path("/$path")?
+}
+
+pub fn Url.pop_if_empty(mut u: Url) fails { Error } {
+    if u.cannot_be_a_base() { fail .OpaquePath }
+    if u.path().ends_with("/") { u.pop_segment()? }
+}

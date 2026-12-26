@@ -1,0 +1,44 @@
+namespace porta
+
+test "form fields preserve order duplicates and first equals semantics" {
+    let pairs = parse_form("&&a=one+two&a=%2B&=ok&n&v=a=b&&")
+    assert pairs.len() == 5
+    assert pairs[0].key == "a" && pairs[0].value == "one two"
+    assert pairs[1].key == "a" && pairs[1].value == "+"
+    assert pairs[2].key == "" && pairs[2].value == "ok"
+    assert pairs[3].key == "n" && pairs[3].value == ""
+    assert pairs[4].value == "a=b"
+    assert serialize_form(pairs) == "a=one+two&a=%2B&=ok&n=&v=a%3Db"
+    assert parse_form(serialize_form(pairs)) == pairs
+    assert parse_form("").is_empty()
+}
+
+test "form decoding is forgiving while strict decoding rejects broken octets" {
+    let pairs = parse_form("x=%&y=%G0&z=%FF&k=%E2%82%AC")
+    assert pairs[0].value == "%"
+    assert pairs[1].value == "%G0"
+    assert pairs[2].value == "�"
+    assert pairs[3].value == "€"
+    assert decode_lossy("A+%zz%FF") == "A+%zz�"
+    assert (try decode("%")).is_err()
+    assert (try decode("%1x")).is_err()
+    assert (try decode("%C0%AF")).is_err()
+    assert decode("%2B+")? == "++"
+    assert encode("ø +/~*") == "%C3%B8%20%2B%2F~%2A"
+    assert decode(encode("🚲/#%"))? == "🚲/#%"
+    assert serialize_form(parse_form("q=~*")) == "q=%7E*"
+}
+
+test "append preserves existing escaping and replace distinguishes empty and absent" {
+    let pairs = parse_form("q=new+leaf&q=blue%2B")
+    let u = parse_with_params("https://lab.example/?a=%2f#here", pairs)?
+    assert u.as_str() == "https://lab.example/?a=%2f&q=new+leaf&q=blue%2B#here"
+    u.set_pairs(pairs)?
+    assert u.query_pairs() == pairs
+    u.set_pairs([])?
+    assert u.query() == .Some("")
+    u.set_query(.None)?
+    assert u.query().is_none()
+    u.append_pair("x&", "#=+")?
+    assert u.as_str() == "https://lab.example/?x%26=%23%3D%2B#here"
+}

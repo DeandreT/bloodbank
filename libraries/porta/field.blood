@@ -1,0 +1,28 @@
+namespace porta
+
+/// A single field's payload. The enclosing record codec supplies framing.
+@derive(Eq)
+pub enum Field {
+    Text(str),
+    Utf8(Vec<u8>),
+}
+
+@derive(Eq, Show, Copy)
+pub enum Format {
+    Readable, Binary,
+}
+
+pub fn Url.to_field(u: Url, format: Format) -> Field {
+    match format {
+        .Readable => .Text(u.as_str().to_owned()),
+        .Binary => .Utf8(std.bytes.of_str(u.as_str().to_owned())),
+    }
+}
+
+/// Validate both representations as absolute URLs and normalize their spelling.
+pub fn from_field(field: Field) -> Url fails { std.Malformed } {
+    match field {
+        .Text(text) => parse(text)?,
+        .Utf8(bytes) => parse_bytes(bytes)?,
+    }
+}
