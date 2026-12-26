@@ -1,0 +1,292 @@
+namespace hilum
+
+priv fn diagnostic(spec: cli.Spec, move err: cli.ParseError) -> cli.Usage {
+    let message = cli.render_error(spec, err, spec.error_style)
+    let usage = cli.usage(spec, err.cmd())
+    cli.Usage { message, usage, code: 2, kind: .Error { err } }
+}
+
+priv fn field_key(m: Matches, scope: cli.CmdId, id: str) -> cli.ArgId fails { cli.Usage } {
+    let .Some(key) = m.raw.spec.find_arg(scope, id) else {
+        fail cli.refuse("unknown field '$id' in argument rule")
+    }
+    key
+}
+
+priv fn reject_pair(m: Matches, scope: cli.CmdId, left: str, right: str) fails { cli.Usage } {
+    let first = field_key(m, scope, left)?
+    let second = field_key(m, scope, right)?
+    fail diagnostic(m.raw.spec, .Conflict {
+        cmd: scope, first, second, first_flag: left.clone(), second_flag: right.clone(),
+    })
+}
+
+priv fn relations(m: Matches, scope: cli.CmdId, id: str, conflicts: Vec<str>, dependencies: Vec<str>) fails { cli.Usage } {
+    let arg = field_key(m, scope, id)?
+    for other in conflicts {
+        if m.present(scope, other) {
+            reject_pair(m, scope, id, other)?
+        }
+    }
+    for other in dependencies {
+        if !m.present(scope, other) {
+            let required = field_key(m, scope, other)?
+            fail diagnostic(m.raw.spec, .MissingDependency { cmd: scope, arg, flag: id.clone(), required })
+        }
+    }
+}
+
+priv fn check_group(m: Matches, scope: cli.CmdId, g: Group) fails { cli.Usage } {
+    if g.members.is_empty() { fail cli.refuse("empty argument group") }
+    let selected: Option<str> = .None
+    let keys: Vec<cli.ArgId> = []
+    for id in g.members {
+        keys.push(field_key(m, scope, id)?)
+        if !m.present(scope, id) { continue }
+        if selected is .Some(first) && !g.multiple {
+            reject_pair(m, scope, first, id)?
+        }
+        selected = .Some(id.clone())
+    }
+    if selected is .Some(id) {
+        relations(m, scope, id, g.conflicts, g.dependencies)?
+    } else if g.required {
+        for other in g.conflicts {
+            if m.present(scope, other) { return }
+        }
+        let error = diagnostic(m.raw.spec, .MissingRequired { cmd: scope, args: keys })
+        let names = std.text.join(g.members, ", ")
+        error.message = "expected one of: $names\n${error.usage}"
+        fail error
+    }
+}
+
+priv fn check_scope(c: Command, m: Matches, scope: cli.CmdId) fails { cli.Usage } {
+    if branch(c, scope) is .Some(b) && b.policy is .Required && m.child(scope).is_none() {
+        let supplied = if m.external is .Some(ext) { ext.parent == scope } else { false }
+        if !supplied { fail diagnostic(m.raw.spec, .MissingSubcommand { cmd: scope }) }
+    }
+    let missing: Vec<cli.ArgId> = []
+    for f in c.fields {
+        if f.scope != scope || m.suppressed.contains(f.key) { continue }
+        let a = f.arg
+        let required = a.required
+        for rule in a.required_if {
+            if condition_met(m, scope, rule) { required = true }
+        }
+        if m.present(scope, a.id) {
+            if a.range is .Some(bounds) && a.positional {
+                let n = m.occurrences(scope, a.id)
+                if n > 0 && (n < bounds.min.to_u64() || n > bounds.max.to_u64()) {
+                    fail cli.invalid(m.raw, scope, a.id, "$n", "${bounds.min}..=${bounds.max} operands", "")
+                }
+            }
+            relations(m, scope, a.id, a.conflicts, a.dependencies)?
+        } else if required && a.fallback.is_none() && (a.defaults.is_empty() || m.source(scope, a.id).is_none()) {
+            let waived = false
+            for other in a.conflicts {
+                if m.present(scope, other) { waived = true }
+            }
+            if !waived { missing.push(f.key) }
+        }
+    }
+    for item in c.groups {
+        if item.scope == scope { check_group(m, scope, item.group)? }
+    }
+    if !missing.is_empty() {
+        fail diagnostic(m.raw.spec, .MissingRequired { cmd: scope, args: missing })
+    }
+}
+
+/// Resolve symmetric overrides before decoding: discarded environment values
+/// and invalid domain values must never reach the selected field's validator.
+priv fn suppressed(c: Command, raw: cli.Matches, env: Vec<cli.EnvVal>) -> Vec<cli.ArgId> fails { cli.Usage } {
+    let out: Vec<cli.ArgId> = []
+    for f in c.fields {
+        for id in f.arg.overrides {
+            let .Some(other) = c.spec.find_arg(f.scope, id) else {
+                fail cli.refuse("unknown override '$id'")
+            }
+            if other == f.key { fail cli.refuse("use last_wins for '$id'") }
+            let loser: Option<cli.ArgId> = .None
+            for h in raw.hits {
+                if h.arg == f.key { loser = .Some(other) }
+                if h.arg == other { loser = .Some(f.key) }
+            }
+            if loser.is_none() {
+                for field in c.fields {
+                    if field.key != f.key && field.key != other { continue }
+                    if field.arg.env.is_empty() { continue }
+                    for pair in env {
+                        if pair.name == field.arg.env {
+                            loser = if field.key == f.key { .Some(other) } else { .Some(f.key) }
+                        }
+                    }
+                }
+            }
+            if loser is .Some(key) { out.push(key) }
+        }
+    }
+    out
+}
+
+priv fn information(c: Command, raw: cli.Matches) fails { cli.Usage } {
+    for hit in raw.hits {
+        for f in c.fields {
+            if f.key != hit.arg { continue }
+            let action = f.arg.action
+            if action is .Version {
+                fail cli.Usage {
+                    message: c.spec.version.clone(), usage: c.usage(f.scope), code: 0, kind: .Version,
+                }
+            }
+            if action is .Help || action is .HelpLong {
+                let level: cli.HelpLevel = if action is .Help { .Short } else { .Long }
+                fail cli.Usage {
+                    message: c.help(f.scope, level), usage: c.usage(f.scope), code: 0,
+                    kind: .Help { level },
+                }
+            }
+        }
+    }
+}
+
+/// Parse tokens after the executable name, with an explicit environment snapshot.
+pub fn Command.parse_with(c: Command, args: Vec<str>, env: Vec<cli.EnvVal>) -> Matches fails { cli.Usage } {
+    let prepared = if c.scan { prepare(c, args, [])? } else { Prepared {} }
+    finish(c, args, [], env, move prepared)?
+}
+
+/// Match POSIX argv without converting OS values to text.
+pub fn Command.parse_bytes(c: Command, args: [std.bytes.Bytes]) -> Matches fails { cli.Usage } {
+    c.parse_bytes_with(args, [])?
+}
+
+/// Byte arguments take precedence over the supplied text environment.
+pub fn Command.parse_bytes_with(c: Command, args: [std.bytes.Bytes], env: Vec<cli.EnvVal>) -> Matches fails { cli.Usage } {
+    if !c.scan || args.len() == 0 { return finish(c, [], args, env, Prepared {})? }
+    let words: Vec<str> = []
+    let opaque: Vec<bool> = []
+    for arg in args {
+        try {
+            words.push(arg.to_str()?)
+            opaque.push(false)
+        } catch {
+            std.Malformed { at } => {
+                let bytes = arg.view_of()
+                let end = std.bytes.utf8_safe_prefix_len(bytes, at)
+                let prefix = try { std.bytes.to_str(bytes[0..end])? } catch {
+                    std.Malformed { .. } => fail cli.refuse("malformed argument prefix"),
+                }
+                words.push(move prefix)
+                opaque.push(true)
+            },
+        }
+    }
+    let prepared = prepare(c, words, move opaque)?
+    let tokens: Vec<std.bytes.Bytes> = []
+    for i in 0..prepared.args.len() {
+        let original = prepared.positions[i] - 1
+        let token = std.bytes.Bytes.new()
+        if opaque_at(prepared, original) {
+            token.push_bytes(args[original].view_of())
+        } else {
+            token.push_str(prepared.args[i])
+        }
+        tokens.push(move token)
+    }
+    finish(c, [], tokens.view_of(), env, move prepared)?
+}
+
+priv fn finish(c: Command, args: Vec<str>, bytes: [std.bytes.Bytes], env: Vec<cli.EnvVal>, move prepared: Prepared) -> Matches fails { cli.Usage } {
+    for f in c.fields {
+        let a = f.arg
+        if a.parser is .OsPath && (!takes_text(a) || a.arity != 1 || a.range.is_some() || !a.delimiter.is_empty()) {
+            fail cli.refuse("path '${a.id}' requires one unsplit value per occurrence")
+        }
+    }
+    let raw = try {
+        if bytes.len() > 0 {
+            cli.matches_bytes(matching_spec(c), bytes)?
+        } else if c.scan {
+            cli.matches(matching_spec(c), prepared.args)?
+        } else {
+            cli.matches(matching_spec(c), args)?
+        }
+    } catch {
+        u => {
+            if u.kind is .Help { .. } {
+                for item in c.groups {
+                    if u.usage == cli.usage(c.spec, item.scope) {
+                        let notes = group_notes(c, item.scope)
+                        u.message.push(notes)
+                        u.usage.push(notes)
+                        break
+                    }
+                }
+            }
+            fail u
+        },
+    }
+    information(c, raw)?
+    let ignored = suppressed(c, raw, env)?
+    let m = Matches {
+        raw, suppressed: ignored, positions: prepared.positions, external: prepared.external,
+    }
+    let scope = cli.ROOT_CMD
+    loop {
+        for f in c.fields {
+            if f.scope == scope { collect(mut m, f, env, prepared.batches)? }
+        }
+        for f in c.fields {
+            if f.scope == scope { defaults(mut m, f)? }
+        }
+        check_scope(c, m, scope)?
+        let child = cli.chosen(m.raw, scope)
+        if child == scope { break }
+        scope = child
+    }
+    m
+}
+
+/// Pure parsing with no environment.
+pub fn Command.parse(c: Command, args: Vec<str>) -> Matches fails { cli.Usage } {
+    c.parse_with(args, [])?
+}
+
+/// Read only variables named by this command tree.
+pub fn Command.parse_env(c: Command, args: Vec<str>) -> Matches needs { std.sys.Env } fails { cli.Usage } {
+    let env: Vec<cli.EnvVal> = []
+    let seen: Set<str> = Set.new()
+    for f in c.fields {
+        let name = f.arg.env
+        if !name.is_empty() && seen.insert(name.clone()) {
+            if std.sys.Env.var(name) is .Some(v) {
+                env.push(cli.EnvVal { name: name.clone(), value: v.clone() })
+            }
+        }
+    }
+    c.parse_with(args, env)?
+}
+
+/// Decode an annotated record or subcommand enum from UTF-8 arguments.
+pub fn parse<T: cli.Command>(args: Vec<str>) -> T fails { cli.Usage } {
+    cli.parse<T>(args)?
+}
+
+/// Decode with the active Env provider, retaining the native match record.
+pub struct Parsed<T> {
+    pub value: T,
+    pub matches: cli.Matches,
+}
+
+pub fn parse_env<T: cli.Command>() -> Parsed<T> needs { std.sys.Env } fails { cli.Usage } {
+    let matches = cli.match_env_bytes(cli.describe<T>(""))?
+    let value = cli.Command.decode<T>(matches, cli.ROOT_CMD)?
+    Parsed { value, matches }
+}
+
+/// Use OsPath or RawOperand fields to retain arbitrary POSIX operand bytes.
+pub fn parse_bytes<T: cli.Command>(args: [std.bytes.Bytes]) -> T fails { cli.Usage } {
+    cli.parse_bytes<T>(args)?
+}

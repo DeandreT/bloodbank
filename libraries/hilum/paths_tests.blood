@@ -1,0 +1,144 @@
+namespace hilum
+
+priv fn shipment() -> Command {
+    let c = Command.new(cli.Header { name: "parcel" })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "destination", short: "d", scope: .Global, parser: .OsPath,
+        env: "OUT_DIR", fallback: .Some("queue"), conflicts: ["discard"],
+    })
+    c.arg(cli.ROOT_CMD, Arg { id: "discard", action: .SetTrue })
+    c.arg(cli.ROOT_CMD, Arg { id: "private", scope: .Local, parser: .OsPath })
+    let send = c.sub(cli.ROOT_CMD, "send", ["ship"], "Dispatch a parcel")
+    c.arg(send, Arg { id: "label", parser: .Text })
+    c.arg(send, Arg { id: "tag", range: .Some(CountRange { max: 2 }) })
+    c.children(cli.ROOT_CMD, .Required, ChildOptions { infer: true })
+    c
+}
+
+priv fn opaque_path(prefix: str) -> std.bytes.Bytes {
+    let b = bytes_of(prefix)
+    b.push_byte(255)
+    b.push_str("/blue")
+    b
+}
+
+priv fn path_error(c: Command, args: Vec<std.bytes.Bytes>) -> cli.Usage fails { cli.Usage } {
+    let error: Option<cli.Usage> = try {
+        let _ = c.parse_bytes(args.view_of())?
+        .None
+    } catch {
+        u => .Some(u),
+    }
+    let .Some(u) = error else { fail cli.refuse("expected a rejected argument vector") }
+    u
+}
+
+test "an inherited POSIX destination overrides the environment under a child" {
+    let c = shipment()
+    let args: Vec<std.bytes.Bytes> = [
+        bytes_of("send"), bytes_of("--destination"), opaque_path("dock/"),
+    ]
+    let m = c.parse_bytes_with(args.view_of(), [cli.EnvVal { name: "OUT_DIR", value: "env" }])?
+    assert m.child(cli.ROOT_CMD).is_some()
+    assert m.source(cli.ROOT_CMD, "destination") is .Some(.CommandLine)
+    let path = m.path(cli.ROOT_CMD, "destination") ?? std.path.OsPath.new()
+    assert path.eq_bytes(args[2].view_of())
+    assert m.occurrences(cli.ROOT_CMD, "destination") == 1
+    assert m.values(cli.ROOT_CMD, "destination").is_empty()
+    let rejected = try {
+        let _ = m.read<str>(cli.ROOT_CMD, "destination")?
+        false
+    } catch {
+        u => u.kind is .Error { err: .InvalidValue { .. } },
+    }
+    assert rejected
+}
+
+test "byte options retain their original tokens across inference and range compaction" {
+    let c = shipment()
+    let args: Vec<std.bytes.Bytes> = [
+        bytes_of("se"), bytes_of("--tag"), bytes_of("a"), bytes_of("b"),
+        opaque_path("--destination="), bytes_of("--label=ordinary"),
+    ]
+    let m = c.parse_bytes(args.view_of())?
+    let send = m.child(cli.ROOT_CMD) ?? cli.ROOT_CMD
+    assert m.values(send, "tag") == ["a", "b"]
+    assert m.values(send, "label") == ["ordinary"]
+    assert m.indices(cli.ROOT_CMD, "destination") == [5]
+    let path = m.path(cli.ROOT_CMD, "destination") ?? std.path.OsPath.new()
+    assert path.eq_bytes(opaque_path("").view_of())
+}
+
+test "raw values enforce conflicts in either order and respect local scope" {
+    let c = shipment()
+    let a = path_error(c, [bytes_of("send"), opaque_path("-d"), bytes_of("--discard")])?
+    assert a.kind is .Error { err: .Conflict { .. } }
+    let b = path_error(c, [bytes_of("--discard"), bytes_of("ship"), bytes_of("-d"), opaque_path("")])?
+    assert b.kind is .Error { err: .Conflict { .. } }
+    let local = path_error(c, [bytes_of("send"), opaque_path("--private=")])?
+    assert local.kind is .Error { err: .UnknownFlag { .. } }
+}
+
+test "malformed text, option names and compacted text values produce usage errors" {
+    let c = shipment()
+    let text = path_error(c, [bytes_of("send"), bytes_of("--label"), opaque_path("dock/")])?
+    assert text.code == 2
+    assert text.kind is .Error { err: .Custom { .. } }
+    assert text.message.contains("UTF-8")
+    assert text.message.contains("0xff")
+    assert path_error(c, [bytes_of("send"), opaque_path("--label=")])?.code == 2
+    assert path_error(c, [bytes_of("send"), opaque_path("--destination")])?.code == 2
+    assert path_error(c, [bytes_of("send"), bytes_of("--tag"), bytes_of("blue"), opaque_path("dock/")])?.code == 2
+}
+
+test "path fallbacks retain explicit origin and valid UTF-8 spellings" {
+    let c = shipment()
+    let args: Vec<std.bytes.Bytes> = [bytes_of("send")]
+    let m = c.parse_bytes_with(args.view_of(), [cli.EnvVal { name: "OUT_DIR", value: "é" }])?
+    assert m.source(cli.ROOT_CMD, "destination") is .Some(.Environment)
+    assert m.paths(cli.ROOT_CMD, "destination")[0].eq_bytes("é")
+    assert m.values(cli.ROOT_CMD, "destination") == ["é"]
+    let d = c.parse_bytes(args.view_of())?
+    assert d.source(cli.ROOT_CMD, "destination") is .Some(.Default)
+    assert d.paths(cli.ROOT_CMD, "destination")[0].eq_bytes("queue")
+    assert !d.present(cli.ROOT_CMD, "destination")
+    let t = c.parse(["send", "--destination=é"])?
+    assert t.paths(cli.ROOT_CMD, "destination")[0].eq_bytes("é")
+}
+
+test "raw operands do not collide with literal escapes or the replacement character" {
+    let c = Command.new(cli.Header { name: "shelf" })
+    c.arg(cli.ROOT_CMD, Arg { id: "items", positional: true, action: .Append, parser: .OsPath })
+    let args: Vec<std.bytes.Bytes> = [
+        bytes_of("--"), opaque_path(""), bytes_of("\\xff/blue"), bytes_of("�/blue"), bytes_of("%FF/blue"),
+    ]
+    let m = c.parse_bytes(args.view_of())?
+    let paths = m.paths(cli.ROOT_CMD, "items")
+    assert paths.len() == 4
+    for i in 0..paths.len() { assert paths[i].eq_bytes(args[i + 1].view_of()) }
+    assert m.values(cli.ROOT_CMD, "items").is_empty()
+}
+
+test "path overrides keep the last bytes and reject embedded NUL" {
+    let c = Command.new(cli.Header { name: "shelf" })
+    c.arg(cli.ROOT_CMD, Arg { id: "output", parser: .OsPath, last_wins: true })
+    let args: Vec<std.bytes.Bytes> = [bytes_of("--output=first"), opaque_path("--output=last")]
+    let m = c.parse_bytes(args.view_of())?
+    let paths = m.paths(cli.ROOT_CMD, "output")
+    assert paths.len() == 1
+    assert paths[0].eq_bytes(opaque_path("last").view_of())
+    let bad = bytes_of("bad")
+    bad.push_byte(0)
+    assert path_error(c, [bytes_of("--output"), bad])?.kind is .Error { err: .InvalidValue { .. } }
+}
+
+test "an incomplete multibyte sequence stays part of the path after a child name" {
+    let c = shipment()
+    let name = bytes_of("send")
+    name.push_byte(226)
+    name.push_byte(130)
+    let args: Vec<std.bytes.Bytes> = [bytes_of("send"), bytes_of("-d"), name]
+    let m = c.parse_bytes(args.view_of())?
+    let path = m.path(cli.ROOT_CMD, "destination") ?? std.path.OsPath.new()
+    assert path.eq_bytes(args[2].view_of())
+}
