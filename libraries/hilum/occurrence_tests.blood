@@ -1,0 +1,200 @@
+namespace hilum
+
+priv fn bundles() -> Command {
+    let c = Command.new(cli.Header { name: "bundle" })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "pair", short: "p", action: .Append, range: .Some(CountRange { max: 3 }),
+        delimiter: ",", env: "PAIRS", fallback: .Some("left,right"),
+    })
+    c.arg(cli.ROOT_CMD, Arg { id: "mode", action: .Append, default_missing: "auto", delimiter: "," })
+    c
+}
+
+test "ranged occurrences keep unequal widths in either order" {
+    let c = bundles()
+    let m = c.parse(["--pair", "a", "b", "--pair", "c"])?
+    assert m.value_groups(cli.ROOT_CMD, "pair") == [["a", "b"], ["c"]]
+    assert m.occurrences(cli.ROOT_CMD, "pair") == 2
+    assert m.indices(cli.ROOT_CMD, "pair") == [2, 5]
+    assert m.values(cli.ROOT_CMD, "pair") == ["a", "b", "c"]
+    let n = c.parse(["--pair", "a", "--pair", "b", "c"])?
+    assert n.value_groups(cli.ROOT_CMD, "pair") == [["a"], ["b", "c"]]
+    assert n.values(cli.ROOT_CMD, "pair") == m.values(cli.ROOT_CMD, "pair")
+    assert n.indices(cli.ROOT_CMD, "pair") == [2, 4]
+}
+
+test "delimiters expand within their occurrence and preserve empty pieces" {
+    let c = bundles()
+    let m = c.parse(["-pa,,b", "c", "d", "--mode", "--pair=x,", "--mode=,fast"])?
+    assert m.value_groups(cli.ROOT_CMD, "pair") == [["a", "", "b", "c", "d"], ["x", ""]]
+    assert m.values(cli.ROOT_CMD, "pair") == ["a", "", "b", "c", "d", "x", ""]
+    assert m.indices(cli.ROOT_CMD, "pair") == [1, 5]
+    assert m.value_groups(cli.ROOT_CMD, "mode") == [["auto"], ["", "fast"]]
+    assert m.indices(cli.ROOT_CMD, "mode") == [4, 6]
+}
+
+test "absence and resolved fallback groups leave command line counts unchanged" {
+    let c = bundles()
+    let m = c.parse([])?
+    assert m.value_groups(cli.ROOT_CMD, "mode").is_empty()
+    assert m.value_groups(cli.ROOT_CMD, "pair") == [["left", "right"]]
+    assert m.source(cli.ROOT_CMD, "pair") is .Some(.Default)
+    assert m.indices(cli.ROOT_CMD, "pair").is_empty()
+    let n = c.parse_with([], [cli.EnvVal { name: "PAIRS", value: ",x" }])?
+    assert n.value_groups(cli.ROOT_CMD, "pair") == [["", "x"]]
+    assert n.source(cli.ROOT_CMD, "pair") is .Some(.Environment)
+    assert n.occurrences(cli.ROOT_CMD, "pair") == 0
+}
+
+test "fixed arity groups normalize values without changing slot indices" {
+    let c = Command.new(cli.Header { name: "palette" })
+    let mix = c.sub(cli.ROOT_CMD, "mix", [], "Mix colors")
+    c.arg(mix, Arg {
+        id: "color", action: .Append, arity: 2, delimiter: ",",
+        parser: .Choices { names: ["Red", "Blue"], ignore_case: true },
+    })
+    let m = c.parse(["mix", "--color=red", "blue,RED", "--color", "BLUE", "red"])?
+    assert m.value_groups(mix, "color") == [["Red", "Blue", "Red"], ["Blue", "Red"]]
+    assert m.indices(mix, "color") == [3, 3, 6, 6]
+    assert m.occurrences(mix, "color") == 2
+    assert m.value_groups(cli.ROOT_CMD, "color").is_empty()
+}
+
+test "last wins validates only the selected group and keeps input positions" {
+    let c = Command.new(cli.Header { name: "sizes" })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "width", last_wins: true, range: .Some(CountRange { max: 2 }), parser: .Unsigned {},
+    })
+    let m = c.parse(["--width=broken", "--width", "1", "2"])?
+    assert m.value_groups(cli.ROOT_CMD, "width") == [["1", "2"]]
+    assert m.occurrences(cli.ROOT_CMD, "width") == 2
+    assert m.indices(cli.ROOT_CMD, "width") == [1, 3]
+}
+
+test "inherited ranged path groups preserve raw attached and detached bytes" {
+    let c = Command.new(cli.Header { name: "shelf" })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "file", short: "f", action: .Append, parser: .OsPath, delimiter: ",",
+        range: .Some(CountRange { max: 3 }),
+    })
+    let _ = c.sub(cli.ROOT_CMD, "put", [], "Store files")
+    let args: Vec<std.bytes.Bytes> = [
+        bytes_of("put"), opaque_path("-f"), bytes_of("a,,b"), opaque_path("z"),
+        bytes_of("--file"), opaque_path("q"),
+    ]
+    let m = c.parse_bytes(args.view_of())?
+    let rows = m.path_groups(cli.ROOT_CMD, "file")
+    assert rows.len() == 2
+    assert rows[0].len() == 5
+    assert rows[0][0].eq_bytes(opaque_path("").view_of())
+    assert rows[0][1].eq_bytes("a")
+    assert rows[0][2].eq_bytes("")
+    assert rows[0][3].eq_bytes("b")
+    assert rows[0][4].eq_bytes(args[3].view_of())
+    assert rows[1].len() == 1
+    assert rows[1][0].eq_bytes(args[5].view_of())
+    assert m.paths(cli.ROOT_CMD, "file").len() == 6
+    assert m.value_groups(cli.ROOT_CMD, "file").is_empty()
+    assert m.indices(cli.ROOT_CMD, "file") == [2, 6]
+    assert m.occurrences(cli.ROOT_CMD, "file") == 2
+}
+
+test "fixed path groups preserve raw extra slots and optional values" {
+    let c = Command.new(cli.Header { name: "shelf" })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "file", action: .Append, parser: .OsPath, arity: 2, default_missing: "here",
+    })
+    let args: Vec<std.bytes.Bytes> = [bytes_of("--file"), opaque_path("--file=x"), opaque_path("y")]
+    let m = c.parse_bytes(args.view_of())?
+    let rows = m.path_groups(cli.ROOT_CMD, "file")
+    assert rows.len() == 2
+    assert rows[0].len() == 1
+    assert rows[0][0].eq_bytes("here")
+    assert rows[1].len() == 2
+    assert rows[1][0].eq_bytes(opaque_path("x").view_of())
+    assert rows[1][1].eq_bytes(args[2].view_of())
+    assert m.indices(cli.ROOT_CMD, "file") == [1, 3, 3]
+    let text = c.parse(["--file=a", "b", "--file"])?
+    assert text.value_groups(cli.ROOT_CMD, "file") == [["a", "b"], ["here"]]
+}
+
+priv fn utility(negate: bool) -> Command {
+    let c = Command.new(cli.Header { name: "index" })
+    c.arg(cli.ROOT_CMD, Arg { id: "input", required: true, parser: .OsPath })
+    c.arg(cli.ROOT_CMD, Arg { id: "quiet", action: .SetTrue, conflicts: ["verbose"] })
+    c.arg(cli.ROOT_CMD, Arg { id: "verbose", action: .SetTrue })
+    let info = c.sub(cli.ROOT_CMD, "info", ["show"], "Inspect a record")
+    c.arg(info, Arg { id: "id", required: true, parser: .Unsigned { low: 1 } })
+    c.children(cli.ROOT_CMD, .Optional, ChildOptions { negate_requirements: negate, infer: true })
+    c
+}
+
+test "only a selected utility child waives the parent input" {
+    let c = utility(true)
+    assert stop(c, []).message.contains("--input")
+    assert stop(c, ["info"]).message.contains("--id")
+    let m = c.parse(["info", "--id", "7"])?
+    let info = m.child(cli.ROOT_CMD) ?? cli.ROOT_CMD
+    assert m.read<u64>(info, "id")? == 7
+    assert m.source(cli.ROOT_CMD, "input").is_none()
+    assert stop(utility(false), ["info", "--id", "7"]).message.contains("--input")
+    assert c.parse(["--input=map"])?.child(cli.ROOT_CMD).is_none()
+}
+
+test "utility aliases and inferred names retain child validation and explicit conflicts" {
+    let c = utility(true)
+    assert stop(c, ["show", "--id=0"]).kind is .Error { err: .InvalidValue { .. } }
+    assert stop(c, ["--quiet", "in", "--verbose", "--id=7"]).kind is .Error { err: .Conflict { .. } }
+    let args: Vec<std.bytes.Bytes> = [bytes_of("info"), bytes_of("--id=7"), opaque_path("--input=")]
+    let m = c.parse_bytes(args.view_of())?
+    assert m.path_groups(cli.ROOT_CMD, "input")[0][0].eq_bytes(opaque_path("").view_of())
+    let only: Vec<std.bytes.Bytes> = [bytes_of("show"), bytes_of("--id=8")]
+    assert c.parse_bytes(only.view_of())?.child(cli.ROOT_CMD).is_some()
+}
+
+test "parent group requirements can be waived while exclusivity stays active" {
+    let c = utility(true)
+    c.arg(cli.ROOT_CMD, Arg { id: "day", action: .SetTrue })
+    c.arg(cli.ROOT_CMD, Arg { id: "night", action: .SetTrue })
+    c.group(cli.ROOT_CMD, Group { members: ["day", "night"], required: true })
+    let note = "exactly one of <day | night>"
+    assert c.help(cli.ROOT_CMD, .Long).split(note).len() == 2
+    let root = stop(c, ["--help"])
+    assert root.kind is .Help { .. }
+    assert root.message.split(note).len() == 2
+    assert root.usage.split(note).len() == 2
+    let child = stop(c, ["info", "--help"])
+    assert child.kind is .Help { .. }
+    assert !child.message.contains(note) && !child.usage.contains(note)
+    assert stop(c, ["--input=x"]).kind is .Error { err: .MissingRequired { .. } }
+    assert c.parse(["info", "--id=7"])?.child(cli.ROOT_CMD).is_some()
+    assert stop(c, ["info", "--day", "--night", "--id=7"]).kind is .Error { err: .Conflict { .. } }
+}
+
+test "a utility child waives dependencies only in its immediate parent" {
+    let c = utility(true)
+    c.arg(cli.ROOT_CMD, Arg { id: "cache", action: .SetTrue, dependencies: ["directory"] })
+    c.arg(cli.ROOT_CMD, Arg { id: "directory" })
+    assert stop(c, ["--input=x", "--cache"]).kind is .Error { err: .MissingDependency { .. } }
+    assert c.parse(["--cache", "info", "--id=1"])?.child(cli.ROOT_CMD).is_some()
+    let edit = c.sub(cli.ROOT_CMD, "edit", [], "Edit a record")
+    c.arg(edit, Arg { id: "record", required: true })
+    let _ = c.sub(edit, "save", [], "Save the record")
+    assert stop(c, ["edit", "save"]).message.contains("--record")
+}
+
+test "byte input retains text groups alongside split path defaults" {
+    let c = bundles()
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "search", parser: .OsPath, delimiter: ":", fallback: .Some("one:two:"),
+    })
+    let args: Vec<std.bytes.Bytes> = [bytes_of("--pair=a"), bytes_of("b,c"), bytes_of("--pair=d")]
+    let m = c.parse_bytes(args.view_of())?
+    assert m.value_groups(cli.ROOT_CMD, "pair") == [["a", "b", "c"], ["d"]]
+    assert m.value_groups(cli.ROOT_CMD, "search") == [["one", "two", ""]]
+    let rows = m.path_groups(cli.ROOT_CMD, "search")
+    assert rows.len() == 1
+    assert rows[0].len() == 3
+    assert rows[0][2].eq_bytes("")
+    assert m.occurrences(cli.ROOT_CMD, "search") == 0
+}

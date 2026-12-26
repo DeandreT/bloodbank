@@ -1,0 +1,120 @@
+namespace hilum
+
+priv struct Origin {
+    priv scope: cli.CmdId,
+    priv id: str,
+    priv count: u64,
+    priv indices: Vec<u64>,
+}
+
+priv fn selected_scope(m: Matches, parent: cli.CmdId) -> cli.CmdId {
+    for pair in m.route {
+        if pair.0 == parent { return pair.1 }
+    }
+    cli.chosen(m.raw, parent)
+}
+
+/// Only a surviving choice can waive a sibling's requirement or default.
+/// Incoming hits outrank retained choices; the last incoming hit wins.
+priv fn update_overrides(c: Command, mut m: Matches, old: Matches, scope: cli.CmdId) fails { cli.Usage } {
+    let pairs: Vec<(cli.ArgId, cli.ArgId)> = []
+    let order: Vec<cli.ArgId> = []
+    for f in c.fields {
+        if f.scope != scope { continue }
+        for id in f.arg.overrides {
+            let .Some(other) = c.spec.find_arg(scope, id) else { fail cli.refuse("unknown override '$id'") }
+            if other == f.key { fail cli.refuse("use last_wins for '$id'") }
+            pairs.push((f.key, other))
+        }
+        if old.present(scope, f.arg.id) { order.push(f.key) }
+    }
+    if pairs.is_empty() { return }
+    for hit in m.raw.hits { order.push(hit.arg) }
+    let i = order.len()
+    while i > 0 {
+        i -= 1
+        let winner = order[i]
+        if m.suppressed.contains(winner) { continue }
+        for pair in pairs {
+            if pair.0 == winner && !m.suppressed.contains(pair.1) { m.suppressed.push(pair.1) }
+            if pair.1 == winner && !m.suppressed.contains(pair.0) { m.suppressed.push(pair.0) }
+        }
+    }
+}
+
+priv fn inherit_scope(c: Command, mut m: Matches, old: Matches, scope: cli.CmdId) fails { cli.Usage } {
+    update_overrides(c, mut m, old, scope)?
+    for f in c.fields {
+        if f.scope != scope || m.suppressed.contains(f.key) { continue }
+        let id = f.arg.id
+        if cli.count_hits(m.raw, scope, id) > 0 { continue }
+        // Recompute defaults only after every explicit choice is available.
+        for entry in old.entries {
+            if entry.scope != scope || entry.id != id || entry.source == Source.Default { continue }
+            m.entries.push(entry.clone())
+            m.retained.push(Origin {
+                scope, id: id.clone(), count: old.occurrences(scope, id), indices: old.indices(scope, id),
+            })
+            break
+        }
+    }
+    if m.child(scope).is_some() { return }
+    if m.external is .Some(ext) && ext.parent == scope { return }
+    let action = cli.chosen(m.raw, scope)
+    if action != scope {
+        for field in c.fields {
+            if field.scope == action && cli.count_hits(m.raw, action, field.arg.id) > 0 { return }
+        }
+    }
+    if old.child(scope) is .Some(child) {
+        m.route.push((scope, child))
+    } else if old.external is .Some(ext) && ext.parent == scope {
+        m.external = .Some(ext.clone())
+    } else if action == scope {
+        // A retained parent may have selected its own unnamed action.
+        for pair in c.unnamed {
+            if pair.0 == scope && selected_scope(old, scope) == pair.1 { m.route.push(pair) }
+        }
+    }
+}
+
+/// Replace supplied fields on matches from this same command declaration.
+/// Errors and informational exits leave the caller's matches intact.
+pub fn Command.update(c: Command, mut current: Matches, args: Vec<str>) fails { cli.Usage } {
+    if args.is_empty() { return }
+    let parent = cli.ROOT_CMD
+    while current.child(parent) is .Some(child) {
+        let name = current.raw.spec.command_name(child)
+        if c.spec.find_child(parent, name) != .Some(child) {
+            fail cli.refuse("the selected child belongs to another command")
+        }
+        parent = child
+    }
+    let prepared = if c.scan { prepare(c, args, [], [])? } else { Prepared {} }
+    let next = finish(c, args, [], [], move prepared, .Some(current.clone()))?
+    let _ = std.mem.replace(mut current, move next)
+}
+
+/// Dispatch a complete text argv by its POSIX executable basename.
+/// The declared program name accepts normal commands; aliases select children.
+pub fn Command.parse_multicall(c: Command, argv: Vec<str>) -> Matches fails { cli.Usage } {
+    if argv.is_empty() { fail cli.refuse("expected an executable name") }
+    let parts = argv[0].split("/")
+    let name = parts[parts.len() - 1]
+    if name.is_empty() || name == "." || name == ".." {
+        fail cli.refuse("expected an executable basename")
+    }
+    if name == c.spec.command_name(cli.ROOT_CMD) {
+        return c.parse(argv.slice(1, argv.len()))?
+    }
+    let .Some(child) = c.spec.find_child(cli.ROOT_CMD, name) else {
+        fail diagnostic(c.spec, .UnknownSubcommand { cmd: cli.ROOT_CMD, name: name.clone() })
+    }
+    let canonical = c.spec.command_name(child)
+    if canonical.starts_with("-") || canonical.is_empty() {
+        fail cli.refuse("expected a child command name")
+    }
+    let words: Vec<str> = [canonical.to_owned()]
+    for i in 1..argv.len() { words.push(argv[i].clone()) }
+    c.parse(words)?
+}

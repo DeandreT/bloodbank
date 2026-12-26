@@ -8,6 +8,8 @@ priv struct Entry {
     priv id: str,
     priv source: Source,
     priv values: Vec<str>,
+    // Exclusive offsets after splitting and normalization.
+    priv ends: Vec<u64>,
     priv paths: Vec<std.path.OsPath> = [],
 }
 
@@ -16,12 +18,14 @@ pub struct Matches {
     priv entries: Vec<Entry> = [],
     priv positions: Vec<u64> = [],
     priv suppressed: Vec<cli.ArgId> = [],
+    priv retained: Vec<Origin> = [],
+    priv route: Vec<(cli.CmdId, cli.CmdId)> = [],
     pub external: Option<External> = .None,
 }
 
 /// Immediate child, or none when the command ran its own action.
 pub fn Matches.child(m: Matches, scope: cli.CmdId) -> Option<cli.CmdId> {
-    let next = cli.chosen(m.raw, scope)
+    let next = selected_scope(m, scope)
     if next == scope || m.raw.spec.command_name(next).is_empty() { .None } else { .Some(next) }
 }
 
@@ -43,6 +47,38 @@ pub fn Matches.values(m: Matches, scope: cli.CmdId, id: str) -> Vec<str> {
         if e.scope == scope && e.id == id { return e.values.clone() }
     }
     []
+}
+
+/// Selected values grouped by occurrence. A fallback contributes one group.
+pub fn Matches.value_groups(m: Matches, scope: cli.CmdId, id: str) -> Vec<Vec<str>> {
+    let groups: Vec<Vec<str>> = []
+    for e in m.entries {
+        if e.scope != scope || e.id != id || e.values.is_empty() { continue }
+        let start: u64 = 0
+        for end in e.ends {
+            groups.push(e.values.slice(start, end))
+            start = end
+        }
+        break
+    }
+    groups
+}
+
+/// Lossless groups, including occurrences containing non-UTF-8 paths.
+pub fn Matches.path_groups(m: Matches, scope: cli.CmdId, id: str) -> Vec<Vec<std.path.OsPath>> {
+    let groups: Vec<Vec<std.path.OsPath>> = []
+    for e in m.entries {
+        if e.scope != scope || e.id != id || e.paths.is_empty() { continue }
+        let start: u64 = 0
+        for end in e.ends {
+            let row: Vec<std.path.OsPath> = []
+            for i in start..end { row.push(std.path.OsPath.from_bytes(e.paths[i].view_of())) }
+            groups.push(move row)
+            start = end
+        }
+        break
+    }
+    groups
 }
 
 /// All resolved OS values in argument order, with the original bytes intact.
@@ -68,10 +104,16 @@ pub fn Matches.path(m: Matches, scope: cli.CmdId, id: str) -> Option<std.path.Os
 }
 
 pub fn Matches.occurrences(m: Matches, scope: cli.CmdId, id: str) -> u64 {
+    for prior in m.retained {
+        if prior.scope == scope && prior.id == id { return prior.count }
+    }
     cli.count_hits(m.raw, scope, id)
 }
 
 pub fn Matches.indices(m: Matches, scope: cli.CmdId, id: str) -> Vec<u64> {
+    for prior in m.retained {
+        if prior.scope == scope && prior.id == id { return prior.indices.clone() }
+    }
     let indices = cli.hit_arg_nos(m.raw, scope, id)
     for i in 0..indices.len() {
         let n = indices[i]
@@ -173,9 +215,7 @@ priv fn resolved(m: cli.Matches, f: Field, source: Source, move words: Vec<str>)
         return [if enabled { "true" } else { "false" }]
     }
     let out: Vec<str> = []
-    let width = a.arity.to_u64()
-    let start = if a.last_wins && a.range.is_none() && width > 0 && words.len() > width { words.len() - width } else { 0 }
-    for i in start..words.len() {
+    for i in 0..words.len() {
         if a.delimiter.is_empty() {
             out.push(normalize(m, f, words[i])?)
         } else {
@@ -198,7 +238,22 @@ priv fn condition_met(m: Matches, scope: cli.CmdId, condition: When) -> bool {
     true
 }
 
-priv fn store_paths(mut m: Matches, f: Field, source: Source, move paths: Vec<std.path.OsPath>) fails { cli.Usage } {
+priv fn append_path(mut paths: Vec<std.path.OsPath>, move path: std.path.OsPath, delimiter: str) {
+    if delimiter.is_empty() {
+        paths.push(move path)
+        return
+    }
+    let bytes = path.view_of()
+    let start: u64 = 0
+    loop {
+        let end = std.bytes.find(bytes, start, bytes.len(), delimiter)
+        paths.push(std.path.OsPath.from_bytes(bytes[start..end]))
+        if end == bytes.len() { break }
+        start = end + delimiter.len()
+    }
+}
+
+priv fn store_paths(mut m: Matches, f: Field, source: Source, move paths: Vec<std.path.OsPath>, move ends: Vec<u64>) fails { cli.Usage } {
     if paths.is_empty() { return }
     let values: Vec<str> = []
     for path in paths {
@@ -212,19 +267,21 @@ priv fn store_paths(mut m: Matches, f: Field, source: Source, move paths: Vec<st
     }
     // Never present a partially decoded list through a text accessor.
     if values.len() != paths.len() { values.clear() }
-    m.entries.push(Entry { scope: f.scope, id: f.arg.id.clone(), source, values, paths })
+    m.entries.push(Entry { scope: f.scope, id: f.arg.id.clone(), source, values, paths, ends })
 }
 
 priv fn store(mut m: Matches, f: Field, source: Source, move words: Vec<str>) fails { cli.Usage } {
     if f.arg.parser is .OsPath {
         let paths: Vec<std.path.OsPath> = []
-        for word in words { paths.push(std.path.OsPath.from_str(word)) }
-        store_paths(mut m, f, source, move paths)?
+        for word in words { append_path(mut paths, std.path.OsPath.from_str(word), f.arg.delimiter) }
+        let ends: Vec<u64> = [paths.len()]
+        store_paths(mut m, f, source, move paths, move ends)?
         return
     }
     let values = resolved(m.raw, f, source, move words)?
     if !values.is_empty() {
-        m.entries.push(Entry { scope: f.scope, id: f.arg.id.clone(), source, values })
+        let ends: Vec<u64> = [values.len()]
+        m.entries.push(Entry { scope: f.scope, id: f.arg.id.clone(), source, values, ends })
     }
 }
 
@@ -252,24 +309,59 @@ priv fn collect(mut m: Matches, f: Field, env: Vec<cli.EnvVal>, batches: Vec<Bat
     if count > 0 {
         if a.parser is .OsPath {
             let paths: Vec<std.path.OsPath> = []
+            let ends: Vec<u64> = []
+            let batch: u64 = 0
             for hit in m.raw.hits {
                 if hit.arg != f.key { continue }
-                if a.last_wins { paths.clear() }
-                paths.push(hit.os_path())
+                if a.last_wins { paths.clear(); ends.clear() }
+                append_path(mut paths, hit.os_path(), a.delimiter)
+                if !a.positional && (a.range.is_some() || a.arity > 1) {
+                    while batch < batches.len() && batches[batch].key != f.key { batch += 1 }
+                    if batch == batches.len() { fail cli.refuse("missing path group for '${a.id}'") }
+                    for path in batches[batch].extra {
+                        append_path(mut paths, std.path.OsPath.from_bytes(path.view_of()), a.delimiter)
+                    }
+                    batch += 1
+                }
+                ends.push(paths.len())
             }
-            store_paths(mut m, f, .CommandLine, move paths)?
+            store_paths(mut m, f, .CommandLine, move paths, move ends)?
             return
         }
-        let words = cli.texts(m.raw, f.scope, a.id)
+        if !takes_text(a) {
+            let words = cli.texts(m.raw, f.scope, a.id)
+            store(mut m, f, .CommandLine, move words)?
+            return
+        }
+        let groups: Vec<Vec<str>> = []
         if a.range.is_some() && !a.positional {
-            words.clear()
             for batch in batches {
                 if batch.key != f.key { continue }
-                if a.last_wins { words.clear() }
-                for word in batch.words { words.push(word.clone()) }
+                groups.push(batch.words.clone())
+            }
+        } else {
+            let words = cli.texts(m.raw, f.scope, a.id)
+            // Fixed-arity slots share the hit's argument number. A bare
+            // optional occurrence may have only its missing-value default.
+            let indices = cli.hit_arg_nos(m.raw, f.scope, a.id)
+            let start: u64 = 0
+            while start < words.len() {
+                let end = start + 1
+                while end < indices.len() && indices[end] == indices[start] { end += 1 }
+                groups.push(words.slice(start, end))
+                start = end
             }
         }
-        store(mut m, f, .CommandLine, move words)?
+        if groups.len() != count { fail cli.refuse("invalid occurrence widths for '${a.id}'") }
+        let values: Vec<str> = []
+        let ends: Vec<u64> = []
+        let first = if a.last_wins { count - 1 } else { 0 }
+        for i in first..count {
+            let row = resolved(m.raw, f, .CommandLine, groups[i].clone())?
+            for word in row { values.push(word.clone()) }
+            ends.push(values.len())
+        }
+        m.entries.push(Entry { scope: f.scope, id: a.id.clone(), source: .CommandLine, values, ends })
         return
     }
     if !a.env.is_empty() {

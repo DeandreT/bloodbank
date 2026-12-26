@@ -37,6 +37,8 @@ pub enum Children { Required, Optional }
 pub struct ChildOptions {
     pub infer: bool = false,
     pub external: bool = false,
+    /// A selected child may run without the parent's required arguments.
+    pub negate_requirements: bool = false,
 }
 
 @derive(Copy)
@@ -129,6 +131,7 @@ priv struct Branch {
     priv policy: Children,
     priv infer: bool,
     priv external: bool,
+    priv negate_requirements: bool,
 }
 
 pub fn Command.new(header: cli.Header) -> Command {
@@ -147,7 +150,10 @@ pub fn Command.sub(mut c: Command, parent: cli.CmdId, move name: str, move alias
 /// Set the child policy once per parent. Exact names and aliases win over prefixes.
 pub fn Command.children(mut c: Command, parent: cli.CmdId, policy: Children, options: ChildOptions) {
     if policy is .Optional || options.external { let _ = c.optional_sub(parent) }
-    c.policies.push(Branch { parent, policy, infer: options.infer, external: options.external })
+    c.policies.push(Branch {
+        parent, policy, infer: options.infer, external: options.external,
+        negate_requirements: options.negate_requirements,
+    })
     c.scan = true
 }
 
@@ -219,21 +225,36 @@ priv fn register(mut spec: cli.Spec, scope: cli.CmdId, a: Arg, cardinality: cli.
 
 /// Declare fields in positional order, with a repeating positional last.
 pub fn Command.arg(mut c: Command, scope: cli.CmdId, move a: Arg) {
-    if a.scope is .Local || a.range.is_some() { c.scan = true }
+    if a.scope is .Local || a.range.is_some() || (a.parser is .OsPath && a.arity > 1) { c.scan = true }
     let key = register(mut c.spec, scope, a, kind(a))
     c.fields.push(Field { scope, arg: a, key })
 }
 
 /// A later declaration can make an earlier required scalar conditional.
 /// Keep argument ids stable by registering in the same order for matching.
-priv fn matching_spec(c: Command) -> cli.Spec {
+priv fn matching_spec(c: Command, prior: Option<Matches>) -> cli.Spec {
     let deferred: Vec<cli.ArgId> = []
     for f in c.fields {
+        if prior.is_some() && kind(f.arg) is .One {
+            // Validate the merged field set, including any retained value.
+            deferred.push(f.key)
+        } else if branch(c, f.scope) is .Some(b) && b.negate_requirements && kind(f.arg) is .One {
+            deferred.push(f.key)
+        }
         for id in f.arg.overrides {
             if c.spec.find_arg(f.scope, id) is .Some(key) { deferred.push(key) }
         }
     }
     let spec = c.spec.clone()
+    if prior is .Some(old) {
+        // Only a previously selected route can be omitted from an update.
+        // Temporary defaults come after every declared command id.
+        let parent = cli.ROOT_CMD
+        while old.child(parent) is .Some(child) {
+            let _ = cli.default_sub(mut spec, parent, "")
+            parent = child
+        }
+    }
     if deferred.is_empty() { return spec }
     spec.args.clear()
     for f in c.fields {

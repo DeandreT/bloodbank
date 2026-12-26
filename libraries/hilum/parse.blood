@@ -21,13 +21,14 @@ priv fn reject_pair(m: Matches, scope: cli.CmdId, left: str, right: str) fails {
     })
 }
 
-priv fn relations(m: Matches, scope: cli.CmdId, id: str, conflicts: Vec<str>, dependencies: Vec<str>) fails { cli.Usage } {
+priv fn relations(m: Matches, scope: cli.CmdId, id: str, conflicts: Vec<str>, dependencies: Vec<str>, waive: bool) fails { cli.Usage } {
     let arg = field_key(m, scope, id)?
     for other in conflicts {
         if m.present(scope, other) {
             reject_pair(m, scope, id, other)?
         }
     }
+    if waive { return }
     for other in dependencies {
         if !m.present(scope, other) {
             let required = field_key(m, scope, other)?
@@ -36,7 +37,7 @@ priv fn relations(m: Matches, scope: cli.CmdId, id: str, conflicts: Vec<str>, de
     }
 }
 
-priv fn check_group(m: Matches, scope: cli.CmdId, g: Group) fails { cli.Usage } {
+priv fn check_group(m: Matches, scope: cli.CmdId, g: Group, waive: bool) fails { cli.Usage } {
     if g.members.is_empty() { fail cli.refuse("empty argument group") }
     let selected: Option<str> = .None
     let keys: Vec<cli.ArgId> = []
@@ -49,8 +50,8 @@ priv fn check_group(m: Matches, scope: cli.CmdId, g: Group) fails { cli.Usage } 
         selected = .Some(id.clone())
     }
     if selected is .Some(id) {
-        relations(m, scope, id, g.conflicts, g.dependencies)?
-    } else if g.required {
+        relations(m, scope, id, g.conflicts, g.dependencies, waive)?
+    } else if g.required && !waive {
         for other in g.conflicts {
             if m.present(scope, other) { return }
         }
@@ -62,9 +63,12 @@ priv fn check_group(m: Matches, scope: cli.CmdId, g: Group) fails { cli.Usage } 
 }
 
 priv fn check_scope(c: Command, m: Matches, scope: cli.CmdId) fails { cli.Usage } {
-    if branch(c, scope) is .Some(b) && b.policy is .Required && m.child(scope).is_none() {
-        let supplied = if m.external is .Some(ext) { ext.parent == scope } else { false }
-        if !supplied { fail diagnostic(m.raw.spec, .MissingSubcommand { cmd: scope }) }
+    let waive = false
+    if branch(c, scope) is .Some(b) {
+        let external = if m.external is .Some(ext) { ext.parent == scope } else { false }
+        let selected = m.child(scope).is_some() || external
+        if b.policy is .Required && !selected { fail diagnostic(m.raw.spec, .MissingSubcommand { cmd: scope }) }
+        waive = selected && b.negate_requirements
     }
     let missing: Vec<cli.ArgId> = []
     for f in c.fields {
@@ -81,8 +85,8 @@ priv fn check_scope(c: Command, m: Matches, scope: cli.CmdId) fails { cli.Usage 
                     fail cli.invalid(m.raw, scope, a.id, "$n", "${bounds.min}..=${bounds.max} operands", "")
                 }
             }
-            relations(m, scope, a.id, a.conflicts, a.dependencies)?
-        } else if required && a.fallback.is_none() && (a.defaults.is_empty() || m.source(scope, a.id).is_none()) {
+            relations(m, scope, a.id, a.conflicts, a.dependencies, waive)?
+        } else if !waive && required && a.fallback.is_none() && (a.defaults.is_empty() || m.source(scope, a.id).is_none()) {
             let waived = false
             for other in a.conflicts {
                 if m.present(scope, other) { waived = true }
@@ -91,7 +95,7 @@ priv fn check_scope(c: Command, m: Matches, scope: cli.CmdId) fails { cli.Usage 
         }
     }
     for item in c.groups {
-        if item.scope == scope { check_group(m, scope, item.group)? }
+        if item.scope == scope { check_group(m, scope, item.group, waive)? }
     }
     if !missing.is_empty() {
         fail diagnostic(m.raw.spec, .MissingRequired { cmd: scope, args: missing })
@@ -153,8 +157,8 @@ priv fn information(c: Command, raw: cli.Matches) fails { cli.Usage } {
 
 /// Parse tokens after the executable name, with an explicit environment snapshot.
 pub fn Command.parse_with(c: Command, args: Vec<str>, env: Vec<cli.EnvVal>) -> Matches fails { cli.Usage } {
-    let prepared = if c.scan { prepare(c, args, [])? } else { Prepared {} }
-    finish(c, args, [], env, move prepared)?
+    let prepared = if c.scan { prepare(c, args, [], [])? } else { Prepared {} }
+    finish(c, args, [], env, move prepared, .None)?
 }
 
 /// Match POSIX argv without converting OS values to text.
@@ -164,7 +168,7 @@ pub fn Command.parse_bytes(c: Command, args: [std.bytes.Bytes]) -> Matches fails
 
 /// Byte arguments take precedence over the supplied text environment.
 pub fn Command.parse_bytes_with(c: Command, args: [std.bytes.Bytes], env: Vec<cli.EnvVal>) -> Matches fails { cli.Usage } {
-    if !c.scan || args.len() == 0 { return finish(c, [], args, env, Prepared {})? }
+    if !c.scan || args.len() == 0 { return finish(c, [], args, env, Prepared {}, .None)? }
     let words: Vec<str> = []
     let opaque: Vec<bool> = []
     for arg in args {
@@ -183,7 +187,7 @@ pub fn Command.parse_bytes_with(c: Command, args: [std.bytes.Bytes], env: Vec<cl
             },
         }
     }
-    let prepared = prepare(c, words, move opaque)?
+    let prepared = prepare(c, words, move opaque, args)?
     let tokens: Vec<std.bytes.Bytes> = []
     for i in 0..prepared.args.len() {
         let original = prepared.positions[i] - 1
@@ -195,29 +199,35 @@ pub fn Command.parse_bytes_with(c: Command, args: [std.bytes.Bytes], env: Vec<cl
         }
         tokens.push(move token)
     }
-    finish(c, [], tokens.view_of(), env, move prepared)?
+    finish(c, [], tokens.view_of(), env, move prepared, .None)?
 }
 
-priv fn finish(c: Command, args: Vec<str>, bytes: [std.bytes.Bytes], env: Vec<cli.EnvVal>, move prepared: Prepared) -> Matches fails { cli.Usage } {
+priv fn finish(c: Command, args: Vec<str>, bytes: [std.bytes.Bytes], env: Vec<cli.EnvVal>, move prepared: Prepared, prior: Option<Matches>) -> Matches fails { cli.Usage } {
     for f in c.fields {
         let a = f.arg
-        if a.parser is .OsPath && (!takes_text(a) || a.arity != 1 || a.range.is_some() || !a.delimiter.is_empty()) {
-            fail cli.refuse("path '${a.id}' requires one unsplit value per occurrence")
+        if a.parser is .OsPath {
+            if !takes_text(a) || a.arity == 0 || (a.arity > 1 && a.positional) {
+                fail cli.refuse("invalid path arity for '${a.id}'")
+            }
+            if std.bytes.find_byte(a.delimiter, 0, a.delimiter.len(), 0u8) < a.delimiter.len() {
+                fail cli.refuse("path delimiters cannot contain NUL")
+            }
         }
     }
     let raw = try {
         if bytes.len() > 0 {
-            cli.matches_bytes(matching_spec(c), bytes)?
+            cli.matches_bytes(matching_spec(c, prior), bytes)?
         } else if c.scan {
-            cli.matches(matching_spec(c), prepared.args)?
+            cli.matches(matching_spec(c, prior), prepared.args)?
         } else {
-            cli.matches(matching_spec(c), args)?
+            cli.matches(matching_spec(c, prior), args)?
         }
     } catch {
         u => {
             if u.kind is .Help { .. } {
+                let spec = matching_spec(c, prior)
                 for item in c.groups {
-                    if u.usage == cli.usage(c.spec, item.scope) {
+                    if u.usage == cli.usage(spec, item.scope) {
                         let notes = group_notes(c, item.scope)
                         u.message.push(notes)
                         u.usage.push(notes)
@@ -229,12 +239,13 @@ priv fn finish(c: Command, args: Vec<str>, bytes: [std.bytes.Bytes], env: Vec<cl
         },
     }
     information(c, raw)?
-    let ignored = suppressed(c, raw, env)?
+    let ignored: Vec<cli.ArgId> = if prior.is_some() { [] } else { suppressed(c, raw, env)? }
     let m = Matches {
         raw, suppressed: ignored, positions: prepared.positions, external: prepared.external,
     }
     let scope = cli.ROOT_CMD
     loop {
+        if prior is .Some(old) { inherit_scope(c, mut m, old, scope)? }
         for f in c.fields {
             if f.scope == scope { collect(mut m, f, env, prepared.batches)? }
         }
@@ -242,7 +253,7 @@ priv fn finish(c: Command, args: Vec<str>, bytes: [std.bytes.Bytes], env: Vec<cl
             if f.scope == scope { defaults(mut m, f)? }
         }
         check_scope(c, m, scope)?
-        let child = cli.chosen(m.raw, scope)
+        let child = selected_scope(m, scope)
         if child == scope { break }
         scope = child
     }
