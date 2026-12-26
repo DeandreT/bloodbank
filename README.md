@@ -141,25 +141,59 @@ the same span without entering it. Both need only `Subscriber`. An undeclared
 key fails with `Undeclared` and leaves the whole batch unapplied. Successful
 updates appear as `Update` records and in the final `Close` snapshot.
 
-## Connect a sink
+## Send structured events to `std.Log`
 
-An application can implement the two operations directly. This example sends
-event names to a configured `std.Log` layer; a structured sink can consume
-`record.fields`, `record.id`, `record.parent` and each lifecycle action.
+Install `Subscriber.Log` under your configured `std.Log` provider. Give each
+worker a fresh `Context.Local` and share the subscriber across workers.
+`LogAdapter.new(256)` accepts up to 256 live spans; close the adapter after
+the workers and their spans finish.
 
 ```blood
-pub layer Events: venogram.Subscriber needs { std.Log } {
-    fn enabled(kind: venogram.Kind, metadata: venogram.Metadata) -> bool {
-        kind == .Event && std.Log.enabled(metadata.level, metadata.target)
+pub fn print_batch() -> venogram.LogCounts needs { std.Log } {
+    let adapter = venogram.LogAdapter.new(256)
+    defer adapter.close()
+    provide { venogram.Context.Local, venogram.Subscriber.Log(adapter) } {
+        let batch = venogram.span(venogram.site(.Info, "press", "batch"), [
+            venogram.field("run", .Unsigned(42)),
+        ])
+        defer batch.close()
+        batch.in_scope() {
+            venogram.event_lazy(venogram.site(.Debug, "press", "sheet"), .Current) {
+                [venogram.field("aligned", .Bool(true)), venogram.message("checked")]
+            }
+        }
     }
-    fn observe(record: venogram.Record) {
-        let meta = record.metadata.clone()
-        std.Log.log(meta.level, meta.target, meta.name)
-    }
+    adapter.counts()
 }
 ```
 
-Provide `Events` alongside `venogram.Context.Local` and your log provider.
-Use `Subscriber.Silent` to suppress diagnostics in a nested scope. Subscriber
-operations are synchronous and infallible; avoid routing observations back
-into the same subscriber.
+The adapter asks the destination about each event before evaluating lazy
+fields. It retains span metadata and updates across filter changes. On an
+event it copies the resolved parent chain under a mutex, releases the mutex,
+opens temporary log scopes from root to leaf, emits once with an explicit
+context, and ends the scopes in reverse order. Yielded tasks leave no log
+scopes on the scheduler. Keep ancestors alive until their children finish.
+
+Use a dedicated destination without unrelated ambient spans. `std.Log` uses
+an absent context for a root, and some providers attach their own ambient
+context in that case. Disable destination lifecycle formatting when counting
+operations: temporary scopes have per-delivery IDs and durations. Use
+`adapter.counts()` for actual opens, enters, updates, exits, closes and live
+spans. Do not route output back into the same subscriber.
+
+The log message is the event name. Target, level and span names use the
+corresponding log arguments. Text, signed and unsigned integers, floats and
+booleans keep their types. A `message` field stays a field. Errors become
+text, bytes become lowercase hex, and empty placeholders are omitted. Optional
+source and identity fields use `venogram.module`, `venogram.file`,
+`venogram.line`, `venogram.id` and `venogram.parent`. User keys beginning
+with `venogram.` gain a `venogram.user.` prefix.
+
+`LogCounts` reports capacity refusals (`refused`), events with unavailable
+ancestors (`missing`), paths over 32 spans (`too_deep`) and events dropped
+when an enabled destination refuses a scope (`rejected`). A filtered ancestor
+is skipped and counted in `filtered_parents`; enabled descendants still
+reach the nearest visible parent. Causal links have no log equivalent and
+increment `links_omitted`. `emitted` counts calls to the destination, which
+may independently discard output. Capacity limits the span count; callers
+should bound individual field sizes.

@@ -1,0 +1,203 @@
+/// Project an event's resolved ancestry into synchronous std.Log scopes.
+namespace venogram;
+
+/// Counts describe accepted spans and calls handed to std.Log.
+@derive(Copy)
+pub struct LogCounts {
+    pub live: u64 = 0,
+    pub opened: u64 = 0,
+    pub entered: u64 = 0,
+    pub exited: u64 = 0,
+    pub updated: u64 = 0,
+    pub closed: u64 = 0,
+    pub refused: u64 = 0,
+    pub missing: u64 = 0,
+    pub too_deep: u64 = 0,
+    pub rejected: u64 = 0,
+    pub filtered_parents: u64 = 0,
+    pub emitted: u64 = 0,
+    pub links_omitted: u64 = 0,
+}
+
+priv struct LogState {
+    priv capacity: u64,
+    priv spans: Map<Id, Record>,
+    priv counts: LogCounts = LogCounts {},
+}
+
+/// Shared registry of live spans. Each worker supplies its own Context.Local.
+pub struct LogAdapter {
+    priv state: std.sync.Shared<std.sync.Mutex<LogState>>,
+}
+
+pub fn LogAdapter.new(capacity: u64) -> LogAdapter {
+    let state = LogState { capacity, spans: Map.new() }
+    LogAdapter { state: std.sync.Shared.new_mutex<LogState>(move state) }
+}
+
+pub fn LogAdapter.counts(adapter: LogAdapter) -> LogCounts {
+    std.sync.Shared.with_mutex<LogState, LogCounts>(adapter.state) { state => state.counts }
+}
+
+pub fn LogAdapter.close(move adapter: LogAdapter) {
+    let LogAdapter { state } = move adapter
+    std.sync.Shared.release_mutex<LogState>(move state)
+}
+
+priv fn observe_span(mut state: LogState, record: Record) {
+    let .Some(id) = record.id else { return }
+    if record.action == .Open {
+        if state.spans.len() >= state.capacity || state.spans.contains(id) {
+            state.counts.refused += 1
+            return
+        }
+        state.spans.insert(id, record.clone())
+        state.counts.live += 1
+        state.counts.opened += 1
+        return
+    }
+    if !state.spans.contains(id) { return }
+    match record.action {
+        .Enter => { state.counts.entered += 1 },
+        .Exit => { state.counts.exited += 1 },
+        .Follows(_) => { state.counts.links_omitted += 1 },
+        .Update => {
+            let .Some(frame) = state.spans.remove(id) else { return }
+            for change in record.fields {
+                for f in mut frame.fields {
+                    if f.key == change.key { f.value = change.value.clone() }
+                }
+            }
+            state.spans.insert(id, move frame)
+            state.counts.updated += 1
+        },
+        .Close => {
+            let _ = state.spans.remove(id)
+            state.counts.live -= 1
+            state.counts.closed += 1
+        },
+        .Open | .Event => {},
+    }
+}
+
+/// Copy the path under a single lock so updates cannot split one delivery.
+priv fn snapshot_path(mut state: LogState, parent: Option<Id>) -> Option<Vec<Record>> {
+    let path: Vec<Record> = []
+    let cursor = parent
+    while cursor is .Some(id) {
+        if path.len() == 32 {
+            state.counts.too_deep += 1
+            return .None
+        }
+        let .Some(frame) = state.spans.lookup(id) else {
+            state.counts.missing += 1
+            return .None
+        }
+        cursor = frame.parent
+        path.push(move frame)
+    }
+    .Some(move path)
+}
+
+// Own all generated keys and rendered values before borrowing them for std.Log.
+@derive(Copy)
+priv enum Scalar { Text, Signed(i64), Unsigned(u64), Float(f64), Bool(bool) }
+
+priv struct Attribute {
+    priv key: str,
+    priv text: str = "",
+    priv scalar: Scalar = .Text,
+}
+
+priv fn attributes(record: Record) -> Vec<Attribute> {
+    let out: Vec<Attribute> = []
+    for f in record.fields {
+        let key = if f.key.starts_with("venogram.") { "venogram.user.${f.key}" } else { f.key.clone() }
+        match f.value {
+            .Empty => {},
+            .Text(s) => out.push(Attribute { key: move key, text: s.clone() }),
+            .Error(s) => out.push(Attribute { key: move key, text: s.clone() }),
+            .Bytes(bytes) => out.push(Attribute { key: move key, text: std.text.to_hex(bytes) }),
+            .Signed(x) => out.push(Attribute { key: move key, scalar: .Signed(x) }),
+            .Unsigned(x) => out.push(Attribute { key: move key, scalar: .Unsigned(x) }),
+            .Float(x) => out.push(Attribute { key: move key, scalar: .Float(x) }),
+            .Bool(x) => out.push(Attribute { key: move key, scalar: .Bool(x) }),
+        }
+    }
+    if record.id is .Some(id) {
+        out.push(Attribute { key: "venogram.id", scalar: .Unsigned(id.number()) })
+    }
+    if record.parent is .Some(parent) {
+        out.push(Attribute { key: "venogram.parent", scalar: .Unsigned(parent.number()) })
+    }
+    if !record.metadata.module_path.is_empty() {
+        out.push(Attribute { key: "venogram.module", text: record.metadata.module_path.clone() })
+    }
+    if !record.metadata.file.is_empty() {
+        out.push(Attribute { key: "venogram.file", text: record.metadata.file.clone() })
+    }
+    if record.metadata.line != 0 {
+        out.push(Attribute { key: "venogram.line", scalar: .Unsigned(record.metadata.line) })
+    }
+    move out
+}
+
+priv fn borrowed_field(a: Attribute) -> std.log.Field {
+    match a.scalar {
+        .Text => .Str(a.key, a.text),
+        .Signed(x) => .Int(a.key, x),
+        .Unsigned(x) => .Uint(a.key, x),
+        .Float(x) => .Float(a.key, x),
+        .Bool(x) => .Bool(a.key, x),
+    }
+}
+
+priv fn deliver(path: Vec<Record>, remaining: u64, event_record: Record,
+    parent: Option<std.log.SpanContext>, mut filtered: u64) -> bool needs { std.Log } {
+    if remaining == 0 {
+        let values = attributes(event_record)
+        let fields: Vec<std.log.Field> = Vec.with_capacity(values.len())
+        for i in 0..values.len() { fields.push(borrowed_field(values[i])) }
+        std.Log.emit(event_record.metadata.level, event_record.metadata.target, parent,
+            event_record.metadata.name, fields)
+        return true
+    }
+    let i = remaining - 1
+    let meta = path[i].metadata.clone()
+    if !std.Log.enabled(meta.level, meta.target) {
+        filtered += 1
+        return deliver(path, i, event_record, parent, mut filtered)
+    }
+    let values = attributes(path[i])
+    let fields: Vec<std.log.Field> = Vec.with_capacity(values.len())
+    for j in 0..values.len() { fields.push(borrowed_field(values[j])) }
+    let scope = std.Log.span_at(meta.level, meta.target, parent, meta.name, fields)
+    defer std.log.Span.end(move scope)
+    if !scope.is_active() { return false }
+    deliver(path, i, event_record, scope.context(), mut filtered)
+}
+
+/// Keep span state even while the destination filters some levels or targets.
+pub layer Subscriber.Log(adapter: LogAdapter): Subscriber needs { std.Log } {
+    fn enabled(kind: Kind, metadata: Metadata) -> bool {
+        kind == .Span || std.Log.enabled(metadata.level, metadata.target)
+    }
+    fn observe(record: Record) {
+        if record.action != .Event {
+            std.sync.Shared.with_mutex<LogState, ()>(adapter.state) { state =>
+                observe_span(mut state, record)
+            }
+            return
+        }
+        let snapshot = std.sync.Shared.with_mutex<LogState, Option<Vec<Record>>>(adapter.state) { state =>
+            snapshot_path(mut state, record.parent)
+        }
+        let .Some(path) = snapshot else { return }
+        let filtered: u64 = 0
+        let emitted = deliver(path, path.len(), record, .None, mut filtered)
+        std.sync.Shared.with_mutex<LogState, ()>(adapter.state) { state =>
+            state.counts.filtered_parents += filtered
+            if emitted { state.counts.emitted += 1 } else { state.counts.rejected += 1 }
+        }
+    }
+}
