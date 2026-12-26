@@ -1,0 +1,525 @@
+namespace quic_checks
+
+@derive(Copy)
+@repr(C)
+priv struct Lengths {
+    root: u64 = 0
+    server: u64 = 0
+    server_key: u64 = 0
+    client: u64 = 0
+    client_key: u64 = 0
+}
+
+priv extern service Samples {
+    fn issue(mut root: [u8], mut server: [u8], mut server_key: [u8],
+        mut client: [u8], mut client_key: [u8], mut lengths: Lengths) -> i32 = "tq_fixture"
+}
+
+priv linear struct SetUp {
+    root: Vec<u8>
+    host: tunica.quic.Identity
+    caller: tunica.quic.Identity
+}
+
+priv fn SetUp.release(move value: SetUp) {
+    let SetUp { host, caller, .. } = move value
+    tunica.quic.Identity.dispose(move host)
+    tunica.quic.Identity.dispose(move caller)
+}
+
+priv fn trim(move bytes: std.bytes.Bytes, length: u64) -> Vec<u8> {
+    bytes.truncate(length)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn samples() -> SetUp needs { Samples } fails { tunica.quic.Error } {
+    let root = std.bytes.Bytes.zeroed(2048)
+    let server = std.bytes.Bytes.zeroed(2048)
+    let sk = std.bytes.Bytes.zeroed(2048)
+    let sender = std.bytes.Bytes.zeroed(2048)
+    let ck = std.bytes.Bytes.zeroed(2048)
+    let n = Lengths {}
+    if Samples.issue(mut root.slice_mut(0, 2048), mut server.slice_mut(0, 2048),
+        mut sk.slice_mut(0, 2048), mut sender.slice_mut(0, 2048),
+        mut ck.slice_mut(0, 2048), mut n) != 1 { fail tunica.quic.Error.Provider }
+    SetUp {
+        root: trim(move root, n.root),
+        host: tunica.quic.identity(trim(move server, n.server), trim(move sk, n.server_key)),
+        caller: tunica.quic.identity(trim(move sender, n.client), trim(move ck, n.client_key)),
+    }
+}
+
+priv fn settings() -> tunica.quic.Settings {
+    tunica.quic.Settings { protocol: "sample/1", deadline_ns: 5_000_000_000 }
+}
+
+priv fn transfer(mut source: tunica.quic.Connection, mut dest: tunica.quic.Connection, at: u64)
+    needs { tunica.quic.Native } fails { tunica.quic.Error } {
+    let bytes = source.packet(at)?
+    if bytes.len() > 1200 { fail tunica.quic.Error.Limit }
+    if !bytes.is_empty() { dest.receive(bytes, at)? }
+}
+
+priv fn pump(mut left: tunica.quic.Connection, mut right: tunica.quic.Connection)
+    -> u64 needs { tunica.quic.Native } fails { tunica.quic.Error } {
+    pump_from(mut left, mut right, 0)?
+}
+
+priv fn pump_from(mut left: tunica.quic.Connection, mut right: tunica.quic.Connection, start_ns: u64)
+    -> u64 needs { tunica.quic.Native } fails { tunica.quic.Error } {
+    for i in 1..=400 {
+        let at: u64 = start_ns + i * 1_000_000
+        left.tick(at)?
+        right.tick(at)?
+        transfer(mut right, mut left, at)?
+        transfer(mut left, mut right, at)?
+        if left.established()?.is_some() && right.established()?.is_some() { return at }
+    }
+    fail tunica.quic.Error.Timeout
+}
+
+priv fn send_all(mut source: tunica.quic.Connection, mut dest: tunica.quic.Connection,
+    id: tunica.quic.StreamId, bytes: [u8], start_ns: u64)
+    -> u64 needs { tunica.quic.Native } fails { tunica.quic.Error } {
+    let offset: u64 = 0
+    for i in 1..=100 {
+        let at = start_ns + i * 1_000_000
+        source.tick(at)?
+        dest.tick(at)?
+        let tx = source.send(id, bytes[offset..bytes.len()], true, at)?
+        if !tx.packet.is_empty() { dest.receive(tx.packet, at)? }
+        offset += tx.accepted
+        if tx.complete {
+            if offset != bytes.len() { fail tunica.quic.Error.Transport }
+            return at
+        }
+        transfer(mut dest, mut source, at)?
+    }
+    fail tunica.quic.Error.Timeout
+}
+
+test "mutual authentication gates both directions and retains fragmented stream bytes" {
+    provide { tunica.quic.Native, Samples } {
+        let keys = samples()?
+        defer SetUp.release(move keys)
+        let left = tunica.quic.client_with_identity(.Dns("unit.test"), keys.root, keys.caller, settings(), 0)?
+        defer tunica.quic.Connection.dispose(move left)
+        let early = try left.open(.Bidirectional)
+        assert early is .Err(.Handshaking)
+        let first = left.packet(0)?
+        assert first.len() == 1200
+        let auth = tunica.quic.ClientAuth.Named { root: keys.root.clone(), peer: .Dns("sender.test") }
+        let right = tunica.quic.accept(first, keys.host, auth, settings(), 0)?
+        defer tunica.quic.Connection.dispose(move right)
+        assert right.next()?.is_none()
+        let at = pump(mut left, mut right)?
+        let .Some(a) = left.established()? else { fail tunica.quic.Error.Transport }
+        let .Some(b) = right.established()? else { fail tunica.quic.Error.Transport }
+        assert a.peer_authenticated && b.peer_authenticated
+        assert a.protocol == "sample/1" && b.protocol == a.protocol
+        let stream = left.open(.Bidirectional)?
+        let wrong = try right.send(stream, b"x", true, at)
+        assert wrong is .Err(.Stream)
+        let payload = Vec.filled<u8>(2800, 73)
+        let sent = send_all(mut left, mut right, stream, payload, at)?
+        let bytes: Vec<u8> = []
+        let reply: Option<tunica.quic.StreamId> = .None
+        while right.next()? is .Some(event) {
+            let .Stream { stream: id, offset, data, finished } = event else { fail tunica.quic.Error.Stream }
+            assert id.number() == stream.number()
+            assert offset == bytes.len()
+            bytes.push_bytes(data)
+            if finished { reply = .Some(id) }
+        }
+        assert bytes == payload
+        let .Some(id) = reply else { fail tunica.quic.Error.Stream }
+        let done = send_all(mut right, mut left, id, b"ok", sent)?
+        let .Some(.Stream { stream: returned, data, finished, .. }) = left.next()? else { fail tunica.quic.Error.Stream }
+        assert returned == stream && finished
+        assert std.text.from_utf8_slice(data)? == "ok"
+        let last = right.close(done + 1_000_000)?
+        assert !last.is_empty()
+        let closed = try right.packet(done + 1_000_000)
+        assert closed is .Err(.Closed)
+        let peer_closed = try left.receive(last, done + 1_000_000)
+        assert peer_closed is .Err(.Closed)
+    }
+}
+
+test "IP SAN and server-only policy allow a negotiated datagram" {
+    provide { tunica.quic.Native, Samples } {
+        let keys = samples()?
+        defer SetUp.release(move keys)
+        let left = tunica.quic.client(.Ip("192.0.2.5"), keys.root, settings(), 0)?
+        defer tunica.quic.Connection.dispose(move left)
+        let first = left.packet(0)?
+        let right = tunica.quic.accept(first, keys.host, .ServerOnly, settings(), 0)?
+        defer tunica.quic.Connection.dispose(move right)
+        let at = pump(mut left, mut right)?
+        let .Some(server) = right.established()? else { fail tunica.quic.Error.Transport }
+        assert !server.peer_authenticated
+        let large = Vec.filled<u8>(1001, 0)
+        let over = try left.datagram(large, at)
+        assert over is .Err(.Limit)
+        for i in 1..=32 {
+            let now = at + i * 1_000_000
+            let tx = left.datagram(b"note", now)?
+            if !tx.packet.is_empty() { right.receive(tx.packet, now)? }
+            if tx.complete { break }
+            transfer(mut right, mut left, now)?
+        }
+        let .Some(.Datagram(bytes)) = right.next()? else { fail tunica.quic.Error.Transport }
+        assert std.text.from_utf8_slice(bytes)? == "note"
+        assert right.next()?.is_none()
+    }
+}
+
+test "a peer that declined datagrams still accepts a unidirectional stream" {
+    provide { tunica.quic.Native, Samples } {
+        let keys = samples()?
+        defer SetUp.release(move keys)
+        let left = tunica.quic.client(.Dns("unit.test"), keys.root, settings(), 0)?
+        defer tunica.quic.Connection.dispose(move left)
+        let options = settings()
+        options.datagrams = false
+        let first = left.packet(0)?
+        let right = tunica.quic.accept(first, keys.host, .ServerOnly, options, 0)?
+        defer tunica.quic.Connection.dispose(move right)
+        let at = pump(mut left, mut right)?
+        let blocked = try left.datagram(b"note", at)
+        assert blocked is .Err(.Unsupported)
+        let stream = left.open(.Unidirectional)?
+        let _ = send_all(mut left, mut right, stream, b"x", at)?
+        let .Some(.Stream { finished, data, .. }) = right.next()? else { fail tunica.quic.Error.Stream }
+        assert finished && data.len() == 1 && data[0] == 120
+    }
+}
+
+priv fn handshake(mut left: tunica.quic.Connection, server: tunica.quic.Identity,
+    auth: tunica.quic.ClientAuth, options: tunica.quic.Settings)
+    needs { tunica.quic.Native } fails { tunica.quic.Error } {
+    let first = left.packet(0)?
+    let right = tunica.quic.accept(first, server, auth, options, 0)?
+    defer tunica.quic.Connection.dispose(move right)
+    let _ = pump(mut left, mut right)?
+}
+
+test "untrusted issuer and wrong DNS or IP fail before application access" {
+    provide { tunica.quic.Native, Samples } {
+        let keys = samples()?
+        defer SetUp.release(move keys)
+        let other = samples()?
+        defer SetUp.release(move other)
+        let peer = tunica.quic.client(.Dns("unit.test"), other.root, settings(), 0)?
+        defer tunica.quic.Connection.dispose(move peer)
+        let bad_root = try handshake(mut peer, keys.host, .ServerOnly, settings())
+        assert bad_root is .Err(.Peer) | .Err(.Tls)
+        for name in [tunica.quic.PeerName.Dns("other.test"), tunica.quic.PeerName.Ip("192.0.2.6")] {
+            let left = tunica.quic.client(name, keys.root, settings(), 0)?
+            defer tunica.quic.Connection.dispose(move left)
+            let bad_name = try handshake(mut left, keys.host, .ServerOnly, settings())
+            assert bad_name is .Err(.Peer) | .Err(.Tls)
+            let denied = try left.open(.Bidirectional)
+            assert denied.is_err()
+        }
+    }
+}
+
+test "missing or untrusted client identity cannot reach confirmed state" {
+    provide { tunica.quic.Native, Samples } {
+        let keys = samples()?
+        defer SetUp.release(move keys)
+        let other = samples()?
+        defer SetUp.release(move other)
+        let missing = tunica.quic.client(.Dns("unit.test"), keys.root, settings(), 0)?
+        defer tunica.quic.Connection.dispose(move missing)
+        let absent = try handshake(mut missing, keys.host, .Require(keys.root.clone()), settings())
+        assert absent is .Err(.Peer) | .Err(.Tls)
+        assert missing.established()?.is_none()
+        let stranger = tunica.quic.client_with_identity(.Dns("unit.test"), keys.root, other.caller, settings(), 0)?
+        defer tunica.quic.Connection.dispose(move stranger)
+        let denied = try handshake(mut stranger, keys.host, .Require(keys.root.clone()), settings())
+        assert denied is .Err(.Peer) | .Err(.Tls)
+        assert stranger.established()?.is_none()
+        let known = tunica.quic.client_with_identity(.Dns("unit.test"), keys.root, keys.caller, settings(), 0)?
+        defer tunica.quic.Connection.dispose(move known)
+        let named = tunica.quic.ClientAuth.Named { root: keys.root.clone(), peer: .Dns("different.test") }
+        let mismatch = try handshake(mut known, keys.host, named, settings())
+        assert mismatch is .Err(.Peer) | .Err(.Tls)
+        assert known.established()?.is_none()
+    }
+}
+
+test "disjoint application protocols fail without fallback" {
+    provide { tunica.quic.Native, Samples } {
+        let keys = samples()?
+        defer SetUp.release(move keys)
+        let left = tunica.quic.client(.Dns("unit.test"), keys.root, settings(), 0)?
+        defer tunica.quic.Connection.dispose(move left)
+        let options = settings()
+        options.protocol = "other/1"
+        let failure = try handshake(mut left, keys.host, .ServerOnly, options)
+        assert failure is .Err(.Protocol)
+    }
+}
+
+test "handshake deadline remains terminal and incomplete sessions can be disposed" {
+    provide { tunica.quic.Native, Samples } {
+        let keys = samples()?
+        defer SetUp.release(move keys)
+        let options = settings()
+        options.deadline_ns = 20_000_000
+        let left = tunica.quic.client(.Dns("unit.test"), keys.root, options, 100)?
+        defer tunica.quic.Connection.dispose(move left)
+        let reversed = try left.tick(99)
+        assert reversed is .Err(.ClockReversed)
+        let first = left.packet(100)?
+        let right = tunica.quic.accept(first, keys.host, .ServerOnly, options, 100)?
+        tunica.quic.Connection.dispose(move right)
+        let .Some(at) = left.expiry() else { fail tunica.quic.Error.Timeout }
+        assert at <= options.deadline_ns
+        let expired = try left.tick(options.deadline_ns)
+        assert expired is .Err(.Timeout)
+        let again = try left.packet(options.deadline_ns + 1)
+        assert again is .Err(.Timeout)
+        assert left.expiry().is_none()
+    }
+}
+
+priv fn admit_once(packet: [u8], keys: SetUp, now: u64)
+    needs { tunica.quic.Native } fails { tunica.quic.Error } {
+    let right = tunica.quic.accept(packet, keys.host, .Require(keys.root.clone()), settings(), now)?
+    tunica.quic.Connection.dispose(move right)
+}
+
+test "admission distinguishes a short packet from a paced Initial continuation" {
+    provide { tunica.quic.Native, Samples } {
+        let keys = samples()?
+        defer SetUp.release(move keys)
+        let left = tunica.quic.client_with_identity(.Dns("unit.test"), keys.root, keys.caller, settings(), 0)?
+        defer tunica.quic.Connection.dispose(move left)
+        let held = left.packet(0)?
+        assert held.len() == 1200
+        let short = try admit_once(held[0..1199], keys, 0)
+        assert short is .Err(.Configuration)
+        // A smaller ClientHello can fit in one datagram. Stop before loss recovery.
+        for i in 1..=16 {
+            let now: u64 = i * 1_000_000
+            left.tick(now)?
+            let later = left.packet(now)?
+            if !later.is_empty() {
+                assert later.len() == 1200
+                let reordered = try admit_once(later, keys, now)
+                assert reordered is .Err(.RetryRequired)
+                break
+            }
+        }
+        assert left.established()?.is_none()
+    }
+}
+
+priv fn after_loss(mut left: tunica.quic.Connection, deadline: u64)
+    -> (Vec<u8>, u64) needs { tunica.quic.Native } fails { tunica.quic.Error } {
+    // Discard the whole flight, including paced output. Wait for eight quiet
+    // milliseconds before following expiry to the loss recovery timer.
+    let total: u64 = 0
+    let quiet: u64 = 0
+    let last: u64 = 0
+    for step in 0..=32 {
+        let now: u64 = step * 1_000_000
+        last = now
+        left.tick(now)?
+        let before = total
+        for _ in 0..16 {
+            let lost = left.packet(now)?
+            if lost.is_empty() { break }
+            if lost.len() != 1200 || total >= 16 { fail tunica.quic.Error.Limit }
+            total += 1
+        }
+        if total == before { quiet += 1 } else { quiet = 0 }
+        if quiet == 8 { break }
+    }
+    if total == 0 || quiet != 8 { fail tunica.quic.Error.Transport }
+    for _ in 0..16 {
+        let .Some(at) = left.expiry() else { fail tunica.quic.Error.Timeout }
+        if at <= last || at >= deadline { fail tunica.quic.Error.Timeout }
+        last = at
+        left.tick(at)?
+        let packet = left.packet(at)?
+        if !packet.is_empty() {
+            // Reject more pacing output before the provider's initial RTT.
+            if at < 333_000_000 || packet.len() != 1200 { fail tunica.quic.Error.Transport }
+            return (move packet, at)
+        }
+    }
+    fail tunica.quic.Error.Timeout
+}
+
+priv fn recovering_pair() -> (tunica.quic.Connection, tunica.quic.Connection, u64)
+    needs { tunica.quic.Native, Samples } fails { tunica.quic.Error } {
+    let keys = samples()?
+    defer SetUp.release(move keys)
+    let options = settings()
+    let left = tunica.quic.client_with_identity(.Dns("unit.test"), keys.root, keys.caller, options, 0)?
+    errdefer tunica.quic.Connection.dispose(move left)
+    let (first, at) = after_loss(mut left, options.deadline_ns)?
+    let right = tunica.quic.accept(first, keys.host, .Require(keys.root.clone()), options, at)?
+    (move left, move right, at)
+}
+
+priv fn drain_flight(mut source: tunica.quic.Connection, mut dest: tunica.quic.Connection, at: u64)
+    needs { tunica.quic.Native } fails { tunica.quic.Error } {
+    for _ in 0..16 {
+        let bytes = source.packet(at)?
+        if bytes.is_empty() { return }
+        if bytes.len() > 1200 { fail tunica.quic.Error.Limit }
+        dest.receive(bytes, at)?
+    }
+    fail tunica.quic.Error.Limit
+}
+
+test "recover a lost Initial and release local identities before completing the handshake" {
+    provide { tunica.quic.Native, Samples } {
+        let (left, right, at) = recovering_pair()?
+        defer tunica.quic.Connection.dispose(move left)
+        defer tunica.quic.Connection.dispose(move right)
+        let options = settings()
+        for i in 1..=5000 {
+            let now: u64 = at + i * 1_000_000
+            if now >= options.deadline_ns { fail tunica.quic.Error.Timeout }
+            left.tick(now)?
+            right.tick(now)?
+            drain_flight(mut right, mut left, now)?
+            drain_flight(mut left, mut right, now)?
+            if left.established()?.is_some() && right.established()?.is_some() { break }
+        }
+        let .Some(a) = left.established()? else { fail tunica.quic.Error.Transport }
+        let .Some(b) = right.established()? else { fail tunica.quic.Error.Transport }
+        assert a.peer_authenticated && b.peer_authenticated
+        assert a.protocol == options.protocol && b.protocol == options.protocol
+    }
+}
+
+priv fn construct(name: tunica.quic.PeerName, root: [u8], config: tunica.quic.Settings)
+    needs { tunica.quic.Native } fails { tunica.quic.Error } {
+    let left = tunica.quic.client(name, root, config, 0)?
+    tunica.quic.Connection.dispose(move left)
+}
+
+test "configuration failures precede packet output and do not poison the next session" {
+    provide { tunica.quic.Native, Samples } {
+        let keys = samples()?
+        defer SetUp.release(move keys)
+        let bad = try construct(.Dns("unit.test"), b"", settings())
+        assert bad is .Err(.Credential)
+        let empty = settings()
+        empty.protocol = ""
+        let invalid = try construct(.Dns("unit.test"), keys.root, empty)
+        assert invalid is .Err(.Configuration)
+        let numeric = try construct(.Dns("192.0.2.5"), keys.root, settings())
+        assert numeric is .Err(.Configuration)
+        let window = settings()
+        window.receive_window = 262145
+        let excessive = try construct(.Dns("unit.test"), keys.root, window)
+        assert excessive is .Err(.Configuration)
+        construct(.Dns("unit.test"), keys.root, settings())?
+    }
+}
+
+priv fn large_transfer(mut source: tunica.quic.Connection, mut dest: tunica.quic.Connection,
+    id: tunica.quic.StreamId, total: u64, start: u64)
+    -> (tunica.quic.StreamId, u64) needs { tunica.quic.Native } fails { tunica.quic.Error } {
+    let payload: Vec<u8> = []
+    for i in 0..total { payload.push((i % 251).to_u8()) }
+    let sent: u64 = 0
+    let received: u64 = 0
+    let packets: u64 = 0
+    let ended = false
+    let remote: Option<tunica.quic.StreamId> = .None
+    for step in 1..=2048 {
+        let at = start + step * 1_000_000
+        source.tick(at)?
+        dest.tick(at)?
+        if !ended {
+            let end = if total - sent > 16384 { sent + 16384 } else { total }
+            let attempt = try source.send(id, payload[sent..end], end == total, at)
+            match attempt {
+                .Ok(tx) => {
+                    if tx.packet.len() > 1200 || tx.accepted > end - sent {
+                        fail tunica.quic.Error.Limit
+                    }
+                    if !tx.packet.is_empty() {
+                        packets += 1
+                        dest.receive(tx.packet, at)?
+                    }
+                    sent += tx.accepted
+                    ended = end == total && tx.complete
+                },
+                .Err(.Blocked) => (),
+                .Err(e) => fail e,
+            }
+        }
+        transfer(mut source, mut dest, at)?
+        for _ in 0..128 {
+            let .Some(event) = dest.next()? else { break }
+            let .Stream { stream, offset, data, finished } = event else { fail tunica.quic.Error.Stream }
+            if remote.is_some() || stream.number() != id.number() || offset != received ||
+                data.len() > total - received { fail tunica.quic.Error.Stream }
+            for byte in data {
+                if byte != payload[received] { fail tunica.quic.Error.Transport }
+                received += 1
+            }
+            if finished {
+                if received != total || !ended { fail tunica.quic.Error.Stream }
+                remote = .Some(stream)
+            }
+        }
+        // Carry ACKs and both kinds of credit back even on a blocked write.
+        transfer(mut dest, mut source, at)?
+        if remote is .Some(peer) {
+            if packets < 2 || sent != total || dest.next()?.is_some() { fail tunica.quic.Error.Transport }
+            return (peer, at)
+        }
+    }
+    fail tunica.quic.Error.Timeout
+}
+
+test "consumption restores stream and connection credit in both directions" {
+    provide { tunica.quic.Native, Samples } {
+        let keys = samples()?
+        defer SetUp.release(move keys)
+        let options = settings()
+        options.receive_window = 24576
+        let left = tunica.quic.client(.Dns("unit.test"), keys.root, options, 0)?
+        defer tunica.quic.Connection.dispose(move left)
+        let first = left.packet(0)?
+        let right = tunica.quic.accept(first, keys.host, .ServerOnly, options, 0)?
+        defer tunica.quic.Connection.dispose(move right)
+        let at = pump(mut left, mut right)?
+        let stream = left.open(.Bidirectional)?
+        let (reply, later) = large_transfer(mut left, mut right, stream, 65539, at)?
+        let (returned, done) = large_transfer(mut right, mut left, reply, 49157, later)?
+        assert returned == stream && done > later
+    }
+}
+
+test "retained stream bytes have a terminal connection-wide limit" {
+    provide { tunica.quic.Native, Samples } {
+        let keys = samples()?
+        defer SetUp.release(move keys)
+        let left = tunica.quic.client(.Dns("unit.test"), keys.root, settings(), 0)?
+        defer tunica.quic.Connection.dispose(move left)
+        let first = left.packet(0)?
+        let right = tunica.quic.accept(first, keys.host, .ServerOnly, settings(), 0)?
+        defer tunica.quic.Connection.dispose(move right)
+        let at = pump(mut left, mut right)?
+        let stream = left.open(.Unidirectional)?
+        let (_, done) = large_transfer(mut left, mut right, stream, 262144, at)?
+        let extra = left.open(.Bidirectional)?
+        let full = try left.send(extra, b"x", true, done)
+        assert full is .Err(.StorageExhausted)
+        let stopped = try left.packet(done)
+        assert stopped is .Err(.StorageExhausted)
+        assert left.expiry().is_none()
+    }
+}

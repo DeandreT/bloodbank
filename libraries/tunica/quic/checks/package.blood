@@ -1,0 +1,13 @@
+Package {
+    name: "quic_checks"
+    caps: []
+    deps: [Dep { name: "tunica.quic", caps: [], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["tq_fixture"]
+        linux: Link {
+            c_sources: ["fixture.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["crypto"]
+        }
+    }
+}
