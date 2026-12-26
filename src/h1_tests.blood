@@ -1,0 +1,133 @@
+namespace efferent
+
+@derive(std.Json)
+priv struct LocalSample {
+    pub count: u64,
+}
+
+test "local typed POST returns the original 302 without following Location" {
+    let client = Client.new(Policy { redirects: 0 }).with_default("https://pine.invalid", "X-Key", "unused")?
+    let local = client.loopback(.Post, "http://127.0.0.1:8181/parcel#hidden")?
+    let request = local.with_query("mode", "test case").with_json(LocalSample { count: 12 })?
+    let fields = http.ClientHeaders.new()
+    let location = "http://elsewhere.invalid/a/../done?q=a%2Bb#detail"
+    fields.set("Location", location)?
+    let calls: u64 = 0
+    let reply = request.send { wire =>
+        calls += 1
+        if wire.method != .Post || wire.url != "http://127.0.0.1:8181/parcel?mode=test+case" ||
+            wire.headers.contains("X-Key") || wire.headers.get("Content-Type") != .Some("application/json") ||
+            wire.body != http.ClientBody.Bytes(std.bytes.of_str("{\"count\":12}")) {
+            .Err(Error.Transport)
+        } else {
+            .Ok(LocalReply { status: 302, headers: fields.clone(), body: std.bytes.of_str("moved") })
+        }
+    }?
+    assert calls == 1
+    assert reply.head.redirects == 0
+    assert reply.head.status == 302
+    assert reply.head.headers.get("location") == .Some(location)
+    assert reply.text()? == "moved"
+}
+
+test "only exact numeric loopback literals enter the local responder" {
+    let client = Client.new()
+    for url in ["http://localhost/", "http://127.1/", "http://2130706433/", "http://127.0.0.1.example/",
+                "http://127.0.0.1@other.invalid/", "http://@127.0.0.1/", "http://127.0.0.1:0/",
+                "http://127.0.0.1:65536/", "http://127.0.0.1:/", "http://127.0.0.1\\@bad.invalid/",
+                "http://[::ffff:127.0.0.1]/", "http://[::2]/", "https://127.0.0.1/", "//127.0.0.1/"] {
+        assert (try client.loopback(.Get, url)).err() == .Some(Error.Url)
+    }
+    for url in ["http://127.0.0.1/", "http://[::1]:8040/path"] {
+        assert (try client.get(url)).err() == .Some(Error.Url)
+        let local = client.loopback(.Get, url)?
+        let response = local.send { _wire => .Ok(LocalReply { status: 204 }) }?
+        assert response.head.url == url
+    }
+}
+
+test "loopback enforces both client byte limits and propagates responder failure" {
+    let c = Client.new(Policy { max_upload_bytes: 1, max_response_bytes: 1 })
+    let first = c.loopback(.Post, "http://127.0.0.1")?
+    assert (try first.with_json(LocalSample { count: 2 })).err() == .Some(Error.TooLarge)
+    let second = c.loopback(.Get, "http://127.0.0.1")?
+    let oversized = try second.send { _wire => .Ok(LocalReply { status: 200, body: [1, 2] }) }
+    assert oversized.err() == .Some(Error.TooLarge)
+    let third = c.loopback(.Get, "http://127.0.0.1")?
+    let refused = try third.send { _wire => .Err(Error.Cancelled) }
+    assert refused.err() == .Some(Error.Cancelled)
+}
+
+test "HTTP/1.1 waits for each acknowledged chunk before pulling another" {
+    let local = Client.new().loopback(.Post, "http://127.0.0.1:8040/data")?
+    let upload = Upload.raw("application/octet-stream")?
+    let ack = std.sync.Atomic.new<u64>(0)
+    let pulls: u64 = 0
+    let head = ""
+    let frames: Vec<u8> = []
+    local.write_h1(move upload, { ask =>
+        pulls += 1
+        if ask > 16_384 || ack.load(.SeqCst) != pulls { .Err(Error.Transport) }
+        else if pulls == 1 { .Ok(Chunk { data: [0, 255] }) }
+        else { .Ok(Chunk { data: [1, 128], done: true }) }
+    }) { bytes =>
+        if ack.load(.SeqCst) == 0 { head = std.text.from_utf8_slice(bytes) ?? "" }
+        else { frames.push_bytes(bytes) }
+        let _ = ack.fetch_add(1, .SeqCst)
+        .Ok(())
+    }?
+    assert pulls == 2
+    assert ack.load(.SeqCst) == 4
+    assert head.starts_with("POST /data HTTP/1.1\r\nHost: 127.0.0.1:8040\r\n")
+    assert head.ends_with("Transfer-Encoding: chunked\r\n\r\n")
+    assert !head.contains("Content-Length")
+    let decoder = http.ChunkedDecoder.new()
+    let body = std.bytes.Bytes.new()
+    assert decoder.feed(frames, mut body)? == frames.len()
+    decoder.finish()?
+    assert std.bytes.eq(body.view_of(), [0, 255, 1, 128])
+}
+
+test "HTTP/1.1 source failure aborts without emitting a success terminator" {
+    let local = Client.new().loopback(.Post, "http://127.0.0.1")?
+    let upload = Upload.raw("text/plain")?
+    let pulls: u64 = 0
+    let writes: u64 = 0
+    let result = try local.write_h1(move upload, { _ask =>
+        pulls += 1
+        if pulls == 1 { .Ok(Chunk { data: [65] }) } else { .Err(Error.Decode) }
+    }) { _bytes =>
+        writes += 1
+        .Ok(())
+    }
+    assert result.err() == .Some(Error.Decode)
+    assert pulls == 2
+    assert writes == 2
+}
+
+test "HTTP/1.1 rejects oversized framing before any write or producer pull" {
+    let client = Client.new(Policy { max_upload_bytes: 12 })
+    let local = client.loopback(.Post, "http://127.0.0.1")?
+    let upload = Multipart.new("twig")?.stream_part(Part { name: "blob" })?
+    let result = try local.write_h1(move upload, { _ask => .Err(Error.Transport) }) { _bytes =>
+        .Err(Error.Cancelled)
+    }
+    assert result.err() == .Some(Error.TooLarge)
+}
+
+test "HTTP/1.1 consumer cancellation stops a multipart producer immediately" {
+    let local = Client.new().loopback(.Post, "http://127.0.0.1")?
+    let upload = Multipart.new("spruce")?.stream_part(Part { name: "input" })?
+    let pulls: u64 = 0
+    let writes: u64 = 0
+    let result = try local.write_h1(move upload, { _ask =>
+        pulls += 1
+        .Ok(Chunk { data: [65] })
+    }) { _bytes =>
+        writes += 1
+        if writes == 3 { .Err(Error.Cancelled) } else { .Ok(()) }
+    }
+    assert result.err() == .Some(Error.Cancelled)
+    assert pulls == 1
+    assert writes == 3
+}

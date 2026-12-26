@@ -31,6 +31,36 @@ for repeated fields. `head.url`, `head.method` and `head.redirects` describe
 the final request. Treat URLs, headers and bodies as sensitive. Efferent's
 typed errors omit their contents.
 
+## Call a local responder
+
+`loopback` accepts only literal `http://127.0.0.1` and `http://[::1]`
+authorities, optionally followed by a nonzero decimal service number. It
+returns a `Loopback` value with no live send method. The supplied responder
+runs once, without DNS, connection setup, client default headers, retries or
+redirect handling. It receives the built `http.ClientRequest` and returns
+an owned `LocalReply`. The client still enforces its byte limits.
+
+```blood
+namespace example
+
+@derive(std.Json)
+pub struct Sample { pub count: u64 }
+
+test "inspect a local redirect" {
+    let client = efferent.Client.new(efferent.Policy { redirects: 0 })
+    let local = client.loopback(.Post, "http://127.0.0.1:8080/items")?
+    let fields = http.ClientHeaders.new()
+    fields.set("Location", "/queue?entry=1")?
+    let response = local.with_json(Sample { count: 2 })?.send { request =>
+        if request.method == .Post {
+            .Ok(efferent.LocalReply { status: 302, headers: fields.clone() })
+        } else { .Err(efferent.Error.Transport) }
+    }?
+    assert response.head.status == 302
+    assert response.head.headers.get("location") == .Some("/queue?entry=1")
+}
+```
+
 ## Supply the live services
 
 ```blood
@@ -71,7 +101,7 @@ choosing the body if you need to override its default.
 - `with_segment` escapes one path component and rejects empty or dot segments.
   `with_query` appends an encoded field while preserving existing pairs.
 - `with_stream` pulls owned chunks until `None` and buffers the body before
-  transmission. For incremental uploads use `upload_h2` below. The default
+  transmission. For incremental uploads use `write_h1` or `upload_h2`. The default
   upload and response limits are each 16 MiB.
 
 ```blood
@@ -89,6 +119,41 @@ pub fn upload(url: str, boundary: str, next: () -> Option<Vec<u8>>)
 Supply a fresh boundary of 1–70 ASCII letters, digits, `_` or `-`. The
 encoder checks for delimiter collisions across chunk boundaries. Its byte
 limit includes MIME headers and framing. Use `with_part` for an existing slice.
+
+## Write a chunked HTTP/1.1 request
+
+`Request.write_h1` borrows an established `http.TlsStream`. Supply a fresh
+verified connection to the exact HTTPS origin, including its service number.
+The TLS service exposes the verified hostname and ALPN. Efferent checks both;
+the caller is responsible for the destination number and address policy.
+Read the reply on that same stream and close it, including on failure.
+This operation writes a single request with `Connection: close`. It never
+retries, follows a redirect or sends a second request.
+
+```blood
+namespace example
+
+pub fn write_sample(url: str, stream: http.TlsStream, boundary: str,
+    next: u64 -> Result<efferent.Chunk, efferent.Error>)
+    needs { http.Tls, std.sys.Clock } fails { efferent.Error } {
+    let request = efferent.Client.new().post(url)?
+    let part = efferent.Part { name: "sample", filename: .Some("data.bin") }
+    let upload = efferent.Multipart.new(boundary)?.stream_part(part)?
+    request.write_h1(stream, move upload, next)?
+}
+```
+
+`Upload.raw(media)` works here too. The producer gets at most 16 KiB per
+pull. Each chunk drains before the next pull. Return `done: true` on the
+last piece. A source or write failure stops the upload without a terminating
+chunk. Avoid `Expect` and previously attached bodies on this path.
+
+`Loopback.write_h1(move upload, next, write)` feeds the same encoder to an
+in-process consumer. Its `write` callback receives the request head, framed
+chunks and final terminator separately. Return `.Ok(())` to acknowledge each
+write, or `.Err(efferent.Error.Cancelled)` to stop. The ordinary `http.Client`
+service accepts complete request bodies only, so `send` keeps its existing
+buffered upload behavior.
 
 ## Require HTTP/2
 
@@ -160,7 +225,7 @@ fails with `Error.Decode`. `json` expects UTF-8.
 
 ## Policy
 
-- HTTPS only. The live provider blocks private addresses by default. Supply a
+- Live requests require HTTPS. The live provider blocks private addresses by default. Supply a
   single-hop `http.Client`; Efferent handles redirects and retries itself.
 - Follow up to ten same-origin redirects by default. Set `redirects: 0` to
   inspect the original status, Location and body. A 303 drops the body and
@@ -177,8 +242,8 @@ fails with `Error.Decode`. `json` expects UTF-8.
   429, 500, 502, 503 and 504. The policy honors Retry-After by default.
   Non-idempotent methods always get one attempt. Body reads never trigger replay.
 
-Both live paths use system roots. Proxy configuration, custom trust stores,
-shared HTTP/2 connections and incremental HTTP/1.1 uploads are outside this API.
+The built-in dialers use system roots. Proxy configuration, custom trust
+stores and shared HTTP/2 connections are outside this API.
 
 ## Development
 

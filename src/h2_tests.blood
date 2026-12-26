@@ -61,7 +61,7 @@ test "HTTP/2 exchanges multipart DATA under a three-byte receive window" {
     expected.push_bytes(b"\r\n--twig--\r\n")
     assert result == expected
 
-    let reply = [http.H2Field.new(":status", "404"), http.H2Field.new("x-id", "a"), http.H2Field.new("x-id", "b")]
+    let reply: Vec<http.H2Field> = [http.H2Field.new(":status", "404"), http.H2Field.new("x-id", "a"), http.H2Field.new("x-id", "b")]
     server.send_headers(id, move reply, true, mut inbound)?
     let answer = client.receive_stream(inbound.view_of(), mut from_server, mut outbound)?
     let .Some(reply_event) = answer else { fail Error.Transport }

@@ -1,0 +1,87 @@
+namespace efferent
+
+priv fn write_frame(bytes: [u8], write: [u8] -> Result<(), Error>) fails { Error } {
+    match write(bytes) {
+        .Ok(_) => (),
+        .Err(err) => fail err,
+    }
+}
+
+priv fn frame_upload(
+    mut tx: std.bytes.Bytes, move writer: http.ChunkWriter, mut upload: Upload,
+    next: u64 -> Result<Chunk, Error>, write: [u8] -> Result<(), Error>,
+) fails { Error } {
+    errdefer http.ChunkWriter.abort(move writer)
+    write_frame(tx.view_of(), write)?
+    loop {
+        tx.clear()
+        let .Some(piece) = pull_upload(mut upload, 16_384, next)? else { fail .Transport }
+        writer.write(mut tx, piece.data)
+        if !tx.is_empty() { write_frame(tx.view_of(), write)? }
+        if piece.done { break }
+    }
+    tx.clear()
+    let _ = http.finish_chunks(mut tx, move writer, "")
+}
+
+priv fn write_request_chunks(
+    move r: Request, move upload: Upload, next: u64 -> Result<Chunk, Error>,
+    write: [u8] -> Result<(), Error>,
+) fails { Error } {
+    if !(r.wire.body is .Empty) || r.wire.headers.contains("Expect") { fail .Header }
+    upload.limit = std.num.min(upload.limit, r.policy.max_upload_bytes)
+    if upload.prefix.len() > upload.limit || upload.suffix.len() > upload.limit - upload.prefix.len() { fail .TooLarge }
+    r.wire.headers.set("Content-Type", upload.media) catch { err => fail .Header }
+    let url = http.parse_url(r.wire.url) catch { http.BadUrl { .. } => fail .Url }
+    let headers = ""
+    for field in r.wire.headers.entries() {
+        let value = std.text.from_utf8(field.value) catch { std.Malformed { .. } => fail .Header }
+        headers.push("${field.name}: $value\r\n")
+        if headers.len() > http.MAX_HEAD { fail .Header }
+    }
+    let tx = std.bytes.Bytes.new()
+    let writer = http.begin_chunked_request(mut tx, r.wire.method, url, headers, false) catch {
+        http.BadUrl { .. } => fail .Header,
+    }
+    frame_upload(mut tx, move writer, mut upload, next, write)?
+    write_frame(tx.view_of(), write)?
+}
+
+priv fn write_tls_frame(stream: http.TlsStream, bytes: [u8], total: u64, idle_ms: u64)
+    needs { http.Tls, std.sys.Clock } fails { Error } {
+    let at: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= total { fail .Timeout(.Total) }
+        let idle = until(now, idle_ms)
+        let budget = std.num.min(total, idle) - now
+        let accepted = http.Tls.write_some_within(stream, bytes[at..bytes.len()], .Some(budget)) catch {
+            err => fail classify(err),
+        }
+        let .Some(n) = accepted else {
+            if total <= idle { fail .Timeout(.Total) }
+            fail .Timeout(.Idle)
+        }
+        // An empty write drains queued ciphertext before another producer pull.
+        if at == bytes.len() { break }
+        if n == 0 || n > bytes.len() - at { fail .Transport }
+        at += n
+    }
+}
+
+/// Send only. The caller owns the verified same-origin TLS connection and reads the reply.
+pub fn Request.write_h1(
+    move r: Request, stream: http.TlsStream, move upload: Upload, next: u64 -> Result<Chunk, Error>,
+) needs { http.Tls, std.sys.Clock } fails { Error } {
+    let url = http.parse_url(r.wire.url) catch { http.BadUrl { .. } => fail .Url }
+    let peer = http.Tls.peer_info(stream) catch { err => fail classify(err) }
+    if !(url.scheme is .Https) || !std.text.eq_ignore_ascii_case(peer.server_name, url.host) {
+        fail .Tls(.HostnameMismatch)
+    }
+    if peer.alpn == .H2 { fail .Tls(.Protocol) }
+    let total = until(std.sys.Clock.now(), r.wire.timeout.total_ms)
+    let idle_ms = r.wire.timeout.idle_ms
+    write_request_chunks(move r, move upload, next) { bytes =>
+        try write_tls_frame(stream, bytes, total, idle_ms)
+    }?
+}
