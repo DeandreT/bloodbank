@@ -147,6 +147,65 @@ pub fn Registry.record(registry: Registry, ctx: std.log.SpanContext, fields: [st
     })
 }
 
+/// `index` identifies an output in the configuration at the time of the update.
+pub struct Destination { pub index: u64, pub channel: str }
+
+/// An owned snapshot of a committed update, shared by its selected destinations.
+pub struct Update { pub frame: Frame, pub changed: Vec<Attribute> }
+
+pub shareable service UpdateObserver {
+    fn on_record(destination: Destination, update: Update);
+}
+
+priv struct Notification { destinations: Vec<Destination>, update: Update }
+
+priv fn changed_field(before: Vec<Attribute>, candidate: Attribute) -> bool {
+    for prior in before {
+        if prior.key == candidate.key { return !same_scalar(prior, candidate) }
+    }
+    true
+}
+
+priv fn prepare_update(mut state: State, ctx: std.log.SpanContext, fields: [std.log.Field]) -> Option<Notification> {
+    let i = locate(state, ctx)?
+    if !state.entries[i].active { return .None }
+    // Stage the candidate on its own path, even when another span is current.
+    let path = ancestry(state, .Some(ctx))
+    let last = path.len() - 1
+    merge_fields(mut path[last].fields, fields)
+    let frame = path[last].clone()
+    if !accepts(state.config.filter, frame.level, frame.target, frame.fields, path) { return .None }
+    let destinations: Vec<Destination> = []
+    for index in 0..state.config.outputs.len() {
+        if accepts(state.config.outputs[index].filter, frame.level, frame.target, frame.fields, path) {
+            destinations.push(Destination { index, channel: state.config.outputs[index].channel.clone() })
+        }
+    }
+    if destinations.is_empty() { return .None }
+    let changed: Vec<Attribute> = []
+    for attr in frame.fields {
+        if changed_field(state.entries[i].frame.fields, attr) { changed.push(attr.clone()) }
+    }
+    if !changed.is_empty() { state.entries[i].frame.fields = frame.fields.clone() }
+    .Some(Notification { destinations, update: Update { frame, changed } })
+}
+
+/// Commit only when the proposed frame passes the global and at least one output filter.
+/// A permitted no-op returns true without calling out. No text event is generated.
+pub fn Registry.record_observed(registry: Registry, ctx: std.log.SpanContext, fields: [std.log.Field]) -> bool
+    needs { UpdateObserver } {
+    let result = std.sync.Shared.with_mutex<State, Option<Notification>>(registry.cell, |mut state: State| -> Option<Notification> {
+        prepare_update(mut state, ctx, fields)
+    })
+    let .Some(notice) = result else { return false }
+    if !notice.update.changed.is_empty() {
+        for destination in notice.destinations {
+            UpdateObserver.on_record(destination, notice.update)
+        }
+    }
+    true
+}
+
 priv fn interested(config: Config, level: std.log.Level, target: str) -> bool {
     if !possible(config.filter, level, target) { return false }
     for output in config.outputs {

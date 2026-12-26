@@ -23,26 +23,47 @@ pub fn Format.terminal() -> Format needs { std.sys.Env } {
     Format { ansi: value.is_empty() }
 }
 
-// Keep one canonical JSON literal per key, including exact integer digits.
-pub struct Attribute { pub key: str, priv json: str }
-pub fn Attribute.encoded(a: Attribute) -> str { a.json.clone() }
+/// Owned field payload. Keep the original numeric type even when JSON looks identical.
+pub enum Scalar { Str(str), Int(i64), Uint(u64), Float(f64), Bool(bool) }
+
+pub struct Attribute { pub key: str, priv scalar: Scalar }
+pub fn Attribute.value(a: Attribute) -> Scalar { a.scalar.clone() }
+pub fn Attribute.encoded(a: Attribute) -> str {
+    match a.scalar {
+        .Str(v) => std.json.encode(v),
+        .Int(v) => std.json.encode(v),
+        .Uint(v) => std.json.encode(v),
+        .Float(v) => std.json.encode(v),
+        .Bool(v) => std.json.encode(v),
+    }
+}
+
+priv fn same_scalar(a: Attribute, b: Attribute) -> bool {
+    match a.scalar {
+        .Str(x) => if b.scalar is .Str(y) { x == y } else { false },
+        .Int(x) => if b.scalar is .Int(y) { x == y } else { false },
+        .Uint(x) => if b.scalar is .Uint(y) { x == y } else { false },
+        .Float(x) => if b.scalar is .Float(y) { x.to_bits() == y.to_bits() } else { false },
+        .Bool(x) => if b.scalar is .Bool(y) { x == y } else { false },
+    }
+}
 
 priv fn merge_fields(mut dest: Vec<Attribute>, fields: [std.log.Field]) {
     for field in fields {
-        let json = match field {
-            .Str(_, v) => std.json.encode(v),
-            .Int(_, v) => std.json.encode(v),
-            .Uint(_, v) => std.json.encode(v),
-            .Float(_, v) => std.json.encode(v),
-            .Bool(_, v) => std.json.encode(v),
+        let scalar: Scalar = match field {
+            .Str(_, v) => .Str(v.to_owned()),
+            .Int(_, v) => .Int(v),
+            .Uint(_, v) => .Uint(v),
+            .Float(_, v) => .Float(v),
+            .Bool(_, v) => .Bool(v),
         }
         let key = field.key()
         for i in 0..dest.len() {
             if dest[i].key != key { continue }
-            dest[i].json = json.clone()
+            dest[i].scalar = scalar.clone()
             break
         } else {
-            dest.push(Attribute { key: key.to_owned(), json })
+            dest.push(Attribute { key: key.to_owned(), scalar })
         }
     }
 }
@@ -105,7 +126,7 @@ pub fn attribute_key(key: str, placement: Placement) -> Option<str> {
 
 priv fn attributes(mut out: str, fields: Vec<Attribute>, placement: Placement) {
     for attr in fields {
-        member(mut out, json_key(attr.key, placement), attr.json)
+        member(mut out, json_key(attr.key, placement), attr.encoded())
     }
 }
 
@@ -173,7 +194,7 @@ priv fn human_fields(mut out: str, fields: Vec<Attribute>) {
         out.push(" ")
         out.push(visible(attr.key))
         out.push("=")
-        out.push(attr.json)
+        out.push(attr.encoded())
     }
 }
 

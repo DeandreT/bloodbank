@@ -497,3 +497,179 @@ test "named environment policy reload changes interest during a live span" {
         assert lines[3].channel == "alarm"
     }
 }
+
+priv struct Receipt {
+    destination: Destination,
+    update: Update,
+    live: Option<Frame>,
+    reloaded: bool,
+}
+
+priv shareable service UpdateLog {
+    fn drain_updates() -> Vec<Receipt>;
+}
+
+priv fn release_receipts(move cell: std.sync.Shared<std.sync.Mutex<Vec<Receipt>>>) {
+    std.sync.Shared.release_mutex<Vec<Receipt>>(move cell)
+}
+
+priv layer Watch(registry: Registry, replace_policy: bool): UpdateObserver, UpdateLog {
+    let cell: std.sync.Shared<std.sync.Mutex<Vec<Receipt>>> =
+        std.sync.Shared.new_mutex<Vec<Receipt>>([])
+    defer release_receipts(move cell)
+
+    fn on_record(destination: Destination, update: Update) {
+        let live = registry.lookup(update.frame.context)
+        let reloaded = false
+        if replace_policy && destination.index == 0 {
+            let result = try registry.reload(Config.new())
+            reloaded = result.is_ok()
+        }
+        std.sync.Shared.with_mutex<Vec<Receipt>, ()>(cell, |mut items: Vec<Receipt>| -> () {
+            items.push(Receipt {
+                destination: destination.clone(), update: update.clone(), live: live.clone(), reloaded,
+            })
+        })
+    }
+    fn drain_updates() -> Vec<Receipt> {
+        std.sync.Shared.with_mutex<Vec<Receipt>, Vec<Receipt>>(cell, |mut items: Vec<Receipt>| -> Vec<Receipt> {
+            std.mem.take(mut items)
+        })
+    }
+}
+
+test "observed progress selects the new destination and supports immediate lookup without text" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = Config.new()
+    config.add("queued", Filter.parse("off,[job{progress=0}]=info")?, Format {})
+    config.add("working", Filter.parse("off,[job{progress=1,zone=east}]=info")?, Format {})
+    reg.install(config)?
+    provide { std.sys.Clock.Fixed, Capture(4), Subscriber(reg), Watch(reg, false) } {
+        let span = std.Log.span("job", [.Uint("progress", 0), .Str("zone", "east")])
+        let frames = reg.scope()
+        assert frames.len() == 1
+        let ctx = frames[0].context
+        assert reg.record_observed(ctx, [.Uint("progress", 1)])
+        let notices = UpdateLog.drain_updates()
+        assert notices.len() == 1
+        assert notices[0].destination.index == 1
+        assert notices[0].destination.channel == "working"
+        assert notices[0].update.frame.context == ctx
+        assert notices[0].update.frame.name == "job"
+        assert notices[0].update.frame.fields.len() == 2
+        assert notices[0].update.frame.fields[1].encoded() == "\"east\""
+        assert notices[0].update.changed.len() == 1
+        assert notices[0].update.changed[0].key == "progress"
+        let progress = notices[0].update.changed[0].value()
+        assert progress is .Uint
+        if progress is .Uint(n) { assert n == 1 }
+        assert notices[0].live.is_some()
+        if notices[0].live is .Some(frame) {
+            assert frame.context == ctx
+            assert frame.fields[0].encoded() == "1"
+        }
+        std.log.Span.end(move span)
+        assert !reg.record_observed(ctx, [.Uint("progress", 0)])
+        assert UpdateLog.drain_updates().is_empty()
+        assert Records.drain().is_empty()
+        assert Records.dropped() == 0
+    }
+}
+
+test "observed update denial leaves every field intact including retained closed parents" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = Config.new()
+    config.filter = Filter.parse("off,[job{allowed=true}]=info")?
+    config.add("ready", Filter.parse("off,[job{progress=1}]=info")?, Format {})
+    reg.install(config)?
+    provide { std.sys.Clock.Fixed, Capture(4), Subscriber(reg), Watch(reg, false) } {
+        let span = std.Log.span("job", [.Bool("allowed", true), .Uint("progress", 0)])
+        let frames = reg.scope()
+        assert frames.len() == 1
+        let ctx = frames[0].context
+        assert !reg.record_observed(ctx, [.Bool("allowed", false), .Uint("progress", 1)])
+        assert !reg.record_observed(ctx, [.Uint("progress", 2), .Str("new", "uncommitted")])
+        let before = reg.scope()
+        assert before[0].fields.len() == 2
+        assert before[0].fields[0].encoded() == "true"
+        assert before[0].fields[1].encoded() == "0"
+        assert UpdateLog.drain_updates().is_empty()
+        let child = std.Log.span("child")
+        assert child.is_active()
+        std.log.Span.end(move span)
+        assert !reg.record_observed(ctx, [.Uint("progress", 1)])
+        let path = reg.scope()
+        assert path.len() == 2
+        assert path[0].fields[1].encoded() == "0"
+        std.log.Span.end(move child)
+        assert reg.lookup(ctx).is_none()
+        assert UpdateLog.drain_updates().is_empty()
+        assert Records.drain().is_empty()
+    }
+}
+
+test "observed update snapshots output indices even when the first callback reloads" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = Config.new()
+    config.add("shared", Filter.at(.Info), Format {})
+    config.add("shared", Filter.at(.Info), Format { style: .Json })
+    reg.install(config)?
+    provide { std.sys.Clock.Fixed, Capture(4), Subscriber(reg), Watch(reg, true) } {
+        let span = std.Log.span("job", [.Uint("step", 1)])
+        let frames = reg.scope()
+        let ctx = frames[0].context
+        assert reg.record_observed(ctx, [.Uint("step", 2)])
+        assert !reg.record_observed(ctx, [.Uint("step", 3)])
+        let notices = UpdateLog.drain_updates()
+        assert notices.len() == 2
+        assert notices[0].reloaded
+        assert notices[0].destination.index == 0
+        assert notices[1].destination.index == 1
+        for receipt in notices {
+            assert receipt.destination.channel == "shared"
+            assert receipt.update.frame.fields[0].encoded() == "2"
+            assert receipt.update.changed[0].encoded() == "2"
+        }
+        let after = reg.scope()
+        assert after[0].fields[0].encoded() == "2"
+        std.log.Span.end(move span)
+        assert Records.drain().is_empty()
+    }
+}
+
+test "observed deltas preserve scalar types and coalesce repeated and unchanged fields" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    reg.install(single(Format {}))?
+    provide { std.sys.Clock.Fixed, Capture(4), Subscriber(reg), Watch(reg, false) } {
+        let span = std.Log.span("job", [.Int("count", 1), .Bool("ok", true)])
+        let frames = reg.scope()
+        let ctx = frames[0].context
+        assert reg.record(ctx, [.Str("name", "old")])
+        assert reg.record_observed(ctx, [])
+        assert reg.record_observed(ctx, [.Int("count", 5), .Int("count", 1)])
+        assert UpdateLog.drain_updates().is_empty()
+        assert reg.record_observed(ctx, [
+            .Bool("ok", true), .Uint("count", 1), .Str("name", "new"),
+            .Float("ratio", 0.5), .Float("ratio", 0.25), .Int("offset", -3),
+        ])
+        let receipts = UpdateLog.drain_updates()
+        assert receipts.len() == 1
+        let delta = receipts[0].update.changed.clone()
+        assert delta.len() == 4
+        assert delta[0].key == "count"
+        assert delta[0].value() is .Uint
+        assert delta[1].value() is .Str
+        assert delta[1].encoded() == "\"new\""
+        assert delta[2].value() is .Float
+        assert delta[2].encoded() == "0.25"
+        assert delta[3].value() is .Int
+        assert delta[3].encoded() == "-3"
+        assert receipts[0].update.frame.fields[1].value() is .Bool
+        std.log.Span.end(move span)
+        assert Records.drain().is_empty()
+    }
+}

@@ -139,8 +139,8 @@ pub layer Audit: auscult.Observer needs { std.sys.Stdio } {
 
 Provide `Audit` and `auscult.Observed(registry, .Ambient)` alongside
 `auscult.Console` and `std.sys.Host`. Enable `lifecycle` for the destinations
-that should receive `enter` and `close`. `record` updates later snapshots;
-there is no separate update callback. Each event uses one policy snapshot,
+that should receive `enter` and `close`. Plain `record` updates later snapshots
+silently. Each event uses one policy snapshot,
 even if an observer reloads it before the next destination runs.
 
 For producers that supply their own ancestry, provide
@@ -160,6 +160,67 @@ pub fn dispatch() needs { std.Log } {
 With `.Root`, only `started` belongs to `job`. `.Ambient` keeps the usual
 job-local fallback. Both modes honor explicit contexts. Registry lookup and
 `scope()` retain their existing job-local semantics.
+
+## Observe a span update immediately
+
+Call `registry.record_observed(ctx, fields)` with an `UpdateObserver` to
+deliver a typed change without emitting a log event. This works with either
+`Subscriber` or `Observed`. For example, an application can report the
+latest progress directly to its console:
+
+```blood
+pub layer Progress: auscult.UpdateObserver needs { std.sys.Stdio } {
+    fn on_record(destination: auscult.Destination, update: auscult.Update) {
+        for attr in update.changed {
+            if attr.key != "progress" { continue }
+            if attr.value() is .Uint(n) {
+                std.sys.Stdio.eprintln("${destination.channel}: $n")
+            }
+        }
+    }
+}
+
+pub fn main() fails { auscult.FilterError, auscult.RegistrationError } {
+    let registry = auscult.Registry.new()
+    defer auscult.Registry.close(move registry)
+    let config = auscult.Config.new()
+    config.add("working", auscult.Filter.parse("off,[job{progress=1}]=info")?,
+        auscult.Format {})
+    registry.install(config)?
+    provide { std.sys.Host, auscult.Console, auscult.Subscriber(registry), Progress } {
+        let span = std.Log.span("job", [.Uint("progress", 0)])
+        defer std.log.Span.end(move span)
+        if span.context() is .Some(ctx) {
+            if !registry.record_observed(ctx, [.Uint("progress", 1)]) {
+                std.sys.Stdio.eprintln("progress update declined")
+            }
+        }
+    }
+}
+```
+
+The registry evaluates the proposed **merged** frame and its own ancestry
+under the global filter and each output filter. A missing or closed span,
+a global rejection, or no matching outputs returns `false` without changing
+any field or calling the observer. Use `record` when fields should advance
+even if no output currently accepts them.
+
+An accepted batch returns `true`. The last value for each key wins.
+`update.frame` holds the committed snapshot; `update.changed` holds only
+new or changed attributes in frame order. `Attribute.value()` returns
+`.Str`, `.Bool`, `.Int`, `.Uint` or `.Float`. A type change counts even
+when the JSON digits agree. Floats compare by bit pattern. An accepted
+empty or unchanged batch produces no callback.
+
+The registry releases its lock before calling `on_record` once per selected
+output in configuration order. `destination.index` is zero-based and
+distinguishes outputs with identical `channel` names. A callback may call
+`lookup` or reload the configuration. Later callbacks in the batch keep the
+original snapshot and selection, even if a live lookup now differs. Concurrent
+batches can interleave. `Format.lifecycle` only controls rendered lifecycle
+records. The registry never sends an update to `Writer` or `Observer`.
+Only explicit `record_observed` calls trigger this service; updates made
+outside the registry cannot be inferred from a later event.
 
 ## Writers and tests
 

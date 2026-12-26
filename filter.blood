@@ -161,7 +161,7 @@ priv fn satisfies(checks: Vec<Predicate>, fields: Vec<Attribute>) -> bool {
         for field in fields {
             if field.key != check.key { continue }
             if check.expected is .Some(value) {
-                if value != field.json { return false }
+                if value != field.encoded() { return false }
             }
             break
         } else {
