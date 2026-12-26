@@ -7,6 +7,12 @@ priv struct RawLimits { priv current: u64, priv maximum: u64 }
 /// Explicit native authority for the calls outside std.os.
 pub shareable extern service Unix {
     @target(os: "linux", os: "macos")
+    priv fn capacity(fd: i32, mut counts: [u64]) -> i32 fails { std.os.Errno } = "intima_capacity";
+    @target(os: "linux", os: "macos")
+    priv fn poll_set(mut entries: [std.os.PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno } = "intima_poll";
+    @target(os: "linux")
+    priv fn affinity(mut mask: [u8]) -> i32 fails { std.os.Errno } = "intima_affinity";
+    @target(os: "linux", os: "macos")
     priv fn getrlimit(resource: i32, mut limits: RawLimits) -> i32 fails { std.os.Errno } = "getrlimit";
     @target(os: "linux", os: "macos")
     priv fn getppid() -> i32 = "getppid";
@@ -20,6 +26,76 @@ pub shareable extern service Unix {
     priv fn renameat2(
         src: i32, old: std.ffi.CStr, dst: i32, new_name: std.ffi.CStr, flags: u32,
     ) -> i32 fails { std.os.Errno } = "renameat2";
+}
+
+/// Counts for the entire filesystem, all free space, and space available to this caller.
+@derive(Copy)
+pub struct Counts { pub total: u64, pub free: u64, pub available: u64 }
+
+pub struct Capacity {
+    pub block_size: u64
+    pub unit: u64
+    pub blocks: Counts
+    pub files: Counts
+    pub bytes: Counts
+}
+
+priv fn normalize_capacity(block_size: u64, fragment: u64, blocks: Counts, files: Counts) -> Capacity
+    fails { std.os.Errno, std.Overflow } {
+    let unit = if fragment == 0 { block_size } else { fragment }
+    if unit == 0 { fail invalid() }
+    let bytes = Counts {
+        total: blocks.total.checked_mul(unit)?,
+        free: blocks.free.checked_mul(unit)?,
+        available: blocks.available.checked_mul(unit)?,
+    }
+    Capacity { block_size, unit, blocks, files, bytes }
+}
+
+/// Query the mounted filesystem containing this open descriptor.
+pub fn capacity(fd: std.os.BorrowedFd) -> Capacity needs { Unix } fails { std.os.Errno, std.Overflow } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let values: [u64; 8] = [0; 8]
+    let _ = Unix.capacity(fd.raw_fd(), mut values)?
+    let blocks = Counts { total: values[2], free: values[3], available: values[4] }
+    let files = Counts { total: values[5], free: values[6], available: values[7] }
+    normalize_capacity(values[0], values[1], blocks, files)?
+}
+
+/// Sorted CPU indices on which the calling thread may run at this instant.
+pub fn affinity() -> Vec<u32> needs { Unix } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let size: u64 = 1024
+    loop {
+        let mask: Vec<u8> = Vec.filled(size, 0)
+        match try Unix.affinity(mut mask.items.slice_mut(0, size)) {
+            .Ok(_) => {
+                let cpus: Vec<u32> = []
+                for i in 0..size {
+                    if mask[i] != 0 { cpus.push(i.to_u32()) }
+                }
+                return cpus
+            },
+            .Err(e) => {
+                if e.code != std.os.EINVAL || size >= 1048576 { fail e }
+                size *= 2
+            },
+        }
+    }
+}
+
+/// The caller retains ownership and must still close the child. A completed
+/// status is cached by IoChild and subsequent observations do not reap again.
+pub fn child_status(mut child: std.sys.IoChild, timeout_ns: u64) -> Option<std.sys.Exit>
+    fails { std.sys.IoError } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.sys.io_of(std.os.ENOSYS, "") }
+    child.wait_within(timeout_ns)?
+}
+
+priv fn poll_entries(mut entries: [std.os.PollFd], timeout_ms: i32) -> i32
+    needs { Unix } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    Unix.poll_set(mut entries, timeout_ms)?
 }
 
 /// Atomically move one entry only if the destination is absent. Never fall back

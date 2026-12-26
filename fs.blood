@@ -79,6 +79,40 @@ pub fn directory_at(parent: std.os.DirFd, name: [u8], follow: Follow) -> std.os.
     }
 }
 
+/// Walk a nonempty relative path one directory at a time. Each intermediate
+/// handle pins the directory used for the next lookup.
+pub fn walk_at(parent: std.os.DirFd, path: [u8], follow: Follow) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let end = std.bytes.find_byte(path, 0, path.len(), '/')
+    let current = directory_at(parent, path[0..end], follow)?
+    while end < path.len() {
+        let start = end + 1
+        end = std.bytes.find_byte(path, start, path.len(), '/')
+        let next = directory_at(current, path[start..end], follow) catch {
+            std.os.Errno { code } => {
+                std.os.DirFd.close_quiet(move current)
+                fail std.os.Errno { code }
+            },
+        }
+        std.os.DirFd.close_quiet(move current)
+        current = next
+    }
+    current
+}
+
+/// Apply `intermediate` to directories and `options.follow` to the leaf.
+pub fn open_path_at(parent: std.os.DirFd, path: [u8], intermediate: Follow, options: Open) -> std.os.Fd
+    needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let start = path.len()
+    while start > 0 && path[start - 1] != '/' { start -= 1 }
+    if start == 0 { return open_at(parent, path, options)? }
+    let child = walk_at(parent, path[0..start - 1], intermediate)?
+    defer std.os.DirFd.close_quiet(move child)
+    open_at(child, path[start..path.len()], options)?
+}
+
 /// Reopen "." for an independent directory cursor on every call. Keep raw names.
 pub fn names(parent: std.os.DirFd) -> Vec<Vec<u8>> needs { std.os.Libc } fails { std.os.Errno } {
     let dir = parent.open_dir_at(".")?

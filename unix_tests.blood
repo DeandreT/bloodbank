@@ -64,3 +64,30 @@ test "query process identity and descriptor limits without mutation" {
         assert finite(infinity).is_none()
     }
 }
+
+@target(os: "linux", os: "macos")
+test "owned child is reaped once and its exit remains available until close" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs } {
+        let fixture = std.r#test.TempDir.with_prefix("intima-child")?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args.push("-c")
+        cmd.args.push("exit 7")
+        cmd.cwd = fixture.path()
+        cmd.env = .Some([])
+        cmd.timeout_ns = 5000000000
+        let options = std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null,
+            own_group: false, reset_sigpipe: false,
+        }
+        let child = std.sys.spawn_io(cmd, options)?
+        let first = try child_status(mut child, 3000000000)
+        let pid = child.pid()
+        let again = try child_status(mut child, 0)
+        let status = std.sys.IoChild.close_exit(move child)?
+        assert first is .Ok(.Some(.Code(code))) && code == 7
+        assert pid == 0
+        assert again is .Ok(.Some(.Code(code))) && code == 7
+        assert status is .Code(code) && code == 7
+    }
+}

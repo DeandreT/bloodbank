@@ -1,0 +1,82 @@
+namespace intima
+
+priv fn walk_error(root: std.os.DirFd, path: [u8]) -> i32 needs { std.os.Libc } {
+    let result = try walk_at(root, path, .No)
+    match move result {
+        .Ok(dir) => {
+            std.os.DirFd.close_quiet(move dir)
+            0
+        },
+        .Err(e) => e.code,
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "walking two levels pins the parent and accepts a separate leaf policy" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let fixture = std.r#test.TempDir.with_prefix("intima-walk")?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let root = directory(fixture.path(), .No)?
+        defer std.os.DirFd.close_quiet(move root)
+        mkdir_at(root, "one", 448)?
+        let first = directory_at(root, "one", .No)?
+        defer std.os.DirFd.close_quiet(move first)
+        mkdir_at(first, "two", 448)?
+        let second = walk_at(root, "one/two", .No)?
+        defer std.os.DirFd.close_quiet(move second)
+        let options = Open { access: .ReadWrite, creation: .Exclusive }
+        let file = open_path_at(root, "one/two/item", .No, options)?
+        defer std.os.close_quiet(move file)
+        write_all(file.borrow(), "nested")?
+        std.os.symlinkat("one", root, "entry")?
+        std.os.symlinkat("item", second, "alias")?
+        assert walk_error(root, "entry/two") != 0
+        let followed = open_path_at(root, "entry/two/item", .Yes, Open {})?
+        defer std.os.close_quiet(move followed)
+        assert metadata(followed.borrow())?.inode == metadata(file.borrow())?.inode
+        let leaf = open_path_at(root, "one/two/alias", .No, Open { follow: .Yes })?
+        defer std.os.close_quiet(move leaf)
+        assert metadata(leaf.borrow())?.len == 6
+        rename_at(root, "one", root, "moved")?
+        assert metadata_at(second, "item", .No)?.len == 6
+        assert walk_error(root, "one/two") == std.os.ENOENT
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "bad components and late lookup failures preserve the starting directory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let fixture = std.r#test.TempDir.with_prefix("intima-components")?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let root = directory(fixture.path(), .No)?
+        defer std.os.DirFd.close_quiet(move root)
+        mkdir_at(root, "safe", 448)?
+        let paths: Vec<str> = ["", "/safe", "safe/", "safe//nested", "safe/.", "safe/.."]
+        for path in paths { assert walk_error(root, path) == std.os.EINVAL }
+        let nul: [u8; 7] = [115, 97, 102, 101, 47, 0, 97]
+        assert walk_error(root, nul) == std.os.EINVAL
+        assert walk_error(root, "safe/missing") == std.os.ENOENT
+        assert metadata_at(root, "safe", .No)?.kind is .Directory
+        assert names(root)?.len() == 1
+    }
+}
+
+@target(os: "linux")
+test "component opening preserves non UTF8 leaf bytes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let fixture = std.r#test.TempDir.with_prefix("intima-raw-walk")?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let root = directory(fixture.path(), .No)?
+        defer std.os.DirFd.close_quiet(move root)
+        mkdir_at(root, "d", 448)?
+        let first = directory_at(root, "d", .No)?
+        defer std.os.DirFd.close_quiet(move first)
+        mkdir_at(first, "e", 448)?
+        let path: [u8; 5] = [100, 47, 101, 47, 255]
+        let file = open_path_at(root, path, .No, Open { access: .Write, creation: .Exclusive })?
+        defer std.os.close_quiet(move file)
+        let dir = walk_at(root, "d/e", .No)?
+        defer std.os.DirFd.close_quiet(move dir)
+        assert metadata_at(dir, path[4..5], .No)?.inode == metadata(file.borrow())?.inode
+    }
+}

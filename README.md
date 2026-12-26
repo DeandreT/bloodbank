@@ -26,10 +26,10 @@ identity, ownership, link count and timestamps. Compare `info.kind is .Regular`
 before interpreting `info.len` as a file length. `metadata_at` queries the
 directory entry directly and can inspect a symbolic link with `.No`.
 
-`open` and `directory` accept OS paths. Relative operations accept **one
-entry** as bytes, including non-UTF-8 names. Empty names, dot components,
-slashes and embedded zero bytes fail with `EINVAL`. Use `directory_at` for
-each nested component. `names` reads raw entries through a fresh cursor in
+`open` and `directory` accept OS paths. `open_at`, `directory_at`, and
+entry mutations accept **one entry** as bytes, including non-UTF-8 names.
+Empty names, dot components, slashes and embedded zero bytes fail with
+`EINVAL`. `names` reads raw entries through a fresh cursor in
 filesystem order, skipping `.` and `..`. Results can change during enumeration.
 
 `Open {}` reads an existing object, sets close-on-exec and refuses to follow
@@ -37,6 +37,31 @@ the final symlink. Set `follow: .Yes` only when resolving the target is
 intended. Initial paths use normal OS resolution, including intermediate links
 and trailing slashes. Choose the starting directory yourself; these calls
 provide no sandbox. Use `nonblocking: true` when a FIFO could otherwise block.
+
+## Walk a relative path and inspect capacity
+
+```blood
+pub fn available(root: std.os.DirFd) -> u64
+    needs { std.os.Libc, intima.Unix } fails { std.os.Errno, std.Overflow } {
+    let dir = intima.walk_at(root, "cache/shards", .No)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let space = intima.capacity(dir.borrow())?
+    space.bytes.available
+}
+```
+
+`walk_at` opens each directory through the preceding handle. `open_path_at(root,
+"cache/shards/index", .No, intima.Open {})` applies `.No` to the intermediate
+directories and `Open.follow` to the leaf. These paths use raw bytes and require
+nonempty components; absolute paths, doubled or trailing slashes, `.` and `..`
+are rejected. Each step closes its previous temporary handle. Following a
+symlink can leave the starting tree.
+
+`capacity` borrows a file or directory and calls `fstatvfs`. `blocks`, `files`
+and `bytes` each expose `total`, `free` and `available` to the caller. `unit`
+uses the fragment size, falling back to `block_size` when the fragment size is
+zero. A zero unit fails with `EINVAL`; byte products that cannot fit in `u64`
+raise `std.Overflow`. Space can change between observations.
 
 ## Create and release a file
 
@@ -85,14 +110,36 @@ sharing the offset and file status flags.
   absolute `std.sys.Clock.now()` deadline in nanoseconds. Use a progressing
   monotonic clock for future deadlines.
 
+```blood
+pub fn pending(a: std.os.Fd, b: std.os.Fd, deadline: u64) -> Vec<intima.Event>
+    needs { intima.Unix, std.sys.Clock } fails { std.os.Errno } {
+    let watches: [intima.Watch; 2] = [
+        intima.Watch { fd: a.borrow(), interest: .Read },
+        intima.Watch { fd: b.borrow(), interest: .Read },
+    ]
+    intima.wait_set_until(watches, deadline)?
+}
+```
+
+`poll_set(watches, timeout_ms)` submits one nonempty set to the kernel.
+`-1` waits indefinitely, `0` probes once, and smaller values fail with
+`EINVAL`. An empty result means timeout. Each event has its zero-based `index`
+and `ready` flags; duplicate watches keep their own indices. `wait_set_until`
+uses an absolute monotonic nanosecond deadline, rounds remaining time up to
+milliseconds, and retries interruptions against that deadline. An interrupted
+zero-time probe returns `EINTR`. OS descriptor limits still apply.
+
 ## Native access
 
-Target 64-bit Linux or macOS. `duplicate`, `identity`, `limits`, `thread_id`
-and `yield_now` fail with `ENOSYS` outside these operating systems. `fifo_at`
-and `rename_noreplace_at` fail with `ENOSYS` outside Linux.
+Target 64-bit Linux or macOS with a C11 compiler and system headers. The
+package builds `native.c` for capacity, poll sets and Linux affinity.
+`walk_at`, `open_path_at`, `capacity`, poll sets, `duplicate`, `identity`, `limits`, `thread_id`
+and `yield_now` fail with `ENOSYS` outside these operating systems. `fifo_at`,
+`affinity` and `rename_noreplace_at` fail with `ENOSYS` outside Linux.
 Supply `std.os.Libc` at the application
 boundary for descriptor operations. Supply `intima.Unix` for `identity`,
-`limits`, `thread_id`, `yield_now`, `fifo_at` and `rename_noreplace_at`. An application using native
+`limits`, `thread_id`, `yield_now`, `fifo_at`, `rename_noreplace_at`,
+`capacity`, `affinity` and poll sets. An application using native
 bindings needs `ffi: Ffi {}` and must grant `allow_ffi: true` to the dependency.
 Grant `.Clock` and `.Random` for the corresponding services.
 
@@ -103,9 +150,22 @@ pub fn descriptor_budget() -> intima.Limits needs { intima.Unix } fails { std.os
 ```
 
 Limits are read-only; `.None` means infinity. `thread_id` identifies a live
-pthread within its process. `random_fill` takes `std.sys.Random`; provide
+pthread within its process and is distinct from a kernel thread ID.
+`affinity()` returns the calling thread's permitted CPU indices in ascending
+order. A kernel mask larger than 1,048,576 bits yields `EINVAL`.
+
+`child_status(mut child, timeout_ns)` observes only a caller-owned
+`std.sys.IoChild`. It drains captured output while waiting, leaves stdin open
+and returns `.Some` with a cached `std.sys.Exit` (`.Code`, `.Signal` or
+`.Unknown`). `.None` means timeout or cancellation. Command budget failures
+propagate as `std.sys.IoError`. The caller must still consume the handle with
+`std.sys.IoChild.close_exit(move child)` or another standard finalizer.
+
+`random_fill` takes `std.sys.Random`; provide
 `std.sys.Random.Live` for OS entropy. Discard the buffer on failure.
 
 Run `blood test --engine native` for the filesystem and socket fixtures.
-Tests use private temporary directories and local socket pairs; they require
-no external network service or changes to process limits.
+Tests use private temporary directories and local socket pairs. The test-only
+`.Process` grant lets one fixture spawn `/bin/sh -c 'exit 7'` in a private
+directory with an empty environment and null streams. No external network
+service or changes to process limits are required.

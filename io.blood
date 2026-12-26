@@ -90,27 +90,101 @@ pub struct Ready {
     pub bits: i16
 }
 
-/// Poll once. A negative timeout other than -1 is rejected. EINTR reaches the caller.
-pub fn poll(fd: std.os.BorrowedFd, interest: Interest, timeout_ms: i32) -> Option<Ready>
-    needs { std.os.Libc } fails { std.os.Errno } {
-    if timeout_ms < -1 { fail invalid() }
-    let events = match interest {
+priv fn event_mask(interest: Interest) -> i16 {
+    match interest {
         .Read => std.os.POLLIN,
         .Write => std.os.POLLOUT,
         .Both => std.os.POLLIN | std.os.POLLOUT,
     }
-    let batch = std.os.poll_batch_fd(fd, events)
-    let n = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)?
-    if n == 0 { return .None }
-    let bits = batch.items[0].revents
-    .Some(Ready {
+}
+
+priv fn readiness(bits: i16) -> Ready {
+    Ready {
         readable: (bits & std.os.POLLIN) != 0,
         writable: (bits & std.os.POLLOUT) != 0,
         hangup: (bits & std.os.POLLHUP) != 0,
         error: (bits & std.os.POLLERR) != 0,
         invalid: (bits & 32) != 0,
         bits,
-    })
+    }
+}
+
+/// Poll once. A negative timeout other than -1 is rejected. EINTR reaches the caller.
+pub fn poll(fd: std.os.BorrowedFd, interest: Interest, timeout_ms: i32) -> Option<Ready>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    if timeout_ms < -1 { fail invalid() }
+    let batch = std.os.poll_batch_fd(fd, event_mask(interest))
+    let n = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)?
+    if n == 0 { return .None }
+    .Some(readiness(batch.items[0].revents))
+}
+
+@derive(Copy)
+pub struct Watch {
+    pub fd: std.os.BorrowedFd
+    pub interest: Interest
+}
+
+@derive(Copy)
+pub struct Event {
+    pub index: u64
+    pub ready: Ready
+}
+
+priv fn poll_buffer(watches: [Watch]) -> Vec<std.os.PollFd> fails { std.os.Errno } {
+    if watches.len() == 0 || watches.len() > 2147483647 { fail invalid() }
+    let entries: Vec<std.os.PollFd> = Vec.with_capacity(watches.len())
+    for watch in watches {
+        entries.push(std.os.PollFd {
+            fd: watch.fd.raw_fd(), events: event_mask(watch.interest), revents: 0,
+        })
+    }
+    entries
+}
+
+priv fn collect_events(entries: [std.os.PollFd], count: i32) -> Vec<Event> {
+    let events: Vec<Event> = Vec.with_capacity(count.to_u64())
+    if count > 0 {
+        for i in 0..entries.len() {
+            let bits = entries[i].revents
+            if bits != 0 { events.push(Event { index: i, ready: readiness(bits) }) }
+        }
+    }
+    events
+}
+
+/// One native poll across all watches. Results preserve input indices, including duplicates.
+pub fn poll_set(watches: [Watch], timeout_ms: i32) -> Vec<Event> needs { Unix } fails { std.os.Errno } {
+    if timeout_ms < -1 { fail invalid() }
+    let entries = poll_buffer(watches)?
+    let n = poll_entries(mut entries.items.slice_mut(0, watches.len()), timeout_ms)?
+    collect_events(entries, n)
+}
+
+priv fn count_until(deadline: u64, attempt: i32 -> Result<i32, std.os.Errno>) -> i32
+    needs { std.sys.Clock } fails { std.os.Errno } {
+    loop {
+        let ms = std.os.remaining_ms(deadline, std.sys.Clock.now())
+        match attempt(ms) {
+            .Ok(n) => {
+                if n > 0 || ms == 0 || std.sys.Clock.now() >= deadline { return n }
+            },
+            .Err(e) => {
+                if e.code != std.os.EINTR || ms == 0 { fail e }
+            },
+        }
+    }
+}
+
+/// Keep one absolute deadline across interruptions. Probe once at expiry.
+pub fn wait_set_until(watches: [Watch], deadline: u64) -> Vec<Event>
+    needs { Unix, std.sys.Clock } fails { std.os.Errno } {
+    let entries = poll_buffer(watches)?
+    let size = watches.len()
+    let n = count_until(deadline) { ms =>
+        try poll_entries(mut entries.items.slice_mut(0, size), ms)
+    }?
+    collect_events(entries, n)
 }
 
 /// Absolute monotonic nanoseconds. Even an expired deadline gets one zero-time probe.
