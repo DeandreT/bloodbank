@@ -46,6 +46,7 @@ test "event snapshots preserve type, source and arbitrary keys" {
     assert recorder.snapshot().is_empty()
 }
 
+@derive(Copy)
 priv struct Interrupted {}
 
 priv fn interrupted() -> u64 needs { Subscriber, Context } fails { Interrupted } {
