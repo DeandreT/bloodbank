@@ -1,0 +1,224 @@
+namespace carmine
+
+@derive(Copy, Eq)
+pub enum Platform { Desktop, Web, Headless }
+
+@derive(Copy, Eq)
+pub enum Renderer { Automatic, OpenGl }
+
+@derive(Show)
+pub enum Error {
+    UnsupportedRenderer
+    InvalidViewport
+    Initialization(str)
+    OpenWindow
+    OpenChild
+    WrongPlatform
+    Closed
+}
+
+pub struct Options {
+    pub title: str
+    pub viewport: ui.app.WindowSpec = ui.app.WindowSpec.standard(800.0, 600.0)
+    pub platform: Platform = .Desktop
+    pub renderer: Renderer = .Automatic
+    pub persist: bool = true
+    pub remember_size: bool = true
+    /// Zero disables periodic saves.
+    pub save_interval_ns: u64 = 30_000_000_000
+}
+
+/// Hooks receive ordered logical input. A close can be canceled during its update.
+@derive(Copy)
+pub enum Event<M> {
+    Message(M)
+    Window(ui.WindowInfo)
+    ChildWindow(ui.WindowInfo)
+    ChildClose
+    Theme(ui.tokens.Theme)
+    Repaint
+    Wake
+    Close
+    Save
+    Exit
+}
+
+pub struct Frame {
+    pub options: Options
+    pub storage: Storage
+    pub window: ui.WindowInfo
+    pub child: Child = Child.new()
+    pub now_ns: u64
+    pub updates: u64 = 0
+    pub saves: u64 = 0
+    priv repaint_ns: Option<u64> = .None
+    priv saved_ns: u64
+    priv closing: bool = false
+    priv closed: bool = false
+}
+
+pub fn Frame.request_repaint(mut f: Frame, after_ns: u64 = 0) {
+    if f.closed { return }
+    let due = std.u64.saturating_add(f.now_ns, after_ns)
+    if f.repaint_ns is .Some(old) && old <= due { return }
+    f.repaint_ns = .Some(due)
+}
+
+pub fn Frame.close(mut f: Frame) { f.closing = true }
+pub fn Frame.cancel_close(mut f: Frame) { f.closing = false }
+pub fn Frame.close_requested(f: Frame) -> bool { f.closing }
+pub fn Frame.is_closed(f: Frame) -> bool { f.closed }
+
+priv fn next_save(f: Frame) -> Option<u64> {
+    if !f.options.persist || f.options.save_interval_ns == 0 || f.saved_ns == std.u64.MAX {
+        return .None
+    }
+    .Some(std.u64.saturating_add(f.saved_ns, f.options.save_interval_ns))
+}
+
+/// Earliest absolute monotonic deadline, including periodic save work.
+pub fn Frame.deadline(f: Frame) -> Option<u64> {
+    if f.closed { return .None }
+    let .Some(save) = next_save(f) else { return f.repaint_ns }
+    if f.repaint_ns is .Some(at) && at < save { return .Some(at) }
+    .Some(save)
+}
+
+/// The model handles events without retaining borrows of the frame or message.
+pub trait App<M> {
+    fn update(mut model: Self, event: Event<M>, mut frame: Frame) from {}
+    fn draw(model: Self, frame: Frame, mut v: ui.View<Event<M>>)
+}
+
+pub struct Host<S, M> {
+    pub state: S
+    pub frame: Frame
+}
+
+priv fn valid_dimension(x: f32) -> bool { x > 0.0 && x <= 65536.0 }
+
+priv fn initial_size(kind: ui.app.WindowKind) -> ui.app.Size {
+    match kind {
+        .Standard { initial_size, .. } => initial_size
+        .FloatingPanel { size, .. } => size
+        .OverlayHud { size, .. } => size
+    }
+}
+
+/// The creator sees restored geometry and storage before any update or view.
+pub fn start<S: App<M>, M>(
+    move options: Options, move storage: Storage, now_ns: u64,
+    create: Frame -> Result<S, Error> from {},
+) -> Host<S, M> fails { Error } {
+    if options.renderer != .Automatic { fail .UnsupportedRenderer }
+    let opts = move options
+    let data = if opts.persist { move storage } else { Storage.new() }
+    if opts.remember_size && valid_dimension(data.width) && valid_dimension(data.height) {
+        if opts.viewport.kind is .Standard { initial_origin, min, toolbar, close, visible, tabbed, .. } {
+            opts.viewport.kind = .Standard {
+                initial_size: ui.app.Size.new(data.width, data.height)
+                initial_origin, min, toolbar, close, visible, tabbed
+            }
+        }
+    }
+    let size = initial_size(opts.viewport.kind)
+    if !valid_dimension(size.w) || !valid_dimension(size.h) || opts.viewport.capacity == 0 {
+        fail .InvalidViewport
+    }
+    let frame = Frame {
+        options: move opts
+        storage: move data
+        window: ui.WindowInfo { w: size.w, h: size.h }
+        now_ns
+        saved_ns: now_ns
+        repaint_ns: .Some(now_ns)
+    }
+    let result = create(frame)
+    match move result {
+        .Err(e) => fail e
+        .Ok(state) => Host<S, M> { state: move state, frame: move frame }
+    }
+}
+
+pub fn Host.paint<S: App<M>, M>(h: Host<S, M>, mut v: ui.View<Event<M>>) {
+    if h.frame.closed { return }
+    App.draw(h.state, h.frame, mut v)
+}
+
+pub fn Host.save<S: App<M>, M>(mut h: Host<S, M>) {
+    if h.frame.closed || !h.frame.options.persist { return }
+    App.update(mut h.state, Event<M>.Save, mut h.frame)
+    if h.frame.options.remember_size {
+        h.frame.storage.width = h.frame.window.w
+        h.frame.storage.height = h.frame.window.h
+    }
+    h.frame.saved_ns = h.frame.now_ns
+    h.frame.saves += 1
+}
+
+/// Unconditional teardown. Send Close first when the application may veto.
+pub fn Host.finish<S: App<M>, M>(mut h: Host<S, M>) {
+    if h.frame.closed { return }
+    h.save()
+    h.frame.child.dispose()
+    h.frame.closed = true
+    h.frame.closing = false
+    h.frame.repaint_ns = .None
+    App.update(mut h.state, Event<M>.Exit, mut h.frame)
+}
+
+/// Returns true when the view needs a fresh declaration. Save/Exit are reserved.
+pub fn Host.dispatch<S: App<M>, M>(mut h: Host<S, M>, now_ns: u64, event: Event<M>) -> bool {
+    if h.frame.closed { return false }
+    if now_ns > h.frame.now_ns { h.frame.now_ns = now_ns }
+    match event {
+        .Save => {
+            h.save()
+            return false
+        }
+        .Exit => {
+            h.finish()
+            return false
+        }
+        .Wake => return h.tick(now_ns)
+        .Close => h.frame.closing = true
+        .ChildClose => {
+            if !h.frame.child.is_open() { return false }
+            begin_child_close(mut h.frame.child)
+        }
+        .ChildWindow(info) => {
+            if !h.frame.child.is_open() { return false }
+            if valid_dimension(info.w) && valid_dimension(info.h) {
+                h.frame.child.window = info
+            }
+        }
+        .Theme(theme) => h.frame.options.viewport.theme = theme
+        .Window(info) => {
+            if valid_dimension(info.w) && valid_dimension(info.h) {
+                h.frame.window = info
+            }
+        }
+        .Message(_) => {}
+        .Repaint => h.frame.repaint_ns = .None
+    }
+    h.frame.updates += 1
+    App.update(mut h.state, event, mut h.frame)
+    if h.frame.child.close_requested() { h.frame.child.dispose() }
+    if h.frame.closing {
+        h.finish()
+        return false
+    }
+    if next_save(h.frame) is .Some(at) && at <= h.frame.now_ns { h.save() }
+    true
+}
+
+/// Advance without sleeping. One turn services at most one repaint.
+pub fn Host.tick<S: App<M>, M>(mut h: Host<S, M>, now_ns: u64) -> bool {
+    if h.frame.closed { return false }
+    if now_ns > h.frame.now_ns { h.frame.now_ns = now_ns }
+    if h.frame.repaint_ns is .Some(at) && at <= h.frame.now_ns {
+        return h.dispatch(now_ns, .Repaint)
+    }
+    if next_save(h.frame) is .Some(at) && at <= h.frame.now_ns { h.save() }
+    false
+}

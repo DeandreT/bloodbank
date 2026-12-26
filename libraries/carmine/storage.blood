@@ -1,0 +1,43 @@
+namespace carmine
+
+/// One application per snapshot. Keys are application-controlled.
+@derive(std.Json)
+pub struct Storage {
+    pub values: Map<str, str>
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+}
+
+pub fn Storage.new() -> Storage { Storage { values: Map.new() } }
+
+pub fn Storage.get(s: Storage, key: str) -> Option<str> { s.values.lookup(key) }
+
+pub fn Storage.set(mut s: Storage, key: str, value: str) {
+    s.values.insert(key.clone(), value.clone())
+}
+
+pub fn Storage.put_value<T: std.Json>(mut s: Storage, key: str, value: T) {
+    s.values.insert(key.clone(), std.json.encode(value))
+}
+
+pub fn Storage.value<T: std.Json>(s: Storage, key: str) -> T fails { NotFound, std.json.Bad } {
+    std.json.decode<T>(s.values.get(key)?)?
+}
+
+/// Missing files start empty. Unreadable and malformed files fail before creation.
+pub fn load(path: str) -> Storage needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(path)? { return Storage.new() }
+    std.json.decode<Storage>(std.sys.Fs.read_text(path)?)?
+}
+
+pub fn Storage.flush(s: Storage, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, std.json.encode(s))?
+}
+
+/// Restore the model without opening a native window or writing a snapshot.
+pub fn start_file<S: App<M>, M>(
+    path: str, move options: Options, now_ns: u64, create: Frame -> Result<S, Error> from {},
+) -> Host<S, M> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let data = if options.persist { load(path)? } else { Storage.new() }
+    start<S, M>(move options, move data, now_ns, create)?
+}

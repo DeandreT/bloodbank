@@ -1,0 +1,102 @@
+namespace carmine
+
+impl ChildView<u64> for Probe {
+    fn draw_child(p: Probe, _f: Frame, mut v: ui.View<Event<u64>>) {
+        v.text("subtotal", "Subtotal: ${p.count}", ui.StyleId.none())
+        v.key(.F { n: 6 }, ui.Mods {}, .Message(7))
+    }
+}
+
+test "windowless focus routes shortcuts through an independent child scene" {
+    let r = Windowless.open(fresh()?)?
+    assert r.step(10, .Tick)
+    assert r.count() == 1
+    assert r.declaration(.Parent)?.contains("Count: 0")
+    assert r.host.frame.child.show("Inspector", 320.0, 180.0)
+    assert r.step(11, .Tick)
+    assert r.count() == 2
+    assert r.declaration(.Child)?.contains("Subtotal: 0")
+    assert !r.declaration(.Parent)?.contains("Subtotal:")
+    let key = ui.Input.Key { key: .F { n: 6 } }
+    assert r.step(12, .Input(key.clone()))
+    assert r.host.state.count == 0
+    assert r.step(13, .Focus(.Child))
+    assert r.host.frame.child.window.focused
+    assert !r.host.frame.window.focused
+    assert r.step(14, .Input(key.clone()))
+    assert r.host.state.count == 7
+    assert r.declaration(.Parent)?.contains("Count: 7")
+    assert r.declaration(.Child)?.contains("Subtotal: 7")
+    assert r.step(15, .Input(.Resize { width: 256.0, height: 144.0 }))
+    assert r.host.frame.child.window.w == 256.0
+    assert r.host.frame.window.w == 800.0
+    r.host.frame.child.hide()
+    assert r.step(16, .Focus(.Child))
+    assert r.focused() == .Parent
+    assert r.step(17, .Input(move key))
+    assert r.host.state.count == 7
+    assert r.host.frame.child.show("Inspector", 400.0, 300.0)
+    assert r.step(18, .Focus(.Child))
+    assert r.host.frame.child.window.w == 256.0
+    assert r.focused() == .Child
+    assert !r.step(19, .Close(.Parent))
+    assert r.count() == 0
+}
+
+test "windowless veto retains both scenes and disposal leaves scheduled parent work alive" {
+    let h = fresh()?
+    assert h.frame.child.show("Inspector", 300.0, 200.0)
+    let r = Windowless.open(move h)?
+    assert r.step(10, .Focus(.Child))
+    assert r.step(11, .Input(.Key { key: .F { n: 6 } }))
+    r.host.state.veto = true
+    assert r.step(12, .Close(.Child))
+    assert r.count() == 2
+    assert r.focused() == .Child
+    assert r.host.state.child_closes == 1
+    assert r.declaration(.Child)?.contains("Subtotal: 7")
+    r.host.state.veto = false
+    r.host.frame.request_repaint(10)
+    assert r.step(13, .Close(.Child))
+    assert r.focused() == .Parent
+    assert r.host.frame.window.focused
+    assert r.host.state.child_closes == 2
+    assert r.count() == 1
+    assert r.output(.Child).is_none()
+    assert r.step(21, .Tick)
+    assert r.host.state.paints == 1
+    assert r.step(22, .Tick)
+    assert r.host.state.paints == 2
+    assert r.declaration(.Parent)?.contains("Count: 7")
+    let output = r.output(.Parent).unwrap_or(ui.FakeShell {})
+    assert output.presented > 0
+    assert output.runs > 0
+    assert r.step(110, .Tick)
+    assert r.host.frame.saves == 1
+    assert r.host.frame.storage.value<u64>("count")? == 7
+    assert !r.step(111, .Close(.Parent))
+    assert !r.step(112, .Tick)
+    assert r.host.frame.saves == 2
+    assert r.host.state.trace.ends_with("sx")
+    assert r.count() == 0
+}
+
+test "windowless file snapshots restore without display or wall clock" {
+    provide { std.sys.MemFs } {
+        let h = start_file<Probe, u64>("settings.json", fixture(), 20, restore)?
+        let r = Windowless.open(move h)?
+        assert r.step(20, .Tick)
+        assert r.step(21, .Input(.Resize { width: 612.0, height: 423.0 }))
+        assert r.step(22, .Input(.Resize { width: -10.0, height: 1.0 }))
+        assert r.host.frame.child.show("Settings", 300.0, 200.0)
+        assert r.step(23, .Focus(.Child))
+        assert r.step(24, .Input(.Key { key: .F { n: 6 } }))
+        assert !r.step(25, .Close(.Parent))
+        r.host.frame.storage.flush("settings.json")?
+        let restored = start_file<Probe, u64>("settings.json", fixture(), 30, restore)?
+        assert restored.state.count == 7
+        assert restored.frame.window.w == 612.0
+        assert restored.frame.window.h == 423.0
+        assert !restored.frame.child.is_open()
+    }
+}
