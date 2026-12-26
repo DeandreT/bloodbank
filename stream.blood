@@ -74,70 +74,62 @@ pub fn items<T: Payload>(move values: Vec<T>) -> Stream<Items<T>, T> {
     stream(Items { reversed: values })
 }
 
-pub struct Steps<S, T> {
-    priv state: S,
-    priv next: fn(mut S) -> Result<Poll<T>, Error>,
+/// Each pull advances the owned state through its Source implementation.
+pub fn unfold<S: Source<T>, T>(move state: S) -> Stream<S, T> {
+    stream(move state)
 }
 
-impl<S, T: Payload> Source<T> for Steps<S, T> {
-    fn pull(mut s: Self) -> Poll<T> fails { Error } {
-        let next = s.next
-        match next(mut s.state)? {
-            .Pending => .Pending,
-            .End => .End,
-            .Item(x) => .Item(Payload.owned(x)),
-        }
-    }
+/// The transform owns each input and returns a value independent of its state.
+pub trait Transform<T, U> {
+    fn apply(mut op: Self, move value: T) -> U from {};
 }
 
-pub fn unfold<S, T: Payload>(move state: S, next: fn(mut S) -> Result<Poll<T>, Error>)
-    -> Stream<Steps<S, T>, T> {
-    stream(Steps { state, next })
-}
-
-pub struct Mapped<S, T, U> {
+pub struct Mapped<S, T, F, U> {
     priv input: Stream<S, T>,
-    priv apply: fn(T) -> U,
+    priv op: F,
 }
 
-impl<S: Source<T>, T, U: Payload> Source<U> for Mapped<S, T, U> {
+impl<S: Source<T>, T, F: Transform<T, U>, U> Source<U> for Mapped<S, T, F, U> {
     fn pull(mut s: Self) -> Poll<U> fails { Error } {
-        let apply = s.apply
-        match s.input.poll()? {
+        let step = s.input.poll()?
+        match move step {
             .Pending => .Pending,
             .End => .End,
-            .Item(x) => .Item(Payload.owned(apply(x))),
+            .Item(x) => .Item(Transform.apply(mut s.op, move x)),
         }
     }
 }
 
-pub fn Stream.map<S: Source<T>, T, U: Payload>(move s: Stream<S, T>, apply: fn(T) -> U)
-    -> Stream<Mapped<S, T, U>, U> {
-    stream(Mapped { input: s, apply })
+pub fn Stream.map<S: Source<T>, T, F: Transform<T, U>, U>(move s: Stream<S, T>, move op: F)
+    -> Stream<Mapped<S, T, F, U>, U> {
+    let source: Mapped<S, T, F, U> = Mapped { input: s, op }
+    stream(move source)
 }
 
-pub struct Checked<S, T, U> {
+pub trait TryTransform<T, U> {
+    fn try_apply(mut op: Self, move value: T) -> U from {} fails { Error };
+}
+
+pub struct Checked<S, T, F, U> {
     priv input: Stream<S, T>,
-    priv apply: fn(T) -> Result<U, Error>,
+    priv op: F,
 }
 
-impl<S: Source<T>, T, U: Payload> Source<U> for Checked<S, T, U> {
+impl<S: Source<T>, T, F: TryTransform<T, U>, U> Source<U> for Checked<S, T, F, U> {
     fn pull(mut s: Self) -> Poll<U> fails { Error } {
-        let apply = s.apply
-        match s.input.poll()? {
+        let step = s.input.poll()?
+        match move step {
             .Pending => .Pending,
             .End => .End,
-            .Item(x) => {
-                let value = apply(x)?
-                .Item(Payload.owned(value))
-            },
+            .Item(x) => .Item(TryTransform.try_apply(mut s.op, move x)?),
         }
     }
 }
 
-pub fn Stream.try_map<S: Source<T>, T, U: Payload>(move s: Stream<S, T>, apply: fn(T) -> Result<U, Error>)
-    -> Stream<Checked<S, T, U>, U> {
-    stream(Checked { input: s, apply })
+pub fn Stream.try_map<S: Source<T>, T, F: TryTransform<T, U>, U>(move s: Stream<S, T>, move op: F)
+    -> Stream<Checked<S, T, F, U>, U> {
+    let source: Checked<S, T, F, U> = Checked { input: s, op }
+    stream(move source)
 }
 
 pub struct Filtered<S, T> {

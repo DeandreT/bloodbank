@@ -8,10 +8,17 @@ Graft composes lazy streams, one-result computations and bounded output queues i
 namespace orchard
 
 priv fn ripe(score: u64) -> bool { score >= 8 }
-priv fn price(score: u64) -> u64 { score * 3 }
+priv struct Price {}
+
+impl graft.Transform<u64, u64> for Price {
+    fn apply(mut op: Self, move value: u64) -> u64 { value * 3 }
+}
 
 pub fn prices() -> Vec<u64> fails { graft.Error } {
-    let input = graft.items<u64>([5, 8, 9, 6]).filter(ripe).map(price)
+    let scores = graft.items<u64>([5, 8, 9, 6]).filter(ripe)
+    let input = graft.Stream.map<graft.Filtered<graft.Items<u64>, u64>, u64, Price, u64>(
+        move scores, Price {}
+    )
     let out: Vec<u64> = []
     while !input.collect(mut out)? {}
     out
@@ -22,9 +29,11 @@ This finite input yields `[24, 27]`. `collect` appends to the caller's vector. `
 
 `poll()` returns `.Item(value)`, `.Pending` or `.End`. A stream stays ended. `take(0)` never polls its input. `chain` waits for the left stream to end. `merge` alternates which side gets the first chance and checks the other side on pending. `then` holds one child future until completion.
 
-For external inputs, arrange notification before checking readiness and yield to the event loop on pending. Avoid spinning on an idle source. Reschedule promptly when an adapter yields for its work budget, including after 64 consecutive filter misses. Implement `graft.Source<T>` for custom state or pass `unfold` a state and a noncapturing step function. The trait declares `from {}` on `pull`; implementations inherit that promise.
+For external inputs, arrange notification before checking readiness and yield to the event loop on pending. Avoid spinning on an idle source. Reschedule promptly when an adapter yields for its work budget, including after 64 consecutive filter misses. Implement `graft.Source<T>` on the state and pass it to `unfold` for a stream or `lazy` for a single result. The trait declares `from {}` on `pull`; implementations inherit that promise.
 
-`items`, `ready`, `lazy`, `unfold`, `map`, `try_map` and buffered polling require `graft.Payload` outputs. Its `owned` method returns a value that can outlive the input. Graft supplies implementations for numeric values, booleans, unit, strings, pairs, vectors, options, results and `graft.Error`. Strings and vectors may allocate when an item leaves borrowed state. For a record, implement `Payload` on the record itself:
+`map` takes a `Transform<T, U>`. For `try_map`, implement `TryTransform<T, U>` with `fn try_apply(mut op: Self, move value: T) -> U fails { graft.Error }`. Both consume the input, may update their own state, and return an independent value.
+
+`items`, `ready` and buffered polling require `graft.Payload` outputs. Its `owned` method returns a value that can outlive the input. Graft supplies implementations for numeric values, booleans, unit, strings, pairs, vectors, options, results and `graft.Error`. Strings and vectors may allocate when an item leaves borrowed state. For a record, implement `Payload` on the record itself:
 
 ```blood
 namespace orchard
@@ -43,16 +52,20 @@ Job state can hold a function pointer and never needs cloning. `then` takes a `C
 ```blood
 namespace orchard
 
-priv fn countdown(mut n: u64) -> Result<graft.Poll<str>, graft.Error> {
-    if n == 0 { return .Ok(.Item("ripe")) }
-    n -= 1
-    .Ok(.Pending)
+priv struct Countdown { priv remaining: u64 }
+
+impl graft.Source<str> for Countdown {
+    fn pull(mut s: Self) -> graft.Poll<str> fails { graft.Error } {
+        if s.remaining == 0 { return .Item("ripe") }
+        s.remaining -= 1
+        .Pending
+    }
 }
 
 pub fn harvest() -> Vec<str> fails { graft.Error } {
-    let jobs: Vec<graft.Future<graft.Steps<u64, str>, str>> = [
-        graft.lazy(2u64, countdown),
-        graft.lazy(0u64, countdown),
+    let jobs: Vec<graft.Future<Countdown, str>> = [
+        graft.lazy<Countdown, str>(Countdown { remaining: 2 }),
+        graft.lazy<Countdown, str>(Countdown { remaining: 0 }),
     ]
     let stream = graft.buffered_jobs(move jobs, 2, .Completion)?
     let out: Vec<str> = []

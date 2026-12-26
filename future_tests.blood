@@ -5,31 +5,33 @@ priv struct Delay {
     priv value: u64,
 }
 
-priv fn tick(mut d: Delay) -> Result<Poll<u64>, Error> {
-    if d.wait > 0 {
-        d.wait -= 1
-        return .Ok(.Pending)
+impl Source<u64> for Delay {
+    fn pull(mut d: Self) -> Poll<u64> fails { Error } {
+        if d.wait > 0 {
+            d.wait -= 1
+            return .Pending
+        }
+        if d.value == 0 { fail .Rejected(0) }
+        .Item(d.value)
     }
-    if d.value == 0 { return .Err(.Rejected(0)) }
-    .Ok(.Item(d.value))
 }
 
-priv fn delayed(value: u64, wait: u64) -> Future<Steps<Delay, u64>, u64> {
-    lazy(Delay { value, wait }, tick)
+priv fn delayed(value: u64, wait: u64) -> Future<Delay, u64> {
+    lazy(Delay { value, wait })
 }
 
 priv struct Later {}
 
-impl Continuation<u64, Steps<Delay, u64>, u64> for Later {
-    fn start(c: Self, move value: u64) -> Future<Steps<Delay, u64>, u64> {
+impl Continuation<u64, Delay, u64> for Later {
+    fn start(c: Self, move value: u64) -> Future<Delay, u64> {
         delayed(value + 1, 1)
     }
 }
 
 priv struct Schedule { priv index: u64 }
 
-impl Source<Future<Steps<Delay, u64>, u64>> for Schedule {
-    fn pull(mut s: Self) -> Poll<Future<Steps<Delay, u64>, u64>> fails { Error } {
+impl Source<Future<Delay, u64>> for Schedule {
+    fn pull(mut s: Self) -> Poll<Future<Delay, u64>> fails { Error } {
         s.index += 1
         if s.index == 1 { return .Pending }
         if s.index == 2 { return .Item(delayed(1, 1)) }
@@ -39,8 +41,8 @@ impl Source<Future<Steps<Delay, u64>, u64>> for Schedule {
     }
 }
 
-priv fn two_jobs(order: Order) -> Window<Steps<Delay, u64>, u64> fails { Error } {
-    let w: Window<Steps<Delay, u64>, u64> = Window.new(2, order)?
+priv fn two_jobs(order: Order) -> Window<Delay, u64> fails { Error } {
+    let w: Window<Delay, u64> = Window.new(2, order)?
     let _ = w.offer(delayed(10, 1))
     let _ = w.offer(delayed(20, 0))
     w
@@ -67,14 +69,14 @@ test "completion order releases the second job first" {
 }
 
 test "buffer bounds exclude an immediately ready third task" {
-    let jobs: Vec<Future<Steps<Delay, u64>, u64>> = [delayed(1, 1), delayed(2, 1), delayed(3, 0)]
+    let jobs: Vec<Future<Delay, u64>> = [delayed(1, 1), delayed(2, 1), delayed(3, 0)]
     let s = buffered_jobs(move jobs, 2, .Completion)?
     assert s.poll()? is .Pending
     assert s.poll()? == .Item(1)
     assert s.poll()? == .Item(2)
     assert s.poll()? == .Item(3)
     assert s.poll()? is .End
-    let source: Stream<Schedule, Future<Steps<Delay, u64>, u64>> = stream(Schedule { index: 0 })
+    let source: Stream<Schedule, Future<Delay, u64>> = stream(Schedule { index: 0 })
     let live = buffered(move source, 2, .Completion)?
     assert live.poll()? is .Pending
     assert live.poll()? is .Pending
@@ -85,7 +87,7 @@ test "buffer bounds exclude an immediately ready third task" {
 }
 
 test "input order defers a completed failure without polling it twice" {
-    let jobs: Vec<Future<Steps<Delay, u64>, u64>> = [delayed(1, 1), delayed(0, 0), delayed(3, 0)]
+    let jobs: Vec<Future<Delay, u64>> = [delayed(1, 1), delayed(0, 0), delayed(3, 0)]
     let s = buffered_jobs(move jobs, 2, .Input)?
     assert s.poll()? is .Pending
     assert s.poll()? == .Item(1)
@@ -104,13 +106,15 @@ test "select keeps the loser and reports end after both retire" {
 }
 
 test "boxed future and serial then preserve pending state" {
-    let mapped = ready(4u64).map(double)
-    let chained = Future.then<Mapped<Future<Items<u64>, u64>, u64, u64>, u64, Later, Steps<Delay, u64>, u64>(move mapped, Later {})
+    let mapped = Future.map<Items<u64>, u64, Double, u64>(ready(4u64), Double {})
+    let chained = Future.then<Mapped<Future<Items<u64>, u64>, u64, Double, u64>, u64, Later, Delay, u64>(
+        move mapped, Later {}
+    )
     let f = chained.boxed()
     assert f.poll()? is .Pending
     assert f.poll()? == .Item(9)
     assert f.poll()? is .End
-    let s = Stream.then<Items<u64>, u64, Later, Steps<Delay, u64>, u64>(items<u64>([5, 7]), Later {})
+    let s = Stream.then<Items<u64>, u64, Later, Delay, u64>(items<u64>([5, 7]), Later {})
     assert s.poll()? is .Pending
     assert s.poll()? == .Item(6)
     assert s.poll()? is .Pending
@@ -146,7 +150,7 @@ test "empty input fails once and zero capacity is refused" {
 }
 
 test "a failed future becomes an exhausted single item stream" {
-    let s = ready(3u64).try_map(checked).into_stream()
+    let s = Future.try_map<Items<u64>, u64, Increment, u64>(ready(3u64), Increment {}).into_stream()
     let outcome = try s.poll()
     assert outcome == .Err(.Rejected(3))
     assert s.poll()? is .End

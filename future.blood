@@ -10,9 +10,9 @@ pub fn Stream.first<S, T>(move input: Stream<S, T>) -> Future<S, T> {
     Future { input }
 }
 
-pub fn lazy<S, T: Payload>(move state: S, step: fn(mut S) -> Result<Poll<T>, Error>)
-    -> Future<Steps<S, T>, T> {
-    unfold(move state, step).first()
+pub fn lazy<S: Source<T>, T>(move state: S) -> Future<S, T> {
+    let input: Stream<S, T> = unfold(move state)
+    input.first()
 }
 
 pub fn ready<T: Payload>(move x: T) -> Future<Items<T>, T> {
@@ -50,14 +50,16 @@ pub fn Future.into_stream<S: Source<T>, T>(move f: Future<S, T>) -> Stream<Futur
     stream(move f)
 }
 
-pub fn Future.map<S: Source<T>, T, U: Payload>(move f: Future<S, T>, apply: fn(T) -> U)
-    -> Future<Mapped<Future<S, T>, T, U>, U> {
-    f.into_stream().map(apply).first()
+pub fn Future.map<S: Source<T>, T, F: Transform<T, U>, U>(move f: Future<S, T>, move op: F)
+    -> Future<Mapped<Future<S, T>, T, F, U>, U> {
+    let input: Stream<Mapped<Future<S, T>, T, F, U>, U> = f.into_stream().map(move op)
+    input.first()
 }
 
-pub fn Future.try_map<S: Source<T>, T, U: Payload>(move f: Future<S, T>, apply: fn(T) -> Result<U, Error>)
-    -> Future<Checked<Future<S, T>, T, U>, U> {
-    f.into_stream().try_map(apply).first()
+pub fn Future.try_map<S: Source<T>, T, F: TryTransform<T, U>, U>(move f: Future<S, T>, move op: F)
+    -> Future<Checked<Future<S, T>, T, F, U>, U> {
+    let input: Stream<Checked<Future<S, T>, T, F, U>, U> = f.into_stream().try_map(move op)
+    input.first()
 }
 
 pub struct Boxed<S, T> { priv slot: Box<Future<S, T>> }
