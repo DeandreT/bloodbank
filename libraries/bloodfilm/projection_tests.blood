@@ -252,3 +252,120 @@ test "editing an owned context updates rendering and skips text with the same va
     assert !absent
     assert r.chain() == ["relay", "relay 7", "closed"]
 }
+
+test "consuming extraction preserves the original buffer and metadata across a miss" {
+    let root: Vec<u8> = [1]
+    let inner: Vec<u8> = [2, 3]
+    let outer: Vec<u8> = Vec.with_capacity(128)
+    outer.push(4)
+    outer.push(5)
+    let base = Report.new(move root).attach("step", "read").typed_context(move inner)
+    let r = base.context("retry").typed_context(move outer).attach("step", "write").capture() { .Some("save stack") }
+    let before = r.structure()
+    let seen: Vec<u8> = []
+    let miss = r.extract { bytes =>
+        seen.push(bytes[0])
+        bytes[0] == 9
+    }
+    let saved = miss.err().get()?
+    assert seen == [4, 2, 1]
+    assert saved.structure() == before
+    assert saved.attachments()[1].depth == 3
+    assert saved.diagnostic().ends_with("Stack backtrace:\nsave stack")
+    let hit = saved.extract { bytes =>
+        seen.push(bytes[0])
+        bytes.len() == 2
+    }
+    let taken = hit.ok().get()?
+    assert seen == [4, 2, 1, 4]
+    assert taken == [4, 5]
+    // The original reservation guarantees all these writes can fit without growing.
+    for _ in 2..128 {
+        assert taken.try_push(6).is_ok()
+    }
+    assert taken.len() == 128
+}
+
+test "consuming extraction can select an inner layer or the original root" {
+    let report = outage_report()
+    let hit = report.extract { item => station_of(item).is_some() }
+    let layer_value = hit.ok().get()?
+    assert station_of(layer_value).get()?.number == 8
+    let r = outage_report()
+    let result = r.extract { item =>
+        match item {
+            .Inner(inner) => inner is .Inner,
+            .Outer(_) => false,
+        }
+    }
+    let root = result.ok().get()?
+    assert sensor_of(root).get()?.serial == "B7"
+}
+
+@derive(Copy)
+priv struct Block {
+    priv id: u64,
+}
+
+priv struct Load {
+    priv causes: Vec<Block>,
+}
+
+impl std.Show for Block {
+    fn show(_x: Self, mut s: str) { s.push("blocked") }
+}
+
+impl std.Show for Load {
+    fn show(_x: Self, mut s: str) { s.push("blocked") }
+}
+
+impl SourceChain<Block> for Load {
+    fn source_at(root: Self, index: u64) -> Option<view Block> {
+        root.causes.get_view(index)
+    }
+}
+
+test "retained root exposes a typed source once even with identical displays" {
+    let base = Report.new(Load { causes: [Block { id: 17 }] }).attach("attempt", "first")
+    let r = base.context("outer").attach("phase", "open").capture() { .Some("open stack") }
+    let before = r.structure()
+    assert r.chain() == ["outer", "blocked"]
+    let ids: Vec<u64> = []
+    Report.visit_sources<Load, Block>(r) { source => ids.push(source.id) }
+    assert ids == [17]
+    assert Report.chain_with_sources<Load, Block>(r) == ["outer", "blocked", "blocked"]
+    assert r.root_cause().causes[0].id == 17
+    assert r.structure() == before
+    assert r.attachments()[0].depth == 0
+    assert r.attachments()[1].depth == 1
+    assert r.diagnostic().ends_with("Stack backtrace:\nopen stack")
+}
+
+test "embedded traversal stops at the end and ignores typed contexts" {
+    let empty = Report.new(Load { causes: [] })
+    assert Report.chain_with_sources<Load, Block>(empty) == ["blocked"]
+    let base = Report.new(Load { causes: [Block { id: 4 }, Block { id: 17 }] })
+    let r = base.typed_context(Load { causes: [Block { id: 99 }] })
+    let ids: Vec<u64> = []
+    Report.visit_sources<Load, Block>(r) { source => ids.push(source.id) }
+    assert ids == [4, 17]
+    assert Report.chain_with_sources<Load, Block>(r).len() == 4
+}
+
+priv struct LoadFailure {
+    priv operation: str,
+    priv cause: Report<Block>,
+}
+
+priv fn split_failure(move failure: LoadFailure) -> (str, Report<Block>) {
+    (move failure.operation, move failure.cause)
+}
+
+test "explicit splitting records the wrapper and source exactly once" {
+    let source = Report.new(Block { id: 17 }).capture() { .Some("inner stack") }
+    let failure = LoadFailure { operation: "blocked", cause: move source }
+    let r = from_source(move failure, split_failure).context("outer")
+    assert r.chain() == ["outer", "blocked", "blocked"]
+    assert r.diagnostic().ends_with("Stack backtrace:\ninner stack")
+    if r.root_cause() is .Inner(leaf) { assert leaf.id == 17 } else { assert false }
+}

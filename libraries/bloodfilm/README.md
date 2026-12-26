@@ -106,6 +106,65 @@ the existing frames into a wider type in linear time. Further wraps nest
 variants. Projection uses explicit type composition without runtime type
 inspection or automatic discovery of source fields.
 
+## Take ownership of a slot
+
+Use `extract` when a handler needs the original buffer. Its predicate
+borrows typed contexts from newest to oldest, then the root. Plain text
+contexts are skipped.
+
+```blood
+pub fn take_packet(move r: bloodfilm.Report<Vec<u8>>) -> Result<Vec<u8>, bloodfilm.Report<Vec<u8>>> {
+    r.extract { bytes => bytes.len() >= 2 && bytes[0] == 7 }
+}
+```
+
+A hit moves the entire matching slot out and drops the remaining report.
+A miss returns `Err` with every slot, note and trace intact. The slot type
+must implement `std.Storable`. For a `Layer`, use `match move` on the
+returned value to take its payload. `recover` remains useful for computing
+a separate result from a borrowed slot.
+
+## Visit sources inside a retained root
+
+Implement `SourceChain` when an application keeps the entire failure in
+`root` and wants to inspect the causes it contains. Here a load failure
+stores its stages in order from immediate cause to deepest cause.
+
+```blood
+@derive(Copy, Show)
+pub struct Stage { pub code: u64 }
+
+pub struct Load { pub causes: Vec<Stage> }
+
+impl std.Show for Load {
+    fn show(_x: Self, mut s: str) { s.push("load failed") }
+}
+
+impl bloodfilm.SourceChain<Stage> for Load {
+    fn source_at(root: Self, index: u64) -> Option<view Stage> {
+        root.causes.get_view(index)
+    }
+}
+
+pub fn last_code(r: bloodfilm.Report<Load>) -> Option<u64> {
+    let code: Option<u64> = .None
+    bloodfilm.Report.visit_sources<Load, Stage>(r) { stage => code = .Some(stage.code) }
+    code
+}
+```
+
+`bloodfilm.Report.chain_with_sources<Load, Stage>(r)` starts with `r.chain()`
+and appends the same borrowed sources in order. Equal messages stay distinct.
+Only the retained root supplies sources. `source_at` must describe a finite
+path starting at index zero, excluding the root, and return `None` at the
+end. Use a domain enum for mixed source types. The visitor leaves the root,
+attachment depths and trace unchanged.
+
+Choose one route for each wrapper. If `from_source` already moved its
+cause into the report, use `chain()` directly. The explicit split records
+the wrapper as a context and its cause as the underlying report. Ordinary
+rendering never follows additional source fields.
+
 ## Correct a typed context
 
 Use `visit_mut` to correct the first matching slot without consuming the

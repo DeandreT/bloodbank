@@ -141,6 +141,25 @@ pub fn Report.recover<E, T>(move r: Report<E>, select: E -> Option<T>) -> Result
     .Err(move r)
 }
 
+/// Move out the first accepted slot, starting at the outermost typed context.
+/// The predicate borrows each candidate. No frame is removed on a miss.
+pub fn Report.extract<E: std.Storable>(move r: Report<E>, accepts: E -> bool) -> Result<E, Report<E>> {
+    let report = move r
+    for i in 0..report.frames.len() {
+        let index = report.frames.len() - 1 - i
+        let selected = if report.frames[index] is .Typed(value) { accepts(value) } else { false }
+        if selected {
+            let frame = std.mem.replace(mut report.frames[index], .Text(""))
+            match move frame {
+                .Typed(item) => return .Ok(move item),
+                .Text(text) => report.frames[index] = .Text(move text),
+            }
+        }
+    }
+    if accepts(report.root) { return .Ok(move report.root) }
+    .Err(move report)
+}
+
 /// Count the root as well as every context, including empty and repeated messages.
 pub fn Report.len<E>(r: Report<E>) -> u64 {
     r.frames.len() + 1
@@ -232,6 +251,28 @@ pub fn Report.chain<E: std.Show>(r: Report<E>) -> Vec<str> {
         parts.push(std.text.show(r.frames[r.frames.len() - 1 - i]))
     }
     parts.push(std.text.show(r.root))
+    parts
+}
+
+/// One finite path below a retained root. Index zero is its immediate source.
+/// Return None at the end. Never include the root or any report frames.
+pub trait SourceChain<S> {
+    fn source_at(root: Self, index: u64) -> Option<view S> from { root }
+}
+
+/// Borrow successive embedded causes without moving or replacing the root.
+pub fn Report.visit_sources<E: SourceChain<S>, S>(r: Report<E>, visit: S -> ()) {
+    let index: u64 = 0
+    while SourceChain.source_at(r.root, index) is .Some(source) {
+        visit(source)
+        index += 1
+    }
+}
+
+/// Append one declared source path to the ordinary outermost-first chain.
+pub fn Report.chain_with_sources<E: std.Show + SourceChain<S>, S: std.Show>(r: Report<E>) -> Vec<str> {
+    let parts = r.chain()
+    Report.visit_sources<E, S>(r) { source => parts.push(std.text.show(source)) }
     parts
 }
 
