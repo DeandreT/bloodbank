@@ -141,6 +141,50 @@ function taking one `str` and returning `Option<cli.ValueError>`. For example,
 checks each piece before `parse` returns. The same adapter works with your
 own scalar `cli.Value` implementation. Read the typed result with `m.read`.
 
+## Preserve POSIX path bytes
+
+Declare a path with `parser: .OsPath`. Pass the argument bytes after the
+executable name to `parse_bytes` or supply text environment values with
+`parse_bytes_with`. A global option may appear after the child name. Read
+it from its declaring scope.
+
+```blood
+namespace app
+
+pub fn destination(words: Vec<std.bytes.Bytes>) -> Option<std.path.OsPath> fails { cli.Usage } {
+    let c = hilum.Command.new(cli.Header { name: "parcel" })
+    c.arg(cli.ROOT_CMD, hilum.Arg {
+        id: "destination", parser: .OsPath, env: "OUT_DIR",
+        scope: .Global, conflicts: ["discard"],
+    })
+    c.arg(cli.ROOT_CMD, hilum.Arg { id: "discard", action: .SetTrue })
+    let _ = c.sub(cli.ROOT_CMD, "send", [], "Dispatch a parcel")
+    let m = c.parse_bytes_with(words.view_of(), [cli.EnvVal { name: "OUT_DIR", value: "queue" }])?
+    m.path(cli.ROOT_CMD, "destination")
+}
+
+test "a filename can end in a non-UTF-8 byte" {
+    let send = std.bytes.Bytes.new()
+    send.push_str("send")
+    let option = std.bytes.Bytes.new()
+    option.push_str("--destination")
+    let name = std.bytes.Bytes.new()
+    name.push_str("out/")
+    name.push_byte(255)
+    let words: Vec<std.bytes.Bytes> = [send, option, name]
+    let path = destination(words)? ?? std.path.OsPath.new()
+    assert path.eq_bytes(words[2].view_of())
+}
+```
+
+`path` returns the last selected path. `paths` returns all selected paths in
+argument order. `source` reports `.CommandLine`, `.Environment` or `.Default`.
+Use one unsplit word per occurrence and `.Append` for multiple paths. Path
+fields reject embedded NUL, delimiters, ranges and multiword arity. Option
+names, text fields and external command tails require UTF-8. If any selected
+path contains non-UTF-8 bytes, `values` returns an empty list and `read<T>`
+raises `cli.Usage`; use `path` or `paths` to retrieve the bytes.
+
 ## Derive a record
 
 ```blood

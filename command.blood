@@ -16,6 +16,7 @@ pub enum Action {
 /// Inclusive numeric bounds. Choices use their canonical spelling in results.
 pub enum Parser {
     Text,
+    OsPath,
     NonEmpty,
     Boolean,
     Unsigned { low: u64 = 0, high: u64 = std.u64.MAX },
@@ -207,6 +208,7 @@ priv fn register(mut spec: cli.Spec, scope: cli.CmdId, a: Arg, cardinality: cli.
         role: role(a), help: a.help.clone(), section: a.section.clone(),
         hidden: a.hidden, complete: a.complete.clone(), choices,
         opts: cli.ArgOptions {
+            raw_bytes: a.parser is .OsPath,
             env: a.env.clone(), default_missing: a.default_missing.clone(),
             allow_hyphen_values: a.allow_hyphens, trailing_var_arg: a.trailing,
             early_exit: info,

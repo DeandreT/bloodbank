@@ -19,6 +19,13 @@ priv struct Prepared {
     priv positions: Vec<u64> = [],
     priv batches: Vec<Batch> = [],
     priv external: Option<External> = .None,
+    // For byte input only: control words can be inspected as UTF-8 up to
+    // the first malformed byte. The matcher always gets the original token.
+    priv opaque: Vec<bool> = [],
+}
+
+priv fn opaque_at(p: Prepared, i: u64) -> bool {
+    i < p.opaque.len() && p.opaque[i]
 }
 
 priv fn branch(c: Command, parent: cli.CmdId) -> Option<Branch> {
@@ -127,6 +134,7 @@ priv fn option_words(c: Command, mut p: Prepared, args: Vec<str>, at: u64, opt: 
             if word.starts_with("-") && word != "-" {
                 if !a.allow_hyphens || word.starts_with("--") || reserved(c, path, word)? { break }
             }
+            if opaque_at(p, next) { fail cli.refuse("ranged text values require UTF-8") }
             if words.is_empty() { keep(mut p, args, next) }
             words.push(word.clone())
             next += 1
@@ -171,8 +179,8 @@ priv fn operands(c: Command, scope: cli.CmdId) -> Vec<u64> {
     slots
 }
 
-priv fn prepare(c: Command, args: Vec<str>) -> Prepared fails { cli.Usage } {
-    let p = Prepared {}
+priv fn prepare(c: Command, args: Vec<str>, move opaque: Vec<bool>) -> Prepared fails { cli.Usage } {
+    let p = Prepared { opaque }
     let path: Vec<cli.CmdId> = [cli.ROOT_CMD]
     let scope = cli.ROOT_CMD
     let slots = operands(c, scope)
@@ -180,7 +188,8 @@ priv fn prepare(c: Command, args: Vec<str>) -> Prepared fails { cli.Usage } {
     let i: u64 = 0
     while i < args.len() {
         let word = args[i]
-        if word == "--" {
+        let raw_word = opaque_at(p, i)
+        if !raw_word && word == "--" {
             for k in i..args.len() { keep(mut p, args, k) }
             break
         }
@@ -189,7 +198,12 @@ priv fn prepare(c: Command, args: Vec<str>) -> Prepared fails { cli.Usage } {
             && !word.starts_with("--") && !reserved(c, path, word)?
         if hyphen && !operand {
             keep(mut p, args, i)
-            if word == "--completions" && i + 1 < args.len() && c.spec.find_option(scope, word).is_none() {
+            if raw_word {
+                // Invalid bytes can only be in an attached value or an
+                // invalid spelling. Neither case consumes the next token.
+                let _ = named(c, path, word)?
+                i += 1
+            } else if word == "--completions" && i + 1 < args.len() && c.spec.find_option(scope, word).is_none() {
                 keep(mut p, args, i + 1)
                 i += 2
             } else if named(c, path, word)? is .Some(opt) {
@@ -199,7 +213,8 @@ priv fn prepare(c: Command, args: Vec<str>) -> Prepared fails { cli.Usage } {
             }
             continue
         }
-        if child_name(c, scope, word)? is .Some(name) && !operand {
+        let child_word: Option<str> = if raw_word || operand { .None } else { child_name(c, scope, word)? }
+        if child_word is .Some(name) {
             if c.spec.find_child(scope, name) is .Some(child) {
                 scope = child
                 path.push(child)
@@ -209,6 +224,9 @@ priv fn prepare(c: Command, args: Vec<str>) -> Prepared fails { cli.Usage } {
             p.args.push(name.clone())
             p.positions.push(i + 1)
         } else if branch(c, scope) is .Some(b) && b.external && !operand {
+            for k in i..args.len() {
+                if opaque_at(p, k) { fail cli.refuse("external command arguments require UTF-8") }
+            }
             p.external = .Some(External {
                 parent: scope, name: word.clone(), tail: args.slice(i + 1, args.len()),
             })
