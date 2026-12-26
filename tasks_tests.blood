@@ -51,6 +51,43 @@ test "a producer wakes the parked driver without another idle pull" {
     }
 }
 
+priv fn submit_mail(mut q: OrderedWake<Mailbox, u64>) -> Registration fails { Error } {
+    let offered = q.offer(Mailbox { messages: [] })
+    match move offered {
+        .Ok(r) => r,
+        .Err(_) => fail .Closed,
+    }
+}
+
+test "a scoped producer cancels the parked head and releases a held success" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let q: OrderedWake<Mailbox, u64> = OrderedWake.new(2)?
+        defer OrderedWake.close(move q)
+        let a = submit_mail(mut q)?
+        defer Registration.close(move a)
+        let b = submit_mail(mut q)?
+        defer Registration.close(move b)
+        assert q.poll()? is .Yield
+        assert q.poll()? is .Idle
+        assert b.wake()
+        assert q.poll()? is .Idle
+        assert q.len() == 2
+        let producer = a.sender()
+        scope {
+            let sender = fork { producer.abort() }
+            let outcome = try q.wait(100_000_000)
+            let sent = std.tasks.Task.join_ok(move sender)
+            assert sent
+            assert outcome == .Err(.Aborted)
+        }
+        assert q.len() == 1
+        assert !a.wake()
+        assert q.poll()? == .Item(17)
+        assert q.polls() == 3
+        assert q.poll()? is .End
+    }
+}
+
 test "scoped joins keep input order and support empty batches" {
     provide { std.tasks.Tasks.Deterministic } {
         let pair = join<u64, bool>({ => 21 }, { => true })

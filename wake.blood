@@ -203,6 +203,12 @@ pub fn WakeQueue.poll<J: Runnable<T>, T>(mut q: WakeQueue<J, T>) -> Turn<T> from
     if q.len() == 0 { return .End }
     let next = claim(q.hub, q.receiver)
     let .Some(work) = next else { return .Idle }
+    run_claim(mut q, work, false)?
+}
+
+// Ordered delivery keeps the slot reserved until its outcome leaves the FIFO.
+priv fn run_claim<J: Runnable<T>, T>(mut q: WakeQueue<J, T>, work: Claim, ordered: bool)
+    -> Turn<T> from {} fails { Error } {
     let index = work.index
     let registration = registration_for(q.hub, index, work.generation)
     defer Registration.close(move registration)
@@ -217,7 +223,7 @@ pub fn WakeQueue.poll<J: Runnable<T>, T>(mut q: WakeQueue<J, T>) -> Turn<T> from
     let status = finish_turn(q.hub, index, terminal, again)
     if terminal || status.cancelled {
         q.jobs[index].clear()
-        q.free.push(index)
+        if !ordered { q.free.push(index) }
     }
     if status.cancelled { fail .Aborted }
     match move attempt {
@@ -236,7 +242,91 @@ pub fn WakeQueue.wait<J: Runnable<T>, T>(mut q: WakeQueue<J, T>, timeout_ns: u64
     -> Turn<T> from {} fails { Error } {
     let step = q.poll()?
     if !(step is .Idle) || timeout_ns == 0 { return step }
-    let ready = std.sync.Shared.with_mutex(q.hub, |mut d: Dispatch| !d.ready.is_empty())
-    if !ready { let _ = q.receiver.recv_timeout(timeout_ns) }
+    park_if_idle(q, timeout_ns)
+    q.poll()?
+}
+
+priv fn has_ready<J, T>(q: WakeQueue<J, T>) -> bool {
+    std.sync.Shared.with_mutex(q.hub, |mut d: Dispatch| !d.ready.is_empty())
+}
+
+priv fn park_if_idle<J, T>(q: WakeQueue<J, T>, timeout_ns: u64) {
+    if !has_ready(q) { let _ = q.receiver.recv_timeout(timeout_ns) }
+}
+
+/// Jobs run in wake order. Each admitted slot holds one credit until delivery.
+pub linear struct OrderedWake<J, T> {
+    priv driver: WakeQueue<J, T>,
+    priv input: std.VecDeque<u64>,
+    priv held: Vec<Option<Result<T, Error>>>,
+}
+
+pub fn OrderedWake.new<J: Runnable<T>, T: Payload>(limit: u64) -> OrderedWake<J, T> fails { Error } {
+    let driver = WakeQueue.new<J, T>(limit)?
+    OrderedWake { driver, input: std.VecDeque.new<u64>(), held: [] }
+}
+
+pub fn OrderedWake.close<J, T>(move q: OrderedWake<J, T>) {
+    let OrderedWake { driver, .. } = move q
+    WakeQueue.close(move driver)
+}
+
+pub fn OrderedWake.len<J, T>(q: OrderedWake<J, T>) -> u64 { q.driver.len() }
+
+pub fn OrderedWake.polls<J, T>(q: OrderedWake<J, T>) -> u64 { q.driver.polls() }
+
+pub fn OrderedWake.offer<J: Runnable<T>, T: Payload>(mut q: OrderedWake<J, T>, move job: J)
+    -> Result<Registration, J> {
+    let offered = q.driver.offer(move job)
+    match move offered {
+        .Err(original) => .Err(move original),
+        .Ok(r) => {
+            let index = r.index
+            if index == q.held.len() { q.held.push(.None) }
+            q.input.push_back(index)
+            .Ok(move r)
+        },
+    }
+}
+
+/// Only the oldest admission can release a credit, including on failure.
+pub fn OrderedWake.poll<J: Runnable<T>, T: Payload>(mut q: OrderedWake<J, T>)
+    -> Turn<T> from {} fails { Error } {
+    let head: u64 = match q.input.front() {
+        .None => return .End,
+        .Some(i) => i.to_owned(),
+    }
+    if q.held[head].is_none() {
+        let next = claim(q.driver.hub, q.driver.receiver)
+        let .Some(work) = next else { return .Idle }
+        let attempt = try run_claim(mut q.driver, work, true)
+        match move attempt {
+            .Err(e) => { q.held[work.index] = .Some(.Err(e)) },
+            .Ok(step) => match move step {
+                .Idle => return .Idle,
+                .Yield => return .Yield,
+                .Item(x) => { q.held[work.index] = .Some(.Ok(move x)) },
+                .End => { q.held[work.index] = .Some(.Err(.MissingValue)) },
+            },
+        }
+        if work.index != head {
+            return if has_ready(q.driver) { .Yield } else { .Idle }
+        }
+    }
+    let completed = Payload.owned(q.held[head])
+    q.held[head] = .None
+    let _ = q.input.pop_front()
+    q.driver.free.push(head)
+    match move completed {
+        .Some(result) => .Item(result?),
+        .None => fail .MissingValue,
+    }
+}
+
+pub fn OrderedWake.wait<J: Runnable<T>, T: Payload>(mut q: OrderedWake<J, T>, timeout_ns: u64)
+    -> Turn<T> from {} fails { Error } {
+    let step = q.poll()?
+    if !(step is .Idle) || timeout_ns == 0 { return step }
+    park_if_idle(q.driver, timeout_ns)
     q.poll()?
 }

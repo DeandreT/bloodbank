@@ -137,7 +137,20 @@ Here the caller supplies the notification. A producer can also borrow the regist
 
 `offer` returns the job intact on refusal. Capacity must be positive. The ready FIFO holds one entry per notified job and jobs retire on success, error or cancellation. `.End` means the queue is empty and can accept more work. A job returning `.End` without a value fails with `.MissingValue`. `.Yield` means schedule another turn; `.Idle` means wait for notification. `wait(timeout_ns)` checks, parks on a buffered notification when idle, then rechecks. A timeout can return `.Idle`. Do not loop on `.Idle`.
 
-Ordinary futures treat `.Pending` as idle and require an external wake. For a queued filter search, `input.first_matching(predicate)` requests another turn after 64 misses. Custom jobs can return `.Yield` for cooperative progress. `EitherSource.left<A, B>` and `EitherSource.right<A, B>` let two source types with the same output share a queue via `lazy`. Jobs may own heap data and must be safe to move. The queue provides neither stable addresses for self-references nor a worker pool. Use `Window` for input ordering.
+Ordinary futures treat `.Pending` as idle and require an external wake. For a queued filter search, `input.first_matching(predicate)` requests another turn after 64 misses. Custom jobs can return `.Yield` for cooperative progress. `EitherSource.left<A, B>` and `EitherSource.right<A, B>` let two source types with the same output share a queue via `lazy`. Jobs may own heap data and must be safe to move. The queue provides neither stable addresses for self-references nor a worker pool.
+
+### Deliver notified jobs in input order
+
+For the `Delivery` example, use these bindings to keep admission order:
+
+```blood
+let q: graft.OrderedWake<Delivery, str> = graft.OrderedWake.new(2)?
+defer graft.OrderedWake.close(move q)
+```
+
+`OrderedWake` uses the same `offer`, `poll`, `wait` and registration operations. Only notified jobs run after the initial check. A poll delivers a buffered head first or runs at most one job. Results require `Payload` because the driver retains them by slot and returns an independent value. `len()` counts both pending jobs and undelivered outcomes.
+
+If B fails before A finishes, its registration retires immediately. At capacity two, `offer` still returns C intact in `.Err`. After A wakes, delivering A frees one place. You can resubmit C then. The next poll reports B's error once and frees the second place before running C. Cancellation follows the same ordering. Keep draining after an error to receive later results. `.Yield` requests another turn and `.Idle` waits for a wake; neither restores capacity. Close the driver to discard remaining work.
 
 ## Run scoped work
 

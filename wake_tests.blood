@@ -1,5 +1,111 @@
 namespace graft
 
+priv struct Parcel {
+    priv label: str,
+    priv checks: u64 = 0,
+    priv reject: bool = false,
+}
+
+impl Runnable<str> for Parcel {
+    fn resume(mut job: Self, wake: Registration) -> Turn<str> fails { Error } {
+        job.checks += 1
+        if job.checks == 1 { return .Idle }
+        if job.checks != 2 { fail .Rejected(job.checks) }
+        if job.reject { fail .Rejected(22) }
+        .Item(job.label.clone())
+    }
+}
+
+priv fn submit_parcel(mut q: OrderedWake<Parcel, str>, move job: Parcel) -> Registration fails { Error } {
+    let offered = q.offer(move job)
+    match move offered {
+        .Ok(r) => r,
+        .Err(_) => fail .Closed,
+    }
+}
+
+priv fn refused_parcel(mut q: OrderedWake<Parcel, str>, move job: Parcel) -> Parcel fails { Error } {
+    let offered = q.offer(move job)
+    match move offered {
+        .Err(original) => original,
+        .Ok(r) => {
+            Registration.close(move r)
+            fail .InvalidLimit
+        },
+    }
+}
+
+test "a later failure retains its credit until the earlier parcel is delivered" {
+    let q: OrderedWake<Parcel, str> = OrderedWake.new(2)?
+    defer OrderedWake.close(move q)
+    let a = submit_parcel(mut q, Parcel { label: "first parcel with an owned label" })?
+    defer Registration.close(move a)
+    let b = submit_parcel(mut q, Parcel { label: "second", reject: true })?
+    defer Registration.close(move b)
+    assert q.poll()? is .Yield
+    assert q.poll()? is .Idle
+    assert q.polls() == 2
+    assert b.wake()
+    assert !b.wake()
+    assert q.poll()? is .Idle
+    assert !b.abort()
+    assert !b.wake()
+    assert q.wait(0)? is .Idle
+    assert q.polls() == 3
+    assert q.len() == 2
+    let saved = refused_parcel(mut q, Parcel { label: "third parcel returned to the sender" })?
+    assert saved.label == "third parcel returned to the sender"
+    assert saved.checks == 0
+    assert a.wake()
+    assert q.poll()? == .Item("first parcel with an owned label")
+    assert q.len() == 1
+    assert q.polls() == 4
+    let c = submit_parcel(mut q, move saved)?
+    defer Registration.close(move c)
+    assert !a.wake()
+    assert q.len() == 2
+    let error = try q.poll()
+    assert error == .Err(.Rejected(22))
+    assert q.len() == 1
+    assert q.polls() == 4
+    assert q.poll()? is .Idle
+    assert c.wake()
+    assert q.poll()? == .Item("third parcel returned to the sender")
+    assert q.polls() == 6
+    assert q.len() == 0
+    assert q.poll()? is .End
+}
+
+test "a cancelled tail stays ordered while another queued wake makes progress" {
+    let q: OrderedWake<Parcel, str> = OrderedWake.new(3)?
+    defer OrderedWake.close(move q)
+    let a = submit_parcel(mut q, Parcel { label: "front" })?
+    defer Registration.close(move a)
+    let b = submit_parcel(mut q, Parcel { label: "middle" })?
+    defer Registration.close(move b)
+    let c = submit_parcel(mut q, Parcel { label: "tail" })?
+    defer Registration.close(move c)
+    assert q.poll()? is .Yield
+    assert q.poll()? is .Yield
+    assert q.poll()? is .Idle
+    assert c.abort()
+    assert b.wake()
+    assert q.poll()? is .Yield
+    assert q.polls() == 3
+    assert q.poll()? is .Idle
+    assert q.len() == 3
+    assert q.polls() == 4
+    assert a.wake()
+    assert q.poll()? == .Item("front")
+    assert q.len() == 2
+    assert q.wait(0)? == .Item("middle")
+    assert q.len() == 1
+    let cancelled = try q.poll()
+    assert cancelled == .Err(.Aborted)
+    assert q.polls() == 5
+    assert q.poll()? is .End
+}
+
 priv fn admit<J: Runnable<T>, T>(mut q: WakeQueue<J, T>, move job: J) -> Registration fails { Error } {
     let result = q.offer(move job)
     match move result {
