@@ -12,13 +12,20 @@ The bindings are experimental and unaudited. Do not use in production.
 
 ## Access
 
-Select the `provider` subfolder as a separate package. For a Git dependency,
-set `path: "provider"` inside `.Git` with the repository URL and revision.
-The application root must authorize native code. For a direct workspace
-dependency the entry is:
+An application using only this provider can set `caps: []`. Allow native
+code on the direct dependency. For a workspace member, use:
 
 ```blood
 Dep { name: "crossmatch.provider", caps: [], allow_ffi: true }
+```
+
+The revision below is a basic example. If you use additional APIs, pin a
+commit that contains them.
+
+For Git, add this field to the `crossmatch.provider` entry:
+
+```blood
+source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "18ea1a46f94702c5d33b9d1a18c681278c72ab75", path: "libraries/crossmatch/provider" }
 ```
 
 For an indirect dependency, grant `allow_ffi: true` on the full `Grant.via`

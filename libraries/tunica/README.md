@@ -18,8 +18,28 @@ desired package directory as a dependency, grant `allow_ffi: true` on that
 dependency and provide `tunica.native.Provider` or `tunica.quic.Native` at
 the application boundary. In a workspace with the package already present,
 use `Dep { name: "tunica.native", caps: [], allow_ffi: true }` or
-`Dep { name: "tunica.quic", caps: [], allow_ffi: true }`. For a Git source,
-select `path: "native"` or `path: "quic"` at your chosen revision.
+`Dep { name: "tunica.quic", caps: [], allow_ffi: true }`.
+
+For Git, choose one of these entries for `deps`. An application using
+only that backend can set `caps: []`.
+
+```blood
+Dep {
+    name: "tunica.native"
+    source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "18ea1a46f94702c5d33b9d1a18c681278c72ab75", path: "libraries/tunica/native" }
+    caps: []
+    allow_ffi: true
+}
+```
+
+```blood
+Dep {
+    name: "tunica.quic"
+    source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "18ea1a46f94702c5d33b9d1a18c681278c72ab75", path: "libraries/tunica/quic" }
+    caps: []
+    allow_ffi: true
+}
+```
 
 Both optional packages are experimental. They require Linux, C11 and
 matching OpenSSL 4 development and runtime libraries. QUIC targets Linux
@@ -51,9 +71,10 @@ sources or grants to an application.
 ## Default package
 
 Use Blood 0.0.23. Run `blood pkg lock` to resolve the release dependency,
-then `blood test`. Applications that reference `tls` types directly should
-declare that dependency too. The provider requires the `.Fs` capability
-for system trust. Tunica also declares `.Clock` and `.Random`.
+then `blood test`. Set `caps: [.Clock, .Fs, .Random]` on the application
+and its `tunica` dependency. If you use `tls` types directly, add `tls` as
+an official dependency with `caps: [.Fs]`. If `tls` is only indirect, put
+`Grant { via: ["tunica", "tls"], caps: [.Fs] }` in the root `grants`.
 
 ## Configure a client
 
