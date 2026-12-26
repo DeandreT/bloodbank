@@ -1,0 +1,140 @@
+namespace styptic
+
+/// Seekable scratch storage. Crossing the memory limit switches once to an
+/// anonymous descriptor. The cursor belongs to the spool in both states.
+pub linear struct Spool {
+    priv parent: str,
+    priv limit: u64,
+    priv cursor: u64,
+    priv memory: std.bytes.Bytes,
+    priv disk: Option<std.os.Fd>,
+}
+
+/// Ownership of the bytes or the open anonymous file, plus the logical cursor.
+pub linear enum Storage {
+    Memory { bytes: std.bytes.Bytes, position: u64 },
+    Disk { fd: std.os.Fd, position: u64 },
+}
+
+pub fn Spool.into_storage(move s: Spool) -> Storage {
+    let Spool { disk, memory, cursor, .. } = move s
+    match move disk {
+        .Some(fd) => .Disk { fd: move fd, position: cursor },
+        .None => .Memory { bytes: move memory, position: cursor },
+    }
+}
+
+pub fn Spool.new_in(parent: str, limit: u64) -> Spool {
+    Spool { parent: parent.clone(), limit, cursor: 0, memory: std.bytes.Bytes.new(), disk: .None }
+}
+
+pub fn Spool.new(limit: u64) -> Spool needs { std.sys.Env } {
+    Spool.new_in(std.sys.temp_dir(), limit)
+}
+
+pub fn Spool.rolled(s: Spool) -> bool { s.disk.is_some() }
+
+pub fn Spool.position(s: Spool) -> u64 { s.cursor }
+
+pub fn Spool.seek(mut s: Spool, offset: u64) fails { std.sys.IoError } {
+    if offset > std.sys.MAX_FILE_LEN { fail std.sys.io(.Invalid, s.parent) }
+    s.cursor = offset
+}
+
+priv fn shifted(base: u64, delta: i64, parent: str) -> u64 fails { std.sys.IoError } {
+    let distance = std.i64.unsigned_abs(delta)
+    if delta < 0 {
+        if distance > base { fail std.sys.io(.Invalid, parent) }
+        return base - distance
+    }
+    if distance > std.sys.MAX_FILE_LEN - base { fail std.sys.io(.Invalid, parent) }
+    base + distance
+}
+
+/// Move relative to the current cursor. Invalid offsets leave it unchanged.
+pub fn Spool.seek_relative(mut s: Spool, delta: i64) fails { std.sys.IoError } {
+    s.cursor = shifted(s.cursor, delta, s.parent)?
+}
+
+/// Move relative to the current length, including beyond EOF.
+pub fn Spool.seek_end(mut s: Spool, delta: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.cursor = shifted(s.len()?, delta, s.parent)?
+}
+
+pub fn Spool.len(s: Spool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.disk is .Some(fd) { return std.sys.Fs.size(fd)? }
+    s.memory.len()
+}
+
+pub fn Spool.roll(mut s: Spool) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if s.rolled() { return }
+    let options = Options {}
+    let fd = options.anonymous_in(s.parent)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, 0, s.memory.view_of())?
+    let previous = std.mem.replace(mut s.disk, .Some(move fd))
+    if move previous is .Some(old) { std.sys.Fs.close_quiet(move old) }
+    s.memory = std.bytes.Bytes.new()
+}
+
+pub fn Spool.set_len(mut s: Spool, len: u64)
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if len > std.sys.MAX_FILE_LEN { fail std.sys.io(.Invalid, s.parent) }
+    if len > s.limit { s.roll()? }
+    if s.disk is .Some(fd) {
+        std.sys.Fs.truncate(fd, len)?
+    } else {
+        s.memory.resize(len, 0)
+    }
+}
+
+pub fn Spool.write_all(mut s: Spool, bytes: [u8])
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if bytes.len() == 0 { return }
+    if bytes.len() > std.sys.MAX_FILE_LEN - s.cursor { fail std.sys.io(.Invalid, s.parent) }
+    let end = s.cursor + bytes.len()
+    if end > s.limit { s.roll()? }
+    if s.disk is .Some(fd) {
+        let _ = std.sys.Fs.write_at(fd, s.cursor, bytes)?
+    } else {
+        if end > s.memory.len() { s.memory.resize(end, 0) }
+        s.memory.copy_from_slice(s.cursor, bytes, 0, bytes.len())
+    }
+    s.cursor = end
+}
+
+/// Write at EOF, restoring the previous cursor if the write fails.
+pub fn Spool.append_all(mut s: Spool, bytes: [u8])
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if bytes.len() == 0 { return }
+    let saved = s.cursor
+    s.seek_end(0)?
+    errdefer { s.cursor = saved }
+    s.write_all(bytes)?
+}
+
+/// Append up to `count` bytes to `out` and advance by the number read.
+pub fn Spool.read(mut s: Spool, count: u64, mut out: std.bytes.Bytes) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = s.len()?
+    if s.cursor >= size || count == 0 { return 0 }
+    let n = std.num.min(count, size - s.cursor)
+    let got = if s.disk is .Some(fd) {
+        std.sys.Fs.read_at(fd, s.cursor, n, mut out)?
+    } else {
+        out.push_bytes(s.memory.view_of()[s.cursor..s.cursor + n])
+        n
+    }
+    s.cursor += got
+    got
+}
+
+pub fn Spool.close(move s: Spool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Spool { disk, .. } = move s
+    if move disk is .Some(fd) { std.sys.Fs.close(move fd)? }
+}
+
+/// Return any backing descriptor close error without propagating it.
+pub fn Spool.close_quiet(move s: Spool) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    (try Spool.close(move s)).err()
+}

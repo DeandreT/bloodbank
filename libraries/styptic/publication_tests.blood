@@ -1,0 +1,128 @@
+namespace styptic
+
+// Each test opens only one descriptor. The simulated disk records its successful
+// close so removing the staging name is permitted only after that event.
+priv layer RestrictedDisk: std.sim.Disk needs { std.sim.Disk } {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        if op is .Open { path, how: .Append } {
+            if path == "/lab/stage" { fail std.sys.io(.Denied, path) }
+            if path == "/lab/swapped" {
+                let _ = std.sim.Disk.run(.Rename { from: path.clone(), to: "/lab/original" })?
+                let _ = std.sim.Disk.run(.Write { path: path.clone(), bytes: std.bytes.of_str("foreign") })?
+                fail std.sys.io(.Denied, path)
+            }
+        }
+        if op is .Rename { to, .. } {
+            if to == "/other/report" { fail std.sys.io_of(std.os.EXDEV, to) }
+        }
+        if op is .Remove { path } {
+            if path == "/lab/stage" {
+                let marker = std.sim.Disk.run(.Exists { path: "/closed" })?
+                if marker is .Flag(false) { fail std.sys.io(.Denied, path) }
+            }
+        }
+        let result = std.sim.Disk.run(op)?
+        if op is .Close { .. } {
+            let _ = std.sim.Disk.run(.CreateDir { path: "/closed" })?
+        }
+        result
+    }
+
+    fn crash(seed: u64) { std.sim.Disk.crash(seed) }
+    fn crash_from(mut t: std.Tape) { std.sim.Disk.crash_from(mut t) }
+    fn faults(f: std.sim.SimFsFaults) { std.sim.Disk.faults(f) }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        std.sim.Disk.faults_from(mut t, max_eio_op, max_space)
+    }
+}
+
+test "a committed link consumes publication even when source cleanup is denied" {
+    provide { std.sim.SimDisk, RestrictedDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        std.sys.write_text("/lab/existing", "untouched")?
+        {
+            let opts = Options { prefix: "stage", random_chars: 0, cleanup: false }
+            let f = opts.named_in("/lab")?
+            defer { let _ = File.close_quiet(move f) }
+            f.write_all("saved")?
+            let debt = f.persist_new("/lab/first")?
+            assert debt == .Some(std.sys.io(.Denied, "/lab/stage"))
+            assert f.path() == "/lab/stage"
+            assert std.sys.Fs.read_text("/lab/first")? == "saved"
+            assert std.sys.Fs.exists("/lab/stage")?
+            let replace = try f.persist("/lab/existing")
+            assert replace is .Err(std.sys.IoError { kind: .Invalid, .. })
+            let again = try f.persist_new("/lab/second")
+            assert again is .Err(std.sys.IoError { kind: .Invalid, .. })
+            assert !std.sys.Fs.exists("/lab/second")?
+        }
+        assert std.sys.Fs.exists("/closed")?
+        assert !std.sys.Fs.exists("/lab/stage")?
+        assert std.sys.Fs.read_text("/lab/first")? == "saved"
+        assert std.sys.Fs.read_text("/lab/existing")? == "untouched"
+    }
+}
+
+test "cross-device rename failure leaves an owner available for local publication" {
+    provide { std.sim.SimDisk, RestrictedDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        std.sys.Fs.make_dir_all("/other")?
+        std.sys.write_text("/other/report", "old")?
+        {
+            let options = Options { prefix: "stage", random_chars: 0 }
+            let f = options.named_in("/lab")?
+            defer { let _ = File.close_quiet(move f) }
+            f.write_all("new")?
+            let failure = try f.persist("/other/report")
+            assert failure.err() == .Some(std.sys.io_of(std.os.EXDEV, "/other/report"))
+            assert std.sys.Fs.read_text("/other/report")? == "old"
+            assert std.sys.Fs.read_text(f.path())? == "new"
+            f.persist("/lab/report")?
+        }
+        assert std.sys.Fs.read_text("/lab/report")? == "new"
+        assert !std.sys.Fs.exists("/lab/stage")?
+    }
+}
+
+priv fn request_anonymous() needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let options = Options { prefix: "stage", random_chars: 0 }
+    let fd = options.anonymous_in("/lab")?
+    std.sys.Fs.close(move fd)?
+}
+
+test "denied anonymous unlink closes the handle and retries without losing the error" {
+    provide { std.sim.SimDisk, RestrictedDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let result = try request_anonymous()
+        assert result.err() == .Some(std.sys.io(.Denied, "/lab/stage"))
+        assert std.sys.Fs.exists("/closed")?
+        assert std.sys.Fs.list("/lab")?.is_empty()
+    }
+}
+
+priv fn attempt_append(name: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let options = Options { prefix: name.clone(), random_chars: 0, append: true, cleanup: false }
+    let f = options.named_in("/lab")?
+    File.close(move f)?
+}
+
+test "append setup failure closes the exclusive handle before rollback even with cleanup disabled" {
+    provide { std.sim.SimDisk, RestrictedDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let result = try attempt_append("stage")
+        assert result.err() == .Some(std.sys.io(.Denied, "/lab/stage"))
+        assert std.sys.Fs.exists("/closed")?
+        assert std.sys.Fs.list("/lab")?.is_empty()
+    }
+}
+
+test "append setup rollback leaves a replacement entry untouched" {
+    provide { std.sim.SimDisk, RestrictedDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let result = try attempt_append("swapped")
+        assert result.err() == .Some(std.sys.io(.Denied, "/lab/swapped"))
+        assert std.sys.Fs.exists("/closed")?
+        assert std.sys.Fs.read_text("/lab/swapped")? == "foreign"
+        assert std.sys.Fs.read_text("/lab/original")? == ""
+    }
+}

@@ -1,0 +1,86 @@
+namespace styptic
+
+// Seed through a different open file description: the descriptor handed
+// to the caller remains at byte zero, with one byte already in the file.
+priv fn seed_at_zero(root: str, append: bool) -> File
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let options = Options { prefix: "events", random_chars: 0, append, file_mode: 384 }
+    let file = options.named_in(root)?
+    errdefer { let _ = File.close_quiet(move file) }
+    let seed = file.reopen()?
+    {
+        errdefer std.sys.Fs.close_quiet(move seed)
+        std.sys.Fs.write_all(seed, "A")?
+    }
+    std.sys.Fs.close(move seed)?
+    move file
+}
+
+test "kept native descriptors preserve append and ordinary write modes at offset zero" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let root = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        for append in [true, false] {
+            let file = seed_at_zero(root.path(), append)?
+            let (name, fd) = File.keep(move file)
+            {
+                defer std.sys.Fs.close_quiet(move fd)
+                if !(std.os.target() is .Windows) {
+                    assert (std.sys.Fs.stat_fd(fd)?.mode & 63) == 0
+                }
+                std.sys.Fs.write_all(fd, "B")?
+                if append {
+                    let positional = try std.sys.Fs.write_at(fd, 0, "X")
+                    assert positional is .Err(std.sys.IoError { kind: .Invalid, .. })
+                }
+            }
+            let expected = if append { "AB" } else { "B" }
+            assert std.sys.Fs.read_text(name)? == expected
+            std.sys.Fs.remove(name)?
+        }
+    }
+}
+
+test "split descriptors preserve append across later writes and a path rename" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        for append in [true, false] {
+            let file = seed_at_zero("/lab", append)?
+            let (p, fd) = File.into_parts(move file)
+            defer { let _ = Path.close_quiet(move p) }
+            {
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, "B")?
+                let expected = if append { "AB" } else { "B" }
+                assert std.sys.Fs.read_text(p.path())? == expected
+                p.persist("/lab/log")?
+                let other = std.sys.Fs.open("/lab/log", .Append)?
+                defer std.sys.Fs.close_quiet(move other)
+                std.sys.Fs.write_all(other, "C")?
+                std.sys.Fs.write_all(fd, "D")?
+            }
+            let final_text = if append { "ABCD" } else { "BD" }
+            assert std.sys.Fs.read_text("/lab/log")? == final_text
+        }
+    }
+}
+
+test "append owner reads by identity and transfers its writer after publication" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let f = seed_at_zero("/lab", true)?
+        {
+            errdefer { let _ = File.close_quiet(move f) }
+            f.write_all("B")?
+            f.persist("/lab/ready")?
+            assert f.read_exact_at(0, 2)? == std.bytes.of_str("AB")
+            let other = f.reopen()?
+            defer std.sys.Fs.close_quiet(move other)
+            let _ = std.sys.Fs.write_at(other, 2, "C")?
+        }
+        let (name, fd) = File.keep(move f)
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "D")?
+        assert std.sys.Fs.read_text(name)? == "ABCD"
+    }
+}
