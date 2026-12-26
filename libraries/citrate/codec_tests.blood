@@ -1,5 +1,42 @@
 namespace citrate;
 
+test "insert builds missing objects and updates keys in place" {
+    let tree: std.json.Value = .Null
+    assert insert(mut tree, "/a/b", std.json.Value.from_u64(1))?.is_none()
+    assert insert(mut tree, "/a/c", std.json.Value.from_u64(2))?.is_none()
+    let prior = insert(mut tree, "/a/b", std.json.Value.from_u64(3))?
+    assert prior == .Some(std.json.Value.from_u64(1))
+    assert encode(tree) == "{\"a\":{\"b\":3,\"c\":2}}"
+    let before = tree.clone()
+    let blocked = try insert(mut tree, "/a/b/d", .Null)
+    assert blocked.is_err()
+    assert tree == before
+    let missing = try replace(mut tree, "/a/missing", .Null)
+    assert missing.is_err()
+    assert tree == before
+}
+
+test "insert distinguishes null from missing and never extends an array" {
+    let tree = parse("{\"rows\":[null],\"last\":true}")?
+    let path = "/rows/0/a~1b/~0"
+    assert insert(mut tree, path, .Null)?.is_none()
+    assert pointer(tree, path)?.is_null()
+    let missing = try pointer(tree, "/rows/0/a~1b/absent")
+    assert missing.is_err()
+    assert insert(mut tree, path, .Bool { value: true })? == .Some(.Null)
+    assert encode(tree) == "{\"rows\":[{\"a/b\":{\"~\":true}}],\"last\":true}"
+    let before = tree.clone()
+    let invalid: Vec<str> = ["/rows/1", "/rows/-", "/rows/00", "/new/bad~2", "/last/x"]
+    for bad in invalid {
+        let result = try insert(mut tree, bad, .Null)
+        assert result.is_err()
+        assert tree == before
+    }
+    assert insert(mut tree, "", .Null)? == .Some(before.clone())
+    assert insert(mut tree, "/0/", .Null)?.is_none()
+    assert encode(tree) == "{\"0\":{\"\":null}}"
+}
+
 @derive(std.Json)
 priv struct Reading {
     pub station: str,

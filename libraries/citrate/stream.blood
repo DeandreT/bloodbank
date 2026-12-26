@@ -147,3 +147,46 @@ priv fn emit<S: Sink>(mut sink: S, bytes: [u8], mut written: u64) fails { WriteE
         written += n
     }
 }
+
+/// Progress for one compact array. Use the same sink throughout.
+pub struct Sequence {
+    priv written: u64,
+    priv failed: Option<WriteError> = .None,
+}
+
+pub fn Sequence.begin<S: Sink>(mut sink: S) -> Sequence fails { WriteError } {
+    let written: u64 = 0
+    emit(mut sink, "[", mut written)?
+    Sequence { written }
+}
+
+priv fn send_piece<S: Sink>(mut seq: Sequence, mut sink: S, bytes: [u8]) fails { WriteError } {
+    emit(mut sink, bytes, mut seq.written) catch { e => {
+        seq.failed = .Some(e.clone())
+        fail e
+    } }
+}
+
+/// Encode and flush one item. A failed sequence never writes another byte.
+pub fn Sequence.push<T: std.Json, S: Sink>(mut seq: Sequence, mut sink: S, value: T) fails { WriteError } {
+    if seq.failed is .Some(e) { fail e.clone() }
+    if seq.written > 1 { send_piece(mut seq, mut sink, ",")? }
+    let text = encode(value)
+    send_piece(mut seq, mut sink, text)?
+}
+
+/// Write the closing bracket and report total accepted bytes.
+pub fn Sequence.finish<S: Sink>(move seq: Sequence, mut sink: S) -> u64 fails { WriteError } {
+    if seq.failed is .Some(e) { fail e.clone() }
+    emit(mut sink, "]", mut seq.written)?
+    seq.written
+}
+
+/// Request the next item only after the preceding item has been accepted.
+pub fn write_sequence<T: std.Json, S: Sink>(mut sink: S, next: () -> Option<T>) -> u64 fails { WriteError } {
+    let seq = Sequence.begin(mut sink)?
+    while next() is .Some(item) {
+        seq.push(mut sink, item)?
+    }
+    seq.finish(mut sink)?
+}

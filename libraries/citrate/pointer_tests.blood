@@ -1,0 +1,63 @@
+namespace citrate;
+
+priv fn refused_edit(doc: std.json.Doc, path: str, value: RawValue, depth: u64) -> Option<Kind> {
+    let _ = replace_raw(doc, path, value, depth) catch {
+        NotFound { .. } => return .None,
+        Error { kind, .. } => return .Some(kind),
+    }
+    .Some(.Eof)
+}
+
+test "raw replacement preserves all 160 layers and enforces combined depth" {
+    let prefix = ""
+    let suffix = ""
+    let path = ""
+    for _ in 0..160 {
+        prefix.push("[ ")
+        suffix.push("\n]")
+        path.push("/0")
+    }
+    let original = "${prefix}7$suffix"
+    let doc = document(original, 160)?
+    let number = RawValue.new("1.2300e+02")?
+    let edited = replace_raw(doc, path, number, 160)?
+    assert std.text.from_utf8_slice(edited.raw())? == "${prefix}1.2300e+02$suffix"
+    let leaf = select(edited.root(), path)?
+    assert std.text.from_utf8_slice(leaf.raw())? == "1.2300e+02"
+    let typed = try decode_bytes<std.json.Value>(edited.raw())
+    assert typed.is_err()
+    let nested = RawValue.new("[0]")?
+    assert refused_edit(doc, path, nested, 160) == .Some(.Limit)
+    assert refused_edit(doc, "/1", number, 160).is_none()
+    assert std.text.from_utf8_slice(doc.raw())? == original
+}
+
+test "raw edit selects the exact occurrence across array siblings and escaped keys" {
+    let text = "{ \"x\":7, \"x\":7, \"a\\u002fb\" : [ {\"s\":\",]\"} ,  7 ,7 ] }"
+    let doc = document(text, 4)?
+    let raw_number = RawValue.new("-0.00")?
+    let edited = replace_raw(doc, "/a~1b/1", raw_number, 4)?
+    assert std.text.from_utf8_slice(edited.raw())? == "{ \"x\":7, \"x\":7, \"a\\u002fb\" : [ {\"s\":\",]\"} ,  -0.00 ,7 ] }"
+    assert refused_edit(doc, "/a~1b/01", raw_number, 4).is_none()
+    assert refused_edit(doc, "/bad~2", raw_number, 4).is_none()
+    assert std.text.from_utf8_slice(doc.raw())? == text
+}
+
+test "raw edit refuses ambiguous decoded keys at every selected level" {
+    let text = "{\"a\":{\"k\":0},\"\\u0061\":{\"k\":1}}"
+    let doc = document(text, 2)?
+    let value = RawValue.new("false")?
+    assert refused_edit(doc, "/a", value, 2) == .Some(.Data)
+    assert refused_edit(doc, "/a/k", value, 2) == .Some(.Data)
+    assert std.text.from_utf8_slice(doc.raw())? == text
+}
+
+test "raw root replacement owns its bytes after inputs leave scope" {
+    let result = {
+        let source = std.bytes.of_str("[1]")
+        let doc = document(source, 1)?
+        let item = RawValue.new("{ \"n\":1E-09 }")?
+        replace_raw(doc, "", item, 1)?
+    }
+    assert std.text.from_utf8_slice(result.raw())? == "{ \"n\":1E-09 }"
+}

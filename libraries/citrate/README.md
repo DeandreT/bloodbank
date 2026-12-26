@@ -123,6 +123,28 @@ reference and reparses only the selected span into an independent
 typed access. A missing or malformed path fails with `NotFound`; strict
 validation of the selected span can fail with `citrate.Error`.
 
+### Insert through an object path
+
+```blood
+pub fn readings() -> str fails { NotFound } {
+    let tree: std.json.Value = .Null
+    let _ = citrate.insert(mut tree, "/a/b", std.json.Value.from_u64(1))?
+    let _ = citrate.insert(mut tree, "/a/c", std.json.Value.from_u64(2))?
+    let _ = citrate.insert(mut tree, "/a/b", std.json.Value.from_u64(3))?
+    citrate.encode(tree)
+}
+```
+
+This returns `{"a":{"b":3,"c":2}}`. `insert` appends missing keys and
+keeps an existing key in its slot. A new key returns `.None`; replacing
+an explicit null returns `.Some(.Null)`. An empty path replaces the root.
+The operation builds missing objects and turns a null parent into an
+object, so `/0` on null creates a key named `0`. Traversal through an
+existing array requires an in-range canonical index. Arrays never grow.
+The edit uses a cloned tree and commits it only on success. Malformed
+paths, missing array indices and traversal through other scalars fail
+with `NotFound` and leave the original tree unchanged.
+
 Numbers keep their original spelling, including integers of arbitrary
 length, negative zero and exponents. Use `as_u64`, `as_i64`, `as_f64`,
 `as_bool` or `as_str` for optional conversions. Finite floats use the
@@ -186,6 +208,33 @@ or fails with `WriteError { written, message }` for that call. Citrate
 retries short writes, rejects zero progress and returns the cumulative
 byte count on success or failure. A failed sink may contain a prefix.
 See `stream_tests.blood` for a bounded sink.
+
+### Emit an array one item at a time
+
+```blood
+pub fn send<S: citrate.Sink>(mut sink: S) -> u64 fails { citrate.WriteError } {
+    let seq = citrate.Sequence.begin(mut sink)?
+    seq.push(mut sink, 1u64)?
+    seq.push(mut sink, "雪")?
+    seq.push(mut sink, 3u64)?
+    seq.finish(mut sink)?
+}
+```
+
+Use the same sink for each call. `begin` writes `[`, `push` emits a
+compact item and any preceding comma, and `finish` consumes the writer
+and emits `]`. An empty sequence writes `[]`. For a lazy producer, use
+`write_sequence<T, S>(mut sink, next)` with `next: () -> Option<T>`.
+The writer requests the first item after the opening bracket succeeds
+and requests each subsequent item after the previous bytes are accepted.
+It buffers one encoded item at a time. Individual item size is uncapped.
+
+The example emits `[1,"雪",3]`. A failure after four accepted bytes
+leaves `[1,"` and reports `WriteError.written == 4`. The lazy producer
+has supplied just two items. A failure after five bytes leaves only the
+first byte of `雪` at the end. Counts include punctuation and measure
+bytes, so the prefix can be invalid UTF-8. Discard incomplete output.
+Further pushes and `finish` repeat a failed push's error without writing.
 
 ## Pull readers and incremental formatting
 
@@ -271,5 +320,42 @@ short reads, injected failures and example record adapters.
 message, optional field and category (`.Syntax`, `.Eof`, `.Data` or
 `.Limit`). Invalid UTF-8 and isolated UTF-16 surrogates fail. Discard
 a stream after an error; subsequent feeds repeat it.
+
+## Pull items from one array
+
+```blood
+pub fn next_id<S: citrate.Source>(mut items: citrate.ArrayReader, mut input: S)
+    -> Option<u64> fails { citrate.Error, citrate.ReadError } {
+    citrate.ArrayReader.next<u64, S>(mut items, mut input)?
+}
+```
+
+Start with `citrate.ArrayReader.new(1024, 16)` and reuse the same source.
+Each item can occupy 1024 wire bytes and 16 nested containers, excluding
+outer punctuation and surrounding whitespace. Typed decoding also enforces
+its usual 128-level ceiling. Reads retain up to 4096 bytes of input plus
+storage for one element and its decoding. A pull consumes the following
+comma or closing bracket before returning an item. Continue to `.None`
+to check trailing whitespace and EOF. Previously delivered items stand.
+On failure `index()` counts delivered items; `offset()` counts consumed
+bytes excluding read-ahead. JSON errors carry absolute positions and
+source errors report `consumed`. Further pulls return `.None`.
+
+## Replace a raw subtree
+
+```blood
+pub fn change(doc: std.json.Doc) -> std.json.Doc from {} fails { NotFound, citrate.Error } {
+    let value = citrate.RawValue.new("1.2300e+02")?
+    citrate.replace_raw(doc, "/samples/0", value, 256)?
+}
+```
+
+`replace_raw` preserves every other byte of `doc.raw()` (which excludes
+outer whitespace) and returns an independent flat document. An empty
+pointer replaces the root. Missing paths and invalid indices fail with
+`NotFound`; repeated decoded matches at any selected key fail with `.Data`.
+Unrelated repetitions remain intact. The depth limit applies to the entire
+result. The edit buffers and validates that result before returning it;
+it leaves the original untouched and never constructs a recursive value.
 
 MIT licensed.
