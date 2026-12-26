@@ -38,10 +38,60 @@ in this order:
    `at` is its zero-based byte offset. `decode_into` writes only complete pairs
    before the error. The failing pair and the rest of the buffer stay unchanged.
 
+## Typed conversions
+
+Choose the result type at the call site. For example, a device record carries
+a two-byte station code and a variable-length reading:
+
+```blood
+let station = tetramer.from_hex<[u8; 2]>("00aF")?
+let reading = tetramer.from_hex<Vec<u8>>("ff008A")?
+assert std.bytes.eq(station, b"\x00\xaf")
+assert tetramer.to_hex(station) == "00af"
+assert tetramer.to_hex_upper(reading) == "FF008A"
+```
+
+`ToHex.hex_bytes` borrows a value's bytes in wire order. `FromHex.from_hex`
+constructs the requested type. Both traits support `Vec<u8>`, `std.bytes.Bytes`
+and byte arrays of length **0, 1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 32, 48 or 64**.
+`ToHex` also accepts a borrowed `[u8]`. Use `decode_into` for other array
+widths. Each fixed conversion decodes into a local array and returns it only
+on success. A two-byte destination rejects `"af"` with `InvalidLength`.
+See [the rack label example](demo/label_tests.blood) for a domain type that
+uses both traits across the package boundary.
+
+## JSON string fields
+
+`read_json` reads one value at a `std.json.Cursor`. `push_json` appends
+one quoted value to an existing buffer. Select `.Lower` or `.Upper` on
+output; both accept mixed case on input.
+
+```blood
+let record = std.json.Cursor.new("{\"station\":\"00aF\"}")
+let station = tetramer.read_json<[u8; 2]>(record.field("station")?)?
+let out = std.bytes.Bytes.new()
+out.push_bytes("{\"station\":")
+tetramer.push_json(mut out, station, .Upper)?
+out.push_byte('}')
+assert std.bytes.eq(out, "{\"station\":\"00AF\"}")
+```
+
+The caller handles document validation, keys and separators. Invalid JSON
+strings and non-string values raise `std.json.Bad`. Valid strings use the
+codec errors above, with offsets in the unescaped UTF-8 bytes. For example,
+`"ff\u00e9"` fails on byte `0xc3` at offset 2. Plain strings borrow the
+cursor's bytes; escaped strings use an owned string for unescaping.
+
+The writer checks length arithmetic before growing the buffer and writes
+digits directly between the quotes. The buffer may allocate when it grows.
+Owned text and variable-size results can allocate too. The package uses
+the standard runtime throughout; it has no separate allocator-free profile.
+
 ## Workspace
 
 `lib/` contains package `tetramer`. The separate `demo/` member depends on it
-by workspace name. From the repository root:
+by workspace name. A local dependency can point at `--path lib` from the
+repository root. Workspace commands:
 
 ```sh
 blood test
