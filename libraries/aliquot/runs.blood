@@ -1,0 +1,145 @@
+namespace aliquot
+
+/// Borrow run storage separately from the caller's mutable absolute offset.
+@derive(Copy)
+pub struct Runs {
+    priv parts: [Vec<u8>],
+    priv start: u64,
+    priv end: u64,
+}
+
+pub fn Runs.new(parts: [Vec<u8>]) -> Runs fails { Error } {
+    let end: u64 = 0
+    for part in parts {
+        if part.len() > std.u64.MAX - end { fail .InvalidRange }
+        end += part.len()
+    }
+    Runs { parts, start: 0, end }
+}
+
+pub fn Runs.remaining(r: Runs, at: u64) -> u64 fails { Error } {
+    if at < r.start || at > r.end { fail .InvalidRange }
+    r.end - at
+}
+
+/// Limit visibility without taking ownership of the position.
+pub fn Runs.window(r: Runs, at: u64, n: u64) -> Runs fails { Error } {
+    let count = std.num.min(n, r.remaining(at)?)
+    Runs { parts: r.parts, start: at, end: at + count }
+}
+
+pub fn Runs.advance(r: Runs, mut at: u64, count: u64) fails { Error } {
+    check_read(count, r.remaining(at)?)?
+    at += count
+}
+
+/// Visit up to max_runs nonempty borrowed regions without advancing.
+pub fn Runs.vectors(r: Runs, at: u64, max_runs: u64, visit: |[u8]| -> ()) -> u64 fails { Error } {
+    let remaining = r.remaining(at)?
+    let skip = at
+    let count: u64 = 0
+    for part in r.parts {
+        if remaining == 0 || count == max_runs { break }
+        if skip >= part.len() {
+            skip -= part.len()
+            continue
+        }
+        let n = std.num.min(remaining, part.len() - skip)
+        visit(part.view_range(skip, skip + n))
+        count += 1
+        remaining -= n
+        skip = 0
+    }
+    count
+}
+
+/// Stop at the first short write. Completed runs stay committed on a later error.
+pub fn Runs.pump(r: Runs, mut at: u64, write: |[u8]| -> Result<u64, Error>) -> u64 fails { Error } {
+    let remaining = r.remaining(at)?
+    let start = at
+    let skip = at
+    for part in r.parts {
+        if remaining == 0 { break }
+        if skip >= part.len() {
+            skip -= part.len()
+            continue
+        }
+        let n = std.num.min(remaining, part.len() - skip)
+        let used = write(part.view_range(skip, skip + n))?
+        if used > n { fail .InvalidRange }
+        at += used
+        if used < n { break }
+        remaining -= used
+        skip = 0
+    }
+    at - start
+}
+
+pub fn Runs.read(r: Runs, mut at: u64, mut dst: [u8]) -> u64 fails { Error } {
+    let window = r.window(at, dst.len())?
+    let copied: u64 = 0
+    let _ = window.vectors(at, std.u64.MAX, { run =>
+        for i in 0..run.len() { dst[copied + i] = run[i] }
+        copied += run.len()
+    })?
+    at += copied
+    copied
+}
+
+pub fn Runs.copy_to_slice(r: Runs, mut at: u64, mut dst: [u8]) fails { Error } {
+    check_read(dst.len(), r.remaining(at)?)?
+    let _ = r.read(mut at, mut dst)?
+}
+
+/// Decode across run boundaries with the same width and ordering as Cursor.
+pub fn Runs.get_uint(r: Runs, mut at: u64, width: u64, order: Order) -> u64 fails { Error } {
+    if width > 8 { fail .InvalidWidth }
+    check_read(width, r.remaining(at)?)?
+    let window = r.window(at, width)?
+    let value: u64 = 0
+    let shift: u64 = 0
+    let _ = window.vectors(at, std.u64.MAX, { run =>
+        for octet in run {
+            if big(order) {
+                value = (value << 8) | octet.to_u64()
+            } else {
+                value = value | (octet.to_u64() << shift)
+                shift += 8
+            }
+        }
+    })?
+    at += width
+    value
+}
+
+/// Accept as much as fits the current budget, returning zero when full.
+pub fn Buffer.write(mut b: Buffer, src: [u8]) -> u64 fails { Error } {
+    let count = std.num.min(src.len(), b.remaining_mut())
+    b.put_slice(src[..count])?
+    count
+}
+
+/// Feed a raw binary field to a caller-supplied serializer.
+pub fn Frozen.serialize<R>(f: Frozen, encode: |[u8]| -> R from { encode } fails E) -> R fails E {
+    encode(f.view_of())?
+}
+
+/// One big-endian u64 length followed by exactly that many octets.
+pub fn Buffer.put_field(mut b: Buffer, src: [u8]) fails { Error } {
+    let available = b.remaining_mut()
+    if available < 8 || src.len() > available - 8 {
+        fail .Full { requested: src.len() + 8, available }
+    }
+    b.put_u64(src.len(), .Big)?
+    b.put_slice(src)?
+}
+
+/// Validate the complete field before advancing the cursor.
+pub fn Cursor.get_field(mut c: Cursor) -> Frozen fails { Error } {
+    check_read(8, c.remaining())?
+    let header = c.take(8)
+    let n = header.get_u64(.Big)?
+    check_read(n, c.remaining() - 8)?
+    c.advance(8)?
+    c.copy_to_frozen(n)?
+}

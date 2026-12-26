@@ -1,0 +1,70 @@
+namespace aliquot
+
+/// Each handle owns one strong reference. Release it or consume it in try_thaw.
+pub linear struct Retained {
+    priv owner: std.sync.Shared<Vec<u8>>,
+    priv start: u64,
+    priv end: u64,
+}
+
+pub fn Retained.from_vec(move data: Vec<u8>) -> Retained {
+    let end = data.len()
+    Retained { owner: std.sync.Shared.new(move data), start: 0, end }
+}
+
+pub fn Frozen.retain(move f: Frozen) -> Retained {
+    Retained.from_vec(f.into_vec())
+}
+
+pub fn Retained.len(r: Retained) -> u64 { r.end - r.start }
+
+/// Observational only. The atomic claim in try_thaw decides uniqueness.
+pub fn Retained.owners(r: Retained) -> u64 { r.owner.strong_count() }
+
+/// Test the current range in place. Only the predicate's boolean leaves the borrow.
+pub fn Retained.inspect(r: Retained, predicate: |[u8]| -> bool) -> bool {
+    let start = r.start
+    let end = r.end
+    let accepted: bool = r.owner.with({ (data: Vec<u8>) -> bool =>
+        let range = data.view_range(start, end)
+        predicate(range)
+    })
+    accepted
+}
+
+pub fn Retained.slice(r: Retained, start: u64, end: u64) -> Option<Retained> {
+    if start > end || end > r.len() { return .None }
+    .Some(Retained { owner: r.owner.share(), start: r.start + start, end: r.start + end })
+}
+
+pub fn Retained.split_to(mut r: Retained, n: u64) -> Option<Retained> {
+    if n > r.len() { return .None }
+    let start = r.start
+    r.start += n
+    .Some(Retained { owner: r.owner.share(), start, end: r.start })
+}
+
+pub fn Retained.split_off(mut r: Retained, at: u64) -> Option<Retained> {
+    if at > r.len() { return .None }
+    let end = r.end
+    r.end = r.start + at
+    .Some(Retained { owner: r.owner.share(), start: r.end, end })
+}
+
+pub fn Retained.release(move r: Retained) {
+    let Retained { owner, start: _, end: _ } = move r
+    std.sync.Shared.release(move owner)
+}
+
+/// A failed claim returns the same live handle with its bounds intact.
+pub fn Retained.try_thaw(move r: Retained) -> Result<Buffer, Retained> {
+    let Retained { owner, start, end } = move r
+    match std.sync.Shared.try_unwrap(move owner) {
+        .Err(held) => .Err(Retained { owner: move held, start, end }),
+        .Ok(data) => {
+            data.truncate(end)
+            data.drop_front(start)
+            .Ok(Buffer.from_vec(move data))
+        },
+    }
+}

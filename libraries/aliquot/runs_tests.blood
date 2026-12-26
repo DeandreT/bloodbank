@@ -1,0 +1,124 @@
+namespace aliquot
+
+priv fn sample_parts() -> Vec<Vec<u8>> {
+    [[], [0], [1, 2], [], [3], [4, 5], []]
+}
+
+test "borrowed windows expose two vectors at a time and share an absolute offset" {
+    let parts = sample_parts()
+    let runs = Runs.new(parts)?
+    let at: u64 = 1
+    let window = runs.window(at, 4)?
+    let seen: Vec<u8> = []
+    let first = window.vectors(at, 2, { src => seen.push_bytes(src) })?
+    assert first == 2
+    assert seen.len() == 3
+    assert seen[0] == 1 && seen[1] == 2 && seen[2] == 3
+    assert at == 1
+    window.advance(mut at, 1)?
+    seen.clear()
+    assert window.vectors(at, 2, { src => seen.push_bytes(src) })? == 2
+    assert seen.len() == 2 && seen[0] == 2 && seen[1] == 3
+    assert window.get_uint(mut at, 3, .Big)? == 0x020304
+    assert at == 5
+    assert runs.remaining(at)? == 1
+    assert window.remaining(at)? == 0
+    assert (try window.advance(mut at, 1)).is_err()
+    assert (try window.remaining(0)).is_err()
+    assert (try runs.window(std.u64.MAX, 1)).is_err()
+    assert at == 5
+    assert parts[4][0] == 3
+}
+
+test "three runs and empty boundaries decode without consuming short input" {
+    let parts = sample_parts()
+    let runs = Runs.new(parts)?
+    let at: u64 = 1
+    assert (try runs.get_uint(mut at, 8, .Big)).is_err()
+    assert (try runs.get_uint(mut at, 9, .Big)).is_err()
+    assert at == 1
+    assert runs.get_uint(mut at, 4, .Little)? == 0x04030201
+    let dst: [u8; 2] = [99, 98]
+    assert (try runs.copy_to_slice(mut at, mut dst)).is_err()
+    assert dst[0] == 99 && dst[1] == 98
+    assert at == 5
+    assert runs.read(mut at, mut dst)? == 1
+    assert dst[0] == 5 && dst[1] == 98
+    assert runs.read(mut at, mut dst)? == 0
+    assert runs.get_uint(mut at, 0, .Big)? == 0
+    let empty: Vec<Vec<u8>> = [[], []]
+    let blank = Runs.new(empty)?
+    let calls: u64 = 0
+    assert blank.vectors(0, 2, { _src => calls += 1 })? == 0
+    assert runs.vectors(0, 0, { _src => calls += 1 })? == 0
+    assert calls == 0
+}
+
+test "short and failing sinks preserve the first unwritten position" {
+    let parts = sample_parts()
+    let runs = Runs.new(parts)?
+    let at: u64 = 0
+    let sink = Buffer.new()
+    sink.limit(2)
+    let used = runs.pump(mut at, { src => try sink.write(src) })?
+    assert used == 2 && at == 2
+    assert sink.len() == 2 && sink.view_of()[1] == 1
+    assert runs.pump(mut at, { src => try sink.write(src) })? == 0
+    assert at == 2
+    let bad = try runs.pump(mut at, { src => .Ok(src.len() + 1) })
+    assert bad.is_err() && at == 2
+    let calls: u64 = 0
+    let failed = try runs.pump(mut at, { src =>
+        calls += 1
+        if calls == 1 { .Ok(src.len()) } else { .Err(Error.InvalidRange) }
+    })
+    assert failed.is_err()
+    assert calls == 2 && at == 3
+    let dst: [u8; 3] = [0; 3]
+    runs.copy_to_slice(mut at, mut dst)?
+    assert dst[0] == 3 && dst[1] == 4 && dst[2] == 5
+    assert at == 6
+}
+
+test "binary serializer preserves empty and non-text fields and rejects truncated data" {
+    let empty = Frozen.new()
+    let raw: [u8; 3] = [0xff, 0, 0x80]
+    let payload = Frozen.copy_from(raw)
+    let out = Buffer.new()
+    empty.serialize({ src => out.put_field(src)? })?
+    payload.serialize({ src => out.put_field(src)? })?
+    let input = out.cursor()
+    assert input.get_field()?.is_empty()
+    let second = input.get_field()?
+    assert std.bytes.eq(second.view_of(), raw)
+    assert input.remaining() == 0
+    out.truncate(18)
+    let short = out.cursor()
+    short.advance(8)?
+    assert (try short.get_field()).is_err()
+    assert short.position() == 8
+    out.clear()
+    out.put_u64(std.u64.MAX, .Big)?
+    let huge = out.cursor()
+    assert (try huge.get_field()).is_err()
+    assert huge.position() == 0
+    out.limit(10)
+    assert (try out.put_field(raw)).is_err()
+    assert out.len() == 8 && out.remaining_mut() == 10
+}
+
+test "short spare producer exposes only the committed prefix" {
+    let out = Buffer.copy_from("a")
+    out.limit(3)
+    let used = out.write_spare(3, { mut dst =>
+        dst[0] = 'b'
+        dst[1] = 'x'
+        dst[2] = 'y'
+        1
+    })?
+    assert used == 1 && out.remaining_mut() == 2
+    assert std.bytes.eq(out.view_of(), "ab")
+    let appended = out.write_spare(2, { mut dst => dst.len() })?
+    assert appended == 2
+    assert out.view_of()[2] == 0 && out.view_of()[3] == 0
+}

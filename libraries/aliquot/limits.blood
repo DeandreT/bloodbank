@@ -1,0 +1,130 @@
+namespace aliquot
+
+/// A callback has exclusive access to the original cursor through this handle.
+pub linear struct LimitedReader {
+    priv input: Cursor,
+    priv end: u64,
+}
+
+/// The end is an absolute position so nested scopes charge the same cursor.
+priv fn read_scope(mut input: Cursor, n: u64, body: |mut LimitedReader| -> () fails E) fails E {
+    let end = input.position() + std.num.min(n, input.remaining())
+    let original = std.mem.replace(mut input, Cursor.from_vec([]))
+    let reader = LimitedReader { input: move original, end }
+    defer restore_input(mut input, move reader)
+    body(mut reader)?
+}
+
+priv fn restore_input(mut parent: Cursor, move reader: LimitedReader) {
+    let LimitedReader { input, end: _ } = move reader
+    parent = move input
+}
+
+pub fn Cursor.with_read_limit(mut c: Cursor, n: u64, body: |mut LimitedReader| -> () fails E) fails E {
+    read_scope(mut c, n, body)?
+}
+
+pub fn LimitedReader.remaining(r: LimitedReader) -> u64 {
+    r.end - r.input.position()
+}
+
+pub fn LimitedReader.position(r: LimitedReader) -> u64 { r.input.position() }
+
+pub fn LimitedReader.with_read_limit(mut r: LimitedReader, n: u64, body: |mut LimitedReader| -> () fails E) fails E {
+    let allowed = std.num.min(n, r.remaining())
+    read_scope(mut r.input, allowed, body)?
+}
+
+pub fn LimitedReader.advance(mut r: LimitedReader, n: u64) fails { Error } {
+    check_read(n, r.remaining())?
+    r.input.advance(n)?
+}
+
+pub fn LimitedReader.get_uint(mut r: LimitedReader, width: u64, order: Order) -> u64 fails { Error } {
+    if width > 8 { fail .InvalidWidth }
+    check_read(width, r.remaining())?
+    r.input.get_uint(width, order)?
+}
+
+pub fn LimitedReader.get_u8(mut r: LimitedReader) -> u8 fails { Error } {
+    check_read(1, r.remaining())?
+    r.input.get_u8()?
+}
+
+pub fn LimitedReader.get_u16(mut r: LimitedReader, order: Order) -> u16 fails { Error } {
+    r.get_uint(2, order)?.to_u16()
+}
+
+pub fn LimitedReader.copy_to_slice(mut r: LimitedReader, mut dst: [u8]) fails { Error } {
+    check_read(dst.len(), r.remaining())?
+    r.input.copy_to_slice(mut dst)?
+}
+
+pub fn LimitedReader.read(mut r: LimitedReader, mut dst: [u8]) -> u64 fails { Error } {
+    let count = std.num.min(dst.len(), r.remaining())
+    for i in 0..count { dst[i] = r.input.get_u8()? }
+    count
+}
+
+/// A restricted append handle. The parent budget remains in force throughout.
+pub linear struct LimitedWriter {
+    priv output: Buffer,
+    priv end: u64,
+}
+
+priv fn put_scope(mut output: Buffer, n: u64, body: |mut LimitedWriter| -> () fails E) fails E {
+    let end = output.len() + std.num.min(n, output.remaining_mut())
+    let original = std.mem.replace(mut output, Buffer.new())
+    let writer = LimitedWriter { output: move original, end }
+    defer restore_output(mut output, move writer)
+    body(mut writer)?
+}
+
+priv fn restore_output(mut parent: Buffer, move writer: LimitedWriter) {
+    let LimitedWriter { output, end: _ } = move writer
+    parent = move output
+}
+
+pub fn Buffer.with_put_limit(mut b: Buffer, n: u64, body: |mut LimitedWriter| -> () fails E) fails E {
+    put_scope(mut b, n, body)?
+}
+
+pub fn LimitedWriter.remaining_mut(w: LimitedWriter) -> u64 {
+    w.end - w.output.len()
+}
+
+pub fn LimitedWriter.with_put_limit(mut w: LimitedWriter, n: u64, body: |mut LimitedWriter| -> () fails E) fails E {
+    let allowed = std.num.min(n, w.remaining_mut())
+    put_scope(mut w.output, allowed, body)?
+}
+
+priv fn check_put(w: LimitedWriter, n: u64) fails { Error } {
+    let available = w.remaining_mut()
+    if n > available { fail .Full { requested: n, available } }
+}
+
+pub fn LimitedWriter.put_slice(mut w: LimitedWriter, src: [u8]) fails { Error } {
+    check_put(w, src.len())?
+    w.output.put_slice(src)?
+}
+
+pub fn LimitedWriter.write(mut w: LimitedWriter, src: [u8]) -> u64 fails { Error } {
+    let count = std.num.min(src.len(), w.remaining_mut())
+    w.output.write(src[..count])?
+}
+
+pub fn LimitedWriter.put_uint(mut w: LimitedWriter, value: u64, width: u64, order: Order) fails { Error } {
+    if width > 8 { fail .InvalidWidth }
+    check_put(w, width)?
+    w.output.put_uint(value, width, order)?
+}
+
+pub fn LimitedWriter.put_u8(mut w: LimitedWriter, value: u8) fails { Error } {
+    check_put(w, 1)?
+    w.output.put_u8(value)?
+}
+
+pub fn LimitedWriter.put_u16(mut w: LimitedWriter, value: u16, order: Order) fails { Error } {
+    check_put(w, 2)?
+    w.output.put_u16(value, order)?
+}

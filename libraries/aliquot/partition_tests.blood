@@ -1,0 +1,79 @@
+namespace aliquot
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn split_four(mut b: Buffer) -> Partition fails { Error } {
+    b.partition(4)?
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn join_adjacent(move p: Partition) -> Buffer {
+    p.reunite()
+}
+
+test "adjacent partition divides capacity and reunites edited content" {
+    let b = Buffer.with_capacity(16)
+    b.put_slice("bluebird")?
+    let cap = b.capacity()
+    let p = split_four(mut b)?
+    assert b.is_empty()
+    assert p.capacity(.Left) == 4
+    assert p.capacity(.Right) == cap - 4
+    assert p.is_adjacent()
+    assert (try p.put(.Left, "!")).is_err()
+    let left = p.edit(.Left, 0, 1)?
+    left[0] = 'B'
+    let right = p.edit(.Right, 0, 1)?
+    right[0] = 'B'
+    assert std.bytes.eq(p.view_of(.Left), "Blue")
+    assert std.bytes.eq(p.view_of(.Right), "Bird")
+    p.put(.Right, "s")?
+    let full = join_adjacent(move p)
+    assert full.capacity() == cap
+    assert std.bytes.eq(full.view_of(), "BlueBirds")
+}
+
+test "spare split hides the gap and charges one budget across both sides" {
+    let b = Buffer.with_capacity(16)
+    b.put_slice("~ab")?
+    b.advance(1)?
+    b.limit(5)
+    let cap = b.capacity()
+    assert (try b.partition(std.u64.MAX)).is_err()
+    assert std.bytes.eq(b.view_of(), "ab")
+    let p = b.partition(5)?
+    assert p.capacity(.Right) == cap - 5
+    let other = p.clone()
+    assert other.capacity(.Right) == cap - 5
+    other.put(.Right, "q")?
+    let independent = other.reunite()
+    assert std.bytes.eq(independent.view_of(), "abq")
+    assert p.len(.Left) == 2
+    assert p.len(.Right) == 0
+    assert (try p.edit(.Right, 0, 1)).is_err()
+    p.put(.Right, "defg")?
+    assert !p.is_adjacent()
+    assert std.bytes.eq(p.view_of(.Left), "ab")
+    assert (try p.put(.Left, "zz")).is_err()
+    p.put(.Left, "c")?
+    assert (try p.put(.Right, "!")).is_err()
+    let joined = p.reunite()
+    assert joined.remaining_mut() == 0
+    assert joined.capacity() == cap
+    assert std.bytes.eq(joined.view_of(), "abcdefg")
+}
+
+test "partition endpoints preserve capacity after advancing" {
+    let b = Buffer.copy_from("_bay")
+    b.advance(1)?
+    let cap = b.capacity()
+    let p = b.partition(0)?
+    assert p.capacity(.Left) == 0
+    assert p.capacity(.Right) == cap
+    assert std.bytes.eq(p.view_of(.Right), "bay")
+    let restored = p.reunite()
+    let q = restored.partition(cap)?
+    assert q.capacity(.Right) == 0
+    assert (try q.put(.Right, "x")).is_err()
+    let final_buffer = q.reunite()
+    assert std.bytes.eq(final_buffer.view_of(), "bay")
+}

@@ -1,0 +1,91 @@
+namespace aliquot
+
+@derive(Copy)
+pub enum Side { Left, Right }
+
+/// One exclusive owner of two disjoint ranges in a single allocation.
+pub struct Partition {
+    priv data: Vec<u8>,
+    priv head: u64,
+    priv cut: u64,
+    priv limit: u64,
+    priv left_end: u64,
+    priv budget: u64,
+}
+
+/// Transfer the entire writer on success, leaving a fresh empty buffer.
+pub fn Buffer.partition(mut b: Buffer, at: u64) -> Partition fails { Error } {
+    if at > b.capacity() { fail .InvalidRange }
+    partition_at(mut b, at)
+}
+
+priv fn partition_at(mut b: Buffer, at: u64) -> Partition {
+    let old = std.mem.replace(mut b, Buffer.new())
+    let Buffer { data, head, budget } = move old
+    let cut = head + at
+    // A later structural clone may keep only initialized vector storage.
+    // Preserve the logical split bounds independently of allocator rounding.
+    let limit = data.cap()
+    let left_end = std.num.min(data.len(), cut)
+    Partition { data: move data, head, cut, limit, left_end, budget }
+}
+
+pub fn Partition.capacity(p: Partition, side: Side) -> u64 {
+    if side is .Left { p.cut - p.head } else { p.limit - p.cut }
+}
+
+pub fn Partition.len(p: Partition, side: Side) -> u64 {
+    if side is .Left { return p.left_end - p.head }
+    if p.data.len() > p.cut { p.data.len() - p.cut } else { 0 }
+}
+
+pub fn Partition.view_of(p: Partition, side: Side) -> [u8] {
+    if side is .Left { return p.data.view_range(p.head, p.left_end) }
+    let end = p.data.len()
+    p.data.view_range(std.num.min(p.cut, end), end)
+}
+
+pub fn Partition.edit(mut p: Partition, side: Side, start: u64, end: u64) -> [u8] fails { Error } {
+    check_range(start, end, p.len(side))?
+    let base = if side is .Left { p.head } else { std.num.min(p.cut, p.data.len()) }
+    p.data.slice_mut(base + start, base + end)
+}
+
+/// The two sides share the original append budget. Neither side can grow past its boundary.
+pub fn Partition.put(mut p: Partition, side: Side, src: [u8]) fails { Error } {
+    let available = std.num.min(p.capacity(side) - p.len(side), p.budget)
+    if src.len() > available { fail .Full { requested: src.len(), available } }
+    if src.len() == 0 { return }
+    if side is .Left {
+        if p.data.len() == p.left_end {
+            p.data.push_bytes(src)
+        } else {
+            p.data.copy_from_slice(p.left_end, src, 0, src.len())
+        }
+        p.left_end += src.len()
+    } else {
+        // A spare-capacity split can leave an invisible gap before the right run.
+        if p.data.len() < p.cut { p.data.resize_u8(p.cut, 0) }
+        p.data.push_bytes(src)
+    }
+    if p.budget != std.u64.MAX { p.budget -= src.len() }
+}
+
+pub fn Partition.is_adjacent(p: Partition) -> bool {
+    p.left_end == p.cut || p.len(.Right) == 0
+}
+
+/// Adjacent content needs only an ownership transfer. Compact a gap in place.
+pub fn Partition.reunite(move p: Partition) -> Buffer {
+    reunite_parts(move p)
+}
+
+priv fn reunite_parts(move p: Partition) -> Buffer {
+    let Partition { data, head, cut, left_end, budget, .. } = move p
+    if left_end < cut && data.len() > cut {
+        let count = data.len() - cut
+        data.copy_within(left_end, cut, count)
+        data.truncate(left_end + count)
+    }
+    Buffer { data: move data, head, budget }
+}

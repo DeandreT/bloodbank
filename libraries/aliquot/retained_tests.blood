@@ -1,0 +1,90 @@
+namespace aliquot
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn retain_middle(r: Retained) -> Option<Retained> {
+    r.slice(1, 4)
+}
+
+priv fn claim_after_release(move parent: Retained, move child: Retained) -> Buffer {
+    assert parent.owners() == 2
+    assert child.owners() == 2
+    match Retained.try_thaw(move child) {
+        .Ok(unexpected) => {
+            Retained.release(move parent)
+            assert false
+            move unexpected
+        },
+        .Err(held) => {
+            assert held.owners() == 2
+            assert held.inspect({ src => std.bytes.eq(src, "sun") })
+            assert !held.inspect({ src => std.bytes.eq(src, ":sun:") })
+            assert held.owners() == 2
+            Retained.release(move parent)
+            assert held.owners() == 1
+            let valid = held.inspect({ src => std.bytes.eq(src, "sun") })
+            assert valid
+            assert held.owners() == 1
+            match Retained.try_thaw(move held) {
+                .Ok(writer) => move writer,
+                .Err(other) => {
+                    Retained.release(move other)
+                    assert false
+                    Buffer.new()
+                },
+            }
+        },
+    }
+}
+
+test "atomic claim returns the retained range until the last peer releases" {
+    let f = Frozen.copy_from(":sun:")
+    let parent = f.retain()
+    assert parent.owners() == 1
+    let .Some(child) = retain_middle(parent) else {
+        Retained.release(move parent)
+        assert false
+        return
+    }
+    let b = claim_after_release(move parent, move child)
+    assert std.bytes.eq(b.view_of(), "sun")
+    b.put_slice("set")?
+    assert std.bytes.eq(b.view_of(), "sunset")
+}
+
+test "shared endpoints, split ordering and invalid ranges preserve owner counts" {
+    let data = std.bytes.of_str("cedar")
+    let r = Retained.from_vec(move data)
+    if r.slice(3, 2) is .Some(invalid) {
+        Retained.release(move invalid)
+        assert false
+    }
+    if r.split_to(std.u64.MAX) is .Some(invalid) {
+        Retained.release(move invalid)
+        assert false
+    }
+    assert r.owners() == 1
+    assert r.len() == 5
+    if r.split_to(0) is .Some(empty) {
+        assert empty.len() == 0
+        assert empty.inspect({ src => src.len() == 0 })
+        assert empty.owners() == 2
+        Retained.release(move empty)
+    } else { assert false }
+    if r.split_off(5) is .Some(empty) {
+        assert empty.len() == 0
+        Retained.release(move empty)
+    } else { assert false }
+    if r.split_to(2) is .Some(front) {
+        assert front.inspect({ src => std.bytes.eq(src, "ce") })
+        assert r.inspect({ src => std.bytes.eq(src, "dar") })
+        if r.split_off(1) is .Some(tail) {
+            assert tail.owners() == 3
+            assert tail.inspect({ src => std.bytes.eq(src, "ar") })
+            Retained.release(move tail)
+        } else { assert false }
+        Retained.release(move front)
+    } else { assert false }
+    assert r.owners() == 1
+    assert r.inspect({ src => std.bytes.eq(src, "d") })
+    Retained.release(move r)
+}
