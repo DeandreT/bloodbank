@@ -55,6 +55,59 @@ test "exhaustion persists until the clock exceeds its previous peak" {
     assert (try q.at(earlier)).err() == .Some(.Exhausted)
     let later = Timestamp { seconds: 1, nanos: 100 }
     assert q.at(later)?.sequence == 17
+    assert (try q.at(t)).err() == .Some(.Exhausted)
+    assert (try q.at(earlier)).err() == .Some(.Exhausted)
+    assert (try q.at(t)).err() == .Some(.Exhausted)
+    assert q.at(later)?.sequence == 18
+    let fresh = Timestamp { seconds: 1, nanos: 200 }
+    assert q.at(fresh)?.sequence == 17
+}
+
+test "rollback past a new peak skips the already issued second sequence" {
+    let q = Sequence.new(1, 0)?
+    let t = Timestamp { seconds: 42, nanos: 0 }
+    let up = Timestamp { seconds: 42, nanos: 100 }
+    let a = q.at(t)?
+    let b = q.at(t)?
+    let c = q.at(up)?
+    let d = q.at(t)?
+    assert a.sequence == 0 && b.sequence == 1
+    assert c.sequence == 0 && d.sequence == 2
+    assert d.ticks == b.ticks && d.node == b.node
+    assert v1(d)? != v1(b)?
+    assert v6(d)? != v6(b)?
+    assert v1(d)?.timestamp() == .Some(t)
+    assert v6(d)?.timestamp() == .Some(t)
+}
+
+test "both layouts stay pairwise distinct across repeated peaks and epochs" {
+    let q = Sequence.new(0x123456789abc, 0x3ffe)?
+    let start = Timestamp { seconds: -12219292800, nanos: 0 }
+    let near = Timestamp { seconds: -12219292800, nanos: 100 }
+    let epoch = Timestamp { seconds: 0, nanos: 0 }
+    let high = Timestamp { seconds: 0, nanos: 100 }
+    let last = Timestamp { seconds: 103072857660, nanos: 684697500 }
+    let readings: Vec<Timestamp> = [
+        start, start, near, start, near, near, epoch, epoch, near, start,
+        high, epoch, high, near, start, last, last, high, epoch, start, last,
+    ]
+    let seen: Vec<Id> = []
+    for t in readings {
+        let stamp = q.at(t)?
+        let first = v1(stamp)?
+        let ordered = v6(stamp)?
+        assert stamp.node == 0x123456789abc
+        assert first.timestamp() == .Some(t)
+        assert ordered.timestamp() == .Some(t)
+        assert first != ordered
+        for prior in seen {
+            assert first != prior
+            assert ordered != prior
+        }
+        seen.push(first)
+        seen.push(ordered)
+    }
+    assert seen.len() == 42
 }
 
 test "host-backed context reads the supplied clock and random seed" {

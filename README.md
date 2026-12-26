@@ -108,8 +108,10 @@ let second = antigen.v1(stream.at(t)?)?
 assert first != second
 ```
 
-`Sequence.new(node)` starts at zero. `Sequence.random(node)?` draws the initial 14 bits from `std.sys.Random` and propagates entropy failures. Each new highest tick starts a fresh budget of 16,384 distinct sequence numbers, cycling from the initial value. Equal or earlier readings spend that budget while retaining their measured ticks. After exhaustion, `.Exhausted` persists until a reading exceeds the previous peak. Invalid timestamps leave the cursor unchanged.
+`Sequence.new(node)` starts at zero. `Sequence.random(node)?` draws the initial 14 bits from `std.sys.Random` and propagates entropy failures. A new highest tick starts at the initial sequence. Equal or earlier readings keep their measured ticks and try the next sequence, wrapping at 16,384 and skipping unsafe choices.
 
-The context tracks one peak, so long rollbacks can exhaust the budget even across multiple earlier ticks. Clock rollback can also reverse sort order. Keep one owner: cloning or restarting a context can repeat identifiers. Processes and independent contexts must coordinate node assignments separately.
+Each sequence number can only be reused at a strictly later tick than its last use. This prevents duplicates within one context even when the clock repeatedly revisits earlier peaks. If every sequence has already been used at or after the requested tick, the call fails with `.Exhausted`. A reading above the previous peak always restores availability. Invalid timestamps and failed reservations leave the history unchanged.
+
+The context uses a 256 KiB table of minimum safe ticks. Selecting and updating a sequence each take at most 14 tree levels; checking exhaustion takes one lookup. Clock rollback can reverse sort order. Keep one owner: cloning or restarting a context can repeat identifiers. Processes and independent contexts must coordinate node assignments separately.
 
 `timestamp()` extracts Unix seconds and fractional nanoseconds for versions 1, 6 and 7. The first two truncate to 100 ns and the last to milliseconds. Other versions return `.None`. `gregorian()` exposes node and sequence on versions 1 and 6. `unix_ms()` reads the version 7 time field directly.
