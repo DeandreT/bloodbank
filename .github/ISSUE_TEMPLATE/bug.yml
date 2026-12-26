@@ -3,7 +3,11 @@ description: Show how to reproduce unexpected behavior in bloodbank.
 body:
   - type: markdown
     attributes:
-      value: >-
+      value: |-
+        Start the title with the affected library in square brackets, then describe the bug.
+        Example: `[Citrate] Empty input produces two errors`. For shared work, use one prefix per library
+        (e.g. `[Cannula] [Intima]`). Use `[Bloodbank]` for repository-wide changes.
+
         Keep sensitive security details out of public issues and pull requests.
         Use synthetic data. Remove secrets, personal details, and private URLs
         from the title, description, examples, logs, screenshots, attachments,
@@ -40,6 +44,7 @@ body:
         - tunica
         - venogram
         - cross-package
+        - repository-wide
     validations:
       required: true
   - type: input
