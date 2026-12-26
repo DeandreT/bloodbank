@@ -261,6 +261,12 @@ priv fn open_tag(mut b: Builder, s: str, base: u64, t: xml.Token, id: u64) fails
             if binding.prefix == prefix { fail problem(s, .DuplicateAttribute, start, end) }
         }
         b.nodes[id].declarations.push(Binding { prefix: move prefix, uri: move uri })
+        b.nodes[id].sites.push(DeclarationSite {
+            owner: id
+            span: Span { start, end: value.end + 1 }
+            name_span: Span { start, end }
+            value_span: value
+        })
     }
     if count != t.attr_count { fail problem(s, .Syntax, base + t.start, base + t.end) }
     let tag = expanded_name(mut b, s, id, base + t.name_start, base + t.local_start, base + t.name_end, false)?

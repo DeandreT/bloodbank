@@ -67,8 +67,27 @@ Use `named_local(local)` and `elements_local(id, local)` to match elements
 across namespaces. Supply the case-sensitive local part without a prefix.
 The search includes the starting element and returns matching IDs in
 document order. An unknown ID gives an empty result. Use `named(uri, local)`
-and `elements(id, uri, local)` when the namespace matters. Attribute queries
-always match both the URI and local name.
+and `elements(id, uri, local)` when the namespace matters.
+
+`attribute_local(local)` returns the first matching value in source order
+across all namespaces. `attribute_node_local(local)` lends that attribute,
+including its name and spans. Both take a case-sensitive local name without
+a prefix and skip namespace declarations. An empty first value is present.
+Use `attribute(uri, local)` or `attribute_node(uri, local)` to select a
+specific namespace when several fields share a local name.
+
+```blood
+test "read the first code and track a default namespace reset" {
+    let d = bloodwood.parse("<r xmlns='u' xmlns:p='v' p:code='7' code='9'><a xmlns=''><b/></a><c/></r>")?
+    let r = d.root_element()
+    assert r.attribute_local("code") is .Some(v) && v == "7"
+    assert r.attribute("", "code") is .Some(v) && v == "9"
+    assert d.namespace_binding(3, "") is .Some(v) && v.is_empty()
+    assert d.namespace_uri(3, "").is_none()
+    assert d.namespace_binding(4, "") is .Some(v) && v == "u"
+    assert d.namespace_binding(4, "missing").is_none()
+}
+```
 
 ```blood
 test "collect labels across namespaces" {
@@ -93,7 +112,10 @@ test "the same local name can have two meanings" {
 
 An empty URI selects an unqualified name. The default namespace applies
 to elements only. `namespace_uri(id, "")` reads the effective default;
-`xmlns=''` clears it. `prefix(id, uri)` finds a nonempty prefix.
+`xmlns=''` clears it. `namespace_binding(id, prefix)` keeps the nearest
+binding, including an inherited reset as `.Some("")`. Missing bindings
+and unknown IDs return `.None`. Both lookups recognize the implicit `xml`
+prefix. `prefix(id, uri)` finds a nonempty prefix.
 `namespaces(id)` lists effective explicit bindings, nearest first.
 `xml` resolves implicitly to `bloodwood.XML_URI`. Each element keeps its
 own `declarations` separately from its ordered `attributes`.
@@ -166,3 +188,41 @@ identifiers, parameter entities, other DTD declaration kinds and schema
 validation remain unsupported.
 
 See `tree_tests.blood` and `parse_tests.blood` for additional examples.
+
+## Locate a field and inspect nearby nodes
+
+```blood
+test "read a label as written" {
+    let d = bloodwood.parse("<r xmlns:p='urn:card'><a/><b p:id='A&amp;B'><i/></b><c/></r>")?
+    let offset = d.input().find("amp;")?
+    assert d.attribute_at(3, offset) is .Some(a) && a.value == "A&B"
+    if d.attribute_at(3, offset) is .Some(a) {
+        assert d.source_text(a.value_span) is .Some(raw) && raw == "A&amp;B"
+    }
+    assert d.namespace_declaration(3, "p") is .Some(site) && site.owner == 1
+    assert d.preceding(3, 2) == [2]
+    assert d.following(3, 2) == [5]
+}
+```
+
+`attribute_at(id, offset)` searches ordinary attributes on that element by
+byte offset, from the first name byte through the closing quote. Offsets
+inside a multibyte character count as hits. `declaration_at` searches only
+namespace declarations on that element. `namespace_declaration(id, prefix)`
+walks outward to the nearest written declaration, including a default reset.
+Use `""` for the default. The implicit `xml` binding has no source site.
+A site carries the declaring element ID, the whole field span, the qualified
+name span and the unquoted value span. All spans are half-open.
+
+`source_text(span)` lends the original bytes as text. Empty ranges at valid
+character boundaries succeed. Reversed, out-of-bounds and split-scalar
+ranges return `.None`. Keep spans with their document. An entity expanded
+twice can give two nodes the same source range.
+
+`preceding(id, limit)` and `following(id, limit)` return up to `limit`
+nearest node IDs on that side, both in document order. They exclude the
+starting node, its ancestors and its descendants. Text, comments and
+processing instructions count; attributes and declarations are separate.
+Unknown IDs yield empty results or `.None`. Preceding can scan the earlier
+nodes; following starts directly after the subtree. Neither allocates a
+result larger than the number of available matches.

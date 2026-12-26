@@ -185,3 +185,153 @@ test "local queries exclude instruction targets, text and comments and require v
     let bad = try parse("<r><missing:x/></r>")
     assert bad is .Err(e) && e.fault is .BadNamespace
 }
+
+test "local attribute lookup follows source order across namespaces" {
+    let d = parse("<r xmlns:p='u' p:id='7' id='9'><s id='9' p:id='7'/></r>")?
+    let r = d.root_element()
+    assert r.attribute_local("id") is .Some(v) && v == "7"
+    assert r.attribute("", "id") is .Some(v) && v == "9"
+    assert r.attribute("u", "id") is .Some(v) && v == "7"
+    assert r.attribute_node_local("id") is .Some(a) && a.name.prefix == "p"
+    let nodes = d.descendants(0)
+    assert nodes[2].attribute_local("id") is .Some(v) && v == "9"
+    assert nodes[2].attribute_node_local("id") is .Some(a) && a.name.uri.is_empty()
+    assert nodes[2].attribute("u", "id") is .Some(v) && v == "7"
+}
+
+test "empty first attribute remains present and namespace declarations stay separate" {
+    let d = parse("<r a:key='' xmlns:a='u' xmlns:b='v' b:key='two'>key</r>")?
+    let r = d.root_element()
+    assert r.attribute_local("key") is .Some(v) && v.is_empty()
+    assert r.attribute("v", "key") is .Some(v) && v == "two"
+    assert r.attribute("", "key").is_none()
+    assert r.attribute_local("a:key").is_none()
+    assert r.attribute_local("Key").is_none()
+    assert r.attribute_node_local("a").is_none()
+    assert d.root().attribute_local("key").is_none()
+    let bad = try parse("<r xmlns:a='u' xmlns:b='u' a:key='1' b:key='2'/>")
+    assert bad is .Err(e) && e.fault is .DuplicateAttribute
+}
+
+test "namespace binding preserves a default reset until the next sibling scope" {
+    let d = parse("<r xmlns='u'><a xmlns=''><b/></a><c/></r>")?
+    assert d.namespace_binding(1, "") is .Some(v) && v == "u"
+    assert d.namespace_binding(2, "") is .Some(v) && v.is_empty()
+    assert d.namespace_binding(3, "") is .Some(v) && v.is_empty()
+    assert d.namespace_binding(3, "p").is_none()
+    assert d.namespace_uri(3, "").is_none()
+    assert d.namespaces(3).is_empty()
+    assert d.elements(0, "", "b") == [3]
+    assert d.next_element(2) is .Some(i) && i == 4
+    assert d.namespace_binding(4, "") is .Some(v) && v == "u"
+    assert d.elements(0, "u", "c") == [4]
+}
+
+test "namespace bindings distinguish absence, reset, and nested rebinding" {
+    let d = parse("<r xmlns:p='one'><a xmlns=''><b xmlns='u' xmlns:p='two'>text</b><c/></a><p:d/></r>")?
+    assert d.namespace_binding(1, "").is_none()
+    assert d.namespace_binding(4, "") is .Some(v) && v == "u"
+    assert d.namespace_binding(4, "p") is .Some(v) && v == "two"
+    assert d.namespace_binding(5, "") is .Some(v) && v.is_empty()
+    assert d.namespace_binding(5, "p") is .Some(v) && v == "one"
+    assert d.namespace_binding(6, "").is_none()
+    assert d.namespace_binding(6, "xml") is .Some(v) && v == XML_URI
+    assert d.namespace_binding(std.u64.MAX, "xml").is_none()
+}
+
+test "field hits use half-open byte spans and preserve original spelling" {
+    let s = "<r\r\n  a = '雪&amp;' xmlns:p='urn:p' p:a=''/>"
+    let d = parse(s)?
+    let start = s.find("a =")?
+    let snow = s.find("雪")?
+    let stop = s.find(" xmlns")?
+    assert d.attribute_at(1, start - 1).is_none()
+    assert d.attribute_at(1, start) is .Some(a) && a.value == "雪&"
+    assert d.attribute_at(1, snow + 1) is .Some(a) && a.name.local == "a"
+    assert d.attribute_at(1, stop - 1).is_some()
+    assert d.attribute_at(1, stop).is_none()
+    assert d.attribute_at(1, stop + 1).is_none()
+    assert d.attribute_at(0, start).is_none()
+    assert d.attribute_at(std.u64.MAX, start).is_none()
+    assert d.attribute_at(1, std.u64.MAX).is_none()
+    let attrs = d.root_element().attributes
+    assert d.source_text(attrs[0].span) is .Some(v) && v == "a = '雪&amp;'"
+    assert d.source_text(attrs[0].value_span) is .Some(v) && v == "雪&amp;"
+    assert d.source_text(attrs[1].name_span) is .Some(v) && v == "p:a"
+    assert d.source_text(attrs[1].value_span) is .Some(v) && v.is_empty()
+    assert d.position(start).row == 2
+    assert d.raw_position(start).column == 3
+}
+
+test "source text rejects bad endpoints without rounding or truncation" {
+    let d = parse("<r>雪</r>")?
+    let end = d.input().len()
+    assert d.source_text(Span { start: 3, end: 6 }) is .Some(v) && v == "雪"
+    assert d.source_text(Span { start: end, end }) is .Some(v) && v.is_empty()
+    assert d.source_text(Span { start: 4, end: 6 }).is_none()
+    assert d.source_text(Span { start: 3, end: 5 }).is_none()
+    assert d.source_text(Span { start: 6, end: 3 }).is_none()
+    assert d.source_text(Span { start: 0, end: std.u64.MAX }).is_none()
+}
+
+test "written declarations distinguish shadowed and inherited namespace sites" {
+    let s = "<r xmlns='u' a='1' xmlns:p = 'v&amp;w'><a xmlns='' xmlns:p='x'><b/></a><p:c/></r>"
+    let d = parse(s)?
+    let at = s.find("xmlns:p")?
+    let stop = s.find("><a")?
+    assert d.declaration_at(1, at) is .Some(site) && site.owner == 1
+    assert d.declaration_at(1, stop - 1).is_some()
+    assert d.declaration_at(1, stop).is_none()
+    assert d.declaration_at(1, s.find("a='1'")?).is_none()
+    assert d.declaration_at(3, at).is_none()
+    assert d.namespace_declaration(3, "p") is .Some(site) && site.owner == 2
+    assert d.namespace_declaration(3, "") is .Some(site) && site.owner == 2
+    if d.namespace_declaration(3, "") is .Some(site) {
+        assert d.source_text(site.value_span) is .Some(v) && v.is_empty()
+    }
+    assert d.namespace_declaration(4, "p") is .Some(site) && site.owner == 1
+    if d.namespace_declaration(4, "p") is .Some(site) {
+        assert d.source_text(site.name_span) is .Some(v) && v == "xmlns:p"
+        assert d.source_text(site.span) is .Some(v) && v == "xmlns:p = 'v&amp;w'"
+        assert d.source_text(site.value_span) is .Some(v) && v == "v&amp;w"
+    }
+    assert d.namespace_binding(4, "p") is .Some(v) && v == "v&w"
+    assert d.namespace_declaration(4, "xml").is_none()
+    assert d.namespace_declaration(4, "missing").is_none()
+    assert d.namespace_declaration(std.u64.MAX, "").is_none()
+}
+
+test "document neighbors skip ancestors and descendants while retaining mixed nodes" {
+    let d = parse("<?head?><r><a>one</a><!--gap--><b><x/>two</b><c/></r><?end?>")?
+    assert d.preceding(6, std.u64.MAX) == [1, 3, 4, 5]
+    assert d.preceding(7, 2) == [4, 5]
+    assert d.preceding(8, 3) == [4, 5, 7]
+    assert d.following(6, std.u64.MAX) == [9, 10]
+    assert d.following(7, 2) == [8, 9]
+    assert d.following(2, 1) == [10]
+    assert d.preceding(2, 1) == [1]
+    assert d.preceding(10, 2) == [8, 9]
+}
+
+test "document neighbors handle zero limits, document edges and unknown IDs" {
+    let d = parse("<r><a/><b/></r>")?
+    assert d.following(0, 10).is_empty()
+    assert d.preceding(0, 10).is_empty()
+    assert d.preceding(2, 10).is_empty()
+    assert d.following(3, 10).is_empty()
+    assert d.following(2, 0).is_empty()
+    assert d.preceding(3, 0).is_empty()
+    assert d.following(std.u64.MAX, 1).is_empty()
+    assert d.preceding(std.u64.MAX, 1).is_empty()
+}
+
+test "repeated entity markup shares source bytes and keeps distinct document neighbors" {
+    let s = "<!DOCTYPE r [<!ENTITY k \"<p:k xmlns:p='u' x='v'/>\">]><r>&k;&k;</r>"
+    let d = parse_with(s, Options { allow_dtd: true })?
+    let at = s.find("x='v'")?
+    assert d.attribute_at(2, at) is .Some(a) && a.value == "v"
+    assert d.attribute_at(3, at) is .Some(a) && a.value == "v"
+    assert d.namespace_declaration(3, "p") is .Some(site) && site.owner == 3
+    assert d.following(2, 1) == [3]
+    assert d.preceding(3, 1) == [2]
+}
