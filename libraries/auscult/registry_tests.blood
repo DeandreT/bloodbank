@@ -1,0 +1,675 @@
+namespace auscult;
+
+priv fn single(format: Format) -> Config {
+    let config = Config.new()
+    config.add("flight", Filter.at(.Trace), format)
+    config
+}
+
+test "global and output filters compose in insertion order" {
+    let config = Config.new()
+    config.filter = Filter.parse("warn,engine=debug")?
+    config.add("display", Filter.at(.Warn), Format { timestamp: false })
+    config.add("archive", Filter.at(.Trace), Format { style: .Json, timestamp: false })
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    reg.install(config)?
+    provide { std.sys.Clock.Fixed, Capture(8), Subscriber(reg) } {
+        std.Log.log(.Debug, "engine", "advance")
+        std.Log.log(.Debug, "wing", "quiet")
+        std.Log.log(.Warn, "wing", "ice", [.Uint("count", 2)])
+        let lines = Records.drain()
+        assert lines.len() == 3
+        assert lines[0].channel == "archive"
+        assert lines[1].text == "WARN wing: ice count=2"
+        assert lines[2].channel == "archive"
+        assert !lines[2].text.contains("timestamp")
+    }
+}
+
+test "JSON retains scalar types names and nested context in a single record" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    reg.install(single(Format { style: .Json, ids: true, ansi: true }))?
+    provide { std.sys.Clock.Fixed, Capture(8), Subscriber(reg) } {
+        let outer = std.Log.span("sort", [.Uint("batch", 8)])
+        let inner = std.Log.span("bin", [.Str("label", "白")])
+        std.Log.info("up\n\"down\"\x1b", [
+            .Bool("ready", true), .Uint("n", 1), .Uint("n", std.u64.MAX),
+            .Int("delta", -9), .Float("ratio", 0.25), .Str("quote\"", "ok"),
+        ])
+        std.log.Span.end(move inner)
+        std.log.Span.end(move outer)
+        let lines = Records.drain()
+        assert lines.len() == 1
+        assert !lines[0].text.contains("\n")
+        assert !lines[0].text.contains("\x1b")
+        let _ = std.json.Value.parse(lines[0].text)?
+        let root = std.json.Cursor.new(lines[0].text)
+        let fields = root.field("fields")?
+        assert fields.field("n")?.as_u64()? == std.u64.MAX
+        assert fields.field("ready")?.as_bool()?
+        assert fields.field("message")?.as_str()? == "up\n\"down\"\x1b"
+        assert fields.field("quote\"")?.as_str()? == "ok"
+        assert lines[0].text.contains("\"delta\":-9")
+        assert lines[0].text.contains("\"ratio\":0.25")
+        assert root.field("span")?.field("label")?.as_str()? == "白"
+        assert root.field("spans")?.index(0)?.field("batch")?.as_u64()? == 8
+        assert root.field("spans")?.index(1)?.field("name")?.as_str()? == "bin"
+        assert root.field("trace_id")?.as_str()?.len() == 32
+        assert root.field("timestamp")?.as_str()?.starts_with("1970-01-01")
+        assert reg.scope().is_empty()
+    }
+}
+
+test "flattening prevents fields from replacing metadata and hides requested scope" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    reg.install(single(Format { style: .Json, flatten: true, current: false, ancestors: false }))?
+    provide { std.sys.Clock.Fixed, Capture(2), Subscriber(reg) } {
+        let span = std.Log.span("private")
+        std.Log.info("saved", [.Str("level", "fake"), .Str("message", "fake"), .Uint("id", 3)])
+        std.log.Span.end(move span)
+        let lines = Records.drain()
+        assert lines.len() == 1
+        let root = std.json.Cursor.new(lines[0].text)
+        assert root.field("id")?.as_u64()? == 3
+        assert root.field("level")?.as_str()? == "INFO"
+        assert root.field("message")?.as_str()? == "saved"
+        assert !lines[0].text.contains("private")
+        assert !lines[0].text.contains("\"level\":\"fake\"")
+        assert !lines[0].text.contains("\"message\":\"fake\"")
+        assert root.field("~level")?.as_str()? == "fake"
+        assert root.field("~message")?.as_str()? == "fake"
+    }
+}
+
+test "literal predicates follow recorded values across target boundaries" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = single(Format { timestamp: false })
+    config.filter = Filter.parse("off,gate[load{zone=\"north,west\",open=true}]=debug,[{urgent}]=info")?
+    reg.install(config)?
+    provide { std.sys.Clock.Fixed, Capture(10), Subscriber(reg) } {
+        let span = std.Log.span_at(.Info, "gate", .None, "load", [.Str("zone", "north,west"), .Str("open", "true")])
+        std.Log.debug("before")
+        let frames = reg.scope()
+        assert frames.len() == 1
+        assert reg.record(frames[0].context, [.Bool("open", true)])
+        std.Log.debug("during")
+        std.log.Span.end(move span)
+        std.Log.debug("after")
+        std.Log.info("flag", [.Bool("urgent", false)])
+        let lines = Records.drain()
+        assert lines.len() == 2
+        assert lines[0].text.contains("during")
+        assert lines[1].text.contains("flag")
+        assert !reg.record(frames[0].context, [])
+    }
+}
+
+test "out of order close preserves ancestors and frees bounded slots" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = single(Format { lifecycle: true, style: .Json })
+    config.max_spans = 2
+    reg.install(config)?
+    provide { std.sys.Clock.Fixed, Capture(10), Subscriber(reg) } {
+        let outer = std.Log.span("outer")
+        let inner = std.Log.span("inner")
+        let frames = reg.scope()
+        assert frames.len() == 2
+        assert frames[0].context.trace_id == frames[1].context.trace_id
+        assert frames[0].context.span_id != frames[1].context.span_id
+        std.log.Span.end(move outer)
+        assert reg.lookup(frames[0].context).is_some()
+        assert reg.scope().len() == 2
+        let excess = std.Log.span("extra")
+        assert !excess.is_active()
+        std.log.Span.end(move excess)
+        std.log.Span.end_with(move inner, .Error, [.Int("code", 7)])
+        assert reg.dropped_spans() == 1
+        assert reg.lookup(frames[0].context).is_none()
+        let next = std.Log.span("next")
+        assert next.is_active()
+        std.log.Span.end(move next)
+        let lines = Records.drain()
+        assert lines.len() == 6
+        let close = std.json.Cursor.new(lines[3].text)
+        assert close.field("fields")?.field("duration_ns")?.as_u64()? == 0
+        assert close.field("fields")?.field("status")?.as_str()? == "error"
+        assert close.field("span")?.field("code")?.as_u64()? == 7
+    }
+}
+
+test "failed registration and invalid refilter leave existing settings intact" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = single(Format { timestamp: false })
+    let early = try reg.reload(config)
+    assert early.is_err()
+    assert reg.configuration().is_none()
+    reg.install(config)?
+    let duplicate = try reg.install(Config.new())
+    assert duplicate.is_err()
+    provide { std.sys.Clock.Fixed, Capture(4), Subscriber(reg) } {
+        let span = std.Log.span("work")
+        defer std.log.Span.end(move span)
+        reg.refilter("warn")?
+        std.Log.info("skipped")
+        let bad = try {
+            reg.refilter("x=typo")?
+            false
+        } catch {
+            FilterError.Invalid(text) => text == "x=typo",
+            _ => ?,
+        }
+        assert bad
+        std.Log.warn("kept")
+        reg.reload(single(Format { style: .Compact, ansi: true, timestamp: false }))?
+        std.Log.debug("new")
+        let lines = Records.drain()
+        assert lines.len() == 2
+        assert lines[0].text == "WARN kept"
+        assert lines[1].text == "\x1b[34mDEBUG\x1b[0m work:new"
+    }
+}
+
+test "quiet destination omits spans enabled only on the verbose destination" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = single(Format { timestamp: false })
+    config.add("alerts", Filter.at(.Warn), Format { timestamp: false })
+    reg.install(config)?
+    provide { std.sys.Clock.Fixed, Capture(2), Subscriber(reg) } {
+        let span = std.Log.span("detail")
+        std.Log.error("stop")
+        std.log.Span.end(move span)
+        let lines = Records.drain()
+        assert lines.len() == 2
+        assert lines[0].text == "ERROR detail:stop"
+        assert lines[1].text == "ERROR stop"
+    }
+}
+
+test "explicit event parent bypasses a newer ambient span" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    reg.install(single(Format { style: .Json, ancestors: false, timestamp: false }))?
+    provide { std.sys.Clock.Fixed, Capture(2), Subscriber(reg) } {
+        let outer = std.Log.span("airfield")
+        let inner = std.Log.span("tower")
+        std.Log.log(.Info, "radar", "one", [], outer.context())
+        std.Log.log(.Info, "radar", "two")
+        std.log.Span.end(move inner)
+        std.log.Span.end(move outer)
+        let lines = Records.drain()
+        assert lines.len() == 2
+        let first = std.json.Cursor.new(lines[0].text)
+        let second = std.json.Cursor.new(lines[1].text)
+        assert first.field("span")?.field("name")?.as_str()? == "airfield"
+        assert second.field("span")?.field("name")?.as_str()? == "tower"
+        assert !lines[0].text.contains("\"spans\"")
+    }
+}
+
+test "human output escapes injected controls with color disabled" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    reg.install(single(Format { timestamp: false }))?
+    provide { std.sys.Clock.Fixed, Capture(1), Subscriber(reg) } {
+        std.Log.log(.Info, "gate\nB", "ok\x1b[2J", [.Str("a\r", "b\nc")])
+        let lines = Records.drain()
+        assert lines.len() == 1
+        assert !lines[0].text.contains("\n")
+        assert !lines[0].text.contains("\r")
+        assert !lines[0].text.contains("\x1b")
+        assert lines[0].text.contains("gate\\nB")
+    }
+}
+
+priv fn claim(reg: Registry) -> bool {
+    let result = try reg.install(single(Format {}))
+    result.is_ok()
+}
+
+test "competing installs choose exactly one configuration" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let first = fork { claim(reg) }
+            let second = fork { claim(reg) }
+            let a = std.tasks.Task.join_ok(move first)
+            let b = std.tasks.Task.join_ok(move second)
+            assert a != b
+        }
+    }
+    assert reg.configuration().is_some()
+}
+
+test "writer mirroring respects capacity and drain resets available space" {
+    provide { Capture(2), Tee("red", "blue") } {
+        Writer.write("red", "first")
+        Writer.write("other", "discarded")
+        let lines = Records.drain()
+        assert lines.len() == 2
+        assert lines[0].channel == "red"
+        assert lines[1].channel == "blue"
+        assert Records.dropped() == 1
+        Writer.write("other", "last")
+        assert Records.drain().len() == 1
+        assert Records.drain().is_empty()
+    }
+}
+
+test "console separates output streams and terminates each record once" {
+    provide { std.sys.Stdio.Capture, Console } {
+        Writer.write("stdout", "one")
+        Writer.write("stderr", "two")
+        assert std.sys.Stdio.Capture.stdout_text()? == "one\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "two\n"
+    }
+}
+
+// A producer only receives the standard logging service; it has no registry access.
+priv fn sample_site() needs { std.Log } {
+    let span = std.Log.span_at(.Info, "probe", .None, "survey", [
+        .Str("name", "field"), .Uint("~name", 8), .Bool("~~name", true),
+    ])
+    defer std.log.Span.end(move span)
+    std.Log.log(.Info, "probe", "sample", [
+        .Str("message", "observed"), .Int("~message", -6), .Uint("~~message", std.u64.MAX),
+        .Uint("count", 4), .Str("level", "note"), .Float("target", 0.5),
+        .Bool("span", true), .Uint("~span", 5), .Str("~other", "白"),
+    ])
+}
+
+test "nested and flat projections preserve message and span names without duplicate members" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = Config.new()
+    let fmt = Format { style: .Json, ansi: true, timestamp: false, ancestors: false }
+    config.add("nested", Filter.at(.Info), fmt)
+    config.add("flat", Filter.at(.Info), Format { flatten: true, ..fmt })
+    reg.install(config)?
+    provide { std.sys.Clock.Fixed, Capture(4), Subscriber(reg) } {
+        sample_site()
+        let lines = Records.drain()
+        assert lines.len() == 2
+        assert lines[0].channel == "nested"
+        assert lines[1].channel == "flat"
+        for item in lines {
+            assert !item.text.contains("\x1b")
+            assert !item.text.contains("\n")
+            let _ = std.json.Value.parse(item.text)?
+            let root = std.json.Cursor.new(item.text)
+            let nested = item.channel == "nested"
+            let fields = if nested { root.field("fields")? } else { root }
+            assert root.field("level")?.as_str()? == "INFO"
+            assert root.field("target")?.as_str()? == "probe"
+            assert fields.field("message")?.as_str()? == "sample"
+            assert fields.field("~message")?.as_str()? == "observed"
+            assert fields.field("~~message")?.as_i64()? == -6
+            assert fields.field("~~~message")?.as_u64()? == std.u64.MAX
+            assert fields.field("count")?.as_u64()? == 4
+            assert fields.field("~other")?.as_str()? == "白"
+            assert fields.field(if nested { "level" } else { "~level" })?.as_str()? == "note"
+            assert fields.field(if nested { "target" } else { "~target" })?.as_f64()? == 0.5
+            assert fields.field(if nested { "span" } else { "~span" })?.as_bool()?
+            assert fields.field(if nested { "~span" } else { "~~span" })?.as_u64()? == 5
+            let frame = root.field("span")?
+            assert frame.field("name")?.as_str()? == "survey"
+            assert frame.field("~name")?.as_str()? == "field"
+            assert frame.field("~~name")?.as_u64()? == 8
+            assert frame.field("~~~name")?.as_bool()?
+            assert item.text.split("\"message\":").len() == 2
+            assert item.text.split("\"name\":").len() == 2
+        }
+    }
+}
+
+test "attribute key mapping is reversible for reserved and unrelated prefixes" {
+    let keys: Vec<str> = [
+        "", "level", "timestamp", "target", "thread_id", "trace_id", "span_id", "span",
+        "spans", "message", "name", "fields", "plain", "北", "~", "message\n", "a\"b",
+    ]
+    let placements: Vec<Placement> = [.Nested, .Flat, .Span]
+    for placement in placements {
+        for key in keys {
+            let original = key.clone()
+            for _ in 0..5 {
+                let wire = json_key(original, placement)
+                let decoded = attribute_key(wire, placement)
+                assert decoded.is_some()
+                assert (decoded ?? "") == original
+                original = "~$original"
+            }
+        }
+    }
+    assert attribute_key("message", .Nested).is_none()
+    assert attribute_key("name", .Span).is_none()
+    assert attribute_key("spans", .Flat).is_none()
+    assert json_key("~level", .Nested) == "~level"
+    assert json_key("~name", .Flat) == "~name"
+    assert json_key("~~~~target", .Flat) == "~~~~~target"
+}
+
+test "live reload preserves span attributes and close fields across JSON placements" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let fmt = Format { style: .Json, timestamp: false, lifecycle: true }
+    reg.install(single(fmt))?
+    provide { std.sys.Clock.Fixed, Capture(8), Subscriber(reg) } {
+        {
+            let span = std.Log.span("batch", [.Uint("name", 1), .Str("~name", "first")])
+            defer std.log.Span.end_with(move span, .Ok, [.Uint("name", 3), .Bool("status", false)])
+            let frames = reg.scope()
+            assert frames.len() == 1
+            reg.refilter("off")?
+            std.Log.info("hidden", [.Str("message", "hidden")])
+            assert reg.record(frames[0].context, [.Uint("name", 2)])
+            reg.reload(single(Format { flatten: true, ..fmt }))?
+            std.Log.info("site", [.Str("message", "body"), .Int("timestamp", -2)])
+        }
+        let lines = Records.drain()
+        assert lines.len() == 3
+        let enter = std.json.Cursor.new(lines[0].text)
+        assert enter.field("fields")?.field("message")?.as_str()? == "enter"
+        assert enter.field("span")?.field("~name")?.as_u64()? == 1
+        let event = std.json.Cursor.new(lines[1].text)
+        assert event.field("message")?.as_str()? == "site"
+        assert event.field("~message")?.as_str()? == "body"
+        assert event.field("~timestamp")?.as_i64()? == -2
+        assert event.field("spans")?.index(0)?.field("~name")?.as_u64()? == 2
+        let close = std.json.Cursor.new(lines[2].text)
+        assert close.field("message")?.as_str()? == "close"
+        assert close.field("status")?.as_str()? == "ok"
+        assert close.field("span")?.field("name")?.as_str()? == "batch"
+        assert close.field("span")?.field("~name")?.as_u64()? == 3
+        assert close.field("span")?.field("~~name")?.as_str()? == "first"
+        assert !close.field("span")?.field("status")?.as_bool()?
+    }
+}
+
+priv layer Inspect: Observer needs { Writer } {
+    fn observe(channel: str, event: Event) {
+        let summary = "$channel:${event.message}"
+        for frame in event.scope { summary.push(":${frame.name}") }
+        for attr in event.fields { summary.push(":${attr.key}=${attr.encoded()}") }
+        Writer.write("hook", summary)
+    }
+}
+
+test "observer runs before formatting and sees only accepted destinations and frames" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = Config.new()
+    let fmt = Format { timestamp: false, lifecycle: true }
+    config.add("detail", Filter.at(.Trace), fmt)
+    config.add("alert", Filter.at(.Warn), fmt)
+    reg.install(config)?
+    provide { std.sys.Clock.Fixed, Capture(16), Inspect, Observed(reg, .Ambient) } {
+        {
+            let span = std.Log.span("detail-only")
+            defer std.log.Span.end(move span)
+            reg.refilter("off,[{approved=true}]=warn")?
+            std.Log.warn("rejected", [.Str("message", "private")])
+            reg.refilter("trace")?
+            std.Log.warn("site", [.Uint("message", 9)])
+        }
+        let lines = Records.drain()
+        assert lines.len() == 8
+        assert lines[0].text == "detail:enter:detail-only"
+        assert lines[1].channel == "detail"
+        assert lines[2].text == "detail:site:detail-only:message=9"
+        assert lines[3].channel == "detail"
+        assert lines[4].text == "alert:site:message=9"
+        assert lines[5].channel == "alert"
+        assert lines[6].text.starts_with("detail:close:detail-only:")
+        assert lines[7].channel == "detail"
+        for item in lines {
+            assert !item.text.contains("private")
+            assert !item.text.contains("rejected")
+        }
+    }
+}
+
+test "root mode excludes ambient spans and still honors explicit ancestry" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    reg.install(single(Format { style: .Json, ids: true }))?
+    provide { std.sys.Clock.Fixed, Capture(4), Ignore, Observed(reg, .Root) } {
+        let outer = std.Log.span("ambient")
+        let root = std.Log.span("separate")
+        std.Log.info("scheduler")
+        std.Log.log(.Info, "task", "step", [], root.context())
+        let child = std.Log.span_at(.Info, "task", outer.context(), "child")
+        std.Log.log(.Info, "task", "deep", [], child.context())
+        std.log.Span.end(move child)
+        std.log.Span.end(move root)
+        std.log.Span.end(move outer)
+        let lines = Records.drain()
+        assert lines.len() == 3
+        assert !lines[0].text.contains("\"span\"")
+        assert !lines[0].text.contains("trace_id")
+        assert !lines[1].text.contains("ambient")
+        assert lines[1].text.contains("separate")
+        let deep = std.json.Cursor.new(lines[2].text)
+        assert deep.field("spans")?.index(0)?.field("name")?.as_str()? == "ambient"
+        assert deep.field("spans")?.index(1)?.field("name")?.as_str()? == "child"
+    }
+}
+
+test "named environment policy reload changes interest during a live span" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    provide { std.sys.Env.Test, std.sys.Clock.Fixed, Capture(8), Subscriber(reg) } {
+        let config = single(Format { timestamp: false })
+        config.add("alarm", Filter.at(.Warn), Format { timestamp: false })
+        std.sys.Env.Test.set("PROBE_LEVELS", "warn,probe=debug")
+        config.filter = Filter.from_env("PROBE_LEVELS")?
+        reg.install(config)?
+        let span = std.Log.span_at(.Info, "probe", .None, "survey")
+        defer std.log.Span.end(move span)
+        let builds: u64 = 0
+        if std.Log.enabled(.Debug, "other") {
+            builds += 1
+            std.Log.log(.Debug, "other", "suppressed")
+        }
+        assert builds == 0
+        std.Log.log(.Debug, "probe", "first")
+        std.sys.Env.Test.set("PROBE_LEVELS", "warn,probe=wrong")
+        let rejected = try Filter.from_env("PROBE_LEVELS")
+        assert rejected.is_err()
+        assert std.Log.enabled(.Debug, "probe")
+        std.sys.Env.Test.set("PROBE_LEVELS", "warn,other=debug")
+        config.filter = Filter.from_env("PROBE_LEVELS")?
+        reg.reload(config)?
+        assert !std.Log.enabled(.Debug, "probe")
+        std.Log.log(.Debug, "other", "second")
+        std.Log.log(.Warn, "probe", "third")
+        let lines = Records.drain()
+        assert lines.len() == 4
+        assert lines[0].text == "DEBUG survey:probe: first"
+        assert lines[1].text == "DEBUG other: second"
+        assert lines[2].channel == "flight"
+        assert lines[3].channel == "alarm"
+    }
+}
+
+priv struct Receipt {
+    destination: Destination,
+    update: Update,
+    live: Option<Frame>,
+    reloaded: bool,
+}
+
+priv shareable service UpdateLog {
+    fn drain_updates() -> Vec<Receipt>;
+}
+
+priv fn release_receipts(move cell: std.sync.Shared<std.sync.Mutex<Vec<Receipt>>>) {
+    std.sync.Shared.release_mutex<Vec<Receipt>>(move cell)
+}
+
+priv layer Watch(registry: Registry, replace_policy: bool): UpdateObserver, UpdateLog {
+    let cell: std.sync.Shared<std.sync.Mutex<Vec<Receipt>>> =
+        std.sync.Shared.new_mutex<Vec<Receipt>>([])
+    defer release_receipts(move cell)
+
+    fn on_record(destination: Destination, update: Update) {
+        let live = registry.lookup(update.frame.context)
+        let reloaded = false
+        if replace_policy && destination.index == 0 {
+            let result = try registry.reload(Config.new())
+            reloaded = result.is_ok()
+        }
+        std.sync.Shared.with_mutex<Vec<Receipt>, ()>(cell, |mut items: Vec<Receipt>| -> () {
+            items.push(Receipt {
+                destination: destination.clone(), update: update.clone(), live: live.clone(), reloaded,
+            })
+        })
+    }
+    fn drain_updates() -> Vec<Receipt> {
+        std.sync.Shared.with_mutex<Vec<Receipt>, Vec<Receipt>>(cell, |mut items: Vec<Receipt>| -> Vec<Receipt> {
+            std.mem.take(mut items)
+        })
+    }
+}
+
+test "observed progress selects the new destination and supports immediate lookup without text" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = Config.new()
+    config.add("queued", Filter.parse("off,[job{progress=0}]=info")?, Format {})
+    config.add("working", Filter.parse("off,[job{progress=1,zone=east}]=info")?, Format {})
+    reg.install(config)?
+    provide { std.sys.Clock.Fixed, Capture(4), Subscriber(reg), Watch(reg, false) } {
+        let span = std.Log.span("job", [.Uint("progress", 0), .Str("zone", "east")])
+        let frames = reg.scope()
+        assert frames.len() == 1
+        let ctx = frames[0].context
+        assert reg.record_observed(ctx, [.Uint("progress", 1)])
+        let notices = UpdateLog.drain_updates()
+        assert notices.len() == 1
+        assert notices[0].destination.index == 1
+        assert notices[0].destination.channel == "working"
+        assert notices[0].update.frame.context == ctx
+        assert notices[0].update.frame.name == "job"
+        assert notices[0].update.frame.fields.len() == 2
+        assert notices[0].update.frame.fields[1].encoded() == "\"east\""
+        assert notices[0].update.changed.len() == 1
+        assert notices[0].update.changed[0].key == "progress"
+        let progress = notices[0].update.changed[0].value()
+        assert progress is .Uint
+        if progress is .Uint(n) { assert n == 1 }
+        assert notices[0].live.is_some()
+        if notices[0].live is .Some(frame) {
+            assert frame.context == ctx
+            assert frame.fields[0].encoded() == "1"
+        }
+        std.log.Span.end(move span)
+        assert !reg.record_observed(ctx, [.Uint("progress", 0)])
+        assert UpdateLog.drain_updates().is_empty()
+        assert Records.drain().is_empty()
+        assert Records.dropped() == 0
+    }
+}
+
+test "observed update denial leaves every field intact including retained closed parents" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = Config.new()
+    config.filter = Filter.parse("off,[job{allowed=true}]=info")?
+    config.add("ready", Filter.parse("off,[job{progress=1}]=info")?, Format {})
+    reg.install(config)?
+    provide { std.sys.Clock.Fixed, Capture(4), Subscriber(reg), Watch(reg, false) } {
+        let span = std.Log.span("job", [.Bool("allowed", true), .Uint("progress", 0)])
+        let frames = reg.scope()
+        assert frames.len() == 1
+        let ctx = frames[0].context
+        assert !reg.record_observed(ctx, [.Bool("allowed", false), .Uint("progress", 1)])
+        assert !reg.record_observed(ctx, [.Uint("progress", 2), .Str("new", "uncommitted")])
+        let before = reg.scope()
+        assert before[0].fields.len() == 2
+        assert before[0].fields[0].encoded() == "true"
+        assert before[0].fields[1].encoded() == "0"
+        assert UpdateLog.drain_updates().is_empty()
+        let child = std.Log.span("child")
+        assert child.is_active()
+        std.log.Span.end(move span)
+        assert !reg.record_observed(ctx, [.Uint("progress", 1)])
+        let path = reg.scope()
+        assert path.len() == 2
+        assert path[0].fields[1].encoded() == "0"
+        std.log.Span.end(move child)
+        assert reg.lookup(ctx).is_none()
+        assert UpdateLog.drain_updates().is_empty()
+        assert Records.drain().is_empty()
+    }
+}
+
+test "observed update snapshots output indices even when the first callback reloads" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = Config.new()
+    config.add("shared", Filter.at(.Info), Format {})
+    config.add("shared", Filter.at(.Info), Format { style: .Json })
+    reg.install(config)?
+    provide { std.sys.Clock.Fixed, Capture(4), Subscriber(reg), Watch(reg, true) } {
+        let span = std.Log.span("job", [.Uint("step", 1)])
+        let frames = reg.scope()
+        let ctx = frames[0].context
+        assert reg.record_observed(ctx, [.Uint("step", 2)])
+        assert !reg.record_observed(ctx, [.Uint("step", 3)])
+        let notices = UpdateLog.drain_updates()
+        assert notices.len() == 2
+        assert notices[0].reloaded
+        assert notices[0].destination.index == 0
+        assert notices[1].destination.index == 1
+        for receipt in notices {
+            assert receipt.destination.channel == "shared"
+            assert receipt.update.frame.fields[0].encoded() == "2"
+            assert receipt.update.changed[0].encoded() == "2"
+        }
+        let after = reg.scope()
+        assert after[0].fields[0].encoded() == "2"
+        std.log.Span.end(move span)
+        assert Records.drain().is_empty()
+    }
+}
+
+test "observed deltas preserve scalar types and coalesce repeated and unchanged fields" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    reg.install(single(Format {}))?
+    provide { std.sys.Clock.Fixed, Capture(4), Subscriber(reg), Watch(reg, false) } {
+        let span = std.Log.span("job", [.Int("count", 1), .Bool("ok", true)])
+        let frames = reg.scope()
+        let ctx = frames[0].context
+        assert reg.record(ctx, [.Str("name", "old")])
+        assert reg.record_observed(ctx, [])
+        assert reg.record_observed(ctx, [.Int("count", 5), .Int("count", 1)])
+        assert UpdateLog.drain_updates().is_empty()
+        assert reg.record_observed(ctx, [
+            .Bool("ok", true), .Uint("count", 1), .Str("name", "new"),
+            .Float("ratio", 0.5), .Float("ratio", 0.25), .Int("offset", -3),
+        ])
+        let receipts = UpdateLog.drain_updates()
+        assert receipts.len() == 1
+        let delta = receipts[0].update.changed.clone()
+        assert delta.len() == 4
+        assert delta[0].key == "count"
+        assert delta[0].value() is .Uint
+        assert delta[1].value() is .Str
+        assert delta[1].encoded() == "\"new\""
+        assert delta[2].value() is .Float
+        assert delta[2].encoded() == "0.25"
+        assert delta[3].value() is .Int
+        assert delta[3].encoded() == "-3"
+        assert receipts[0].update.frame.fields[1].value() is .Bool
+        std.log.Span.end(move span)
+        assert Records.drain().is_empty()
+    }
+}

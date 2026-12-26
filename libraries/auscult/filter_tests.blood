@@ -1,0 +1,61 @@
+namespace auscult;
+
+test "specific prefixes take priority and later equal rules replace earlier ones" {
+    let f = Filter.parse("warn,jet=debug,jet.io=off,jet.io.pipe=TRACE")?
+    assert f.enabled(.Warn, "dock")
+    assert !f.enabled(.Info, "dock")
+    assert f.enabled(.Debug, "jet.air")
+    assert !f.enabled(.Trace, "jet.air")
+    assert !f.enabled(.Error, "jet.io")
+    assert f.enabled(.Trace, "jet.io.pipe")
+    f.add("jet.io=info")?
+    assert f.enabled(.Info, "jet.io")
+    assert !f.enabled(.Debug, "jet.io")
+    assert f.enabled(.Trace, "jet.io.pipe")
+}
+
+test "bare targets select trace and unmatched targets stay silent" {
+    let f = Filter.parse("radar::left,radar::right=4")?
+    assert f.enabled(.Trace, "radar::left")
+    assert f.enabled(.Debug, "radar::right")
+    assert !f.enabled(.Trace, "radar::right")
+    assert !f.enabled(.Error, "radar")
+    assert !Filter.off().enabled(.Error, "")
+}
+
+test "strict grammar rejects broken levels selectors and predicates" {
+    let invalid: Vec<str> = [
+        "io=verbose", "io=", "io=debug=trace", "x=7", "=info", "[]",
+        "abc[broken", "[a{}]", "[{id=}]", "[{=5}]", "[run{a,,b}]",
+        "[run{key=\"bad}]", "x[run]tail", "warn,io=δ", "[]=",
+    ]
+    for text in invalid {
+        let parsed = try Filter.parse(text)
+        assert parsed.is_err()
+    }
+}
+
+test "empty and lossy specifications use fallback only without valid directives" {
+    let empty = Filter.parse(" , , ")?
+    assert !empty.enabled(.Warn, "")
+    assert empty.enabled(.Error, "")
+    let mixed = Filter.lossy("a=nonsense,logbook=info", .Trace)
+    assert mixed.enabled(.Info, "logbook")
+    assert !mixed.enabled(.Error, "misc")
+    assert Filter.lossy("a=bad", .Debug).enabled(.Debug, "")
+}
+
+test "environment selection keeps strict errors and respects terminal policy" {
+    provide { std.sys.Env.Test } {
+        let missing = try Filter.from_env()
+        assert missing.is_err()
+        assert Filter.env_lossy().enabled(.Error, "")
+        std.sys.Env.Test.set("AUSCULT_LOG", "off")
+        std.sys.Env.Test.set("FLIGHT", "debug")
+        assert !Filter.from_env()?.enabled(.Error, "")
+        assert Filter.from_env("FLIGHT")?.enabled(.Debug, "")
+        assert Format.terminal().ansi
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        assert !Format.terminal().ansi
+    }
+}
