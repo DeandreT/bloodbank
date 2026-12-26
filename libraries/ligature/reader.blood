@@ -14,6 +14,8 @@ pub struct Reader {
     priv base: u64 = 0
     priv can_forward: bool = false
     priv forwarding: ForwardState = ForwardState {}
+    priv capture: Option<u64> = .None
+    priv refs: References
 }
 
 pub fn Reader.new(opts: Options = Options {}) -> Reader {
@@ -22,7 +24,7 @@ pub fn Reader.new(opts: Options = Options {}) -> Reader {
         max_buffer_bytes: opts.buffer_bytes,
         max_attributes: opts.attributes,
     })
-    Reader { scanner, opts }
+    Reader { scanner, opts, refs: References.new() }
 }
 
 /// Unread input plus this chunk must fit the buffer. A capacity failure is retryable.
@@ -82,13 +84,19 @@ priv fn next_text(mut r: Reader) -> Option<Event> fails { Error } {
         let other = skip_space(r.text, i)
         if other != r.text.len() { fail Error { at: r.base + other, fault: .OutsideRoot } }
     }
-    let split = r.opts.split_references || r.opts.lexical_references
+    let custom = !r.refs.entries.is_empty()
+    let split = r.opts.split_references || r.opts.lexical_references || custom ||
+        (r.forwarding.active && r.forwarding.decoded)
     if split && r.text.byte(i) == '&' {
-        let j = reference_end(r.text, i, r.base, r.opts.lexical_references, r.opts.name_bytes)?
+        let j = reference_end(r.text, i, r.base, r.opts.lexical_references || custom, r.opts.name_bytes)?
         let raw = r.text[i..j].clone()
-        let value = xml.decode(raw)
+        let value = if custom {
+            decode_reference(mut r.refs, raw, start)?
+        } else {
+            xml.decode(raw)
+        }
         r.cursor = j
-        if value == raw {
+        if !custom && value == raw {
             let name = Name { qualified: raw[1..raw.len() - 1].clone() }
             return .Some(Event { kind: .GeneralRef, start, end: r.base + j, name, raw, value })
         }
@@ -116,7 +124,8 @@ priv fn markup(mut r: Reader, t: xml.Token, start: u64) -> Event fails { Error }
         .StartTag | .EmptyTag => {
             if r.stack.is_empty() && r.seen && !r.opts.fragment { fail Error { at: start, fault: .ExtraRoot } }
             r.seen = true
-            open_tag(mut r.stack, mut e, t, buf, r.opts)?
+            open_tag(mut r.stack, mut e, t, buf, r.opts, mut r.refs)?
+            e.scope = capture_scope(r.stack, r.capture, r.opts.name_bytes, start)?
             if t.kind is .EmptyTag {
                 if r.opts.expand_empty {
                     r.close_empty = true
@@ -129,6 +138,7 @@ priv fn markup(mut r: Reader, t: xml.Token, start: u64) -> Event fails { Error }
         }
         .EndTag => {
             e.kind = .End
+            e.scope = capture_scope(r.stack, r.capture, r.opts.name_bytes, start)?
             e.name = pop_frame(mut r.stack, start)?
             if e.name.qualified != std.text.from_utf8_lossy(t.qualified(buf)) {
                 fail Error { at: start, fault: .MismatchedEnd }
@@ -175,8 +185,9 @@ priv fn pull(mut r: Reader) -> Step fails { Error } {
         if r.close_empty {
             r.close_empty = false
             let at = r.offset()
+            let scope = capture_scope(r.stack, r.capture, r.opts.name_bytes, at)?
             let name = pop_frame(mut r.stack, at)?
-            return .Item { event: Event { kind: .End, start: at, end: at, raw: "", name } }
+            return .Item { event: Event { kind: .End, start: at, end: at, raw: "", name, scope } }
         }
         if r.cursor < r.text.len() {
             if next_text(mut r)? is .Some(event) { return .Item { event } }

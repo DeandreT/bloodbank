@@ -98,6 +98,8 @@ pub struct Attribute {
     pub start: u64
     pub value_start: u64
     pub end: u64
+    pub lines10: Option<str> = .None
+    pub lines11: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -118,6 +120,7 @@ pub struct Event {
     pub attributes: Vec<Attribute> = []
     pub value: str = ""
     pub declaration: Option<Declaration> = .None
+    pub scope: Option<Scope> = .None
 }
 
 /// Apply line-end rules to literal content before resolving character
@@ -131,6 +134,11 @@ pub fn Event.normalized(e: Event, version: Version) -> str {
 }
 
 pub fn Attribute.normalized(a: Attribute, version: Version) -> str {
+    if version == Version.Xml10 {
+        if a.lines10 is .Some(text) { return text.clone() }
+    } else {
+        if a.lines11 is .Some(text) { return text.clone() }
+    }
     xml.decode(normalize_lines(a.raw, version))
 }
 

@@ -42,6 +42,7 @@ priv fn declaration(s: str, base: u64) -> Declaration fails { Error } {
     result
 }
 
+@derive(Eq, Show)
 priv struct Binding {
     priv prefix: str
     priv uri: str
@@ -96,7 +97,7 @@ priv fn bind(mut frame: Frame, a: Attribute, opts: Options) fails { Error } {
     frame.bindings.push(Binding { prefix, uri: a.value.clone() })
 }
 
-priv fn open_tag(mut stack: Vec<Frame>, mut e: Event, t: xml.Token, buf: [u8], opts: Options) fails { Error } {
+priv fn open_tag(mut stack: Vec<Frame>, mut e: Event, t: xml.Token, buf: [u8], opts: Options, mut refs: References) fails { Error } {
     if stack.len() >= opts.depth { fail Error { at: e.start, fault: .Limit } }
     let base = e.start - t.start
     e.name = split_name(std.text.from_utf8_lossy(t.qualified(buf)), base + t.name_start, opts)?
@@ -107,8 +108,12 @@ priv fn open_tag(mut stack: Vec<Frame>, mut e: Event, t: xml.Token, buf: [u8], o
         let name = split_name(std.text.from_utf8_lossy(a.qualified(buf)), start, opts)?
         let raw = std.text.from_utf8_lossy(a.raw_value(buf))
         let value_start = base + a.value_start
-        let value = resolved(raw, value_start)?
-        let attr = Attribute { name, start, raw, value, quote: a.quote, value_start, end: base + a.value_end + 1 }
+        let attr = Attribute { name, start, raw, value: "", quote: a.quote, value_start, end: base + a.value_end + 1 }
+        if refs.entries.is_empty() || is_binding(attr.name) || !attr.raw.contains("&") {
+            attr.value = resolved(attr.raw, value_start)?
+        } else {
+            decode_attribute(mut attr, mut refs, opts)?
+        }
         if is_binding(attr.name) { bind(mut frame, attr, opts)? }
         e.attributes.push(move attr)
     }
