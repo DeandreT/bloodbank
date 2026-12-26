@@ -127,7 +127,7 @@ within the entity. Internal references are checked on use.
 ```blood
 test "resolve a label from memory" {
     let source = "<!DOCTYPE r [<!ENTITY label SYSTEM 'urn:label'>]><r>&label;</r>"
-    let catalog = [bloodwood.EntityText { system_id: "urn:label", text: "Tea & fruit" }]
+    let catalog: Vec<bloodwood.EntityText> = [bloodwood.EntityText { system_id: "urn:label", text: "Tea & fruit" }]
     let opts = bloodwood.Options { allow_dtd: true, max_nodes: 3 }
     let d = bloodwood.parse_with_entities(source, opts, catalog)?
     assert d.text_content(1) == "Tea & fruit"
