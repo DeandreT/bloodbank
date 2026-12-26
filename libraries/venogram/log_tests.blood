@@ -431,3 +431,301 @@ test "a failed scope unwinds before the next destination receives a root event" 
     let counts = adapter.counts()
     assert counts.live == 0 && counts.exited == 1 && counts.closed == 1
 }
+
+priv struct PressTarget {
+    priv probe: Probe,
+    priv verbose: Switch,
+}
+
+priv fn PressTarget.new(probe: Probe, verbose: Switch) -> PressTarget {
+    let data = std.sync.Shared.share<std.sync.Mutex<Observed>>(probe.data)
+    PressTarget { probe: Probe { data: move data }, verbose: verbose.share() }
+}
+
+priv fn PressTarget.close(move target: PressTarget) {
+    let PressTarget { probe, verbose } = move target
+    probe.close()
+    verbose.close()
+}
+
+priv fn press_accepts(probe: Probe, verbose: Switch, metadata: Metadata) -> bool {
+    provide { Capture(probe, verbose) } {
+        std.Log.enabled(metadata.level, metadata.target)
+    }
+}
+
+priv fn press_send(probe: Probe, verbose: Switch, snapshot: LogSnapshot) -> LogDelivery {
+    provide { Capture(probe, verbose) } {
+        snapshot.emit()
+    }
+}
+
+impl LogTarget for PressTarget {
+    fn accepts(target: Self, metadata: Metadata) -> bool {
+        press_accepts(target.probe, target.verbose, metadata)
+    }
+    fn send(target: Self, move snapshot: LogSnapshot) -> LogDelivery {
+        press_send(target.probe, target.verbose, snapshot)
+    }
+}
+
+priv fn finish_sheet(ctx: LogPoll<PressTarget>) -> Option<u64> from {} needs { Context } fails { Jam } {
+    ctx.event_lazy(site(.Debug, "press", "folded"), .Current) {
+        [field("step", .Unsigned(2))]
+    }
+    fail Jam {}
+}
+
+priv fn advance_sheet(mut turn: u64, ctx: LogPoll<PressTarget>) -> Option<u64> from {} needs { Context } fails { Jam } {
+    turn += 1
+    if turn == 1 {
+        ctx.event_lazy(site(.Debug, "press", "loaded"), .Current) {
+            [field("step", .Unsigned(turn))]
+        }
+        return .None
+    }
+    ctx.child(site(.Info, "press", "fold"), [], { => finish_sheet(ctx)? })?
+}
+
+test "bound log steps keep their destination across yield and child failure" {
+    let first = Probe.new()
+    defer first.close()
+    let second = Probe.new()
+    defer second.close()
+    let verbose = Switch.new(false)
+    defer verbose.close()
+    let quiet = Switch.new(false)
+    defer quiet.close()
+    let adapter = LogAdapter.new(2)
+    defer adapter.close()
+    let caller = LogAdapter.new(1)
+    defer caller.close()
+    provide { Context.Local, Capture(first, verbose), Subscriber.Log(adapter) } {
+        let target = PressTarget.new(first, verbose)
+        let task = adapter.bind(move target, site(.Info, "press", "sheet"), [
+            field("step", .Unsigned(1)),
+        ], 0u64)
+        let id = task.id()
+        verbose.set(true)
+        provide { Capture(second, quiet), Subscriber.Log(caller) } {
+            let pending: Result<Option<u64>, Jam> = try task.poll_with({ turn, ctx => advance_sheet(mut turn, ctx)? })
+            assert pending is .Ok(.None)
+            assert Context.current().is_none() && first.snapshot().live == 0
+            event(site(.Warn, "queue", "pause"), [])
+            let invalid = try task.record("typo", .Unsigned(3))
+            assert invalid.is_err()
+            let updated = try task.record("step", .Unsigned(2))
+            assert updated.is_ok()
+            let failed: Result<Option<u64>, Jam> = try task.poll_with({ turn, ctx => advance_sheet(mut turn, ctx)? })
+            assert failed.is_err()
+            assert Context.current().is_none() && first.snapshot().live == 0
+            event(site(.Warn, "queue", "stop"), [])
+            let (turns, destination) = task.close_with_target()
+            destination.close()
+            assert turns == 2
+        }
+        let rows = first.snapshot()
+        assert rows.rows.len() == 5 && rows.ends == 3 && rows.live == 0
+        assert rows.rows[0].metadata.name == "sheet" && rows.rows[2].metadata.name == "sheet"
+        assert rows.rows[0].find("step") is .Some(.Unsigned(1))
+        assert rows.rows[1].metadata.name == "loaded" && rows.rows[1].find("step") is .Some(.Unsigned(1))
+        assert rows.rows[1].find("downstream.parent") is .Some(.Unsigned(1))
+        assert rows.rows[2].find("step") is .Some(.Unsigned(2))
+        assert rows.rows[3].metadata.name == "fold"
+        assert rows.rows[4].metadata.name == "folded" && rows.rows[4].find("step") is .Some(.Unsigned(2))
+        assert rows.rows[4].find("downstream.parent") is .Some(.Unsigned(2))
+        if id is .Some(original) {
+            let expected = original.number()
+            if rows.rows[0].find("venogram.id") is .Some(.Unsigned(n)) { assert n == expected } else { assert false }
+            if rows.rows[2].find("venogram.id") is .Some(.Unsigned(n)) { assert n == expected } else { assert false }
+            if rows.rows[3].find("venogram.parent") is .Some(.Unsigned(n)) { assert n == expected } else { assert false }
+        } else { assert false }
+        if rows.rows[3].find("venogram.id") is .Some(.Unsigned(child)) {
+            if rows.rows[4].find("venogram.parent") is .Some(.Unsigned(n)) { assert n == child } else { assert false }
+        } else { assert false }
+    }
+    let local = second.snapshot()
+    assert local.rows.len() == 2 && local.ends == 0 && local.live == 0
+    assert local.rows[0].metadata.name == "pause" && local.rows[1].metadata.name == "stop"
+    for row in local.rows {
+        assert row.find("downstream.parent").is_none() && row.find("venogram.parent").is_none()
+    }
+    let counts = adapter.counts()
+    assert counts.entered == 3 && counts.exited == 3 && counts.updated == 1
+    assert counts.opened == 2 && counts.closed == 2 && counts.emitted == 2
+    assert counts.live == 0 && counts.retained == 0 && counts.missing == 0
+    assert caller.counts().emitted == 2 && caller.counts().opened == 0
+}
+
+@derive(Copy)
+priv struct SilentPress {}
+
+impl LogTarget for SilentPress {
+    fn accepts(_target: Self, _metadata: Metadata) -> bool { false }
+    fn send(_target: Self, move _snapshot: LogSnapshot) -> LogDelivery {
+        assert false
+        LogDelivery { emitted: false }
+    }
+}
+
+test "a disabled bound target skips lazy work and restores a nonroot caller" {
+    let first = Probe.new()
+    defer first.close()
+    let quiet = Switch.new(false)
+    defer quiet.close()
+    let adapter = LogAdapter.new(1)
+    let reader = adapter.share()
+    defer reader.close()
+    let scheduler = Recorder.new()
+    defer scheduler.close()
+    provide { Context.Local, Subscriber.Recording(scheduler) } {
+        let host = span(site(.Info, "queue", "host"), [])
+        let parent = host.id()
+        host.in_scope() {
+            let target = PressTarget.new(first, quiet)
+            let task = adapter.bind(move target, site(.Info, "press", "sheet"), [], 0u64, .Root)
+            let ready: Option<u64> = task.poll_with { turn, ctx =>
+                ctx.event_lazy(site(.Debug, "press", "hidden"), .Current) {
+                    assert false
+                    []
+                }
+                turn += 1
+                .Some(turn)
+            }
+            assert ready == .Some(1) && Context.current() == parent
+            let (completed, destination) = task.close_with_target()
+            destination.close()
+            assert completed == 1
+        }
+        host.close()
+    }
+    adapter.close()
+    assert first.snapshot().rows.is_empty()
+    assert reader.counts().closed == 1 && reader.counts().emitted == 0
+
+    let spare = LogAdapter.new(1)
+    defer spare.close()
+    provide { Context.Local } {
+        let cancelled = spare.bind(SilentPress {}, site(.Info, "press", "cancel"), [], 7u64, .Root)
+        let untouched = cancelled.close()
+        assert untouched == 7 && spare.counts().closed == 1 && spare.counts().live == 0
+    }
+}
+
+priv struct Archive {
+    priv data: std.sync.Shared<std.sync.Mutex<Vec<LogSnapshot>>>,
+}
+
+priv fn Archive.new() -> Archive {
+    Archive { data: std.sync.Shared.new_mutex<Vec<LogSnapshot>>([]) }
+}
+
+priv fn Archive.close(move archive: Archive) {
+    let Archive { data } = move archive
+    std.sync.Shared.release_mutex<Vec<LogSnapshot>>(move data)
+}
+
+priv fn Archive.drain(archive: Archive) -> Vec<LogSnapshot> {
+    std.sync.Shared.with_mutex<Vec<LogSnapshot>, Vec<LogSnapshot>>(archive.data) { items =>
+        std.mem.replace(mut items, [])
+    }
+}
+
+priv layer Collect(adapter: LogAdapter, archive: Archive): Subscriber {
+    fn enabled(_kind: Kind, _metadata: Metadata) -> bool { true }
+    fn observe(record: Record) {
+        let .Some(snapshot) = adapter.capture(record) else { return }
+        let _ = adapter.counts()
+        std.sync.Shared.with_mutex<Vec<LogSnapshot>, ()>(archive.data) { items =>
+            items.push(move snapshot)
+        }
+    }
+}
+
+test "owned paths preserve retained values and independent causal links" {
+    let archive = Archive.new()
+    defer archive.close()
+    let adapter = LogAdapter.new(4)
+    provide { Context.Local, Collect(adapter, archive) } {
+        let parent = span(site(.Info, "mill", "batch"), [field("pass", .Empty)])
+        let parent_id = parent.id()
+        let changed = try parent.record("pass", .Unsigned(7))
+        assert changed.is_ok()
+        let p = explicit_parent(parent)
+        let a = span(site(.Info, "mill", "left"), [field("raw", .Bytes([0, 255]))], p)
+        let b = span(site(.Info, "mill", "right"), [field("pending", .Empty)], p)
+        let left = a.id()
+        let right = b.id()
+        if right is .Some(cause) { a.follows(cause) } else { assert false }
+        parent.close()
+        assert adapter.counts().retained == 1
+        let refused = span(site(.Info, "mill", "late"), [], p)
+        refused.in_scope() { event(site(.Info, "mill", "unattached"), []) }
+        refused.close()
+        event(site(.Info, "mill", "closed"), [], p)
+        provide { Context.Local } {
+            a.in_scope() {
+                event(site(.Info, "mill", "first"), [field("reason", .Error("jam"))])
+            }
+        }
+        a.close()
+        assert adapter.counts().retained == 1 && adapter.counts().live == 1
+        provide { Context.Local } {
+            b.in_scope() {
+                event(site(.Info, "mill", "second"), [field("raw", .Bytes([7, 0]))])
+            }
+        }
+        b.close()
+        assert adapter.counts().retained == 0 && adapter.counts().live == 0
+        event(site(.Info, "mill", "stale"), [], p)
+        let counts = adapter.counts()
+        assert counts.missing == 3 && counts.refused == 1 && counts.closed == 3
+        let items = archive.drain()
+        assert items.len() == 2
+        for item in items {
+            assert item.path.len() == 2 && item.event.action == .Event
+            assert item.path[0].record.id == parent_id && item.path[0].record.parent.is_none()
+            assert item.path[0].record.find("pass") is .Some(.Unsigned(7))
+            assert item.path[1].record.parent == parent_id && item.event.parent == item.path[1].record.id
+        }
+        assert items[0].path[1].record.id == left && items[1].path[1].record.id == right
+        assert items[0].path[1].follows.len() == 1 && items[1].path[1].follows.is_empty()
+        assert right == .Some(items[0].path[1].follows[0])
+        assert items[0].event.metadata.name == "first" && items[1].event.metadata.name == "second"
+        assert items[0].event.find("reason") is .Some(.Error("jam"))
+        if items[0].path[1].record.find("raw") is .Some(.Bytes(bytes)) {
+            assert bytes.len() == 2 && bytes[0] == 0 && bytes[1] == 255
+        } else { assert false }
+        assert items[1].path[1].record.find("pending") is .Some(.Empty)
+        if items[1].event.find("raw") is .Some(.Bytes(bytes)) {
+            assert bytes.len() == 2 && bytes[0] == 7 && bytes[1] == 0
+        } else { assert false }
+    }
+    adapter.close()
+}
+
+test "structured paths bound depth and causal storage independently" {
+    let archive = Archive.new()
+    defer archive.close()
+    let adapter = LogAdapter.new(33)
+    defer adapter.close()
+    provide { Context.Local, Collect(adapter, archive) } {
+        descend(.Root, 32)
+        descend(.Root, 33)
+        let origin = span(site(.Info, "mill", "cause"), [])
+        let work = span(site(.Info, "mill", "linked"), [])
+        if origin.id() is .Some(id) {
+            for _ in 0..33 { work.follows(id) }
+        } else { assert false }
+        origin.close()
+        work.in_scope() { event(site(.Warn, "mill", "done"), []) }
+        work.close()
+        event(site(.Info, "mill", "root"), [], .Root)
+    }
+    let items = archive.drain()
+    assert items.len() == 3 && items[0].path.len() == 32
+    assert items[1].path.len() == 1 && items[1].path[0].record.parent.is_none()
+    assert items[1].path[0].follows.len() == 32 && items[1].path[0].omitted == 1
+    assert items[2].path.is_empty() && items[2].event.metadata.name == "root"
+    assert adapter.counts().too_deep == 1 && adapter.counts().live == 0
+}

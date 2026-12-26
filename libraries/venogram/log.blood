@@ -22,6 +22,8 @@ pub struct LogCounts {
 
 priv struct LogFrame {
     priv record: Record,
+    priv follows: Vec<Id> = [],
+    priv omitted: u64 = 0,
     priv children: u64 = 0,
     priv closed: bool = false,
 }
@@ -81,7 +83,7 @@ priv fn close_frame(mut state: LogState, id: Id) {
     }
 }
 
-priv fn observe_span(mut state: LogState, record: Record) {
+priv fn observe_span(mut state: LogState, record: Record, structured: bool) {
     let .Some(id) = record.id else { return }
     if record.action == .Open {
         if state.spans.len() >= state.capacity || state.spans.contains(id) {
@@ -104,7 +106,16 @@ priv fn observe_span(mut state: LogState, record: Record) {
     match record.action {
         .Enter => { state.counts.entered += 1 },
         .Exit => { state.counts.exited += 1 },
-        .Follows(_) => { state.counts.links_omitted += 1 },
+        .Follows(cause) => {
+            if structured {
+                let _ = state.spans.modify(id) { frame =>
+                    if frame.follows.len() < 32 { frame.follows.push(cause) }
+                    else { frame.omitted += 1 }
+                }
+            } else {
+                state.counts.links_omitted += 1
+            }
+        },
         .Update => {
             let .Some(frame) = state.spans.remove(id) else { return }
             for change in record.fields {
@@ -121,8 +132,8 @@ priv fn observe_span(mut state: LogState, record: Record) {
 }
 
 /// Copy the path under a single lock so updates cannot split one delivery.
-priv fn snapshot_path(mut state: LogState, parent: Option<Id>) -> Option<Vec<Record>> {
-    let path: Vec<Record> = []
+priv fn snapshot_path(mut state: LogState, parent: Option<Id>) -> Option<Vec<PathFrame>> {
+    let path: Vec<PathFrame> = []
     let cursor = parent
     while cursor is .Some(id) {
         if path.len() == 32 {
@@ -138,9 +149,10 @@ priv fn snapshot_path(mut state: LogState, parent: Option<Id>) -> Option<Vec<Rec
             return .None
         }
         cursor = frame.record.parent
-        let LogFrame { record, children: _, closed: _ } = move frame
-        path.push(move record)
+        let LogFrame { record, follows, omitted, children: _, closed: _ } = move frame
+        path.push(PathFrame { record: move record, follows: move follows, omitted })
     }
+    path.reverse()
     .Some(move path)
 }
 
@@ -197,7 +209,7 @@ priv fn borrowed_field(a: Attribute) -> std.log.Field {
     }
 }
 
-priv fn deliver(path: Vec<Record>, remaining: u64, event_record: Record,
+priv fn deliver(path: Vec<PathFrame>, remaining: u64, event_record: Record,
     parent: Option<std.log.SpanContext>, mut filtered: u64) -> bool needs { std.Log } {
     if remaining == 0 {
         let values = attributes(event_record)
@@ -207,19 +219,20 @@ priv fn deliver(path: Vec<Record>, remaining: u64, event_record: Record,
             event_record.metadata.name, fields)
         return true
     }
-    let i = remaining - 1
-    let meta = path[i].metadata.clone()
+    let i = path.len() - remaining
+    let next = remaining - 1
+    let meta = path[i].record.metadata.clone()
     if !std.Log.enabled(meta.level, meta.target) {
         filtered += 1
-        return deliver(path, i, event_record, parent, mut filtered)
+        return deliver(path, next, event_record, parent, mut filtered)
     }
-    let values = attributes(path[i])
+    let values = attributes(path[i].record)
     let fields: Vec<std.log.Field> = Vec.with_capacity(values.len())
     for j in 0..values.len() { fields.push(borrowed_field(values[j])) }
     let scope = std.Log.span_at(meta.level, meta.target, parent, meta.name, fields)
     defer std.log.Span.end(move scope)
     if !scope.is_active() { return false }
-    deliver(path, i, event_record, scope.context(), mut filtered)
+    deliver(path, next, event_record, scope.context(), mut filtered)
 }
 
 /// Keep span state even while the destination filters some levels or targets.
@@ -228,21 +241,75 @@ pub layer Subscriber.Log(adapter: LogAdapter): Subscriber needs { std.Log } {
         kind == .Span || std.Log.enabled(metadata.level, metadata.target)
     }
     fn observe(record: Record) {
-        if record.action != .Event {
-            std.sync.Shared.with_mutex<LogState, ()>(adapter.state) { state =>
-                observe_span(mut state, record)
-            }
-            return
-        }
-        let snapshot = std.sync.Shared.with_mutex<LogState, Option<Vec<Record>>>(adapter.state) { state =>
-            snapshot_path(mut state, record.parent)
-        }
-        let .Some(path) = snapshot else { return }
-        let filtered: u64 = 0
-        let emitted = deliver(path, path.len(), record, .None, mut filtered)
-        std.sync.Shared.with_mutex<LogState, ()>(adapter.state) { state =>
-            state.counts.filtered_parents += filtered
-            if emitted { state.counts.emitted += 1 } else { state.counts.rejected += 1 }
-        }
+        let .Some(snapshot) = capture_record(adapter, record, false) else { return }
+        account(adapter, snapshot.emit())
     }
+}
+
+/// One original span, with causal edges in observation order.
+pub struct PathFrame {
+    pub record: Record,
+    pub follows: Vec<Id>,
+    pub omitted: u64,
+}
+
+/// Owned source records, ordered from the root to the immediate parent.
+pub struct LogSnapshot {
+    pub path: Vec<PathFrame>,
+    pub event: Record,
+}
+
+pub fn LogAdapter.share(adapter: LogAdapter) -> LogAdapter {
+    LogAdapter { state: std.sync.Shared.share<std.sync.Mutex<LogState>>(adapter.state) }
+}
+
+priv fn capture_record(adapter: LogAdapter, record: Record, structured: bool) -> Option<LogSnapshot> {
+    if record.action != .Event {
+        std.sync.Shared.with_mutex<LogState, ()>(adapter.state) { state =>
+            observe_span(mut state, record, structured)
+        }
+        return .None
+    }
+    let snapshot = std.sync.Shared.with_mutex<LogState, Option<Vec<PathFrame>>>(adapter.state) { state =>
+        snapshot_path(mut state, record.parent)
+    }
+    let .Some(path) = snapshot else { return .None }
+    .Some(LogSnapshot { path: move path, event: record.clone() })
+}
+
+/// Feed each lifecycle record once. Only resolvable events return a snapshot.
+pub fn LogAdapter.capture(adapter: LogAdapter, record: Record) -> Option<LogSnapshot> {
+    capture_record(adapter, record, true)
+}
+
+@derive(Copy)
+pub struct LogDelivery {
+    pub emitted: bool,
+    pub filtered: u64 = 0,
+}
+
+/// Project a snapshot under the caller's explicitly installed log provider.
+pub fn LogSnapshot.emit(snapshot: LogSnapshot) -> LogDelivery needs { std.Log } {
+    if snapshot.path.len() > 32 { return LogDelivery { emitted: false } }
+    let filtered: u64 = 0
+    let emitted = deliver(snapshot.path, snapshot.path.len(), snapshot.event, .None, mut filtered)
+    LogDelivery { emitted, filtered }
+}
+
+priv fn account(adapter: LogAdapter, result: LogDelivery) {
+    std.sync.Shared.with_mutex<LogState, ()>(adapter.state) { state =>
+        state.counts.filtered_parents += result.filtered
+        if result.emitted { state.counts.emitted += 1 } else { state.counts.rejected += 1 }
+    }
+}
+
+/// A concrete destination chooses its provider explicitly on every call.
+pub trait LogTarget {
+    fn accepts(target: Self, metadata: Metadata) -> bool
+    fn send(target: Self, move snapshot: LogSnapshot) -> LogDelivery
+}
+
+pub fn LogAdapter.dispatch<D: ?Discard + LogTarget>(adapter: LogAdapter, target: D, record: Record) {
+    let .Some(snapshot) = adapter.capture(record) else { return }
+    account(adapter, LogTarget.send(target, move snapshot))
 }
