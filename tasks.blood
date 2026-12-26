@@ -99,6 +99,7 @@ pub fn first_success<T: std.Portable, E: std.Portable>(
 
 /// A rotating start index prevents a permanently ready first source from
 /// starving other ready sources across successive waits.
+@derive(Copy)
 pub struct Selector { priv start: u64 }
 
 pub fn Selector.new() -> Selector { Selector { start: 0 } }

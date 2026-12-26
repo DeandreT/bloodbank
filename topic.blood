@@ -15,6 +15,7 @@ pub linear struct Topic<T> {
     priv wakes: Vec<std.sync.Channel<()>>,
 }
 
+@derive(Copy)
 pub enum Update<T> {
     Value { value: T },
     Lagged { skipped: u64 },
