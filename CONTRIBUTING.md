@@ -2,9 +2,17 @@
 
 Search existing issues first. If someone has already described the problem, add any new details there.
 
+## Issue and pull request titles
+
+Start with the affected library’s name in square brackets, then describe the problem or change. Give each library its own prefix for shared work. Use `[Bloodbank]` for repository-wide changes.
+
+- `[Citrate] Clarify how to handle empty input`
+- `[Cannula] [Intima] Document file descriptor ownership`
+- `[Bloodbank] Update the contribution guide`
+
 ## Open an issue
 
-Choose the affected library. If the change spans libraries, select `cross-package` and name each one.
+Choose the affected library. For shared work, select `cross-package` and name each library. For repository-wide changes, select `repository-wide`.
 
 - **Bug:** Include the library version or bloodbank commit, Blood compiler version, operating system, and architecture. Share the smallest example that reproduces the problem, what happened, and what you expected.
 - **Feature:** Describe the task and show the behavior you want with a short input and output example. Open an issue before starting a broad API change.
@@ -13,12 +21,19 @@ Use synthetic data. Keep sensitive security details out of public issues and pul
 
 ## Work in the owning package
 
-Start in the directory with `package.blood` or the workspace that lists it. For example, run Efferent’s checks from `libraries/efferent/`. Tetramer’s `lib/` and `demo/` share the workspace in `libraries/tetramer/`.
+For a standalone package, start beside `package.blood`, for example in `libraries/efferent/`. For Tetramer’s `lib/` and `demo/`, use the workspace root at `libraries/tetramer/`.
 
-- Follow [Blood’s directory conventions](https://github.com/anomalyco/blood/blob/f3fc22cb0beab5bef698feaf274a7d472deb61af/docs/style.md#2-packages-folders-and-visibility). Use `snake_case` for libraries and source files, and `kebab-case` for apps and tools. Aliquot keeps sources beside its manifest; Efferent selects `src/`. Group three or more files with a common `x_` prefix in an `x/` folder and keep the parent namespace.
-- Put tests beside the code, as in `libraries/aliquot/cursor.blood` and `cursor_tests.blood`. If the manifest lists batches, exclude tests from production and include them in the `tests` batch with `[.Test, .Leaf]`. Keep executable examples in separate workspace members.
+Some checks need a temporary workspace. Start in `libraries/carmine/` for the [Carmine counter](libraries/carmine/README.md), `libraries/tunica/` for [Streamlab](libraries/tunica/streamlab/README.md), or `libraries/tunica/quic/` for the [QUIC checks](libraries/tunica/quic/README.md). Follow each guide to stage a separate workspace and run checks there. Remove the standalone toolchain pin only from the staged library copy.
+
+Follow the [Blood authoring reference](https://github.com/anomalyco/blood/blob/dev/skills/blood/SKILL.md) and [guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/README.md) for style and layout. Keep changes compatible with Blood 0.0.23. If `dev` guidance differs, verify the difference against that release before changing the compiler or a public API.
+
+- Use `snake_case` for libraries and source files and `kebab-case` for apps and tools. Match the package name to its namespace and directory. Avoid repeating the namespace in names. Mark exported items and fields `pub` and hidden ones `priv`.
+- Aliquot keeps sources beside its manifest; Efferent selects `src/`. Group three or more files with a common `x_` prefix in an `x/` folder and keep the parent namespace.
+- Put `*_tests.blood` beside the code, as in `libraries/aliquot/cursor.blood` and `cursor_tests.blood`. If the manifest defines batches, put tests in the `Batch` named `tests` with marks `[.Test, .Leaf]`. Check that no earlier production batch claims them. Keep executable examples in separate workspace members.
 - Give optional dependencies, native bindings or distinct capability requirements their own package when callers can opt in. For example, `crossmatch.provider` owns its C source and OpenSSL dependency. Use `test_caps` for extra test capabilities and `test_deps` for test-only dependencies. Explain any change to capabilities, FFI or callback permissions.
 - Keep each project’s `package.lock` with its owning manifest. When dependencies or permissions change, run `blood pkg lock` there and review the resulting pins and grants. Keep `.blood/` caches out of commits.
+
+From the owning package or workspace root, run `blood test` as you work. Finish with `blood check` and `blood lint`, and run `blood build` for affected binaries.
 
 ## Open a pull request
 

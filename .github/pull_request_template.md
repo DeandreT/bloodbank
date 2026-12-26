@@ -1,3 +1,7 @@
+<!-- Start the title with the affected library in square brackets, then describe the change.
+Example: [Citrate] Clarify how to handle empty input. For shared work, use one prefix per
+library (e.g. [Cannula] [Intima]). Use [Bloodbank] for repository-wide changes. -->
+
 ## Change
 
 <!-- Name the affected libraries, explain the change, and flag any compatibility impact. -->
