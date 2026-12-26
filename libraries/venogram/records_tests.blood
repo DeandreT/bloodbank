@@ -262,6 +262,138 @@ priv fn abort_step() -> Option<u64> fails { Interrupted } {
     fail Interrupted {}
 }
 
+priv fn routed_step(mut step: u64, ctx: PollContext) -> Option<u64> needs { Context } fails { Interrupted } {
+    step += 1
+    ctx.event(site(.Info, "batch", "turn"), [field("number", .Unsigned(step))])
+    if step == 2 { fail Interrupted {} }
+    let child = ctx.child(site(.Debug, "batch", "inspect"), [])
+    defer child.close()
+    child.in_scope() {
+        ctx.event(site(.Info, "batch", "sample"), [message("ready")])
+    }
+    .None
+}
+
+test "explicit poll events and children stay with the owner on yield and failure" {
+    let owner = Recorder.new()
+    defer owner.close()
+    let scheduler = Recorder.new()
+    defer scheduler.close()
+    provide { Context.Local, Subscriber.Recording(scheduler) } {
+        let host = span(site(.Info, "queue", "dispatch"), [])
+        let host_id = host.id()
+        host.in_scope() {
+            let task = owner.bind(site(.Info, "batch", "check"), [], 0u64, .Root)
+            let first = try task.poll_with({ step, ctx => routed_step(mut step, ctx)? })
+            assert first is .Ok(.None)
+            assert Context.current() == host_id
+            event(site(.Info, "queue", "paused"), [])
+            let second = try task.poll_with({ step, ctx => routed_step(mut step, ctx)? })
+            assert second is .Err(_)
+            assert Context.current() == host_id
+            event(site(.Info, "queue", "stopped"), [])
+            let turns = task.close()
+            assert turns == 2
+        }
+        host.close()
+    }
+    let rows = owner.drain()
+    assert rows.len() == 13
+    let id = rows[0].id
+    assert rows[0].action == .Open && rows[0].parent.is_none()
+    assert rows[1].action == .Enter && rows[1].id == id
+    assert rows[2].action == .Event && rows[2].parent == id
+    assert rows[2].find("number") is .Some(.Unsigned(1))
+    assert rows[3].action == .Open && rows[3].parent == id
+    assert rows[3].id.is_some() && rows[3].id != id
+    assert rows[4].action == .Enter && rows[4].id == rows[3].id
+    assert rows[5].parent == rows[3].id && rows[5].metadata.name == "sample"
+    assert rows[6].action == .Exit && rows[6].id == rows[3].id
+    assert rows[7].action == .Close && rows[7].id == rows[3].id
+    assert rows[8].action == .Exit && rows[8].id == id
+    assert rows[9].action == .Enter && rows[9].id == id
+    assert rows[10].parent == id && rows[10].find("number") is .Some(.Unsigned(2))
+    assert rows[11].action == .Exit && rows[11].id == id
+    assert rows[12].action == .Close && rows[12].id == id
+    let local = scheduler.drain()
+    assert local.len() == 6
+    assert local[2].metadata.name == "paused" && local[2].parent == local[0].id
+    assert local[3].metadata.name == "stopped" && local[3].parent == local[0].id
+}
+
+test "a ready poll restores the caller and honors an explicit root" {
+    let owner = Recorder.new()
+    defer owner.close()
+    provide { Context.Local, Subscriber.Silent } {
+        let task = owner.bind(site(.Info, "sort", "run"), [], 8u64)
+        let ready: Option<u64> = task.poll_with { count, ctx =>
+            ctx.event(site(.Warn, "sort", "notice"), [], .Root)
+            count += 1
+            .Some(count)
+        }
+        assert ready == .Some(9)
+        assert Context.current().is_none()
+        let final_count = task.close()
+        assert final_count == 9
+    }
+    let rows = owner.snapshot()
+    assert rows.len() == 5
+    assert rows[1].action == .Enter && rows[3].action == .Exit
+    assert rows[2].action == .Event && rows[2].parent.is_none()
+    assert rows[4].action == .Close
+}
+
+test "shared live handles keep one mutable span until the last release" {
+    let owner = Recorder.new()
+    let reader = owner.share()
+    defer reader.close()
+    provide { Context.Local, Subscriber.Silent } {
+        let creator = owner.shared_span(site(.Info, "sort", "run"), [
+            field("count", .Unsigned(0)), field("ready", .Empty),
+        ])
+        let id = creator.id()
+        let writer = creator.share()
+        let worker = creator.share()
+        creator.close()
+        owner.close()
+        assert id.is_some() && writer.id() == id && worker.id() == id
+        assert reader.snapshot().len() == 1
+        let updated = try writer.record("count", .Unsigned(7))
+        assert updated.is_ok()
+        let rejected = try writer.record_all([field("count", .Unsigned(8)), field("absent", .Empty)])
+        if rejected is .Err(e) { assert e.key == "absent" } else { assert false }
+        worker.in_scope() {
+            assert Context.current() == id
+            writer.in_scope() {
+                let changed = try writer.record("ready", .Bool(true))
+                assert changed.is_ok()
+            }
+            assert Context.current() == id
+            provide { Context.Local } {
+                assert Context.current().is_none()
+                let failed = try writer.in_scope({ => abort_step()? })
+                assert failed.is_err()
+                assert Context.current().is_none()
+            }
+            assert Context.current() == id
+        }
+        assert Context.current().is_none()
+        writer.close()
+        assert reader.snapshot().len() == 7
+        worker.close()
+    }
+    let rows = reader.drain()
+    assert rows.len() == 8
+    for row in rows { assert row.id == rows[0].id }
+    assert rows[0].action == .Open && rows[0].find("count") is .Some(.Unsigned(0))
+    assert rows[1].action == .Update && rows[1].find("count") is .Some(.Unsigned(7))
+    assert rows[2].action == .Enter && rows[3].action == .Update
+    assert rows[4].action == .Enter && rows[5].action == .Exit
+    assert rows[6].action == .Exit && rows[7].action == .Close
+    assert rows[7].find("count") is .Some(.Unsigned(7))
+    assert rows[7].find("ready") is .Some(.Bool(true))
+}
+
 test "bound task retains its owner and restores a fresh context after failure" {
     let creator = Recorder.new()
     let reader = creator.share()

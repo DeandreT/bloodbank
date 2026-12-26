@@ -180,6 +180,73 @@ parent when the ambient span belongs to a different destination. Each call to
 handle once. `Bound.close()` releases the task's handle and returns its state.
 Serialize polls and cancellation through the task's single owner.
 
+### Route nested work during a poll
+
+Use `Bound.poll_with` when the step needs to send events or open children
+on its task's recorder. The second argument is a borrowed `PollContext` for
+this step. Its `event` and `child` methods default to the current local span
+and also accept `.Root` or `.Explicit(id)`.
+
+```blood
+let owner = venogram.Recorder.new()
+defer owner.close()
+provide { venogram.Context.Local, venogram.Subscriber.Silent } {
+    let task = owner.bind(venogram.site(.Info, "press", "run"), [], 0u64)
+    let ready: Option<u64> = task.poll_with { count, ctx =>
+        count += 1
+        ctx.event(venogram.site(.Debug, "press", "start"), [])
+        let child = ctx.child(venogram.site(.Info, "press", "check"), [])
+        defer child.close()
+        child.in_scope() {
+            ctx.event(venogram.site(.Info, "press", "result"), [
+                venogram.field("aligned", .Bool(true)),
+            ])
+        }
+        .Some(count)
+    }
+    assert ready == .Some(1)
+    let completed = task.close()
+    assert completed == 1
+}
+```
+
+Each poll enters the task once. Yielding, completing or propagating a failure
+restores the caller's local parent. Calls through `ctx` explicitly select the
+recorder. Ordinary events still use their own scoped subscriber. Apply any
+desired filters before sending an explicit recording.
+
+### Share one live span
+
+`Recorder.shared_span` opens a `SharedSpan`. Each `share()` retains the same
+ID, recorder and declared fields. Each handle must be closed once. The last
+release writes a single `Close` with the final values.
+
+```blood
+let recorder = venogram.Recorder.new()
+defer recorder.close()
+provide { venogram.Context.Local } {
+    let run = recorder.shared_span(venogram.site(.Info, "press", "run"), [
+        venogram.field("sheets", .Empty),
+    ])
+    let writer = run.share()
+    let worker = run.share()
+    run.close()
+    let change = try writer.record("sheets", .Unsigned(24))
+    assert change.is_ok()
+    writer.close()
+    let active = worker.in_scope() { venogram.Context.current() }
+    assert active == worker.id()
+    worker.close()
+}
+```
+
+`record_all` validates and applies a batch under the span's mutex. Scope
+bodies run outside that lock. Entering another share while the same ID is
+current uses the existing entry. Give each worker a fresh `Context.Local`
+for independent entries. Shared handles are recorder-specific and remain
+live until the final release. A closed ancestor retained by `LogAdapter`
+only supplies metadata to existing descendants.
+
 ## Send structured events to `std.Log`
 
 Install `Subscriber.Log` under your configured `std.Log` provider. Give each
