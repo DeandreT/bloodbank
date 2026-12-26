@@ -1,0 +1,243 @@
+namespace aliquot
+
+test "reader resumes at the cursor position and preserves the unused destination" {
+    let input = Cursor.chain("~ab", "cde")
+    input.advance(1)?
+    let reader = input.into_reader()
+    let empty = Vec.with_capacity_u8(0)
+    let dst = empty.view_of_mut()
+    assert reader.read(mut dst) == 0
+    assert reader.remaining() == 5
+    let block: [u8; 3] = [9; 3]
+    assert reader.read(mut block) == 3
+    assert std.bytes.eq(block, "abc")
+    assert reader.read(mut block) == 2
+    assert std.bytes.eq(block, "dec")
+    assert reader.read(mut block) == 0
+    assert reader.read(mut block) == 0
+    assert std.bytes.eq(block, "dec")
+    let recovered = reader.into_cursor()
+    assert recovered.position() == 6
+    assert recovered.remaining() == 0
+}
+
+test "short writes preserve the unsent suffix and the original append budget" {
+    let input = Cursor.chain("ab", "cdef")
+    let reader = input.into_reader()
+    let out = Buffer.copy_from("_:")
+    out.advance(1)?
+    out.limit(3)
+    let sink = out.into_writer()
+    assert sink.write("")? == 0
+    assert reader.send_to(mut sink)? == 3
+    assert sink.remaining_mut() == 0
+    assert reader.send_to(mut sink)? == 0
+    assert reader.remaining() == 3
+    let saved = sink.into_buffer()
+    assert std.bytes.eq(saved.view_of(), ":abc")
+    assert saved.remaining_mut() == 0
+    saved.limit(4)
+    assert reader.send_to(mut saved)? == 3
+    assert reader.send_to(mut saved)? == 0
+    assert saved.remaining_mut() == 1
+    assert std.bytes.eq(saved.view_of(), ":abcdef")
+}
+
+test "nested append scopes stop a transfer and allow continuation in the parent" {
+    let input = Cursor.chain("xy", "z12345")
+    let reader = input.into_reader()
+    let out = Buffer.new()
+    out.limit(7)
+    out.with_put_limit(5, { mut outer =>
+        outer.with_put_limit(3, { mut inner =>
+            assert reader.send_with({ src => try inner.write(src) })? == 3
+            assert inner.remaining_mut() == 0
+        })?
+        assert reader.remaining() == 5
+        assert outer.remaining_mut() == 2
+        assert reader.send_with({ src => try outer.write(src) })? == 2
+    })?
+    assert out.remaining_mut() == 2
+    assert reader.send_to(mut out)? == 2
+    assert std.bytes.eq(out.view_of(), "xyz1234")
+    let tail = reader.into_cursor()
+    assert tail.position() == 7
+    assert tail.get_u8()? == '5'
+}
+
+priv struct Gate {
+    priv accepted: Vec<u8>,
+}
+
+impl ByteSink for Gate {
+    fn write_some(mut sink: Self, src: [u8]) -> u64 fails { Error } {
+        if !sink.accepted.is_empty() { fail .Full { requested: src.len(), available: 0 } }
+        sink.accepted.push_bytes(src)
+        src.len()
+    }
+}
+
+test "rejected and overreported runs stay available for another sink" {
+    let c = Cursor.chain("tag", "payload")
+    let reader = c.into_reader()
+    let gate = Gate { accepted: [] }
+    let result = try reader.send_to(mut gate)
+    assert result.is_err()
+    assert std.bytes.eq(gate.accepted, "tag")
+    assert reader.remaining() == 7
+    let invalid = try reader.send_with({ src => .Ok(src.len() + 1) })
+    assert invalid.is_err()
+    assert reader.remaining() == 7
+    let writer = std.bytes.Writer.new()
+    assert reader.send_to(mut writer)? == 7
+    assert std.bytes.eq(writer.view_of(), "payload")
+    assert reader.remaining() == 0
+}
+
+@derive(Copy)
+priv struct OwnedInput {
+    priv data: [u8; 4],
+    priv offset: u64,
+}
+
+priv fn OwnedInput.new(bytes: [u8]) -> OwnedInput {
+    OwnedInput { data: [bytes[0], bytes[1], bytes[2], bytes[3]], offset: 0 }
+}
+
+priv fn OwnedInput.pos(source: OwnedInput) -> u64 { source.offset }
+
+impl ByteSource for OwnedInput {
+    fn read_some(mut source: Self, mut dst: [u8]) -> u64 {
+        let start = source.offset
+        let count = std.num.min(source.data.len() - start, dst.len())
+        for i in 0..count { dst[i] = source.data[start + i] }
+        source.offset += count
+        count
+    }
+}
+
+priv fn standard_pulls(bytes: [u8]) -> ([u64; 4], u64, u64, Buffer) from {} fails { Error } {
+    let source = OwnedInput.new(bytes)
+    let b = Buffer.new()
+    b.limit(3)
+    let w = b.into_writer()
+    let zero = w.pull(mut source, 0)?
+    let before = source.pos()
+    let one = w.pull(mut source, 1)?
+    let rest = w.pull(mut source, std.u64.MAX)?
+    let full = w.pull(mut source, 1)?
+    let after = source.pos()
+    ([zero, one, rest, full], before, after, w.into_buffer())
+}
+
+test "standard input consumes only the initialized prefix the writer can accept" {
+    let raw: [u8; 4] = [0, 255, 2, 3]
+    let (counts, before, after, restored) = standard_pulls(raw)?
+    assert counts[0] == 0
+    assert before == 0
+    assert counts[1] == 1
+    assert counts[2] == 2
+    assert counts[3] == 0
+    assert after == 3
+    assert std.bytes.eq(restored.view_of(), raw[..3])
+    assert restored.remaining_mut() == 0
+}
+
+test "empty runs and EOF do not invoke a sink or commit spare capacity" {
+    let blank = Cursor.chain("", "")
+    let reader = blank.into_reader()
+    let calls: u64 = 0
+    let n = reader.send_with({ src =>
+        calls += 1
+        .Ok(src.len())
+    })?
+    assert n == 0 && calls == 0
+    let b = Buffer.new()
+    b.limit(8)
+    let sink = b.into_writer()
+    assert sink.pull(mut reader, 4)? == 0
+    assert sink.remaining_mut() == 8
+    let part = Cursor.chain("", "ok")
+    assert sink.pull(mut part, 8)? == 2
+    assert sink.remaining_mut() == 6
+    let saved = sink.into_buffer()
+    assert std.bytes.eq(saved.view_of(), "ok")
+}
+
+test "bounded pulls preserve the next run and round trip binary data" {
+    let data = Vec.filled(4097, 255u8)
+    let c = Cursor.from_vec(move data)
+    let reader = c.into_reader()
+    let b = Buffer.new()
+    let sink = b.into_writer()
+    assert sink.pull(mut reader, std.u64.MAX)? == 4096
+    assert reader.remaining() == 1
+    assert sink.pull(mut reader, 20)? == 1
+    assert sink.pull(mut reader, 20)? == 0
+    let saved = sink.into_buffer()
+    assert saved.len() == 4097
+    let final_input = saved.cursor()
+    let replay = final_input.into_reader()
+    let dest = std.bytes.Bytes.new()
+    assert replay.send_to(mut dest)? == 4097
+    assert std.bytes.eq(dest.view_of(), saved.view_of())
+}
+
+@derive(Copy)
+priv struct ExcessSource { value: u8 }
+
+impl ByteSource for ExcessSource {
+    fn read_some(mut source: Self, mut dst: [u8]) -> u64 {
+        if dst.len() > 0 { dst[0] = source.value }
+        dst.len() + 1
+    }
+}
+
+test "a bad source count leaves the buffer and its budget reusable" {
+    let source = ExcessSource { value: 99 }
+    let b = Buffer.copy_from("a")
+    b.limit(2)
+    let sink = b.into_writer()
+    assert (try sink.pull(mut source, 2)).is_err()
+    assert sink.remaining_mut() == 2
+    assert sink.write("bc")? == 2
+    let recovered = sink.into_buffer()
+    assert std.bytes.eq(recovered.view_of(), "abc")
+}
+
+test "consume is bounded by the exposed run even when more bytes follow" {
+    let input = Cursor.chain("ab", "cd")
+    let reader = input.into_reader()
+    let rejected = try BufferedSource.consume(mut reader, 3)
+    match rejected {
+        .Err(.Short { requested, available }) => {
+            assert requested == 3
+            assert available == 2
+        },
+        _ => { assert false },
+    }
+    assert BufferedSource.offset(reader) == 0
+    assert std.bytes.eq(BufferedSource.peek_chunk(reader), "ab")
+    BufferedSource.consume(mut reader, 2)?
+    assert std.bytes.eq(BufferedSource.peek_chunk(reader), "cd")
+    assert (try BufferedSource.consume(mut reader, std.u64.MAX)).is_err()
+    assert BufferedSource.offset(reader) == 2
+    let recovered = reader.into_cursor()
+    assert recovered.get_u16(.Big)? == 0x6364
+}
+
+test "buffered cursor keeps absolute offsets through empty runs and EOF" {
+    let parent = Cursor.chain("", "xyz")
+    parent.advance(1)?
+    let window = parent.take(2)
+    assert BufferedSource.offset(window) == 1
+    assert std.bytes.eq(BufferedSource.peek_chunk(window), "yz")
+    BufferedSource.consume(mut window, 0)?
+    assert BufferedSource.offset(window) == 1
+    BufferedSource.consume(mut window, 2)?
+    assert BufferedSource.peek_chunk(window).len() == 0
+    BufferedSource.consume(mut window, 0)?
+    assert (try BufferedSource.consume(mut window, 1)).is_err()
+    assert BufferedSource.offset(window) == 3
+    assert parent.position() == 1
+}
