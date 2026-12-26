@@ -259,12 +259,72 @@ priv struct RelayFault {
     priv detail: SubmitFault,
 }
 
-@derive(pathotype.Error, pathotype.Convert)
+@deriver(
+    pathotype.derive_constructors,
+    attr_owner: pathotype.Error,
+    outputs: ["fn {T}.from_disconnected", "fn {T}.from_stalled"],
+    uses: [pathotype.Trace, pathotype.Backtrace, pathotype.trace_for],
+)
+priv trait QueueConstructors {}
+
+@derive(pathotype.Error, pathotype.Convert, QueueConstructors)
 priv enum QueueFault {
     @pathotype.Error(message: "queue stalled", convert)
     Stalled { source: RelayFault, trace: Backtrace },
     @pathotype.Error(message: "no route", convert)
     Disconnected(LostLink),
+}
+
+@derive(pathotype.Error, pathotype.Convert, QueueConstructors)
+priv enum ReorderedQueueFault {
+    @pathotype.Error(message: "no route", convert)
+    Disconnected(LostLink),
+    @pathotype.Error(message: "queue stalled")
+    Stalled { @pathotype.Error(convert) source: RelayFault, trace: Backtrace },
+}
+
+test "named constructors consume the same positional source in either order without trace access" {
+    let link = LostLink { address: "station-9" }
+    let first = QueueFault.from_disconnected(link.clone())
+    let second = ReorderedQueueFault.from_disconnected(link.clone())
+    let legacy = ReorderedQueueFault.from_source(link.clone())
+    let a = Error.report(first)
+    let b = Error.report(second)
+    assert a.current.tag == "QueueFault.Disconnected"
+    assert b.current.tag == "ReorderedQueueFault.Disconnected"
+    assert a.chain(": ") == "no route: lost link station-9"
+    assert b.chain(": ") == a.chain(": ")
+    assert b == Error.report(legacy)
+    let .Disconnected(left) = first else { fail NotFound {} }
+    let .Disconnected(right) = second else { fail NotFound {} }
+    assert left == link
+    assert right == link
+}
+
+test "reordered named trace constructors forward the existing capture and preserve typed causes" {
+    provide { std.sys.Clock.Test, CountingTrace } {
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1 })
+        let inner = SubmitFault.from_source(BadToken { slot: 18, token: "blocked" })
+        let relay = RelayFault.from_source(move inner)
+        let first = QueueFault.from_stalled(relay.clone())
+        let second = ReorderedQueueFault.from_stalled(relay.clone())
+        let legacy = QueueFault.from_source(relay.clone())
+        let tagged = ReorderedQueueFault.from_cause(.Stalled { cause: relay })
+        let a = Error.report(first)
+        let b = Error.report(second)
+        assert a == Error.report(legacy)
+        assert b == Error.report(tagged)
+        assert a.current.tag == "QueueFault.Stalled"
+        assert b.current.tag == "ReorderedQueueFault.Stalled"
+        assert a.chain(": ") == b.chain(": ")
+        let .Stalled { source: left, trace: trace_a } = first else { fail NotFound {} }
+        let .Stalled { source: right, trace: trace_b } = second else { fail NotFound {} }
+        assert left.detail.source.slot == 18
+        assert right.detail.source == left.detail.source
+        assert trace_a.sites[0] == "capture 0"
+        assert trace_a == trace_b
+        assert std.sys.Clock.Test.reading() == 1
+    }
 }
 
 /// Each capture advances the test clock by exactly one tick.

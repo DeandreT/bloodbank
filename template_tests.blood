@@ -61,6 +61,63 @@ test "duplicate conversion rejects repeated named types across separate schema s
     assert field == "Write"
     assert reason.contains("duplicate conversion")
     assert reason.contains("Read")
+    let .Refuse { field: named, reason: why } = derive_constructors(s) else { fail NotFound {} }
+    assert named == field
+    assert why == reason
+}
+
+priv fn constructor_refusal(first: str, second: str) -> str {
+    let target = std.meta.Def { id: 0 }
+    let a = string_field("source", [])
+    let b = string_field("source", [])
+    b.ty = std.meta.Ty { id: 1 }
+    let variants: Vec<std.meta.Variant> = [
+        std.meta.Variant { name: first.clone(), fields: [a], attrs: [flag("convert")] },
+        std.meta.Variant { name: second.clone(), fields: [b], attrs: [flag("convert")] },
+    ]
+    let info = std.meta.DefInfo {
+        name: "Mapping", path: "example.Mapping", generic_path: "", type_args: [],
+        has_origin: false, shape: .Enum { linear: false, variants },
+    }
+    let s = std.meta.Schema {
+        target, trait_def: target, defs: [info], types: [.Str, .Bool],
+        implemented: [], uses: [],
+    }
+    match derive_constructors(s) {
+        .Refuse { field, reason } => "$field: $reason",
+        _ => "",
+    }
+}
+
+test "named constructors reject ambiguous normalized names and reserved dispatch names" {
+    assert entry_name("BadHeader")? == "from_bad_header"
+    let collision = constructor_refusal("BadHeader", "Bad_header")
+    assert collision.starts_with("Bad_header:")
+    assert collision.contains("from_bad_header")
+    assert collision.contains("BadHeader")
+    assert constructor_refusal("Source", "Busy").contains("from_source")
+    assert constructor_refusal("Busy", "Cause").contains("from_cause")
+    assert constructor_refusal("Bad-Name", "Busy").contains("ASCII")
+    assert constructor_refusal("Busy", "Bad_").contains("snake_case")
+}
+
+test "named constructor cannot synthesize a missing context field" {
+    let target = std.meta.Def { id: 0 }
+    let route = std.meta.Variant {
+        name: "Send",
+        fields: [string_field("source", []), string_field("destination", [])],
+        attrs: [flag("convert")],
+    }
+    let info = std.meta.DefInfo {
+        name: "Outbound", path: "example.Outbound", generic_path: "", type_args: [],
+        has_origin: false, shape: .Enum { linear: false, variants: [route] },
+    }
+    let s = std.meta.Schema {
+        target, trait_def: target, defs: [info], types: [.Str], implemented: [], uses: [],
+    }
+    let .Refuse { field, reason } = derive_constructors(s) else { fail NotFound {} }
+    assert field == "destination"
+    assert reason.contains("conversion only supplies the source")
 }
 
 test "hexadecimal widths are bounded and validate names" {

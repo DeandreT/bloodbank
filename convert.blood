@@ -136,6 +136,68 @@ priv fn constructor(
     }
 }
 
+priv fn entry_name(variant: str) -> str fails { std.meta.Refused } {
+    let suffix = std.text.camel_case(variant, '_')
+    if suffix.is_empty() || !std.text.is_ascii_lower(suffix.byte(0))
+        || suffix.ends_with("_") || suffix.contains("__")
+    {
+        fail refuse(variant, "expected a variant that yields a snake_case constructor name")
+    }
+    for i in 0..suffix.len() {
+        let c = suffix.byte(i)
+        if c != '_' && !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) {
+            fail refuse(variant, "constructor names use ASCII letters, digits and underscores")
+        }
+    }
+    let name = "from_$suffix"
+    if name == "from_source" || name == "from_cause" {
+        fail refuse(variant, "`$name` is reserved by pathotype.Convert")
+    }
+    name
+}
+
+/// A local marker trait declares `fn {T}.from_<variant>` outputs in lexical
+/// order, with `attr_owner: pathotype.Error`. Each function consumes the
+/// corresponding source and needs only that variant's trace service.
+@budget(max_steps: 4000000)
+pub fn derive_constructors(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let info = std.meta.def_info(s, s.target)
+        if !(info.shape is .Enum { .. }) {
+            fail refuse(info.name, "named source constructors require an enum")
+        }
+        let choices = selections(s)?
+        let names: Vec<str> = []
+        let indices: Map<str, u64> = Map.new()
+        for i in 0..choices.len() {
+            let variant = choices[i].variant
+            let name = entry_name(variant)?
+            if indices.get_cloned(name) is .Some(previous) {
+                fail refuse(variant, "`$name` also selects ${choices[previous].variant}")
+            }
+            indices.insert(name.clone(), i)
+            names.push(move name)
+        }
+        // The order of the declared outputs is independent of the source enum.
+        names.sort()
+        let b = std.meta.builder(s)
+        let items: Vec<std.meta.Item> = []
+        for name in names {
+            let .Some(i) = indices.get_cloned(name) else {
+                fail refuse(info.name, "no source mapping for `$name`")
+            }
+            let choice = choices[i]
+            let arg = std.meta.param(mut b, 0)
+            let body = construct(mut b, s, choice, arg)?
+            items.push(constructor(mut b, s, "${info.name}.$name", choice.field.ty, body, !choice.capture.is_empty())?)
+        }
+        std.meta.items(b, items)
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
 @budget(max_steps: 4000000)
 pub fn derive_convert(s: std.meta.Schema) -> std.meta.DerivePlan {
     try {

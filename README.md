@@ -137,6 +137,11 @@ constructor for each marked variant. `T.from_cause` consumes that choice.
 Marking the same source type twice fails derivation and identifies both
 variants. Unmarked variants may reuse any type.
 
+For direct calls that stay stable when variants move, opt in with a local
+marker trait. Blood requires generated function names in the marker's
+`outputs`. List one per `convert` variant in alphabetical order. The same
+marker can serve several enums with the same set of constructor names.
+
 ```blood
 @derive(pathotype.Error)
 @pathotype.Error(message: "desk {name} closed")
@@ -144,7 +149,15 @@ pub struct DeskClosed {
     pub name: str,
 }
 
-@derive(pathotype.Error, pathotype.Convert)
+@deriver(
+    pathotype.derive_constructors,
+    attr_owner: pathotype.Error,
+    outputs: ["fn {T}.from_desk", "fn {T}.from_seat"],
+    uses: [pathotype.Trace, pathotype.Backtrace, pathotype.trace_for],
+)
+priv trait TicketConstructors {}
+
+@derive(pathotype.Error, pathotype.Convert, TicketConstructors)
 pub enum TicketFault {
     @pathotype.Error(message: "seat unavailable", convert)
     Seat(Occupied),
@@ -161,7 +174,26 @@ test "choose a cause and recover its fields" {
     let .Desk { source } = second else { fail NotFound {} }
     assert source.name == "north"
 }
+
+test "construct directly from each source" {
+    let cause = DeskClosed { name: "east" }
+    let desk = TicketFault.from_desk(move cause)
+    assert pathotype.display(desk) == "desk east closed"
+    let seat = TicketFault.from_seat(Occupied { seat: 7 })
+    let .Seat(inner) = seat else { fail NotFound {} }
+    assert inner.seat == 7
+}
 ```
+
+`derive_constructors` emits `from_` followed by the variant name in
+`std.text.camel_case(name, '_')` form. For example, `BadSeat` yields
+`from_bad_seat`. The suffix must start with a lowercase ASCII letter and
+contain only lowercase ASCII letters, digits and single separating underscores.
+Duplicate names, `from_source`, `from_cause`, and duplicate source types
+fail derivation. Keep the marker's output list in sync when adding or
+renaming marked variants. Each direct function takes ownership of its
+source and needs `pathotype.Trace` only if its own variant has a required
+trace. Leave the marker off for the standard `Convert` API alone.
 
 `T.from_source(move cause)` accepts the first marked source in declaration
 order. Use `from_cause` to make the selection independent of variant order.
