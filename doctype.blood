@@ -82,7 +82,7 @@ priv fn read_doctype(mut e: Event, opts: Options) fails { Error } {
     let i = begin
     while i < s.len() && !space(s.byte(i)) && s.byte(i) != '[' { i += 1 }
     if i - begin > opts.name_bytes { fail Error { at: e.start + begin, fault: .Limit } }
-    let q = s[begin..i]
+    let q = s[begin..i].clone()
     if !xml_name(q) { fail Error { at: e.start + begin, fault: .Doctype } }
     e.name = split_name(q, e.start + begin, opts)?
     i = skip_space(s, i)
