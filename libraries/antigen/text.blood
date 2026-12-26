@@ -42,7 +42,7 @@ priv fn digit(b: u8) -> u8 fails { Error } {
 }
 
 /// Validate the complete input before decoding; no UTF-8 slicing.
-pub fn parse_ascii(data: [u8]) -> Id fails { Error } {
+priv fn parse_body(data: [u8], strict_prefix: bool) -> Id fails { Error } {
     let n = data.len()
     let at: u64 = 0
     if n == 38 {
@@ -50,7 +50,8 @@ pub fn parse_ascii(data: [u8]) -> Id fails { Error } {
         at = 1
     } else if n == 45 {
         for i in 0..9 {
-            if data[i] != PREFIX[i] { fail .Wrapper }
+            let b = if strict_prefix { data[i] } else { std.text.ascii_lower(data[i]) }
+            if b != PREFIX[i] { fail .Wrapper }
         }
         at = 9
     } else if n != 32 && n != 36 {
@@ -70,7 +71,12 @@ pub fn parse_ascii(data: [u8]) -> Id fails { Error } {
     Id.from_bytes(raw)
 }
 
+pub fn parse_ascii(data: [u8]) -> Id fails { Error } { parse_body(data, false)? }
 pub fn parse(s: str) -> Id fails { Error } { parse_ascii(s)? }
+
+/// Require the lowercase URN prefix while accepting either case for hex digits.
+pub fn parse_ascii_strict(data: [u8]) -> Id fails { Error } { parse_body(data, true)? }
+pub fn parse_strict(s: str) -> Id fails { Error } { parse_ascii_strict(s)? }
 
 impl std.Json for Id {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {

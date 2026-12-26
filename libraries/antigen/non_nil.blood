@@ -1,0 +1,52 @@
+namespace antigen
+
+/// An identifier with at least one bit set. Every version and variant is allowed.
+@derive(Copy, Eq, Ord, Hash)
+pub struct NonNil { priv value: Id }
+
+pub fn NonNil.new(value: Id) -> NonNil fails { Error } {
+    if value.is_nil() { fail .Nil }
+    NonNil { value }
+}
+
+pub fn NonNil.id(x: NonNil) -> Id { x.value }
+pub fn NonNil.bytes(x: NonNil) -> [u8; 16] { x.value.bytes() }
+pub fn NonNil.compact(x: NonNil) -> Compact { x.value.compact() }
+pub fn NonNil.as_text(x: NonNil, form: Format) -> Text { x.value.as_text(form) }
+
+pub fn NonNil.parse(s: str) -> NonNil fails { Error } {
+    NonNil.new(parse_ascii(s)?)?
+}
+
+/// The reader supplies exactly one unframed field. Preserve syntax and length
+/// failures before applying the nonzero constraint.
+pub fn Encoding.decode_non_nil(mode: Encoding, data: [u8]) -> NonNil fails { Error } {
+    NonNil.new(mode.decode(data)?)?
+}
+
+pub fn NonNil.write_field<W: FieldWriter>(x: NonNil, mut w: W) {
+    x.value.write_field(mut w)
+}
+
+impl std.Show for NonNil {
+    fn show(x: Self, mut s: str) { s.push(x.value.text()) }
+}
+
+impl std.Json for NonNil {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> NonNil fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let value: Id = std.Json.from_json(bytes, mut at)?
+        NonNil.new(value) catch {
+            _err => fail std.json.Bad { at: start, field: .None, expected: "nonzero identifier", found: .Str },
+        }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> NonNil fails { std.json.Bad } {
+        std.Json.from_json(bytes, mut at)?
+    }
+    fn absent() -> NonNil fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "nonzero identifier", found: .Missing }
+    }
+}

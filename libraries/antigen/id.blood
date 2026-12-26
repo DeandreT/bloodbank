@@ -14,7 +14,7 @@ pub enum Variant { Ncs, Rfc, Microsoft, Future }
 pub enum Version { Nil, Time, Dce, Md5, Random, Sha1, Reordered, Unix, Custom, Max }
 
 @derive(Copy, Eq, Show)
-pub enum Error { Length, Wrapper, Separator, Digit, Timestamp, Sequence, Exhausted }
+pub enum Error { Length, Wrapper, Separator, Digit, Timestamp, Sequence, Exhausted, Nil }
 
 pub fn Id.nil() -> Id { Id { hi: 0, lo: 0 } }
 pub fn Id.max() -> Id { Id { hi: std.u64.MAX, lo: std.u64.MAX } }
