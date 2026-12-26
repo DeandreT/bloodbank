@@ -148,4 +148,20 @@ pub fn Engine.encode(e: Engine, src: [u8]) -> str {
     text
 }
 
+/// A lazy text argument. Keep the input and engine alive while using it.
+pub struct Display {
+    priv engine: view Engine
+    priv bytes: [u8]
+}
+
+pub fn Engine.display(e: view Engine, src: [u8]) -> Display from { e, src } {
+    Display { engine: e, bytes: src }
+}
+
+impl std.Show for Display {
+    fn show(x: Self, mut s: str) {
+        x.engine.append_encoded(x.bytes, mut s)
+    }
+}
+
 priv fn value(e: Engine, b: u8) -> u8 { e.alphabet.values[b.to_u64()] }

@@ -93,6 +93,8 @@ test "write into caller storage" {
 `OutputTooSmall`. Encoding checks capacity first. Decoding may have written
 complete triples before a failure. `append_encoded` extends a `str` and
 `append_decoded` extends a `Vec<u8>` without clearing its prefix.
+If the destination must stay intact on malformed input, use `decode` and
+commit its returned bytes only after success.
 
 `DecodeError.InvalidByte` identifies a byte outside the alphabet or the first
 misplaced `=`. `InvalidLastSymbol` identifies nonzero discarded bits. Both
@@ -145,3 +147,56 @@ Custom `Output.send` implementations return `Some(n)` for a written prefix,
 The writer retries interruptions. Zero progress and impossible counts raise
 `WriteError.WriteZero` and `WriteError.InvalidCount`. The provider's `flush`
 operation should handle transient interruptions internally.
+
+## Own the destination
+
+`with_sink` takes ownership of a `ByteSink`. The built-in `std.bytes.Bytes`
+sink collects output in memory. It can already contain a prefix.
+
+```blood
+test "recover the buffer after the final group" {
+    let buffer = std.bytes.Bytes.new()
+    buffer.push_str("a:")
+    let w = globin.standard().with_sink(move buffer)
+    w.write_all("f")?
+    w.flush()?
+    w.finish()?
+    let done = globin.Encoder.into_sink(move w)
+    assert done.to_str()? == "a:Zg=="
+}
+```
+
+`Encoder.write` and `write_all` follow the same partial-write rules as
+`Writer`. A sink implements `send` and `flush` with `std.sys.IoError`.
+`send` returns `Some(n)` for a positive accepted prefix or `None` for a
+retryable interruption. An error must accept no bytes in that attempt.
+Return a `WouldBlock` error if the caller needs to wait before retrying.
+`flush` must handle interruptions internally and propagate any failure.
+
+After `finish` begins, only another `finish` or `into_sink` is valid.
+Retry `finish` after transient failure, including a failed final flush.
+The stream tracks each accepted prefix. `into_sink` performs no writes:
+early extraction abandons pending bytes. Dropping the adapter also skips
+finalization. Always check `finish` when you need the complete output.
+
+For a custom alphabet, use `with_sink` on the configured engine. To supply
+your own group encoder, implement `globin.GroupEncoder` and construct
+`globin.Encoder.new(move codec, move sink)`. Each `encode_group` receives
+one to three input bytes and four writable bytes. Fill and return four
+bytes for a triple. For a shorter final group, return the input length plus
+one or pad to four. The adapter checks the count; the codec owns symbol
+selection and padding. This extension applies to streaming encoding only.
+
+## Format on demand
+
+`display` borrows both the engine and input. Its `std.Show` implementation
+appends directly to the formatting destination, one group at a time.
+
+```blood
+test "embed an encoded value" {
+    let e = globin.standard()
+    let bytes = std.bytes.of_str("f")
+    let shown = e.display(bytes)
+    assert "a:$shown" == "a:Zg=="
+}
+```
