@@ -1,0 +1,153 @@
+namespace intima
+
+test "interrupted waits charge elapsed time to the original absolute deadline" {
+    provide { std.sys.Clock.Test } {
+        let timeouts: Vec<i32> = []
+        let count = count_until(9500000) { ms =>
+            timeouts.push(ms)
+            std.sys.Clock.TestControl.advance(std.time.Duration { ns: 4000000 })
+            if timeouts.len() <= 3 {
+                .Err(std.os.Errno { code: std.os.EINTR })
+            } else {
+                .Ok(0)
+            }
+        }?
+        assert count == 0
+        assert timeouts.len() == 4
+        assert timeouts[0] == 10
+        assert timeouts[1] == 6
+        assert timeouts[2] == 2
+        assert timeouts[3] == 0
+    }
+}
+
+test "set wait propagates permanent errors and bounds interrupted zero-time probes" {
+    provide { std.sys.Clock.Fixed } {
+        let attempts: u64 = 0
+        let failed = try count_until(1000000) { _ms =>
+            attempts += 1
+            .Err(std.os.Errno { code: std.os.EINVAL })
+        }
+        assert failed is .Err(e) && e.code == std.os.EINVAL
+        assert attempts == 1
+        let expired = try count_until(0) { _ms =>
+            attempts += 1
+            if attempts == 2 { .Err(std.os.Errno { code: std.os.EINTR }) } else { .Ok(0) }
+        }
+        assert expired is .Err(e) && e.code == std.os.EINTR
+        assert attempts == 2
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "one poll observes the second pair beyond sixteen entries and preserves indices" {
+    provide { Unix, std.os.Libc, std.sys.Clock.Live } {
+        let (first, first_peer) = socket_pair(.No)?
+        defer std.os.close_quiet(move first)
+        defer std.os.close_quiet(move first_peer)
+        let (second, second_peer) = socket_pair(.No)?
+        defer std.os.close_quiet(move second)
+        defer std.os.close_quiet(move second_peer)
+        let idle = Watch { fd: first.borrow(), interest: .Read }
+        let active = Watch { fd: second.borrow(), interest: .Read }
+        let watches: [Watch; 17] = [idle; 17]
+        watches[16] = active
+        assert poll_set(watches, 0)?.is_empty()
+        assert poll_set(watches[0..0], 0)?.is_empty()
+        let invalid_timeout = try poll_set(watches, -2)
+        assert invalid_timeout is .Err(e) && e.code == std.os.EINVAL
+        assert send(second_peer, "s")? == 1
+        let ready = wait_set_until(watches, std.sys.Clock.now() + 100000000)?
+        assert ready.len() == 1
+        assert ready[0].index == 16
+        assert ready[0].ready.readable
+        assert !ready[0].ready.error
+        assert !ready[0].ready.invalid
+        let both: [Watch; 2] = [idle, active]
+        assert send(first_peer, "f")? == 1
+        let events = wait_set_until(both, 0)?
+        assert events.len() == 2
+        assert events[0].index == 0
+        assert events[1].index == 1
+        let duplicates = poll_set(watches, 0)?
+        assert duplicates.len() == 17
+        for i in 0..duplicates.len() {
+            assert duplicates[i].index == i
+            assert duplicates[i].ready.readable
+        }
+        let byte: [u8; 1] = [0]
+        assert receive(first, mut byte)? == 1
+        assert byte[0] == 102
+        assert receive(second, mut byte)? == 1
+        assert byte[0] == 115
+        assert poll_set(both, 0)?.is_empty()
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "empty native polls support a timer deadline and an immediate probe" {
+    provide { Unix, std.sys.Clock.Live } {
+        let empty: Vec<Watch> = []
+        assert poll_set(empty, 0)?.is_empty()
+        assert wait_set_until(empty, 0)?.is_empty()
+        let deadline = std.sys.Clock.now() + 2000000
+        assert wait_set_until(empty, deadline)?.is_empty()
+        assert std.sys.Clock.now() >= deadline
+        let indefinite = try poll_set(empty, -1)
+        assert indefinite is .Err(e) && e.code == std.os.EINVAL
+        let invalid_timeout = try poll_set(empty, -2)
+        assert invalid_timeout is .Err(e) && e.code == std.os.EINVAL
+    }
+}
+
+test "timer interruption consumes elapsed time and expires without events" {
+    provide { std.sys.Clock.Test } {
+        let empty: Vec<Watch> = []
+        let entries = poll_buffer(empty)?
+        assert entries.is_empty()
+        let waits: Vec<i32> = []
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 17000000 })
+        let deadline = std.sys.Clock.now() + 10000000
+        let count = count_until(deadline) { ms =>
+            waits.push(ms)
+            if waits.len() == 1 {
+                std.sys.Clock.TestControl.advance(std.time.Duration { ns: 4000000 })
+                .Err(std.os.Errno { code: std.os.EINTR })
+            } else {
+                std.sys.Clock.TestControl.advance(std.time.Duration { ns: ms.to_i64() * 1000000 })
+                .Ok(0)
+            }
+        }?
+        assert waits.len() == 2
+        assert waits[0] == 10
+        assert waits[1] == 6
+        assert std.sys.Clock.now() == deadline
+        assert count == 0
+        assert collect_events(entries, count).is_empty()
+    }
+}
+
+test "timer retry preserves a permanent errno and probes an expired deadline once" {
+    provide { std.sys.Clock.Test } {
+        let attempts: u64 = 0
+        let result = try count_until(5000000) { _ms =>
+            attempts += 1
+            if attempts == 1 {
+                std.sys.Clock.TestControl.advance(std.time.Duration { ns: 2000000 })
+                .Err(std.os.Errno { code: std.os.EINTR })
+            } else {
+                .Err(std.os.Errno { code: std.os.EAGAIN })
+            }
+        }
+        assert result is .Err(e) && e.code == std.os.EAGAIN
+        assert attempts == 2
+        let probes: Vec<i32> = []
+        let count = count_until(1000000) { ms =>
+            probes.push(ms)
+            .Ok(0)
+        }?
+        assert count == 0
+        assert probes.len() == 1
+        assert probes[0] == 0
+    }
+}

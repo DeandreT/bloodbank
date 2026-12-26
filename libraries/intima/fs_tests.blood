@@ -1,0 +1,236 @@
+namespace intima
+
+test "entry names reject traversal and embedded terminators" {
+    let names: Vec<str> = ["", ".", "..", "/abs", "a/b", "child/", "../escape"]
+    for name in names {
+        let result = try check_name(name)
+        assert result is .Err(e) && e.code == std.os.EINVAL
+    }
+    let nul: [u8; 3] = [97, 0, 98]
+    let rejected = try check_name(nul)
+    assert rejected.is_err()
+    check_name("...")?
+    check_name(".profile")?
+    let raw: [u8; 2] = [255, 1]
+    check_name(raw)?
+}
+
+test "creation and platform flags preserve access and reject conflicting modes" {
+    let options = Open { access: .ReadWrite, creation: .Exclusive, append: true, nonblocking: true }
+    let flags = options.flags()?
+    assert (flags & std.os.O_RDWR) != 0
+    assert (flags & std.os.O_CLOEXEC) != 0
+    assert (flags & std.os.O_CREAT) != 0
+    assert (flags & std.os.O_EXCL) != 0
+    assert (flags & std.os.O_APPEND) != 0
+    assert (flags & std.os.O_NONBLOCK) != 0
+    assert (flags & std.os.o_nofollow()) != 0
+    let dir = Open { directory: true, follow: .Yes }
+    assert (dir.flags()? & std.os.o_directory()) != 0
+    assert (dir.flags()? & std.os.o_nofollow()) == 0
+    let invalid_options: Vec<Open> = [
+        Open { truncate: true }, Open { append: true }, Open { mode: 4096 },
+        Open { directory: true, access: .Write }, Open { directory: true, creation: .Create },
+    ]
+    for bad in invalid_options {
+        let result = try bad.flags()
+        assert result.is_err()
+    }
+}
+
+priv fn open_error(parent: std.os.DirFd, name: [u8], options: Open) -> i32 needs { std.os.Libc } {
+    let result = try open_at(parent, name, options)
+    match move result {
+        .Ok(fd) => {
+            std.os.close_quiet(move fd)
+            0
+        },
+        .Err(e) => e.code,
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "renamed directory stays pinned and positional IO leaves the offset alone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let fixture = std.r#test.TempDir.with_prefix("intima-fd")?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let root = directory(fixture.path(), .No)?
+        defer std.os.DirFd.close_quiet(move root)
+        mkdir_at(root, "first", 448)?
+        let child = directory_at(root, "first", .No)?
+        defer std.os.DirFd.close_quiet(move child)
+        rename_at(root, "first", root, "second")?
+        let options = Open { access: .ReadWrite, creation: .Exclusive }
+        let fd = open_at(child, "sample", options)?
+        defer std.os.close_quiet(move fd)
+        write_all(fd.borrow(), "beacon")?
+        assert open_error(child, "sample", options) == std.os.EEXIST
+        assert open_error(child, "../sample", options) == std.os.EINVAL
+        assert open_error(child, "sample", Open { directory: true }) == std.os.ENOTDIR
+        assert write_at(fd.borrow(), "B", 0)? == 1
+        let buf: [u8; 8] = [0; 8]
+        assert read_at(fd.borrow(), mut buf, 0)? == 6
+        assert buf[0] == 66
+        assert seek(fd, 0, .Current)? == 6
+        assert read(fd.borrow(), mut buf)? == 0
+        assert seek(fd, -2, .End)? == 4
+        assert read(fd.borrow(), mut buf)? == 2
+        let bad = try read_at(fd.borrow(), mut buf, std.u64.MAX)
+        assert bad.is_err()
+        let st = metadata(fd.borrow())?
+        assert st.kind is .Regular
+        assert st.len == 6
+        assert metadata_at(child, "sample", .No)?.inode == st.inode
+        assert metadata(child.borrow())?.kind is .Directory
+        let listing = names(child)?
+        assert listing.len() == 1
+        assert listing[0] == std.bytes.of_str("sample")
+        assert names(child)?.len() == 1
+        let position = {
+            let other = duplicate(fd.borrow())?
+            defer std.os.close_quiet(move other)
+            seek(other, 1, .Start)?
+        }
+        assert position == 1
+        assert seek(fd, 0, .Current)? == 1
+        unlink_at(child, "sample", .Entry)?
+        assert metadata(fd.borrow())?.links == 0
+        assert open_error(child, "sample", Open {}) == std.os.ENOENT
+        unlink_at(root, "second", .EmptyDirectory)?
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "symbolic links require explicit follow and unlink removes the entry" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let fixture = std.r#test.TempDir.with_prefix("intima-link")?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let root = directory(fixture.path(), .No)?
+        defer std.os.DirFd.close_quiet(move root)
+        let file = open_at(root, "data", Open { access: .Write, creation: .Exclusive })?
+        close(move file)?
+        std.os.symlinkat("data", root, "alias")?
+        assert metadata_at(root, "alias", .No)?.kind is .Symlink
+        assert metadata_at(root, "alias", .Yes)?.kind is .Regular
+        assert open_error(root, "alias", Open {}) != 0
+        let followed = open_at(root, "alias", Open { follow: .Yes })?
+        close(move followed)?
+        unlink_at(root, "alias", .Entry)?
+        assert metadata_at(root, "data", .No)?.kind is .Regular
+    }
+}
+
+@target(os: "linux")
+test "fifo creation is relative and refuses an occupied name" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, Unix } {
+        let fixture = std.r#test.TempDir.with_prefix("intima-fifo")?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let root = directory(fixture.path(), .No)?
+        defer std.os.DirFd.close_quiet(move root)
+        fifo_at(root, "inbox", 384)?
+        assert metadata_at(root, "inbox", .No)?.kind is .Fifo
+        let duplicate = try fifo_at(root, "inbox", 384)
+        assert duplicate is .Err(e) && e.code == std.os.EEXIST
+        let reader = open_at(root, "inbox", Open { nonblocking: true })?
+        close(move reader)?
+        unlink_at(root, "inbox", .Entry)?
+    }
+}
+
+@target(os: "linux")
+test "raw names survive enumeration and append descriptors reject positional writes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let fixture = std.r#test.TempDir.with_prefix("intima-bytes")?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let root = directory(fixture.path(), .No)?
+        defer std.os.DirFd.close_quiet(move root)
+        let leaf: Vec<u8> = [97, 255, 98]
+        let options = Open { access: .Write, creation: .Exclusive, append: true }
+        let fd = open_at(root, leaf, options)?
+        defer std.os.close_quiet(move fd)
+        write_all(fd.borrow(), "one")?
+        let result = try write_at(fd.borrow(), "two", 0)
+        assert result is .Err(e) && e.code == std.os.EINVAL
+        assert metadata(fd.borrow())?.len == 3
+        let listing = names(root)?
+        assert listing.len() == 1
+        assert listing[0] == leaf
+        unlink_at(root, leaf, .Entry)?
+    }
+}
+
+priv fn compete(src: std.os.DirFd, leaf: str, dst: std.os.DirFd) -> i32 needs { Unix } {
+    match try rename_noreplace_at(src, leaf, dst, "chosen") {
+        .Ok(_) => 0,
+        .Err(e) => e.code,
+    }
+}
+
+@target(os: "linux")
+test "concurrent create-only moves retain the losing file and publish exactly one winner" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, Unix, std.tasks.PoolTasks } {
+        let fixture = std.r#test.TempDir.with_prefix("intima-compete")?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let root = directory(fixture.path(), .No)?
+        defer std.os.DirFd.close_quiet(move root)
+        mkdir_at(root, "stage", 448)?
+        let stage = directory_at(root, "stage", .No)?
+        defer std.os.DirFd.close_quiet(move stage)
+        std.sys.write_text(fixture.join("stage/red")?, "first payload")?
+        std.sys.write_text(fixture.join("stage/blue")?, "second payload")?
+        let red = metadata_at(stage, "red", .No)?
+        let blue = metadata_at(stage, "blue", .No)?
+        let (a, b) = scope {
+            let left = fork { compete(stage, "red", root) }
+            let right = fork { compete(stage, "blue", root) }
+            let first = std.tasks.Task.join_ok(move left)
+            let second = std.tasks.Task.join_ok(move right)
+            (first, second)
+        }
+        assert (a == 0 && b == std.os.EEXIST) || (a == std.os.EEXIST && b == 0)
+        let published = metadata_at(root, "chosen", .No)?
+        let payload = std.sys.Fs.read_text(fixture.join("chosen")?)?
+        if a == 0 {
+            assert published.inode == red.inode
+            assert payload == "first payload"
+            assert open_error(stage, "red", Open {}) == std.os.ENOENT
+            assert metadata_at(stage, "blue", .No)?.inode == blue.inode
+            assert std.sys.Fs.read_text(fixture.join("stage/blue")?)? == "second payload"
+        } else {
+            assert published.inode == blue.inode
+            assert payload == "second payload"
+            assert open_error(stage, "blue", Open {}) == std.os.ENOENT
+            assert metadata_at(stage, "red", .No)?.inode == red.inode
+            assert std.sys.Fs.read_text(fixture.join("stage/red")?)? == "first payload"
+        }
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "create-only move preserves an existing destination and its source" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, Unix } {
+        let fixture = std.r#test.TempDir.with_prefix("intima-occupied")?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let root = directory(fixture.path(), .No)?
+        defer std.os.DirFd.close_quiet(move root)
+        std.sys.write_text(fixture.join("source")?, "candidate")?
+        std.sys.write_text(fixture.join("chosen")?, "existing")?
+        let source = metadata_at(root, "source", .No)?
+        let chosen = metadata_at(root, "chosen", .No)?
+        let expected = if std.os.target() is .Linux { std.os.EEXIST } else { std.os.ENOSYS }
+        assert compete(root, "source", root) == expected
+        assert metadata_at(root, "source", .No)?.inode == source.inode
+        assert metadata_at(root, "chosen", .No)?.inode == chosen.inode
+        assert std.sys.Fs.read_text(fixture.join("source")?)? == "candidate"
+        assert std.sys.Fs.read_text(fixture.join("chosen")?)? == "existing"
+        if std.os.target() is .Linux {
+            std.os.symlinkat("missing", root, "alias")?
+            let collision = try rename_noreplace_at(root, "source", root, "alias")
+            assert collision is .Err(e) && e.code == std.os.EEXIST
+            assert metadata_at(root, "alias", .No)?.kind is .Symlink
+            let invalid_name = try rename_noreplace_at(root, "source", root, "./nested")
+            assert invalid_name is .Err(e) && e.code == std.os.EINVAL
+            assert metadata_at(root, "source", .No)?.inode == source.inode
+        }
+    }
+}

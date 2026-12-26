@@ -1,0 +1,86 @@
+namespace intima
+
+test "interruption retries until the first success" (seed: u64) {
+    let calls: u64 = 0
+    let before_success = 1 + seed % 8
+    let value = retry<u64>() {
+        calls += 1
+        if calls <= before_success {
+            .Err(std.os.Errno { code: std.os.EINTR })
+        } else {
+            .Ok(73)
+        }
+    }?
+    assert value == 73
+    assert calls == before_success + 1
+}
+
+test "retry leaves invalid argument and would-block errors intact" {
+    let codes: Vec<i32> = [std.os.EINVAL, std.os.EAGAIN, std.os.EIO]
+    for code in codes {
+        let calls: u64 = 0
+        let result = try retry<u64>() {
+            calls += 1
+            if calls == 1 { .Err(std.os.Errno { code }) } else { .Ok(0) }
+        }
+        assert result is .Err(e) && e.code == code
+        assert calls == 1
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "ownership passes through a scope and the peer reaches EOF after release" {
+    provide { std.os.Libc, std.sys.Clock.Fixed } {
+        let (writer, reader) = socket_pair(.No)?
+        defer std.os.close_quiet(move reader)
+        let initial = try wait_until(reader.borrow(), .Read, 0)
+        let sent = with_fd<u64>(move writer) { borrowed =>
+            try write(borrowed, "x")
+        }?
+        assert initial is .Ok(.None)
+        assert sent == 1
+        let state = poll(reader.borrow(), .Read, 100)?
+        assert state is .Some(r) && r.readable
+        let buf: [u8; 2] = [0; 2]
+        assert receive(reader, mut buf)? == 1
+        assert buf[0] == 120
+        assert receive(reader, mut buf)? == 0
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "body failure still releases the only writer" {
+    provide { std.os.Libc } {
+        let (writer, reader) = socket_pair(.No)?
+        defer std.os.close_quiet(move reader)
+        let result = try with_fd<u64>(move writer) { _fd =>
+            .Err(std.os.Errno { code: std.os.EINVAL })
+        }
+        assert result is .Err(e) && e.code == std.os.EINVAL
+        let buf: [u8; 1] = [0]
+        assert receive(reader, mut buf)? == 0
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "poll distinguishes idle, writable, readable and invalid timeout" {
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let (left, right) = socket_pair(.No)?
+        defer std.os.close_quiet(move left)
+        defer std.os.close_quiet(move right)
+        let bad = try poll(left.borrow(), .Read, -2)
+        assert bad is .Err(e) && e.code == std.os.EINVAL
+        assert poll(left.borrow(), .Read, 0)?.is_none()
+        let initial = poll(left.borrow(), .Both, 0)?
+        assert initial is .Some(r) && r.writable && !r.readable
+        let data: [u8; 1] = [0]
+        let idle = try receive(left, mut data)
+        assert idle is .Err(e) && e.code == std.os.EAGAIN
+        assert send(right, "q")? == 1
+        let deadline = std.sys.Clock.now() + 100000000
+        let arrived = wait_until(left.borrow(), .Read, deadline)?
+        assert arrived is .Some(r) && r.readable && !r.invalid
+        assert receive(left, mut data)? == 1
+        assert data[0] == 113
+    }
+}
