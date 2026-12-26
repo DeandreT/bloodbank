@@ -1,0 +1,40 @@
+namespace cannula
+
+pub const ST_RDONLY: u64 = 1
+pub const ST_NOSUID: u64 = 2
+pub const ST_NODEV: u64 = 4
+pub const ST_NOEXEC: u64 = 8
+
+/// Standard prefix of Linux statvfs. Block counts use f_frsize bytes each.
+@repr(C)
+pub struct StatVfs {
+    pub f_bsize: u64 = 0
+    pub f_frsize: u64 = 0
+    pub f_blocks: u64 = 0
+    pub f_bfree: u64 = 0
+    pub f_bavail: u64 = 0
+    pub f_files: u64 = 0
+    pub f_ffree: u64 = 0
+    pub f_favail: u64 = 0
+    pub f_fsid: u64 = 0
+    pub f_flag: u64 = 0
+    pub f_namemax: u64 = 0
+}
+
+priv fn block_bytes(unit: u64, count: u64) -> u64 fails { std.os.Errno } {
+    if unit == 0 { fail std.os.Errno { code: EINVAL } }
+    if count > std.u64.MAX / unit { fail std.os.Errno { code: EOVERFLOW } }
+    count * unit
+}
+
+pub fn StatVfs.total_bytes(v: StatVfs) -> u64 fails { std.os.Errno } {
+    block_bytes(v.f_frsize, v.f_blocks)?
+}
+
+pub fn StatVfs.free_bytes(v: StatVfs) -> u64 fails { std.os.Errno } {
+    block_bytes(v.f_frsize, v.f_bfree)?
+}
+
+pub fn StatVfs.available_bytes(v: StatVfs) -> u64 fails { std.os.Errno } {
+    block_bytes(v.f_frsize, v.f_bavail)?
+}

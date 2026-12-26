@@ -11,6 +11,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -42,6 +43,8 @@ FIELD(struct stat, st_atim, 72);
 FIELD(struct stat, st_mtim, 88);
 FIELD(struct stat, st_ctim, 104);
 SHAPE(struct pollfd, 8, 4);
+SHAPE(nfds_t, 8, 8);
+FIELD(struct pollfd, fd, 0);
 FIELD(struct pollfd, events, 4);
 FIELD(struct pollfd, revents, 6);
 SHAPE(struct timespec, 16, 8);
@@ -57,8 +60,58 @@ _Static_assert(EAGAIN == 11 && EWOULDBLOCK == EAGAIN && EINTR == 4, "errno");
 _Static_assert(O_NONBLOCK == 2048 && O_CLOEXEC == 524288 && O_PATH == 2097152, "open");
 _Static_assert(F_DUPFD_CLOEXEC == 1030 && F_GETFL == 3 && F_SETFD == 2, "fcntl");
 _Static_assert(POLLIN == 1 && POLLHUP == 16 && POLLNVAL == 32, "poll");
+_Static_assert(POLLPRI == 2 && POLLOUT == 4 && POLLERR == 8 && POLLRDHUP == 8192, "events");
+_Static_assert(ST_RDONLY == 1 && ST_NOSUID == 2 && ST_NODEV == 4 && ST_NOEXEC == 8, "mount flags");
 _Static_assert(RLIMIT_NOFILE == 7 && RLIM_INFINITY == UINT64_MAX, "limits");
 _Static_assert(SOCK_NONBLOCK == O_NONBLOCK && SOCK_CLOEXEC == O_CLOEXEC, "socket");
+
+// Only the eleven standard fields cross the boundary. The trailing extension
+// and spare words vary by system header revision.
+SHAPE(struct statvfs, 112, 8);
+#define VFS_FIELD(F, N) \
+    FIELD(struct statvfs, F, N); \
+    _Static_assert(_Generic(((struct statvfs *)0)->F, uint64_t: 1, default: 0), #F)
+VFS_FIELD(f_bsize, 0);
+VFS_FIELD(f_frsize, 8);
+VFS_FIELD(f_blocks, 16);
+VFS_FIELD(f_bfree, 24);
+VFS_FIELD(f_bavail, 32);
+VFS_FIELD(f_files, 40);
+VFS_FIELD(f_ffree, 48);
+VFS_FIELD(f_favail, 56);
+VFS_FIELD(f_fsid, 64);
+VFS_FIELD(f_flag, 72);
+VFS_FIELD(f_namemax, 80);
+
+static int read_volume(int fd, struct statvfs *v, void *out) {
+    if (fstatvfs(fd, v) < 0) return -1;
+    memcpy(out, v, offsetof(struct statvfs, f_namemax) + sizeof v->f_namemax);
+    return 0;
+}
+
+int cannula_volume(int fd, void *out) {
+    struct statvfs v = {0};
+    return read_volume(fd, &v, out);
+}
+
+// Compare the byte layout with named fields from exactly the same snapshot.
+int cannula_volume_counts(int fd, void *out, uint64_t *unit, uint64_t *total, uint64_t *available) {
+    struct statvfs v = {0};
+    if (read_volume(fd, &v, out) < 0) return -1;
+    *unit = v.f_frsize;
+    *total = v.f_blocks;
+    *available = v.f_bavail;
+    return 0;
+}
+
+int cannula_poll(struct pollfd *items, size_t count, int timeout_ms) {
+    // Linux accepts an unsigned int count even though nfds_t is wider.
+    if (count > UINT32_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    return poll(items, count, timeout_ms);
+}
 
 int cannula_pipe(int flags, int *reader, int *writer) {
     int ends[2];

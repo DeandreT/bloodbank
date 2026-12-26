@@ -1,0 +1,57 @@
+namespace cannula
+
+@target(os: "linux")
+test "directory volume agrees with the native header and preserves ownership" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, Native } {
+        let dir = std.r#test.TempDir.with_prefix("volume")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fd = open(dir.path(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW, 0)?
+        defer std.os.close_quiet(move fd)
+        let v = fstatvfs(fd.borrow())?
+        let sample = StatVfs {}
+        let (unit, total, available) = volume_counts(fd.borrow(), mut sample)?
+        assert std.mem.size_of<StatVfs>() == 88
+        assert std.mem.align_of<StatVfs>() == 8
+        assert v.f_bsize > 0 && unit > 0
+        assert sample.f_frsize == unit && sample.f_blocks == total
+        assert sample.f_bavail == available
+        assert v.f_frsize == unit
+        assert v.f_blocks == total
+        assert v.total_bytes()? / unit == total
+        // The two calls can straddle allocations on the same filesystem.
+        assert available <= total
+        assert v.f_bavail <= v.f_bfree && v.f_bfree <= total
+        assert v.available_bytes()? / unit == v.f_bavail
+        assert v.free_bytes()? / unit == v.f_bfree
+        assert fstat(fd)?.file_type() == S_IFDIR
+    }
+}
+
+test "fragment units and reserved blocks stay distinct above 32 bits" {
+    let v = StatVfs {
+        f_bsize: 65536, f_frsize: 512, f_blocks: 4294967297,
+        f_bfree: 1000, f_bavail: 999, f_flag: ST_RDONLY | ST_NOEXEC,
+    }
+    assert v.total_bytes()? == 2199023256064
+    assert v.free_bytes()? == 512000
+    assert v.available_bytes()? == 511488
+    assert (v.f_flag & ST_NOEXEC) != 0
+    assert (v.f_flag & ST_NOSUID) == 0
+}
+
+test "byte conversion rejects a missing unit and the first overflowing product" {
+    let v = StatVfs { f_frsize: 2, f_blocks: std.u64.MAX / 2 + 1, f_bfree: std.u64.MAX / 2 }
+    assert v.free_bytes()? == std.u64.MAX - 1
+    assert v.available_bytes()? == 0
+    let overflow = try {
+        v.total_bytes()?
+        0i32
+    } catch { std.os.Errno { code } => code }
+    assert overflow == EOVERFLOW
+    let invalid = StatVfs { f_bsize: 4096, f_frsize: 0 }
+    let missing = try {
+        invalid.available_bytes()?
+        0i32
+    } catch { std.os.Errno { code } => code }
+    assert missing == EINVAL
+}

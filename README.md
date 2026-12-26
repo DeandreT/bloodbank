@@ -1,14 +1,15 @@
 # cannula
 
 Linux x86-64 LP64 bindings for Blood 0.0.23. Use linear `std.os.Fd` owners for
-files, pipes and sockets. Calls that borrow a descriptor leave it open. Errors
-carry the native number in `std.os.Errno.code`.
+files, pipes and sockets. Calls that borrow a descriptor leave it open. Native
+errors carry the number in `std.os.Errno.code`. Child waits use `std.sys.IoError`.
 
 The package builds a small C11 bridge against Linux system headers. It requires
 the GNU userspace ABI, including `memfd_create`. Grant the dependency
 `allow_ffi: true` and declare `ffi: Ffi {}` in an application that provides
 `std.os.Libc`. Provide `cannula.Native` for pipe creation, descriptor metadata,
-pending signals, process identity, limits, clocks and anonymous files.
+volume statistics, variable-length polling, pending signals, process identity,
+limits, clocks and anonymous files.
 
 ## Wait for a pipe
 
@@ -43,6 +44,23 @@ Writes to a closed pipe can raise `SIGPIPE`. For sockets use `std.os.send`
 to suppress that signal, `std.os.recv` to read and `shutdown` to finish one
 direction. `socket_pair(true)` creates two nonblocking local stream endpoints.
 
+### Poll a variable number of entries
+
+```blood
+pub fn ready(mut entries: Vec<std.os.PollFd>) -> i32 needs { cannula.Native } fails { std.os.Errno } {
+    let count = entries.len()
+    cannula.poll_range(mut entries, 0, count, 0)?
+}
+```
+
+`poll_range` takes a start index, count and timeout in milliseconds. It rejects
+out-of-bounds ranges with `EINVAL` before touching any entry. With an existing
+mutable slice use `poll_slice(mut entries, timeout_ms)` directly. Both submit
+the selected entries in one call. On success inspect each `revents`; the return
+value counts entries with events, including duplicates. A negative descriptor
+is ignored. Keep every referenced descriptor open throughout the call. Linux
+can reject a count above `RLIMIT_NOFILE`. An empty range still honors the timeout.
+
 ## Inspect a process
 
 ```blood
@@ -58,6 +76,50 @@ pub fn inspect() -> (i32, u64, i64) needs { cannula.Native } fails { std.os.Errn
 and flags without installing a handler. `sigpending` takes a snapshot.
 `SigSet` edits affect local storage only, with bit numbers 1 through 64.
 The wrappers are for ordinary execution outside signal handlers.
+
+## Collect an owned child
+
+```blood
+pub fn finish(move raw: std.sys.IoChild) -> cannula.WaitStatus
+    needs { std.sys.Process } fails { std.sys.IoError }
+{
+    let child = cannula.Child.take(move raw)
+    cannula.Child.close(move child)?
+}
+```
+
+Pass a fresh `std.sys.spawn_io` handle from your own task. Provide
+`std.sys.SystemProcess` at the application boundary with the `.Process`
+capability. `Child.take` closes the input pipe. `child.try_wait()?` returns
+`Pending` immediately if still running. `child.wait_within(ns)?` can also
+return `Pending` on timeout or scope cancellation. It buffers captured output;
+use null streams for status-only jobs with unbounded output. A nonblocking
+probe alone cannot drain a full pipe.
+
+The first completed wait reports `Exited(code)`, `Signaled(number)` or
+`Unknown`. Later probes report `Reaped`. Always consume the handle: `close`
+discards output, waits and returns any unreported status, or `Reaped` after an
+earlier report. Set a command timeout to bound this wait. Probe errors leave
+the handle owned; use `Child.abort(move child)` for failure cleanup. Aborting
+can terminate the owned process group. A consuming close handles its own
+cleanup on error. No operation accepts a PID.
+
+## Read filesystem capacity
+
+```blood
+pub fn capacity(fd: std.os.Fd) -> (u64, u64) needs { cannula.Native } fails { std.os.Errno } {
+    let v = cannula.fstatvfs(fd.borrow())?
+    (v.total_bytes()?, v.available_bytes()?)
+}
+```
+
+`StatVfs` contains the eleven standard unsigned 64-bit fields through
+`f_namemax` (88 bytes). The bridge uses a full native record internally.
+`f_bsize` gives the preferred transfer size; `f_frsize` is the byte unit for
+`f_blocks`, `f_bfree` and `f_bavail`. `free_bytes()` includes reserved blocks,
+while `available_bytes()` uses the unprivileged count. All three byte helpers
+fail with `EINVAL` for a zero unit or `EOVERFLOW` for a product beyond `u64`.
+Free space can change between queries.
 
 ## Inspect and map a file
 
@@ -94,5 +156,6 @@ bridge. The constants describe this target only. The API limits variadic
 operations to specific argument shapes and omits arbitrary device requests,
 signal installation, limit changes and writable raw mappings.
 
-Run `blood test --engine native` on the supported target. The fixtures use
-anonymous descriptors and local socket pairs, with no external network peer.
+Run `blood test --engine native` on the supported target. Fixtures use a
+private temporary directory, anonymous descriptors, local socket pairs and
+short-lived `/bin/sh` children with empty environments and null streams.
