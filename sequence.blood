@@ -1,0 +1,54 @@
+namespace antigen
+
+/// One node and one sequence budget shared by v1 and v6 callers.
+pub struct Sequence {
+    priv node: u64,
+    priv initial: u16,
+    priv cursor: Box<Cursor>,
+}
+
+@derive(Copy)
+priv struct Cursor {
+    priv peak: u64,
+    priv used: u16,
+}
+
+pub fn Sequence.new(node: u64, initial: u16 = 0) -> Sequence fails { Error } {
+    if node > 0xffffffffffff || initial > 0x3fff { fail .Sequence }
+    Sequence { node, initial, cursor: Box.new(Cursor { peak: 0, used: 0 }) }
+}
+
+/// Seed the sequence from the caller's entropy service.
+pub fn Sequence.random(node: u64) -> Sequence needs { std.sys.Random } fails { Error, std.os.Errno } {
+    if node > 0xffffffffffff { fail Error.Sequence }
+    let bytes = std.sys.Random.bytes(2)?
+    if bytes.len() != 2 { fail std.os.Errno { code: std.os.EIO } }
+    Sequence.new(node, std.bytes.load_u16_be(bytes, 0) & 0x3fff)?
+}
+
+/// Only a new high-water mark permits sequence reuse. Returning from a
+/// rollback to an already visited tick must not restart the sequence.
+priv fn reserve(mut q: Sequence, ticks: u64) -> Gregorian fails { Error } {
+    let state = q.cursor.get()
+    if ticks > state.peak {
+        state.peak = ticks
+        state.used = 0
+    }
+    if state.used == 0x4000 { fail .Exhausted }
+    let sequence = (q.initial + state.used) & 0x3fff
+    state.used += 1
+    q.cursor.set(state)
+    Gregorian { ticks, sequence, node: q.node }
+}
+
+/// Validate and truncate the supplied instant before touching the cursor.
+pub fn Sequence.at(mut q: Sequence, instant: Timestamp) -> Gregorian fails { Error } {
+    let stamp = instant.gregorian(0, q.node)?
+    reserve(mut q, stamp.ticks)?
+}
+
+/// Read the clock once. A single stamp can feed both layouts for one event.
+pub fn Sequence.now(mut q: Sequence) -> Gregorian needs { std.sys.Clock } fails { Error } {
+    let stamp = Gregorian.now(0, q.node)
+    reserve(mut q, stamp.ticks)?
+}

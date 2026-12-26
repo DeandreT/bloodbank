@@ -77,11 +77,8 @@ impl std.Json for Id {
         std.json.put_str(mut out, mut at, x.text())
     }
     fn from_json(bytes: [u8], mut at: u64) -> Id fails { std.json.Bad } {
-        let start = std.json.skip_ws(bytes, at)
-        let s = std.json.get_str(bytes, mut at)?
-        parse(s) catch {
-            _err => fail std.json.Bad { at: start, field: .None, expected: "identifier", found: .Str },
-        }
+        let field: Text = std.Json.from_json(bytes, mut at)?
+        field.id
     }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Id fails { std.json.Bad } {
         std.Json.from_json(bytes, mut at)?

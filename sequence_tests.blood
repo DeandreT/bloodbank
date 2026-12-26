@@ -1,0 +1,71 @@
+namespace antigen
+
+test "one event shares RFC clock fields across both layouts" {
+    let q = Sequence.new(0x9f6bdeced846, 0x33c8)?
+    let instant = Timestamp { seconds: 1645557742, nanos: 0 }
+    let stamp = q.at(instant)?
+    assert v1(stamp)?.text() == "c232ab00-9414-11ec-b3c8-9f6bdeced846"
+    assert v6(stamp)?.text() == "1ec9414c-232a-6b00-b3c8-9f6bdeced846"
+    assert q.at(instant)?.sequence == 0x33c9
+}
+
+test "repeat rollback and revisit preserve measured time without reusing a sequence" {
+    let q = Sequence.new(0x021122334455, 0x3fff)?
+    let t = Timestamp { seconds: 45, nanos: 300 }
+    let same = Timestamp { seconds: 45, nanos: 399 }
+    let earlier = Timestamp { seconds: -1, nanos: 999999900 }
+    let a = q.at(t)?
+    let b = q.at(same)?
+    let c = q.at(earlier)?
+    let d = q.at(t)?
+    assert a.sequence == 0x3fff && b.sequence == 0
+    assert c.sequence == 1 && d.sequence == 2
+    assert a.node == c.node && c.node == d.node
+    assert v1(a)? != v1(b)? && v1(b)? != v1(d)?
+    assert v6(a)? != v6(d)?
+    assert v1(b)?.timestamp() == .Some(t)
+    assert v6(c)?.timestamp() == .Some(earlier)
+    assert v6(d)?.timestamp() == .Some(t)
+}
+
+test "invalid instants cannot consume sequence numbers" {
+    assert (try Sequence.new(0x1000000000000)).err() == .Some(.Sequence)
+    assert (try Sequence.new(1, 0x4000)).err() == .Some(.Sequence)
+    let q = Sequence.new(0)?
+    let epoch = Timestamp { seconds: -12219292800, nanos: 0 }
+    let bad = Timestamp { seconds: 0, nanos: 1000000000 }
+    let late = Timestamp { seconds: 103072857660, nanos: 684697600 }
+    assert q.at(epoch)?.ticks == 0
+    assert (try q.at(bad)).err() == .Some(.Timestamp)
+    assert (try q.at(late)).err() == .Some(.Timestamp)
+    assert q.at(epoch)?.sequence == 1
+    let last = Timestamp { seconds: 103072857660, nanos: 684697599 }
+    assert q.at(last)?.ticks == 0x0fffffffffffffff
+}
+
+test "exhaustion persists until the clock exceeds its previous peak" {
+    let q = Sequence.new(42, 17)?
+    let t = Timestamp { seconds: 1, nanos: 0 }
+    for i in 0..16384 {
+        let stamp = q.at(t)?
+        assert stamp.sequence.to_u64() == ((17 + i) & 0x3fff)
+    }
+    let earlier = Timestamp { seconds: 0, nanos: 0 }
+    assert (try q.at(t)).err() == .Some(.Exhausted)
+    assert (try q.at(earlier)).err() == .Some(.Exhausted)
+    let later = Timestamp { seconds: 1, nanos: 100 }
+    assert q.at(later)?.sequence == 17
+}
+
+test "host-backed context reads the supplied clock and random seed" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let q = Sequence.random(11)?
+        let seed = std.sys.Random.bytes(2)?
+        let a = q.now()?
+        let b = q.now()?
+        assert a.ticks == 122192928000000000
+        assert a.sequence == (std.bytes.load_u16_be(seed, 0) & 0x3fff)
+        assert b.sequence == ((a.sequence + 1) & 0x3fff)
+        assert a.node == 11 && b.node == 11
+    }
+}

@@ -17,6 +17,14 @@ test "entropy failure leaves the generator untouched" {
             std.os.Errno { code } => code == std.os.EIO,
         }
         assert failed_v4
+        let failed_seed = try {
+            let _ = Sequence.random(3)?
+            false
+        } catch {
+            std.os.Errno { code } => code == std.os.EIO,
+            _ => ?,
+        }
+        assert failed_seed
         let failed = try {
             let _ = g.next()?
             false

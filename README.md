@@ -28,6 +28,35 @@ Mixed endian reverses the first three fields independently. The last eight bytes
 
 `Id.nil()` and `Id.max()` are the minimum and maximum values. Use `is_nil()`, `is_max()`, `variant()` and `version()` for inspection. `version()` recognizes both sentinels and versions 1–8. `version_num()` always returns the raw four bits, even for unassigned versions.
 
+## Records and field encodings
+
+Use `Id` directly in a record with `@derive(std.Json)`. For a field that retains its text layout, use `antigen.Text`. Decoding validates the same four forms as `parse`. Re-encoding normalizes hex digits to lowercase.
+
+```blood
+let id = antigen.Id { hi: 0x0001020304050607, lo: 0x08090a0b0c0d0e0f }
+let label = id.as_text(.Braced)
+let json = std.json.encode(label)
+assert json == "\"{00010203-0405-0607-0809-0a0b0c0d0e0f}\""
+assert std.json.decode<antigen.Text>(json)? == label
+assert std.json.decode<antigen.Id>(json)? == id
+
+let fixed = id.compact()
+assert fixed.data[0] == 0 && fixed.data[15] == 15
+assert antigen.Compact.from_slice(fixed.data)?.id() == id
+```
+
+Implement `antigen.FieldWriter` on an in-memory encoder and call `value.write_field(mut writer)`. The encoder supplies `human_readable`, `string_field`, `byte_field` and `fixed_field`. The following table shows which operation the adapter selects:
+
+| Field type | Readable writer | Binary writer |
+| --- | --- | --- |
+| `Id` | `string_field`, lowercase hyphenated | `byte_field`, length-delimited 16-byte payload |
+| `Text` | `string_field`, selected form | `string_field`, selected form |
+| `Compact` | `fixed_field`, array of 16 octets | `fixed_field`, exactly 16 octets without a length prefix |
+
+The writer adds tags, quoting and length framing. A binary record with a one-byte length uses 17 bytes for an `Id` field and 16 for a `Compact` field. Both payloads use network order. `Compact.data` is an owned `[u8; 16]`. The writer interface buffers fields in memory; finish fallible I/O separately.
+
+The reader checks the token type and framing first. Pass only the unquoted string contents to `antigen.Encoding.Readable.decode(data)?`, the declared byte payload to `antigen.Encoding.Binary.decode(data)?`, or the fixed array to `antigen.Encoding.Fixed.decode(data)?`. Both binary paths reject any size other than 16. The adapter never guesses a representation from the payload. See [field_tests.blood](field_tests.blood) for a record writer and byte-level examples.
+
 ## Generate
 
 ```blood
@@ -64,6 +93,23 @@ assert ordered.gregorian() == .Some(stamp)
 assert instant.millis()? == 1712345678123
 ```
 
-`v1` and `v6` accept a `Gregorian` with 60-bit ticks since 1582-10-15, a 14-bit sequence and a 48-bit node. `Gregorian.now(sequence, node)` reads the clock; callers manage the sequence for repeated readings and clock rollback. Invalid ticks fail with `.Timestamp`; invalid sequence or node values fail with `.Sequence`.
+`v1` and `v6` accept a `Gregorian` with 60-bit ticks since 1582-10-15, a 14-bit sequence and a 48-bit node. `Gregorian.now(sequence, node)` reads the clock with an explicit caller-managed sequence. Invalid ticks fail with `.Timestamp`; invalid sequence or node values fail with `.Sequence`.
+
+For repeated generation, keep one `Sequence` per node and pass it by `mut` to producers. Call `at` once per event with a supplied timestamp, or `now()` to read `std.sys.Clock`. Share a stamp across layouts only when both describe the same event.
+
+```blood
+let stream = antigen.Sequence.new(0x021122334455, 7)?
+let t = antigen.Timestamp { seconds: 42, nanos: 800 }
+let event = stream.at(t)?
+let first = antigen.v1(event)?
+let ordered = antigen.v6(event)?
+assert first.gregorian() == ordered.gregorian()
+let second = antigen.v1(stream.at(t)?)?
+assert first != second
+```
+
+`Sequence.new(node)` starts at zero. `Sequence.random(node)?` draws the initial 14 bits from `std.sys.Random` and propagates entropy failures. Each new highest tick starts a fresh budget of 16,384 distinct sequence numbers, cycling from the initial value. Equal or earlier readings spend that budget while retaining their measured ticks. After exhaustion, `.Exhausted` persists until a reading exceeds the previous peak. Invalid timestamps leave the cursor unchanged.
+
+The context tracks one peak, so long rollbacks can exhaust the budget even across multiple earlier ticks. Clock rollback can also reverse sort order. Keep one owner: cloning or restarting a context can repeat identifiers. Processes and independent contexts must coordinate node assignments separately.
 
 `timestamp()` extracts Unix seconds and fractional nanoseconds for versions 1, 6 and 7. The first two truncate to 100 ns and the last to milliseconds. Other versions return `.None`. `gregorian()` exposes node and sequence on versions 1 and 6. `unix_ms()` reads the version 7 time field directly.
