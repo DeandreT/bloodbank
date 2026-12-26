@@ -96,9 +96,70 @@ nanoseconds and outcome on close.
 `.Json` emits one object per record, without ANSI. `current` includes `span`;
 `ancestors` includes the complete visible `spans` array. Both default to true.
 Event values appear under `fields`; `flatten` moves them to the top level.
-Repeated keys keep their last value. Metadata names are reserved when
-flattening, `message` belongs to the event and `name` belongs to each span.
-Nonfinite floats become JSON null.
+Repeated application keys keep their last value. Nonfinite floats become JSON
+null. The event message and span name keep their original keys. User attributes
+that would occupy those keys gain one leading `~`, as do existing chains of
+`~` ending in those keys. For example `message`, `~message` and `~~message`
+become `~message`, `~~message` and `~~~message`. `~other` stays unchanged.
+
+| Placement | Reserved keys |
+| --- | --- |
+| `.Nested` (inside `fields`) | `message` |
+| `.Flat` (top level) | `message`, `level`, `timestamp`, `target`, `span`, `spans`, `trace_id`, `span_id`, `thread_id` |
+| `.Span` (inside each span) | `name` |
+
+The mapping stays stable when optional metadata is hidden. Use `json_key`
+to look up a user field or `attribute_key` to decode a key in the appropriate
+object. The latter returns `.None` for reserved metadata. For example, given
+`std.Log.info("sample", [.Str("message", "observed"), .Uint("~message", 7)])`,
+the nested `fields` object contains:
+
+```json
+{"message":"sample","~message":"observed","~~message":7}
+```
+
+## Structured observations and explicit roots
+
+Use `Observed` in place of `Subscriber` to inspect each selected destination
+before formatting. The observer runs after filtering and outside the registry
+mutex. It receives the original attribute keys and the visible span path.
+`Attribute.encoded()` returns a JSON scalar. Treat observers as trusted:
+formatting switches such as `current` and `ancestors` only affect rendered
+text. Avoid logging recursively through the same provider.
+
+```blood
+pub layer Audit: auscult.Observer needs { std.sys.Stdio } {
+    fn observe(channel: str, event: auscult.Event) {
+        if event.lifecycle {
+            std.sys.Stdio.eprintln("$channel: ${event.message}")
+        }
+    }
+}
+```
+
+Provide `Audit` and `auscult.Observed(registry, .Ambient)` alongside
+`auscult.Console` and `std.sys.Host`. Enable `lifecycle` for the destinations
+that should receive `enter` and `close`. `record` updates later snapshots;
+there is no separate update callback. Each event uses one policy snapshot,
+even if an observer reloads it before the next destination runs.
+
+For producers that supply their own ancestry, provide
+`auscult.Ignore, auscult.Observed(registry, .Root)` to skip callbacks and
+disable implicit parenting. A missing context means root for both events and
+spans in this mode. Pass `span.context()` explicitly to attach a child:
+
+```blood
+pub fn dispatch() needs { std.Log } {
+    let span = std.Log.span("job")
+    defer std.log.Span.end(move span)
+    std.Log.info("scheduler")
+    std.Log.log(.Info, "queue", "started", [], span.context())
+}
+```
+
+With `.Root`, only `started` belongs to `job`. `.Ambient` keeps the usual
+job-local fallback. Both modes honor explicit contexts. Registry lookup and
+`scope()` retain their existing job-local semantics.
 
 ## Writers and tests
 

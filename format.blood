@@ -56,15 +56,15 @@ pub struct Frame {
     pub fields: Vec<Attribute>,
 }
 
-priv struct Event {
-    level: std.log.Level,
-    target: str,
-    message: str,
-    fields: Vec<Attribute>,
-    context: Option<std.log.SpanContext>,
-    scope: Vec<Frame>,
-    time: std.time.Timestamp,
-    lifecycle: bool,
+pub struct Event {
+    pub level: std.log.Level,
+    pub target: str,
+    pub message: str,
+    pub fields: Vec<Attribute>,
+    pub context: Option<std.log.SpanContext>,
+    pub scope: Vec<Frame>,
+    pub time: std.time.Timestamp,
+    pub lifecycle: bool,
 }
 
 priv fn member(mut out: str, key: str, value: str) {
@@ -79,17 +79,40 @@ priv fn reserved(key: str) -> bool {
         key == "spans" || key == "trace_id" || key == "span_id" || key == "thread_id"
 }
 
-priv fn attributes(mut out: str, fields: Vec<Attribute>, protected_key: str, flat: bool) {
+@derive(Copy, Eq)
+pub enum Placement { Nested, Flat, Span }
+
+// Shift only chains that terminate in a reserved key. Other keys stay byte-for-byte intact.
+priv fn collides(key: str, placement: Placement) -> bool {
+    let start: u64 = 0
+    while start < key.len() && key.byte(start) == '~' { start += 1 }
+    let base = key[start..key.len()]
+    if placement == .Span { return base == "name" }
+    base == "message" || (placement == .Flat && reserved(base))
+}
+
+/// Map an application attribute to the key used by its JSON object.
+pub fn json_key(key: str, placement: Placement) -> str {
+    if collides(key, placement) { "~$key" } else { key.clone() }
+}
+
+/// Return the original attribute key, or None for a metadata member.
+pub fn attribute_key(key: str, placement: Placement) -> Option<str> {
+    if !collides(key, placement) { return .Some(key.clone()) }
+    if !key.starts_with("~") { return .None }
+    .Some(key[1..key.len()].clone())
+}
+
+priv fn attributes(mut out: str, fields: Vec<Attribute>, placement: Placement) {
     for attr in fields {
-        if attr.key == protected_key || (flat && reserved(attr.key)) { continue }
-        member(mut out, attr.key, attr.json)
+        member(mut out, json_key(attr.key, placement), attr.json)
     }
 }
 
 priv fn frame_json(frame: Frame) -> str {
     let out = "{"
     member(mut out, "name", std.json.encode(frame.name))
-    attributes(mut out, frame.fields, "name", false)
+    attributes(mut out, frame.fields, .Span)
     out.push("}")
     out
 }
@@ -108,11 +131,11 @@ priv fn json_line(fmt: Format, event: Event) -> str {
     }
     if fmt.flatten {
         member(mut out, "message", std.json.encode(event.message))
-        attributes(mut out, event.fields, "message", true)
+        attributes(mut out, event.fields, .Flat)
     } else {
         let fields = "{"
         member(mut fields, "message", std.json.encode(event.message))
-        attributes(mut fields, event.fields, "message", false)
+        attributes(mut fields, event.fields, .Nested)
         fields.push("}")
         member(mut out, "fields", fields)
     }

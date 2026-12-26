@@ -157,8 +157,10 @@ priv fn interested(config: Config, level: std.log.Level, target: str) -> bool {
 
 pub struct Delivery { pub channel: str, pub text: str }
 
-priv fn render(config: Config, event: Event) -> Vec<Delivery> {
-    let result: Vec<Delivery> = []
+priv struct Pending { channel: str, format: Format, event: Event }
+
+priv fn select_outputs(config: Config, event: Event) -> Vec<Pending> {
+    let result: Vec<Pending> = []
     if !accepts(config.filter, event.level, event.target, event.fields, event.scope) { return result }
     for output in config.outputs {
         if event.lifecycle && !output.format.lifecycle { continue }
@@ -172,31 +174,39 @@ priv fn render(config: Config, event: Event) -> Vec<Delivery> {
                     visible.scope.push(frame.clone())
                 }
             }
-            result.push(Delivery { channel: output.channel.clone(), text: line(output.format, visible) })
+            result.push(Pending { channel: output.channel.clone(), format: output.format, event: visible })
         }
     }
     result
 }
 
-priv fn lifecycle(state: State, frame: Frame, msg: str, time: std.time.Timestamp, fields: Vec<Attribute>) -> Vec<Delivery> {
+priv fn lifecycle(state: State, frame: Frame, msg: str, time: std.time.Timestamp, fields: Vec<Attribute>) -> Vec<Pending> {
     let context: Option<std.log.SpanContext> = .Some(frame.context)
     let event = Event {
         level: frame.level, target: frame.target.clone(), message: msg.clone(),
         fields: fields.clone(), context, scope: ancestry(state, context), time, lifecycle: true,
     }
-    render(state.config, event)
+    select_outputs(state.config, event)
 }
 
-priv struct Started { ctx: std.log.SpanContext, parent: Option<std.log.SpanId>, lines: Vec<Delivery> }
+priv struct Started { ctx: std.log.SpanContext, parent: Option<std.log.SpanId>, lines: Vec<Pending> }
+
+@derive(Copy, Eq)
+pub enum ParentMode { Ambient, Root }
+
+priv fn selected_context(state: State, ctx: Option<std.log.SpanContext>, mode: ParentMode) -> Option<std.log.SpanContext> {
+    if mode == .Root { return ctx }
+    resolve(state, ctx)
+}
 
 priv fn begin(mut state: State, level: std.log.Level, target: str, parent: Option<std.log.SpanContext>,
-    name: str, fields: [std.log.Field], time: std.time.Timestamp) -> Option<Started> {
+    name: str, fields: [std.log.Field], time: std.time.Timestamp, mode: ParentMode) -> Option<Started> {
     if !interested(state.config, level, target) { return .None }
     if state.entries.len() >= state.config.max_spans {
         state.dropped += 1
         return .None
     }
-    let actual = resolve(state, parent)
+    let actual = selected_context(state, parent, mode)
     let raw = std.sync.next_unique_id()
     let span_id = std.log.SpanId.from_u64(raw)?
     let trace_id = std.log.TraceId.from_u64s(0, raw)?
@@ -232,7 +242,7 @@ priv fn retire(mut state: State, index: u64) {
 }
 
 priv fn finish(mut state: State, ctx: std.log.SpanContext, status: std.log.SpanStatus,
-    fields: [std.log.Field], time: std.time.Timestamp, elapsed: u64) -> Vec<Delivery> {
+    fields: [std.log.Field], time: std.time.Timestamp, elapsed: u64) -> Vec<Pending> {
     let .Some(i) = locate(state, ctx) else { return [] }
     if !state.entries[i].active { return [] }
     merge_fields(mut state.entries[i].frame.fields, fields)
@@ -244,49 +254,97 @@ priv fn finish(mut state: State, ctx: std.log.SpanContext, status: std.log.SpanS
     lines
 }
 
-priv fn deliver(lines: Vec<Delivery>) needs { Writer } {
-    for item in lines { Writer.write(item.channel, item.text) }
+priv fn deliver(lines: Vec<Pending>) needs { Writer } {
+    for item in lines { Writer.write(item.channel, line(item.format, item.event)) }
+}
+
+priv fn enabled_for(registry: Registry, level: std.log.Level, target: str) -> bool {
+    std.sync.Shared.with_mutex<State, bool>(registry.cell, |mut state: State| -> bool {
+        interested(state.config, level, target)
+    })
+}
+
+priv fn prepare_event(registry: Registry, mode: ParentMode, level: std.log.Level, target: str,
+    ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) -> Vec<Pending> needs { std.sys.Clock } {
+    let time = std.sys.Clock.wall()
+    std.sync.Shared.with_mutex<State, Vec<Pending>>(registry.cell, |mut state: State| -> Vec<Pending> {
+        let context = selected_context(state, ctx, mode)
+        let event = Event {
+            level, target: target.clone(), message: msg.clone(), fields: [],
+            context, scope: ancestry(state, context), time, lifecycle: false,
+        }
+        merge_fields(mut event.fields, fields)
+        select_outputs(state.config, event)
+    })
+}
+
+priv fn prepare_open(registry: Registry, mode: ParentMode, level: std.log.Level, target: str,
+    parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<Started> needs { std.sys.Clock } {
+    let time = std.sys.Clock.wall()
+    std.sync.Shared.with_mutex<State, Option<Started>>(registry.cell, |mut state: State| -> Option<Started> {
+        begin(mut state, level, target, parent, name, fields, time, mode)
+    })
+}
+
+priv fn prepare_close(registry: Registry, move open: std.log.SpanOpen, status: std.log.SpanStatus,
+    fields: [std.log.Field]) -> Vec<Pending> needs { std.sys.Clock } {
+    let (ctx, _, start) = std.log.SpanOpen.into_parts(move open)
+    let time = std.sys.Clock.wall()
+    let now = std.sys.Clock.now()
+    let elapsed = if now > start { now - start } else { 0u64 }
+    std.sync.Shared.with_mutex<State, Vec<Pending>>(registry.cell, |mut state: State| -> Vec<Pending> {
+        finish(mut state, ctx, status, fields, time, elapsed)
+    })
 }
 
 /// Writer callbacks run after releasing the registry mutex.
 pub layer Subscriber(registry: Registry): std.Log needs { Writer, std.sys.Clock } {
-    fn enabled(level: std.log.Level, target: str) -> bool {
-        std.sync.Shared.with_mutex<State, bool>(registry.cell, |mut state: State| -> bool {
-            interested(state.config, level, target)
-        })
-    }
+    fn enabled(level: std.log.Level, target: str) -> bool { enabled_for(registry, level, target) }
     fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
-        let time = std.sys.Clock.wall()
-        let lines = std.sync.Shared.with_mutex<State, Vec<Delivery>>(registry.cell, |mut state: State| -> Vec<Delivery> {
-            let context = resolve(state, ctx)
-            let event = Event {
-                level, target: target.clone(), message: msg.clone(), fields: [],
-                context, scope: ancestry(state, context), time, lifecycle: false,
-            }
-            merge_fields(mut event.fields, fields)
-            render(state.config, event)
-        })
-        deliver(lines)
+        deliver(prepare_event(registry, .Ambient, level, target, ctx, msg, fields))
     }
     fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>,
         name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
-        let time = std.sys.Clock.wall()
         let start = std.sys.Clock.now()
-        let result = std.sync.Shared.with_mutex<State, Option<Started>>(registry.cell, |mut state: State| -> Option<Started> {
-            begin(mut state, level, target, parent, name, fields, time)
-        })
-        let .Some(opened) = result else { return .None }
+        let .Some(opened) = prepare_open(registry, .Ambient, level, target, parent, name, fields) else { return .None }
         deliver(opened.lines)
         .Some(std.log.SpanOpen.new(opened.ctx, opened.parent, start))
     }
     fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
-        let (ctx, _, start) = std.log.SpanOpen.into_parts(move open)
-        let time = std.sys.Clock.wall()
-        let now = std.sys.Clock.now()
-        let elapsed = if now > start { now - start } else { 0u64 }
-        let lines = std.sync.Shared.with_mutex<State, Vec<Delivery>>(registry.cell, |mut state: State| -> Vec<Delivery> {
-            finish(mut state, ctx, status, fields, time, elapsed)
-        })
-        deliver(lines)
+        deliver(prepare_close(registry, move open, status, fields))
+    }
+}
+
+/// Receives the filtered record for each selected destination before formatting.
+pub shareable service Observer {
+    fn observe(channel: str, event: Event);
+}
+
+pub layer Ignore: Observer {
+    fn observe(_channel: str, _event: Event) {}
+}
+
+priv fn notify(lines: Vec<Pending>) needs { Observer, Writer } {
+    for item in lines {
+        Observer.observe(item.channel, item.event)
+        Writer.write(item.channel, line(item.format, item.event))
+    }
+}
+
+/// Explicit contexts always win. Root mode disables implicit job-local parenting.
+pub layer Observed(registry: Registry, mode: ParentMode): std.Log needs { Observer, Writer, std.sys.Clock } {
+    fn enabled(level: std.log.Level, target: str) -> bool { enabled_for(registry, level, target) }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        notify(prepare_event(registry, mode, level, target, ctx, msg, fields))
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>,
+        name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        let start = std.sys.Clock.now()
+        let .Some(opened) = prepare_open(registry, mode, level, target, parent, name, fields) else { return .None }
+        notify(opened.lines)
+        .Some(std.log.SpanOpen.new(opened.ctx, opened.parent, start))
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        notify(prepare_close(registry, move open, status, fields))
     }
 }
