@@ -121,13 +121,26 @@ pub fn pending(a: std.os.Fd, b: std.os.Fd, deadline: u64) -> Vec<intima.Event>
 }
 ```
 
-`poll_set(watches, timeout_ms)` submits one nonempty set to the kernel.
-`-1` waits indefinitely, `0` probes once, and smaller values fail with
-`EINVAL`. An empty result means timeout. Each event has its zero-based `index`
-and `ready` flags; duplicate watches keep their own indices. `wait_set_until`
-uses an absolute monotonic nanosecond deadline, rounds remaining time up to
-milliseconds, and retries interruptions against that deadline. An interrupted
-zero-time probe returns `EINTR`. OS descriptor limits still apply.
+`poll_set(watches, timeout_ms)` makes one kernel call and propagates `EINTR`.
+Zero probes once. Positive timeouts work even after the last watch is removed.
+`-1` waits indefinitely with at least one watch; an indefinite empty wait or
+any smaller timeout fails with `EINVAL`. An empty result means timeout. Each
+event has its zero-based `index` and `ready` flags; duplicate watches keep
+their own indices. OS descriptor limits still apply.
+
+For a timer-only cycle, pass an empty watch list:
+
+```blood
+pub fn pause_until(deadline: u64) needs { intima.Unix, std.sys.Clock } fails { std.os.Errno } {
+    let watches: Vec<intima.Watch> = []
+    let _ = intima.wait_set_until(watches, deadline)?
+}
+```
+
+`wait_set_until` uses an absolute monotonic nanosecond deadline. After `EINTR`
+it subtracts elapsed time and rounds the remaining wait up to milliseconds.
+An expired deadline gets one zero-time probe. If that probe is interrupted,
+`EINTR` reaches the caller. Other errors propagate immediately.
 
 ## Native access
 

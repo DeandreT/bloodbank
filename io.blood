@@ -132,7 +132,7 @@ pub struct Event {
 }
 
 priv fn poll_buffer(watches: [Watch]) -> Vec<std.os.PollFd> fails { std.os.Errno } {
-    if watches.len() == 0 || watches.len() > 2147483647 { fail invalid() }
+    if watches.len() > 2147483647 { fail invalid() }
     let entries: Vec<std.os.PollFd> = Vec.with_capacity(watches.len())
     for watch in watches {
         entries.push(std.os.PollFd {
@@ -154,8 +154,9 @@ priv fn collect_events(entries: [std.os.PollFd], count: i32) -> Vec<Event> {
 }
 
 /// One native poll across all watches. Results preserve input indices, including duplicates.
+/// An empty set waits for a finite timeout or probes once at zero.
 pub fn poll_set(watches: [Watch], timeout_ms: i32) -> Vec<Event> needs { Unix } fails { std.os.Errno } {
-    if timeout_ms < -1 { fail invalid() }
+    if timeout_ms < -1 || (timeout_ms == -1 && watches.len() == 0) { fail invalid() }
     let entries = poll_buffer(watches)?
     let n = poll_entries(mut entries.items.slice_mut(0, watches.len()), timeout_ms)?
     collect_events(entries, n)
@@ -176,7 +177,8 @@ priv fn count_until(deadline: u64, attempt: i32 -> Result<i32, std.os.Errno>) ->
     }
 }
 
-/// Keep one absolute deadline across interruptions. Probe once at expiry.
+/// Keep one absolute deadline across interruptions, even with no watches.
+/// An already expired deadline gets one nonblocking probe.
 pub fn wait_set_until(watches: [Watch], deadline: u64) -> Vec<Event>
     needs { Unix, std.sys.Clock } fails { std.os.Errno } {
     let entries = poll_buffer(watches)?
