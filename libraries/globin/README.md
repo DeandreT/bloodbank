@@ -102,6 +102,83 @@ carry a zero-based byte offset and the original byte. `InvalidLength` counts
 symbols when only one remains in the last group. `InvalidPadding` signals
 a policy mismatch. The decoder skips no whitespace.
 
+### Choose how a slice receives output
+
+`decode_into` uses `BufferPolicy.Groups`. It parses in order and commits
+each complete group only when all its output fits. To allow a validated
+last group to fill the remaining bytes, choose `.BytewiseTail` explicitly:
+
+```blood
+test "keep the first four decoded bytes" {
+    let e = globin.standard()
+    let dst: [u8; 4] = [0; 4]
+    let short = try {
+        let _n = e.decode_into_policy("aWNlZml4", mut dst[0..4], .BytewiseTail)?
+        false
+    } catch {
+        globin.OutputTooSmall {} => true,
+        err => fail err
+    }
+    assert short
+    assert std.text.from_utf8_slice(dst[0..4])? == "icef"
+}
+```
+
+`.BytewiseTail` checks an isolated final non-padding symbol first when the
+input length leaves a remainder of one modulo four. An unknown symbol there
+fails immediately. The decoder then checks capacity for every group before
+the last. Insufficient space at that stage yields `OutputTooSmall` without
+writing or parsing the prefix. Complete 32-symbol blocks in the prefix
+commit eight symbols at a time; the remaining prefix commits by quartet.
+The final group must pass validation before any of its bytes are written.
+If only part fits, the available bytes are written and `OutputTooSmall`
+is returned. No policy rolls back prior writes.
+
+### Supply a decoding strategy
+
+`GroupDecoder` lets callers change the six-bit mapping and validate the
+last partial group. The engine handles padding, group lengths, packing and
+record-relative offsets. `digit` receives each original non-padding byte
+and its offset. Return `None` to reject it; values above 63 are also invalid.
+Use the supplied offset for position-dependent mappings because the
+bytewise policy can inspect the last symbol first.
+
+```blood
+@derive(Copy)
+priv struct ReversePair {}
+
+impl globin.GroupDecoder for ReversePair {
+    fn digit(mut _s: ReversePair, e: globin.Engine, byte: u8, _at: u64) -> Option<u8> {
+        if byte == '/' { return .Some(62) }
+        if byte == '+' { return .Some(63) }
+        e.digit_value(byte)
+    }
+    fn validate_tail(mut _s: ReversePair, tail: globin.Tail) fails { globin.DecodeError } {
+        tail.validate()?
+    }
+}
+
+test "use one mapping for a slice and a bounded input" {
+    let e = globin.standard()
+    let mapping = ReversePair {}
+    let dst: [u8; 2] = [0; 2]
+    assert e.decode_into_with("/+8=", mut dst[0..2], .Groups, mut mapping)? == 2
+    assert dst[0] == 251 && dst[1] == 255
+    let input = globin.ByteCursor.new(std.bytes.of_str("/+8=!"))
+    let r = e.read_extent(move input, 4)
+    assert r.read_with(mut dst[0..2], mut mapping)? == 2
+    r.finish_with(mut mapping)?
+}
+```
+
+`validate_tail` owns the discarded-bit policy. Call `tail.validate()` to
+honor the engine setting. `tail.at` and `tail.byte` identify the original
+last symbol; `tail.discarded` contains its unused low bits. A rejected tail
+emits no bytes. Use the same strategy for every `read_with` and `finish_with`
+on one extent. The reader remembers terminal errors across retries.
+`AlphabetDecoder` uses the configured alphabet and tail policy. The owned
+vector, incremental `Decoder` and service `Reader` use that default.
+
 ## Incremental input and output
 
 The writer example captures all output in memory.

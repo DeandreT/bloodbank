@@ -78,15 +78,26 @@ priv fn check_extent<S: ByteSource>(r: ExtentReader<S>) fails { DecodeError, Ext
 }
 
 // The same suffix check as Decoder.finish, keeping the decoder available on error.
-priv fn seal_extent<S: ByteSource>(mut r: ExtentReader<S>) fails { DecodeError } {
+priv fn seal_extent<S: ByteSource, D: GroupDecoder>(mut r: ExtentReader<S>, mut strategy: D) fails { DecodeError } {
     if r.finalized { return }
-    let n = final_count(r.decoder)?
+    let n = final_count_with(r.decoder, mut strategy) catch {
+        err => {
+            r.rejected = .Some(err)
+            fail err
+        }
+    }
     if n > 0 { append_group(r.decoder.bits, n, mut r.ready) }
     r.finalized = true
 }
 
 /// A nonempty destination receives up to one group. Zero then means a validated end.
 pub fn ExtentReader.read<S: ByteSource>(mut r: ExtentReader<S>, mut dst: [u8]) -> u64 fails { DecodeError, ExtentError, std.sys.IoError } {
+    let strategy = AlphabetDecoder {}
+    r.read_with(mut dst, mut strategy)?
+}
+
+/// Pass the same strategy for every read and completion of this record.
+pub fn ExtentReader.read_with<S: ByteSource, D: GroupDecoder>(mut r: ExtentReader<S>, mut dst: [u8], mut strategy: D) -> u64 fails { DecodeError, ExtentError, std.sys.IoError } {
     if dst.len == 0 { return 0 }
     check_extent(r)?
     let block: [u8; 4] = [0; 4]
@@ -96,7 +107,7 @@ pub fn ExtentReader.read<S: ByteSource>(mut r: ExtentReader<S>, mut dst: [u8]) -
         r.start = 0
         let left = r.length - r.counts.fetched
         if left == 0 {
-            seal_extent(mut r)?
+            seal_extent(mut r, mut strategy)?
             continue
         }
         let want = std.num.min(left, 4 - r.counts.accepted % 4)
@@ -114,13 +125,14 @@ pub fn ExtentReader.read<S: ByteSource>(mut r: ExtentReader<S>, mut dst: [u8]) -
         }
         r.counts.fetched += n
         for i in 0..n {
-            r.decoder.feed(block[i..i + 1], mut r.ready) catch {
+            let complete = accept_with(mut r.decoder, mut strategy, block[i]) catch {
                 err => {
                     r.rejected = .Some(err)
                     fail err
                 }
             }
             r.counts.accepted += 1
+            if complete { append_group(r.decoder.bits, 3, mut r.ready) }
         }
     }
     let n = std.num.min(dst.len, r.ready.len() - r.start)
@@ -132,12 +144,17 @@ pub fn ExtentReader.read<S: ByteSource>(mut r: ExtentReader<S>, mut dst: [u8]) -
 
 /// Check completion without pulling from the source or discarding pending output.
 pub fn ExtentReader.finish<S: ByteSource>(mut r: ExtentReader<S>) fails { DecodeError, ExtentError } {
+    let strategy = AlphabetDecoder {}
+    r.finish_with(mut strategy)?
+}
+
+pub fn ExtentReader.finish_with<S: ByteSource, D: GroupDecoder>(mut r: ExtentReader<S>, mut strategy: D) fails { DecodeError, ExtentError } {
     check_extent(r)?
     if r.start == r.ready.len() {
         if r.counts.fetched < r.length {
             fail ExtentError.NeedInput { remaining: r.length - r.counts.fetched }
         }
-        seal_extent(mut r)?
+        seal_extent(mut r, mut strategy)?
     }
     if r.start < r.ready.len() {
         fail ExtentError.NeedOutput { pending: r.ready.len() - r.start }
