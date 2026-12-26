@@ -149,8 +149,30 @@ payload case. Its `strict` flag controls the envelope independently of the
 payload decoder. See [contracts_tests.blood](contracts_tests.blood) for
 examples of each policy.
 
+For adjacent tags, put the two envelope keys on the enum and give each
+variant one positional payload. Use a named record for multiple fields.
+
+```blood
+@derive(serotype.Serialize, serotype.Deserialize)
+@serotype.Serialize(tag: "action", content: "body")
+pub enum Signal {
+    @serotype.Serialize(rename: "dim")
+    SetBrightness(u16)
+    Label(str)
+}
+```
+
+`Signal.SetBrightness(7)` encodes as `{"action":"dim","body":7}`.
+`Label` keeps its declared spelling. A variant rename changes only the
+tag value. Payload records use their own field names, aliases and
+`omit_none` rules. The envelope requires exactly one tag and one body
+in either order. Unknown tags and extra envelope keys fail. Payload
+errors start at the content key. The payload decoder controls its own
+unknown fields. Use distinct nonempty keys and unique nonempty case
+names. See [adjacent_tests.blood](adjacent_tests.blood).
+
 For fieldless enums, wrap a type deriving `std.Name` and `std.FromName` in
-`Named<T>`. For payloads, implement the two traits using `tagged` and
+`Named<T>`. For custom layouts, implement the two traits using `tagged` and
 `variant_of`. `Tag.External` uses a name or a single-entry map;
 `.Internal("kind")` merges a record with its tag and rejects collisions;
 `.Adjacent("kind", "data")` keeps the payload separate. Internal decoding

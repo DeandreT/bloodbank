@@ -1,0 +1,63 @@
+namespace serotype
+
+@derive(serotype.Serialize, serotype.Deserialize)
+priv struct Lens {
+    @serotype.Serialize(rename: "focalLength")
+    pub mm: u16
+    @serotype.Serialize(omit_none)
+    pub label: Option<str>
+}
+
+@derive(serotype.Serialize, serotype.Deserialize)
+@serotype.Serialize(tag: "operation", content: "args")
+priv enum CameraAction {
+    @serotype.Serialize(rename: "mount")
+    Attach(Lens)
+    Wait(u64)
+}
+
+@derive(serotype.Serialize, serotype.Deserialize)
+priv struct Exposure {
+    @serotype.Serialize(rename: "nextAction")
+    pub next: CameraAction
+}
+
+test "adjacent case spelling and payload field spelling round trip independently" {
+    let action = CameraAction.Attach(Lens { mm: 35, label: .None })
+    let wire = encode_json(action)?
+    assert wire == r#"{"operation":"mount","args":{"focalLength":35}}"#
+    let decoded = decode_json<CameraAction>(wire)?
+    assert decoded is .Attach(lens) && lens.mm == 35 && lens.label.is_none()
+    let other = decode_json<CameraAction>(r#"{"args":9,"operation":"Wait"}"#)?
+    assert other is .Wait(n) && n == 9
+    assert encode_json(other)? == r#"{"operation":"Wait","args":9}"#
+}
+
+test "a nested adjacent payload retains present optional text and prefixes failures" {
+    let wire = r#"{"nextAction":{"operation":"mount","args":{"focalLength":50,"label":"prime"}}}"#
+    let shot = decode_json<Exposure>(wire)?
+    assert shot.next is .Attach(lens) && lens.mm == 50 && lens.label is .Some(text) && text == "prime"
+    assert encode_json(shot)? == wire
+    let bad = try decode_json_bytes<Exposure>(r#"{"nextAction":{"operation":"mount","args":{"focalLength":false}}}"#)
+    assert bad is .Err(e) && e.kind == .Data && e.detail.path == ".nextAction.args.focalLength"
+}
+
+test "missing duplicate and unknown tags refuse dispatch before a valid read" {
+    let missing = try decode_json_bytes<CameraAction>(r#"{"args":1}"#)
+    assert missing is .Err(e) && e.kind == .Data && e.detail.path == ".operation" && e.detail.message == "missing field"
+    let twice = try decode_json_bytes<CameraAction>(r#"{"operation":"Wait","oper\u0061tion":"mount","args":1}"#)
+    assert twice is .Err(e) && e.detail.path == ".operation" && e.detail.message == "duplicate field"
+    let unknown = try decode_json_bytes<CameraAction>(r#"{"operation":"Attach","args":{"focalLength":35}}"#)
+    assert unknown is .Err(e) && e.detail.path == ".operation" && e.detail.message == "unexpected variant: Attach"
+    assert decode_json<CameraAction>(r#"{"operation":"Wait","args":5}"#)? is .Wait(n) && n == 5
+}
+
+test "adjacent decoding rejects absent repeated and mistyped payloads and extra keys" {
+    for wire in [r#"{"operation":"Wait"}"#, r#"{"operation":"Wait","args":1,"args":2}"#, r#"{"operation":"Wait","args":null}"#] {
+        let bad = try decode_json_bytes<CameraAction>(wire)
+        assert bad is .Err(e) && e.kind == .Data && e.detail.path == ".args"
+    }
+    let extra = try decode_json_bytes<CameraAction>(r#"{"operation":"Wait","args":2,"unused":3}"#)
+    assert extra is .Err(e) && e.detail.path == ".unused"
+    assert decode_json<CameraAction>(r#"{"args":0,"operation":"Wait"}"#)? is .Wait(n) && n == 0
+}

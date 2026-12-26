@@ -1,6 +1,8 @@
 namespace serotype
 
 pub struct Attributes {
+    pub tag: str = ""
+    pub content: str = ""
     pub rename: str = ""
     pub alias: str = ""
     pub skip: bool = false
@@ -26,7 +28,12 @@ priv fn is_option(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
 priv fn plan(s: std.meta.Schema, writing: bool, schema: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)
     let .Struct { linear: false, fields } = info.shape else {
+        if !schema { return adjacent_plan(s, writing)? }
         fail std.meta.Refused { field: "", reason: "expected a non-linear record" }
+    }
+    let attrs = std.meta.def_attrs(s, s.target)
+    if std.meta.has_attr(attrs, "tag")? || std.meta.has_attr(attrs, "content")? {
+        fail std.meta.Refused { field: "", reason: "put tag and content on an enum" }
     }
     if std.meta.is_positional(fields.view_of()) {
         fail std.meta.Refused { field: "", reason: "expected named fields" }
@@ -37,6 +44,9 @@ priv fn plan(s: std.meta.Schema, writing: bool, schema: bool) -> std.meta.Derive
     let members: Vec<std.meta.Expr> = []
     let inits: Vec<std.meta.FieldInit> = []
     for f in fields {
+        if std.meta.has_attr(f.attrs, "tag")? || std.meta.has_attr(f.attrs, "content")? {
+            fail std.meta.Refused { field: f.name.clone(), reason: "put tag and content on an enum" }
+        }
         let name = std.meta.attr_str(f.attrs, "rename", f.name)?
         let alias = std.meta.attr_str(f.attrs, "alias", "")?
         let skip = std.meta.attr_bool(f.attrs, "skip")?

@@ -36,12 +36,12 @@ pub fn Error.at(e: Error, prefix: str) -> Error {
     Error { path: "$prefix${e.path}", message: e.message.clone(), offset: e.offset, numeric_range: e.numeric_range }
 }
 
-@deriver(serotype.derive_write, attrs: serotype.Attributes, uses: [serotype.member, serotype.omittable, serotype.record])
+@deriver(serotype.derive_write, attrs: serotype.Attributes, uses: [serotype.member, serotype.omittable, serotype.record, serotype.write_adjacent])
 pub trait Serialize {
     fn serialize(x: Self) -> Value from {} fails { Error }
 }
 
-@deriver(serotype.derive_read, attr_owner: serotype.Serialize, uses: [serotype.required, serotype.defaulted, serotype.skipped, serotype.check_record])
+@deriver(serotype.derive_read, attr_owner: serotype.Serialize, uses: [serotype.required, serotype.defaulted, serotype.skipped, serotype.check_record, serotype.read_adjacent, serotype.matches_adjacent])
 pub trait Deserialize {
     fn deserialize(v: Value) -> Self from {} fails { Error }
 }
