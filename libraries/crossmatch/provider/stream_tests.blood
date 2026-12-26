@@ -1,0 +1,132 @@
+namespace crossmatch.provider
+
+priv fn abc_answer(a: Algorithm) -> str {
+    match a {
+        .Sha224 => "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+        .Sha512T224 => "4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa"
+        .Sha512T256 => "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23"
+    }
+}
+
+priv fn empty_answer(a: Algorithm) -> str {
+    match a {
+        .Sha224 => "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"
+        .Sha512T224 => "6ed0dd02806fa89e25de060c19d3ac86cabb87d6a0ddd05c333b84f4"
+        .Sha512T256 => "c672b8d1ef56ed28ab87c3622c5114069bdd3ad7b8f9737498d0c01ecef0967a"
+    }
+}
+
+test "provider streams resolve names and OIDs independently of width" {
+    provide { OpenSsl } {
+        for a in [Sha224.algorithm(), Sha512T224.algorithm(), Sha512T256.algorithm()] {
+            for id in [a.name(), a.oid()] {
+                let selected = Algorithm.parse(id)?
+                let s = selected.stream()?
+                defer s.close()
+                assert s.algorithm() == a
+                s.update("discard")?
+                s.reset()?
+                s.update("a")?
+                s.update("")?
+                s.update("bc")?
+                let n = a.output_size()
+                let out = [197u8; 34]
+                s.finalize_into_reset(mut out[1..n + 1])?
+                assert std.enc.hex_str(out[1..n + 1]) == abc_answer(a)
+                let copy = s.try_clone()?
+                copy.finalize_into(mut out[1..n + 1])?
+                assert std.enc.hex_str(out[1..n + 1]) == empty_answer(a)
+                assert out[0] == 197 && out[n + 1] == 197
+            }
+        }
+    }
+}
+
+priv fn wrong_width(mut s: Stream, mut out: [u8]) -> bool needs { OpenSsl } fails { Error } {
+    let n = s.algorithm().output_size()
+    let size = out.len
+    let retry = try {
+        s.finalize_into_reset(mut out)?
+        false
+    } catch {
+        OutputSize { expected, actual } => expected == n && actual == size
+        other => fail other
+    }
+    let consumed = try {
+        let copy = s.try_clone()?
+        copy.finalize_into(mut out)?
+        false
+    } catch {
+        OutputSize { expected, actual } => expected == n && actual == size
+        other => fail other
+    }
+    retry && consumed
+}
+
+test "provider width errors keep guards intact and leave reusable streams live" {
+    provide { OpenSsl } {
+        for a in [Sha224.algorithm(), Sha512T224.algorithm(), Sha512T256.algorithm()] {
+            let s = a.stream()?
+            defer s.close()
+            s.update("abc")?
+            let out = [197u8; 35]
+            let n = a.output_size()
+            for width in [n - 1, n + 1] {
+                assert wrong_width(mut s, mut out[1..width + 1])?
+                for byte in out { assert byte == 197 }
+            }
+            s.finalize_into_reset(mut out[1..n + 1])?
+            assert std.enc.hex_str(out[1..n + 1]) == abc_answer(a)
+        }
+    }
+}
+
+priv fn produce<W: ByteWriter + ?Discard>(mut writer: W, mut counts: [u64; 3]) needs { OpenSsl } fails { Error } {
+    counts[0] = write_bytes(mut writer, "a")?
+    counts[1] = write_bytes(mut writer, "")?
+    ByteWriter.flush(mut writer)
+    ByteWriter.flush(mut writer)
+    counts[2] = write_bytes(mut writer, "bc")?
+}
+
+priv fn record(id: str, mut counts: [u64; 3]) -> Stream needs { OpenSsl } fails { Unsupported, Error } {
+    let writer = DigestSink.open(id)?
+    errdefer writer.close()
+    produce(mut writer, mut counts)?
+    DigestSink.into_stream(move writer)
+}
+
+test "provider generic writer counts bytes and transfers each live stream" {
+    provide { OpenSsl } {
+        for a in [Sha224.algorithm(), Sha512T224.algorithm(), Sha512T256.algorithm()] {
+            let counts = [0u64; 3]
+            let s = record(a.oid(), mut counts)?
+            let out = [0u8; 32]
+            let n = a.output_size()
+            s.finalize_into(mut out[0..n])?
+            assert counts[0] == 1 && counts[1] == 0 && counts[2] == 2
+            assert std.enc.hex_str(out[0..n]) == abc_answer(a)
+        }
+    }
+}
+
+priv fn rejects_profile(mut counts: [u64; 3]) -> bool needs { OpenSsl } fails { Error } {
+    try {
+        let s = record("SHA-256", mut counts)?
+        s.close()
+        false
+    } catch {
+        Unsupported {} => true
+        other => fail other
+    }
+}
+
+test "unavailable profile stops before the producer accepts input" {
+    provide { OpenSsl } {
+        let counts = [99u64; 3]
+        assert rejects_profile(mut counts)?
+        for count in counts { assert count == 99 }
+        let unused = DigestSink.open("SHA-224")?
+        unused.close()
+    }
+}

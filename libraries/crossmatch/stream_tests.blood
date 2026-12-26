@@ -1,0 +1,80 @@
+namespace crossmatch
+
+priv fn abc_answer(a: Algorithm) -> str {
+    match a {
+        .Sha256 => "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        .Sha384 => "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        .Sha512 => "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    }
+}
+
+priv fn empty_answer(a: Algorithm) -> str {
+    match a {
+        .Sha256 => "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        .Sha384 => "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+        .Sha512 => "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+    }
+}
+
+test "stream names and OIDs preserve fragmented messages and reset to empty" {
+    for a in [Sha256.algorithm(), Sha384.algorithm(), Sha512.algorithm()] {
+        for id in [a.name(), a.oid()] {
+            let s = Algorithm.parse(id)?.stream()
+            assert s.algorithm() == a
+            s.update("discard")
+            s.reset()
+            s.update("a")
+            s.update("")
+            s.update("bc")
+            let n = a.output_size()
+            let out = [197u8; 66]
+            s.finalize_into_reset(mut out[1..n + 1])?
+            assert std.enc.hex_str(out[1..n + 1]) == abc_answer(a)
+            s.finalize_into(mut out[1..n + 1])?
+            assert std.enc.hex_str(out[1..n + 1]) == empty_answer(a)
+            assert out[0] == 197 && out[n + 1] == 197
+        }
+    }
+}
+
+test "stream size errors preserve guarded bytes and permit reset form retry" {
+    for a in [Sha256.algorithm(), Sha384.algorithm(), Sha512.algorithm()] {
+        let s = a.stream()
+        s.update("abc")
+        let n = a.output_size()
+        let out = [197u8; 67]
+        for width in [n - 1, n + 1] {
+            let retry = try s.finalize_into_reset(mut out[1..width + 1])
+            assert retry.is_err()
+            let copy = s.clone()
+            let consumed = try copy.finalize_into(mut out[1..width + 1])
+            assert consumed.is_err()
+            for byte in out { assert byte == 197 }
+        }
+        s.finalize_into_reset(mut out[1..n + 1])?
+        assert std.enc.hex_str(out[1..n + 1]) == abc_answer(a)
+    }
+}
+
+priv fn produce<W: ByteWriter>(mut writer: W) -> [u64; 3] {
+    let counts = [0u64; 3]
+    counts[0] = ByteWriter.write(mut writer, "a")
+    counts[1] = ByteWriter.write(mut writer, "")
+    ByteWriter.flush(mut writer)
+    ByteWriter.flush(mut writer)
+    counts[2] = ByteWriter.write(mut writer, "bc")
+    counts
+}
+
+test "generic writer counts bytes and extracts the unfinalized SHA-384 stream" {
+    let writer = DigestSink.open("SHA-384")?
+    let counts = produce(mut writer)
+    assert counts[0] == 1 && counts[1] == 0 && counts[2] == 2
+    writer.flush()
+    let s = DigestSink.into_stream(move writer)
+    let out = [0u8; 48]
+    s.finalize_into(mut out)?
+    assert std.enc.hex_str(out) == abc_answer(Sha384.algorithm())
+    let unsupported = try DigestSink.open("SHA-512/256")
+    assert unsupported.is_err()
+}
