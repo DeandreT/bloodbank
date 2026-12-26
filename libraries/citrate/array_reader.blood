@@ -1,0 +1,134 @@
+namespace citrate;
+
+/// One top-level array. The byte and depth budgets apply to each element.
+pub struct ArrayReader {
+    priv framer: std.json.Framer,
+    priv buf: [u8; 4096],
+    priv cursor: u64 = 0,
+    priv end: u64 = 0,
+    priv pos: Position = Position {},
+    priv delivered: u64 = 0,
+    priv closed: bool = false,
+    priv stopped: bool = false,
+}
+
+pub fn ArrayReader.new(limit: u64, depth: u64) -> ArrayReader {
+    let options = std.json.FramerOptions { max_value_bytes: .Some(limit), max_depth: depth }
+    ArrayReader { framer: std.json.Framer.with_options(options), buf: [0u8; 4096] }
+}
+
+/// Zero-based next element, unchanged on failure.
+pub fn ArrayReader.index(r: ArrayReader) -> u64 { r.delivered }
+
+/// Bytes consumed, including a comma or closing bracket after a delivered item.
+pub fn ArrayReader.offset(r: ArrayReader) -> u64 { r.pos.offset }
+
+priv fn array_error(pos: Position, kind: Kind, message: str) -> Error {
+    Error { kind, offset: pos.offset, line: pos.line, column: pos.column, message: message.clone() }
+}
+
+priv fn available<S: Source>(mut r: ArrayReader, mut source: S) -> bool fails { ReadError } {
+    if r.cursor < r.end { return true }
+    let n = source.read(mut r.buf) catch { e => {
+        fail ReadError { message: e.message.clone(), consumed: r.pos.offset }
+    } }
+    if n > 4096 { fail ReadError { message: "invalid read count", consumed: r.pos.offset } }
+    r.cursor = 0
+    r.end = n
+    n > 0
+}
+
+priv fn consume_array_byte(mut r: ArrayReader) {
+    r.pos = advance(r.pos, r.buf[r.cursor..r.cursor + 1])
+    r.cursor += 1
+}
+
+priv fn peek_array<S: Source>(mut r: ArrayReader, mut source: S) -> Option<u8> fails { ReadError } {
+    while available(mut r, mut source)? {
+        let c = r.buf[r.cursor]
+        if !std.json.is_ws(c) { return .Some(c) }
+        consume_array_byte(mut r)
+    }
+    .None
+}
+
+priv fn required_byte<S: Source>(mut r: ArrayReader, mut source: S) -> u8 fails { Error, ReadError } {
+    let .Some(c) = peek_array(mut r, mut source)? else {
+        fail array_error(r.pos, .Eof, "incomplete array")
+    }
+    c
+}
+
+// Only a bare number or literal needs a synthetic end at an array delimiter.
+// Strings and containers pass all their internal punctuation to the framer.
+priv fn array_item<S: Source>(mut r: ArrayReader, mut source: S, first: u8) -> RawValue fails { Error, ReadError } {
+    let bare = first != '"' && first != '[' && first != '{'
+    let start = r.pos
+    r.framer.reset()
+    loop {
+        if !available(mut r, mut source)? { fail array_error(r.pos, .Eof, "incomplete array") }
+        let c = r.buf[r.cursor]
+        let boundary = bare && (c == ',' || c == ']')
+        let end = if boundary { r.cursor } else { r.cursor + 1 }
+        let chunk: [u8] = r.buf[r.cursor..end]
+        match r.framer.feed_eof(chunk, boundary) {
+            .Value { span, consumed } => {
+                r.pos = advance(r.pos, chunk[0..consumed])
+                r.cursor += consumed
+                let frame = r.framer.value(chunk, span)
+                return RawValue.new(frame) catch { e => fail at_start(start, e) }
+            },
+            .Invalid { at, reason } => {
+                if start.offset + at > r.pos.offset { consume_array_byte(mut r) }
+                let kind: Kind = match reason {
+                    .MaxDepth | .ValueTooLarge => .Limit,
+                    .Truncated | .Syntax => .Syntax,
+                }
+                fail array_error(r.pos, kind, "$reason")
+            },
+            .Eof => fail array_error(r.pos, .Syntax, "expected array element"),
+            .NeedMore => {
+                if boundary { fail array_error(r.pos, .Syntax, "incomplete element") }
+                consume_array_byte(mut r)
+            },
+        }
+    }
+}
+
+priv fn array_end<S: Source>(mut r: ArrayReader, mut source: S) fails { Error, ReadError } {
+    if peek_array(mut r, mut source)?.is_some() {
+        fail array_error(r.pos, .Syntax, "trailing input after array")
+    }
+}
+
+/// Pull through the next separator. Pull once after the last item to check EOF.
+/// On any error, index() identifies the failed slot and later pulls return None.
+pub fn ArrayReader.next<T: std.Json, S: Source>(mut r: ArrayReader, mut source: S) -> Option<T> fails { Error, ReadError } {
+    if r.stopped { return .None }
+    r.stopped = true
+    if r.closed {
+        array_end(mut r, mut source)?
+        return .None
+    }
+    if r.delivered == 0 {
+        if required_byte(mut r, mut source)? != '[' { fail array_error(r.pos, .Syntax, "expected array") }
+        consume_array_byte(mut r)
+    }
+    let first = required_byte(mut r, mut source)?
+    if first == ']' && r.delivered == 0 {
+        consume_array_byte(mut r)
+        array_end(mut r, mut source)?
+        return .None
+    }
+    if first == ',' || first == ']' { fail array_error(r.pos, .Syntax, "expected array element") }
+    let start = r.pos
+    let value = array_item(mut r, mut source, first)?
+    let item = decode<T>(value.text) catch { e => fail at_start(start, e) }
+    let sep = required_byte(mut r, mut source)?
+    if sep != ',' && sep != ']' { fail array_error(r.pos, .Syntax, "expected comma or closing bracket") }
+    consume_array_byte(mut r)
+    r.closed = sep == ']'
+    r.delivered += 1
+    r.stopped = false
+    .Some(move item)
+}

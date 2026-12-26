@@ -39,9 +39,10 @@ priv struct Parent {
     priv keys: Option<buf<str>>,
     priv values: buf<std.json.Value>,
     priv index: u64,
+    priv added: bool = false,
 }
 
-priv fn parent(move value: std.json.Value, token: str) -> Parent fails { NotFound } {
+priv fn parent(move value: std.json.Value, token: str, create: bool) -> Parent fails { NotFound } {
     match move value {
         .List { items } => {
             let index = index_of(token)?
@@ -56,9 +57,19 @@ priv fn parent(move value: std.json.Value, token: str) -> Parent fails { NotFoun
                     return Parent { keys: .Some(move keys), values: move values, index: i }
                 }
             }
-            fail NotFound {}
+            if !create || keys.len() != values.len() { fail NotFound {} }
+            let index = keys.len()
+            keys.push(token.clone())
+            values.push(.Null)
+            Parent { keys: .Some(move keys), values: move values, index, added: true }
         },
-        .Null | .Number { .. } | .Bool { .. } | .Str { .. } => fail NotFound {},
+        .Null => {
+            if !create { fail NotFound {} }
+            let keys = std.buf.one(token.clone())
+            let values = std.buf.one<std.json.Value>(.Null)
+            Parent { keys: .Some(move keys), values: move values, index: 0, added: true }
+        },
+        .Number { .. } | .Bool { .. } | .Str { .. } => fail NotFound {},
     }
 }
 
@@ -74,7 +85,7 @@ pub fn pointer(root: std.json.Value, path: str) -> std.json.Value fails { NotFou
     let parts = tokens(path)?
     let value = root.clone()
     for part in parts {
-        let p = parent(move value, part)?
+        let p = parent(move value, part, false)?
         value = detach(mut p)
     }
     value
@@ -83,11 +94,26 @@ pub fn pointer(root: std.json.Value, path: str) -> std.json.Value fails { NotFou
 /// Replace an existing subtree, returning its previous value. A malformed
 /// or missing path leaves root unchanged. Pass .Null to take the subtree.
 pub fn replace(mut root: std.json.Value, path: str, move replacement: std.json.Value) -> std.json.Value fails { NotFound } {
+    let (_, old) = edit(mut root, path, move replacement, false)?
+    old
+}
+
+/// Create missing object members and promote null parents to objects.
+/// Return .None for a new key or .Some(previous) for an existing target.
+/// Array indices must already exist. Failure leaves the original tree intact.
+pub fn insert(mut root: std.json.Value, path: str, move value: std.json.Value) -> Option<std.json.Value> fails { NotFound } {
+    let (added, old) = edit(mut root, path, move value, true)?
+    if added { .None } else { .Some(move old) }
+}
+
+priv fn edit(mut root: std.json.Value, path: str, move replacement: std.json.Value, create: bool) -> (bool, std.json.Value) fails { NotFound } {
     let parts = tokens(path)?
     let stack: Vec<Parent> = []
     let old = root.clone()
+    let added = false
     for part in parts {
-        let p = parent(move old, part)?
+        let p = parent(move old, part, create)?
+        added = p.added
         old = detach(mut p)
         stack.push(move p)
     }
@@ -102,7 +128,7 @@ pub fn replace(mut root: std.json.Value, path: str, move replacement: std.json.V
         }
     }
     root = move replacement
-    old
+    (added, move old)
 }
 
 // The reusable parser stores validated input in the document's source buffer.
@@ -157,4 +183,65 @@ pub fn array(items: [std.json.Value]) -> std.json.Value {
     let values = std.buf.new<std.json.Value>()
     for item in items { values.push(item.clone()) }
     .List { items: move values }
+}
+
+// The input is a validated document. Step over each preceding sibling by
+// its exact wire length, including punctuation inside nested values.
+priv fn child_offset(node: std.json.DocNode, key: str) -> u64 fails { NotFound, Error } {
+    let bytes = node.raw_bytes()
+    let at: u64 = 1
+    if node.is_array() {
+        let target = index_of(key)?
+        if target >= node.len() { fail NotFound {} }
+        let elems = node.elems()
+        for _ in 0..target {
+            let .Some(elem) = elems.next(node) else { fail NotFound {} }
+            at = std.json.skip_ws(bytes, at) + elem.raw_bytes().len
+            at = std.json.skip_ws(bytes, at) + 1
+        }
+        return std.json.skip_ws(bytes, at)
+    }
+    if !node.is_object() { fail NotFound {} }
+    let fields = node.fields()
+    let found: Option<u64> = .None
+    while fields.next(node) is .Some(field) {
+        let _ = std.json.lex(bytes, mut at)
+        let _ = std.json.lex(bytes, mut at)
+        at = std.json.skip_ws(bytes, at)
+        if field.key_eq(key) {
+            if found.is_some() { fail shape_error("ambiguous object member") }
+            found = .Some(at)
+        }
+        at = std.json.skip_ws(bytes, at + field.value.raw_bytes().len) + 1
+    }
+    let .Some(offset) = found else { fail NotFound {} }
+    offset
+}
+
+priv fn replacement_span(root: std.json.DocNode, parts: [str]) -> (u64, u64) fails { NotFound, Error } {
+    loop (node: std.json.DocNode = root, i: u64 = 0, start: u64 = 0) {
+        if i == parts.len { return (start, start + node.raw_bytes().len) }
+        let relative = child_offset(node, parts[i])?
+        let next = if node.is_array() { node.at(index_of(parts[i])?) } else { node.get(parts[i]) }
+        let .Some(child) = next else { fail NotFound {} }
+        continue(child, i + 1, start + relative)
+    }
+}
+
+/// Replace one unambiguous existing value. Validate the whole result under
+/// max_depth and return independent storage without building a dynamic tree.
+pub fn replace_raw(doc: std.json.Doc, path: str, value: RawValue, max_depth: u64) -> std.json.Doc from {} fails { NotFound, Error } {
+    if doc.is_empty() { fail NotFound {} }
+    let parts = tokens(path)?
+    let (start, end) = replacement_span(doc.root(), parts)?
+    let src = doc.raw()
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(src[0..start])
+    out.push_bytes(value.text)
+    out.push_bytes(src[end..src.len])
+    let bytes = out.view_of()
+    let _ = document(bytes, max_depth)?
+    let edited = std.json.Doc.new()
+    snapshot(mut edited, bytes)?
+    edited
 }

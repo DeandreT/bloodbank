@@ -112,3 +112,82 @@ test "mid-write failure exposes cumulative accepted prefix" {
     let zero = try write(mut stalled, false, .Compact)
     assert zero.is_err()
 }
+
+priv fn samples(mut sink: Window, mut polls: u64) -> u64 fails { WriteError } {
+    write_sequence<std.json.Value, Window>(mut sink) {
+        polls += 1
+        match polls {
+            1 => .Some(std.json.Value.from_u64(1)),
+            2 => .Some(.Str { value: "雪" }),
+            3 => .Some(std.json.Value.from_u64(3)),
+            _ => .None,
+        }
+    }?
+}
+
+test "compact sequence handles one-byte writes and mixed typed pushes" {
+    let expected = "[1,\"雪\",3]"
+    let sink = Window { out: std.bytes.Bytes.new(), width: 1, budget: 100 }
+    let polls: u64 = 0
+    assert samples(mut sink, mut polls)? == expected.len()
+    assert polls == 4 && sink.out.to_str()? == expected
+    let direct = Window { out: std.bytes.Bytes.new(), width: 1, budget: 100 }
+    let seq = Sequence.begin(mut direct)?
+    seq.push(mut direct, 1u64)?
+    seq.push(mut direct, "雪")?
+    seq.push(mut direct, 3u64)?
+    assert seq.finish(mut direct)? == expected.len()
+    assert direct.out.to_str()? == expected
+}
+
+test "sequence failure after four bytes stops before polling the third item" {
+    let sink = Window { out: std.bytes.Bytes.new(), width: 1, budget: 4 }
+    let polls: u64 = 0
+    let result = try samples(mut sink, mut polls)
+    match result {
+        .Ok(_) => { assert false },
+        .Err(e) => { assert e.written == 4 && e.message == "full" },
+    }
+    assert polls == 2
+    assert sink.out.to_str()? == "[1,\""
+}
+
+test "partial scalar failure is terminal and counts raw bytes" {
+    let sink = Window { out: std.bytes.Bytes.new(), width: 8, budget: 5 }
+    let seq = Sequence.begin(mut sink)?
+    seq.push(mut sink, 1u64)?
+    let failed = try seq.push(mut sink, "雪")
+    match failed {
+        .Ok(_) => { assert false },
+        .Err(e) => { assert e.written == 5 },
+    }
+    assert sink.out.len() == 5
+    assert sink.out.view_of()[4] == 0xe9
+    let invalid = try sink.out.to_str()
+    assert invalid.is_err()
+    sink.budget = 100
+    let again = try seq.push(mut sink, 3u64)
+    assert again.is_err()
+    let finish = try seq.finish(mut sink)
+    assert finish.is_err()
+    assert sink.out.len() == 5 && sink.budget == 100
+}
+
+test "sequence brackets participate in progress and opening precedes polling" {
+    let empty = Window { out: std.bytes.Bytes.new(), width: 1, budget: 2 }
+    let seq = Sequence.begin(mut empty)?
+    assert seq.finish(mut empty)? == 2
+    assert empty.out.to_str()? == "[]"
+    let stalled = Window { out: std.bytes.Bytes.new(), width: 0, budget: 10 }
+    let polls: u64 = 0
+    let result = try samples(mut stalled, mut polls)
+    assert result.is_err() && polls == 0
+    let short = Window { out: std.bytes.Bytes.new(), width: 1, budget: 1 }
+    let open = Sequence.begin(mut short)?
+    let last = try open.finish(mut short)
+    match last {
+        .Ok(_) => { assert false },
+        .Err(e) => { assert e.written == 1 },
+    }
+    assert short.out.to_str()? == "["
+}

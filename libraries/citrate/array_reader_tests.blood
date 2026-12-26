@@ -1,0 +1,127 @@
+namespace citrate;
+
+@derive(std.Json)
+priv struct Label {
+    pub s: str,
+}
+
+priv fn next_number(mut reader: ArrayReader, mut source: Chunks) -> Option<u64> fails { Error, ReadError } {
+    ArrayReader.next<u64, Chunks>(mut reader, mut source)?
+}
+
+priv fn array_failure(mut reader: ArrayReader, mut source: Chunks) -> Error fails { ReadError, NotFound } {
+    let _ = next_number(mut reader, mut source) catch {
+        Error { kind, offset, line, column, message, field } => return Error { kind, offset, line, column, message, field },
+        _ => ?,
+    }
+    fail NotFound {}
+}
+
+test "array delivers split UTF-8 before the next item is available" {
+    let source = Chunks { data: "[{\"s\":\"雪\"},", width: 1, broken: true }
+    let reader = ArrayReader.new(11, 1)
+    let first = ArrayReader.next<Label, Chunks>(mut reader, mut source)?
+    let .Some(a) = first else { fail NotFound {} }
+    assert a.s == "雪" && reader.index() == 1
+    assert source.at == 13 && reader.offset() == 13
+    source.data.push("{\"s\":\"b\"}]")
+    source.broken = false
+    let second = ArrayReader.next<Label, Chunks>(mut reader, mut source)?
+    let .Some(b) = second else { fail NotFound {} }
+    assert b.s == "b" && reader.index() == 2
+    assert reader.offset() == source.data.len()
+    assert ArrayReader.next<Label, Chunks>(mut reader, mut source)?.is_none()
+}
+
+test "array limits reset per item and read-ahead stays bounded" {
+    let text = "[1,"
+    for _ in 0..2500 { text.push("2,") }
+    text.push("3] \n")
+    let source = Chunks { data: text.clone(), width: 8192 }
+    let reader = ArrayReader.new(1, 1)
+    assert next_number(mut reader, mut source)? == .Some(1)
+    assert source.at == 4096 && reader.offset() == 3
+    for _ in 0..2500 { assert next_number(mut reader, mut source)? == .Some(2) }
+    assert next_number(mut reader, mut source)? == .Some(3)
+    assert next_number(mut reader, mut source)?.is_none()
+    assert reader.index() == 2502 && reader.offset() == text.len()
+}
+
+test "array grammar keeps nested and quoted punctuation inside an item" {
+    let source = Chunks { data: " [\"a,]\\\"\", [1,2],true,null]", width: 1 }
+    let reader = ArrayReader.new(16, 2)
+    let names = ArrayReader.next<str, Chunks>(mut reader, mut source)?
+    assert names == .Some("a,]\"")
+    let pair = ArrayReader.next<RawValue, Chunks>(mut reader, mut source)?
+    let .Some(raw_pair) = pair else { fail NotFound {} }
+    assert raw_pair.get() == "[1,2]"
+    assert ArrayReader.next<bool, Chunks>(mut reader, mut source)? == .Some(true)
+    assert ArrayReader.next<std.json.Value, Chunks>(mut reader, mut source)? == .Some(.Null)
+    assert next_number(mut reader, mut source)?.is_none()
+    let empty = Chunks { data: " [ ] \n", width: 1 }
+    let other = ArrayReader.new(0, 0)
+    assert next_number(mut other, mut empty)?.is_none()
+    assert other.index() == 0 && other.offset() == empty.data.len()
+}
+
+test "array second element errors retain absolute positions without replay" {
+    let invalid: Vec<str> = ["[1,]", "[1,\"x\"]", "[1,,2]", "[1,"]
+    for text in invalid {
+        let source = Chunks { data: text.clone(), width: 64 }
+        let reader = ArrayReader.new(8, 2)
+        assert next_number(mut reader, mut source)? == .Some(1)
+        let e = array_failure(mut reader, mut source)?
+        assert reader.index() == 1 && e.offset == 3 && e.line == 1 && e.column == 4
+        if text == "[1,\"x\"]" { assert e.kind == .Data }
+        else if text == "[1," { assert e.kind == .Eof }
+        else { assert e.kind == .Syntax }
+        source.broken = true
+        assert next_number(mut reader, mut source)?.is_none()
+        assert reader.index() == 1
+    }
+}
+
+test "array rejects missing commas trailing data and nonarrays" {
+    let invalid: Vec<str> = ["[1 2]", "[1", "[1e,2]", "{}", "[] 2", "[,1]"]
+    for text in invalid {
+        let source = Chunks { data: text.clone(), width: 1 }
+        let reader = ArrayReader.new(16, 4)
+        let _ = array_failure(mut reader, mut source)?
+        assert reader.index() == 0
+    }
+    let source = Chunks { data: "[1]\n 2", width: 64 }
+    let reader = ArrayReader.new(1, 1)
+    assert next_number(mut reader, mut source)? == .Some(1)
+    let e = array_failure(mut reader, mut source)?
+    assert e.kind == .Syntax && e.offset == 5 && e.line == 2 && e.column == 2
+}
+
+test "array item budgets report absolute byte and depth failures" {
+    let source = Chunks { data: "[1,\n 123]", width: 1 }
+    let reader = ArrayReader.new(2, 1)
+    assert next_number(mut reader, mut source)? == .Some(1)
+    let e = array_failure(mut reader, mut source)?
+    assert e.kind == .Limit && e.offset == 7 && e.line == 2 && e.column == 4
+    let nested = Chunks { data: "[1,[[2]]]", width: 64 }
+    let shallow = ArrayReader.new(16, 1)
+    assert next_number(mut shallow, mut nested)? == .Some(1)
+    let deep = array_failure(mut shallow, mut nested)?
+    assert deep.kind == .Limit && deep.offset == 4 && shallow.index() == 1
+}
+
+priv fn interrupted_array(mut reader: ArrayReader, mut source: Chunks) -> u64 fails { Error } {
+    let _ = next_number(mut reader, mut source) catch {
+        ReadError { consumed, .. } => return consumed,
+        _ => ?,
+    }
+    std.u64.MAX
+}
+
+test "array source failure counts partial item and stops reads" {
+    let source = Chunks { data: "[1, 12", width: 2, broken: true }
+    let reader = ArrayReader.new(16, 1)
+    assert next_number(mut reader, mut source)? == .Some(1)
+    assert interrupted_array(mut reader, mut source)? == 6
+    assert reader.index() == 1 && reader.offset() == 6
+    assert next_number(mut reader, mut source)?.is_none()
+}
