@@ -106,26 +106,34 @@ pub fn replace(mut root: std.json.Value, path: str, move replacement: std.json.V
 }
 
 // The reusable parser stores validated input in the document's source buffer.
-priv fn snapshot(bytes: [u8]) -> std.json.Doc from {} fails { Error } {
-    let doc = std.json.Doc.new()
+priv fn snapshot(mut doc: std.json.Doc, bytes: [u8]) fails { Error } {
     let options = std.json.ParseOptions { max_depth: bytes.len, surrogates: .Reject }
     doc.parse_bytes_into_with(bytes, options) catch { bad => {
         let kind: Kind = if bytes.len == 0 { .Eof } else { .Syntax }
         fail diagnostic(bytes, bad, kind)
     } }
-    doc
+}
+
+// Keep every node borrow inside the walk. Only the destination owns the copy.
+priv fn select_into(mut doc: std.json.Doc, root: std.json.DocNode, parts: [str]) fails { NotFound, Error } {
+    loop (node: std.json.DocNode = root, i: u64 = 0) {
+        if i == parts.len {
+            snapshot(mut doc, node.raw_bytes())?
+            break
+        }
+        let next = if node.is_array() { node.at(index_of(parts[i])?) } else { node.get(parts[i]) }
+        let .Some(child) = next else { fail NotFound {} }
+        continue(child, i + 1)
+    }
 }
 
 /// Walk borrowed nodes, then parse the selected wire span once into an
 /// independent strict document, allowing the full selected depth.
 pub fn select(root: std.json.DocNode, path: str) -> std.json.Doc from {} fails { NotFound, Error } {
     let parts = tokens(path)?
-    loop (node: std.json.DocNode = root, i: u64 = 0) {
-        if i == parts.len() { break snapshot(node.raw_bytes())? }
-        let next = if node.is_array() { node.at(index_of(parts[i])?) } else { node.get(parts[i]) }
-        let .Some(child) = next else { fail NotFound {} }
-        continue(child, i + 1)
-    }
+    let doc = std.json.Doc.new()
+    select_into(mut doc, root, parts)?
+    doc
 }
 
 /// Extract an insertion-ordered editable map. Use shift_remove to retain
