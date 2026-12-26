@@ -47,10 +47,10 @@ and explicit timestamps without opening a file or display.
 
 The [counter](examples/counter.blood) is a separate executable package.
 Its [manifest](examples/package.blood) resolves `carmine` by workspace
-member name. To run it against this checkout on a supported desktop, start
-in the repository root. These commands create a temporary workspace with
-the library and counter as siblings. The workspace owns the toolchain pin,
-so the library copy omits that one line. The original manifest and lock
+member name. On a supported desktop, run the following commands from
+`libraries/carmine/`. They create a temporary workspace with the library
+and counter as siblings. The workspace owns the toolchain pin, so the
+library copy omits that one line. The original manifest and lock
 stay in place.
 
 ```sh

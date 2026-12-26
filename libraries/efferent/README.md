@@ -369,7 +369,7 @@ stores and shared HTTP/2 connections are outside this API.
 ## Development
 
 Use Blood 0.0.23 with the locked official `http` and `tls` dependencies.
-Run both selections from the repository root:
+Run both selections from `libraries/efferent/`:
 
 ```sh
 blood test src/h1_tests.blood src/h2_tests.blood src/request_tests.blood src/response_tests.blood src/exchange_tests.blood --engine native
