@@ -219,8 +219,13 @@ From the package root, select the files for each engine explicitly:
 
 ```sh
 blood test channel_tests.blood host_tests.blood net_tests.blood tasks_tests.blood time_tests.blood topic_tests.blood --engine native
-blood test fibers_tests.blood --engine vm
+blood test deterministic_tests.blood fibers_tests.blood --engine vm
 ```
+
+To inspect either selection, replace `--engine native` or `--engine vm` with
+`--list`. The VM selection includes the scoped task, concurrent file, socket,
+readiness and fiber simulations. The native selection includes dedicated
+threads and pool workers.
 
 For deterministic tests use `std.tasks.Tasks.Deterministic` with
 `std.tasks.SimClock` on VM fibers. Native deterministic forks run inline and

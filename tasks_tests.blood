@@ -2,44 +2,6 @@ namespace perfusion
 
 priv fn square(x: u64) -> u64 { x * x }
 
-test "join retains both ready results and does not flatten a failed sibling" {
-    provide { std.tasks.Tasks.Deterministic } {
-        scope {
-            let one = fork { square(3) }
-            let two = fork { square(4) }
-            let (a, b) = join_pair(move one, move two)
-            assert a == .Ok(9)
-            assert b == .Ok(16)
-        }
-        let stop = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move stop)
-        stop.cancel()
-        scope {
-            let one = fork { checkpoint(stop)? }
-            let two = fork { square(5) }
-            let (a, b) = join_pair(move one, move two)
-            assert a == .Err(std.tasks.Cancelled {})
-            assert b == .Ok(25)
-        }
-    }
-}
-
-test "linear collection drains tasks in submission order" {
-    provide { std.tasks.Tasks.Deterministic } {
-        scope {
-            let handles = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
-            for i in 1..5 {
-                let task = fork { square(i) }
-                handles.push_linear(move task)
-            }
-            let results = join_all(move handles)
-            assert results.len() == 4
-            assert results[0] == .Ok(1)
-            assert results[3] == .Ok(16)
-        }
-    }
-}
-
 test "root cancellation is confined to the scope that requested it" {
     provide { std.tasks.Tasks.Deterministic } {
         let cancelled = run { group =>
@@ -49,25 +11,6 @@ test "root cancellation is confined to the scope that requested it" {
         assert cancelled
         let fresh = run { group => !group.is_cancelled() }
         assert fresh
-    }
-}
-
-test "bounded workers keep order and first success tolerates failed attempts" {
-    provide { std.tasks.Tasks.Deterministic } {
-        let batch = try_batch<u64, u64>(6, 2) { i => .Ok(i * i) }
-        assert batch == .Ok([0, 1, 4, 9, 16, 25])
-        let empty = try_batch<u64, u64>(0, 1) { i => .Err(i) }
-        assert empty == .Ok([])
-        let failed = try_batch<u64, u64>(7, 2) { i =>
-            if i == 3 { .Err(i) } else { .Ok(i) }
-        }
-        assert failed == .Err(3)
-        let win = first_success<u64, u64>(4, 2) { i =>
-            if i == 2 { .Ok(45) } else { .Err(i) }
-        }
-        assert win == .Ok(45)
-        let lost = first_success<u64, u64>(4, 2) { i => .Err(7 + i) }
-        assert lost == .Err(7)
     }
 }
 
@@ -93,25 +36,6 @@ test "blocking job joins a dedicated thread and propagates denied launches" {
         let job = SquareJob { value: 12, label: "denied" }
         let denied = try blocking<SquareJob, (u64, u64, str)>(move job)
         assert denied is .Err(std.sys.IoError { kind: .Denied, .. })
-    }
-}
-
-test "ready timer ties rotate and empty input never blocks" {
-    provide { std.sys.Poll.Test } {
-        let slot = std.sync.IoSlot.new()
-        defer std.sync.IoSlot.close(move slot)?
-        let selector = Selector.new()
-        let sources: Vec<std.sync.WaitSource> = [slot.timer(0), slot.timer(0), slot.timer(0)]
-        for i in 0..7 {
-            assert selector.wait(mut slot, sources, .None)? == .Some(i % 3)
-        }
-        let empty: Vec<std.sync.WaitSource> = []
-        assert selector.wait(mut slot, empty, .None)?.is_none()
-        let dispatched = selector.drive(mut slot, sources, .None) { mut current, index =>
-            let _ = current.set_timer(sources[index], std.u64.MAX)
-            index != 0
-        }?
-        assert dispatched == 3
     }
 }
 

@@ -1,28 +1,5 @@
 namespace perfusion
 
-test "an expired frame deadline does not consume a ready byte" {
-    provide {
-        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
-        std.tasks.Tasks.Deterministic,
-    } {
-        let (writer, reader) = std.sim.SimNet.pair()?
-        defer std.sys.Net.close_quiet(move writer)
-        defer std.sys.Net.close_quiet(move reader)
-        std.sys.Net.send(writer, "x")?
-        let expired = try {
-            let _ = read_until(reader, 1, Deadline { ns: 0 })?
-            false
-        } catch {
-            std.tasks.Timeout {} => true,
-            _ => ?,
-        }
-        assert expired
-        let byte = std.bytes.Bytes.new()
-        read_exact(reader, mut byte, 1)?
-        assert byte.to_str()? == "x"
-    }
-}
-
 test "TCP resumes after a short write and backpressure without duplicating bytes" {
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
@@ -79,31 +56,6 @@ test "short frame reports partial count and preserves received data" {
         }
         assert partial == 3
         assert bytes.to_str()? == "abc"
-    }
-}
-
-test "duplex forwards independent streams and half closes on either EOF" {
-    provide {
-        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
-        std.tasks.Tasks.Deterministic,
-    } {
-        let (left, a) = std.sim.SimNet.pair()?
-        defer std.sys.Net.close_quiet(move left)
-        defer std.sys.Net.close_quiet(move a)
-        let (right, b) = std.sim.SimNet.pair()?
-        defer std.sys.Net.close_quiet(move right)
-        defer std.sys.Net.close_quiet(move b)
-        std.sys.Net.send(left, "AB")?
-        std.sys.Net.send(right, "CDE")?
-        std.sys.Net.shutdown_write(left)?
-        std.sys.Net.shutdown_write(right)?
-        let (sent, received) = duplex(a, b)?
-        assert sent == 2
-        assert received == 3
-        let bytes = std.bytes.Bytes.new()
-        read_exact(left, mut bytes, 3)?
-        read_exact(right, mut bytes, 2)?
-        assert bytes.to_str()? == "CDEAB"
     }
 }
 

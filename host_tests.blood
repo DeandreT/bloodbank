@@ -1,21 +1,5 @@
 namespace perfusion
 
-test "concurrent reads preserve per-file failures and submission order" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
-        std.sys.write_text("tiny", "ab")?
-        std.sys.write_text("large", "abcdef")?
-        let names: Vec<str> = ["large", "tiny", "missing"]
-        let reads = read_files(names, 2, 3)
-        assert reads.len() == 3
-        assert reads[0].is_err()
-        assert reads[1].is_ok()
-        assert reads[2].is_err()
-        assert section("large", 2, 3)?.to_str()? == "cde"
-        let short = try section("tiny", 1, 2)
-        assert short.is_err()
-    }
-}
-
 test "over-limit stdin leaves the destination unchanged" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.write_text("sample", "stable")?
