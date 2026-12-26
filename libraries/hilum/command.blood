@@ -69,6 +69,8 @@ pub struct Arg {
     pub parser: Parser = .Text,
     pub arity: u8 = 1,
     pub range: Option<CountRange> = .None,
+    /// A standalone word ending one named range. Empty disables it.
+    pub terminator: str = "",
     pub scope: Scope = .Global,
     pub required_if: Vec<When> = [],
     pub defaults: Vec<DefaultRule> = [],

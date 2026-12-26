@@ -4,7 +4,10 @@ namespace hilum
 pub struct External {
     pub parent: cli.CmdId,
     pub name: str,
+    /// All words as text, or empty if any word is not UTF-8.
     pub tail: Vec<str>,
+    /// Complete words in order, for both text and byte input.
+    pub byte_tail: Vec<std.bytes.Bytes> = [],
 }
 
 priv struct Batch {
@@ -136,8 +139,13 @@ priv fn option_words(c: Command, mut p: Prepared, args: Vec<str>, bytes: [std.by
         }
         let words: Vec<str> = []
         if opt.inline_at is .Some(start) { words.push(args[at][start..args[at].len()].clone()) }
-        while next < args.len() && words.len() < bounds.max.to_u64() {
+        while next < args.len() {
             let word = args[next]
+            if !a.terminator.is_empty() && !opaque_at(p, next) && word == a.terminator {
+                next += 1
+                break
+            }
+            if words.len() == bounds.max.to_u64() { break }
             if !opaque_at(p, next) && (word == "--" || c.spec.find_child(scope, word).is_some()) { break }
             if word.starts_with("-") && word != "-" {
                 if !a.allow_hyphens || word.starts_with("--") || reserved(c, path, word)? { break }
@@ -246,11 +254,20 @@ priv fn prepare(c: Command, args: Vec<str>, move opaque: Vec<bool>, bytes: [std.
             p.args.push(name.clone())
             p.positions.push(i + 1)
         } else if branch(c, scope) is .Some(b) && b.external && !operand {
-            for k in i..args.len() {
-                if opaque_at(p, k) { fail cli.refuse("external command arguments require UTF-8") }
+            if raw_word { fail cli.refuse("external command names require UTF-8") }
+            let byte_tail: Vec<std.bytes.Bytes> = []
+            let text = true
+            let start = i + 1
+            for k in start..args.len() {
+                let token = std.bytes.Bytes.new()
+                if bytes.len() > 0 { token.push_bytes(bytes[k].view_of()) }
+                else { token.push_str(args[k]) }
+                if opaque_at(p, k) { text = false }
+                byte_tail.push(move token)
             }
+            let tail: Vec<str> = if text { args.slice(start, args.len()) } else { [] }
             p.external = .Some(External {
-                parent: scope, name: word.clone(), tail: args.slice(i + 1, args.len()),
+                parent: scope, name: word.clone(), tail, byte_tail,
             })
             break
         } else {
