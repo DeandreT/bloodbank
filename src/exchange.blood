@@ -1,0 +1,114 @@
+namespace efferent
+
+/// A write acknowledges all supplied bytes. A read must provide data or EOF.
+@derive(Copy, std.Eq, std.Show)
+pub enum Phase { Write, Headers, Body }
+
+priv fn acknowledge(
+    mut state: ReplyState, frame: [u8],
+    io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
+    consume: (Head, [u8]) -> bool,
+) fails { Error } {
+    match io(.Write, frame) {
+        .Err(err) => fail err,
+        .Ok(.None) => return,
+        .Ok(.Some(bytes)) => receive_reply(mut state, bytes, consume)?,
+    }
+    // Finish a partial head before deciding whether the source may advance.
+    while state.head.status == 0 && !state.pending.is_empty() {
+        match io(.Headers, b"") {
+            .Err(err) => fail err,
+            .Ok(.None) => fail .Transport,
+            .Ok(.Some(bytes)) => receive_reply(mut state, bytes, consume)?,
+        }
+    }
+}
+
+priv fn paired_h1(
+    move r: Request, move upload: Upload, next: u64 -> Result<Chunk, Error>,
+    io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
+    consume: (Head, [u8]) -> bool,
+) -> Exchange fails { Error } {
+    let state = reply_state(r.wire)
+    let early = false
+    let sent = try write_request_chunks(move r, move upload, next) { frame =>
+        let ack = try acknowledge(mut state, frame, io, consume)
+        match ack {
+            .Err(err) => .Err(err),
+            .Ok(_) => {
+                // Abort the writer on a final reply before another producer pull.
+                early = state.head.status != 0
+                if early { .Err(Error.Cancelled) } else { .Ok(()) }
+            },
+        }
+    }
+    if sent is .Err(err) {
+        if !early || err != .Cancelled { fail err }
+    }
+    while !state.done {
+        let phase: Phase = if state.head.status == 0 { .Headers } else { .Body }
+        match io(phase, b"") {
+            .Err(err) => fail err,
+            .Ok(.None) => fail .Transport,
+            .Ok(.Some(bytes)) => receive_reply(mut state, bytes, consume)?,
+        }
+    }
+    finish_reply(move state)?
+}
+
+/// Run an explicitly local, single-hop, in-process HTTP/1.1 exchange.
+pub fn Loopback.exchange_h1(
+    move local: Loopback, move upload: Upload, next: u64 -> Result<Chunk, Error>,
+    io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
+    consume: (Head, [u8]) -> bool,
+) -> Exchange fails { Error } {
+    let Loopback { request } = move local
+    paired_h1(move request, move upload, next, io, consume)?
+}
+
+priv fn exchange_step(
+    stream: http.TlsStream, phase: Phase, bytes: [u8], total: u64,
+    timeout: http.ClientTimeout, mut header_deadline: Option<u64>,
+) -> Option<Vec<u8>> needs { http.Tls, std.sys.Clock } fails { Error } {
+    if phase == .Write {
+        header_deadline = .None
+        write_tls_frame(stream, bytes, total, timeout.idle_ms)?
+    }
+    let now = std.sys.Clock.now()
+    if now >= total { fail .Timeout(.Total) }
+    let due = match phase {
+        .Write => now,
+        .Headers => {
+            let deadline = header_deadline ?? until(now, timeout.headers_ms)
+            header_deadline = .Some(deadline)
+            if now >= deadline { fail .Timeout(.Header) }
+            deadline
+        },
+        .Body => until(now, timeout.idle_ms),
+    }
+    let wait = std.num.min(total, due) - now
+    let result = http.Tls.read_within(stream, 16_384, .Some(wait)) catch { err => fail classify(err) }
+    if result.is_none() && phase != .Write {
+        if total <= due { fail .Timeout(.Total) }
+        if phase == .Headers { fail .Timeout(.Header) }
+        fail .Timeout(.Idle)
+    }
+    result
+}
+
+/// Own a fresh TLS stream through completion, cancellation or failure.
+pub fn Request.exchange_h1(
+    move r: Request, move stream: http.TlsStream, move upload: Upload,
+    next: u64 -> Result<Chunk, Error>, consume: (Head, [u8]) -> bool,
+) -> Exchange needs { http.Tls, std.sys.Clock } fails { Error } {
+    defer http.Tls.close(move stream)
+    verify_h1(r, stream)?
+    let timeout = r.wire.timeout
+    let total = until(std.sys.Clock.now(), timeout.total_ms)
+    let header_deadline: Option<u64> = .None
+    let result = paired_h1(move r, move upload, next, { phase, bytes =>
+        try exchange_step(stream, phase, bytes, total, timeout, mut header_deadline)
+    }, consume)?
+    if std.sys.Clock.now() >= total { fail .Timeout(.Total) }
+    result
+}

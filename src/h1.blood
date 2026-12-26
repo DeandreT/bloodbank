@@ -69,16 +69,20 @@ priv fn write_tls_frame(stream: http.TlsStream, bytes: [u8], total: u64, idle_ms
     }
 }
 
-/// Send only. The caller owns the verified same-origin TLS connection and reads the reply.
-pub fn Request.write_h1(
-    move r: Request, stream: http.TlsStream, move upload: Upload, next: u64 -> Result<Chunk, Error>,
-) needs { http.Tls, std.sys.Clock } fails { Error } {
+priv fn verify_h1(r: Request, stream: http.TlsStream) needs { http.Tls } fails { Error } {
     let url = http.parse_url(r.wire.url) catch { http.BadUrl { .. } => fail .Url }
     let peer = http.Tls.peer_info(stream) catch { err => fail classify(err) }
     if !(url.scheme is .Https) || !std.text.eq_ignore_ascii_case(peer.server_name, url.host) {
         fail .Tls(.HostnameMismatch)
     }
     if peer.alpn == .H2 { fail .Tls(.Protocol) }
+}
+
+/// Send only. The caller owns the verified same-origin TLS connection and reads the reply.
+pub fn Request.write_h1(
+    move r: Request, stream: http.TlsStream, move upload: Upload, next: u64 -> Result<Chunk, Error>,
+) needs { http.Tls, std.sys.Clock } fails { Error } {
+    verify_h1(r, stream)?
     let total = until(std.sys.Clock.now(), r.wire.timeout.total_ms)
     let idle_ms = r.wire.timeout.idle_ms
     write_request_chunks(move r, move upload, next) { bytes =>

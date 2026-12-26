@@ -1,5 +1,51 @@
 namespace efferent
 
+test "independent sends cancel one held stream and retain the provider" {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/held", 200, "ab")
+        http.ClientStubCtrl.on_get("/ready", 200, "ok")
+        http.ClientStubCtrl.set_chunk_size(1)
+        let issuer = http.ClientStubCtrl.issuer_id()
+        let client = Client.new()
+        let slow = std.tasks.CancelSource.new()
+        defer slow.close()
+        let fast = std.tasks.CancelSource.new()
+        defer fast.close()
+        let entered = std.sync.Atomic.new<u64>(0)
+        scope {
+            let held: std.tasks.Task<Head, Error> = fork {
+                let request = client.get("https://pine.invalid/held")?
+                request.stream_until(slow) { _head, _data =>
+                    entered.store(1, .Release)
+                    let pause = try std.tasks.sleep(std.time.millis(10))
+                    pause.is_ok()
+                }?
+            }
+            let ready: std.tasks.Task<Response, Error> = fork {
+                let request = client.get("https://pine.invalid/ready")?
+                request.send_until(fast)?
+            }
+            let result = std.tasks.Task.join(move ready)
+            let paused = try std.tasks.sleep(std.time.millis(1))
+            let active = http.ClientStubCtrl.open_body_count()
+            slow.cancel()
+            let cancelled = std.tasks.Task.join(move held)
+            assert paused.is_ok()
+            assert entered.load(.Acquire) == 1
+            assert active == 1
+            assert cancelled.err() == .Some(Error.Cancelled)
+            let .Ok(response) = result else { fail Error.Transport }
+            assert response.text()? == "ok"
+        }
+        assert !fast.is_cancelled()
+        let again = client.get("https://pine.invalid/ready")?.send_until(fast)?
+        assert again.text()? == "ok"
+        assert http.ClientStubCtrl.issuer_id() == issuer
+        assert http.ClientStubCtrl.request_count() == 3
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
 test "concurrent requests retain order and isolate transport failures" {
     provide { std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_get("/ok", 200, "ok")

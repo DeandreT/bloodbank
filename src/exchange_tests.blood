@@ -1,0 +1,171 @@
+namespace efferent
+
+priv fn read_fixture(raw: [u8], limit: u64, width: u64) -> Exchange fails { Error } {
+    let c = Client.new(Policy { max_response_bytes: limit })
+    let local = c.loopback(.Post, "http://127.0.0.1/")?
+    let upload = Upload.raw("text/plain")?
+    let at: u64 = 0
+    local.exchange_h1(move upload, { _ask => .Ok(Chunk { data: [], done: true }) }, { phase, _frame =>
+        if phase == .Write { .Ok(.None) }
+        else {
+            let end = at + std.num.min(width, raw.len() - at)
+            let bytes: Vec<u8> = []
+            bytes.push_bytes(raw[at..end])
+            at = end
+            .Ok(.Some(move bytes))
+        }
+    }) { _head, _data => true }?
+}
+
+test "paired multipart waits for an interim response and receives split trailers" {
+    let local = Client.new().loopback(.Post, "http://127.0.0.1:8080/submit")?
+    let upload = Multipart.new("sprig")?.stream_part(Part { name: "blob" })?
+    let gate = std.sync.Atomic.new<u64>(0)
+    let pulls: u64 = 0
+    let writes: u64 = 0
+    let frames: Vec<u8> = []
+    let head = ""
+    let reply: Vec<u8> = []
+    let result = local.exchange_h1(move upload, { _ask =>
+        pulls += 1
+        if pulls == 1 { .Ok(Chunk { data: [0, 255] }) }
+        else if pulls == 2 && gate.load(.Acquire) == 1 { .Ok(Chunk { data: [128, 1], done: true }) }
+        else { .Err(Error.Transport) }
+    }, { phase, frame =>
+        if phase == .Write {
+            writes += 1
+            if writes == 1 { head = std.text.from_utf8_slice(frame) ?? "" }
+            else { frames.push_bytes(frame) }
+            if writes == 3 { .Ok(.Some(std.bytes.of_str("HTTP/1.1 100 Cont"))) }
+            else if writes == 6 {
+                .Ok(.Some(std.bytes.of_str("HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n2\r\no")))
+            } else { .Ok(.None) }
+        } else if phase == .Headers {
+            gate.store(1, .Release)
+            .Ok(.Some(std.bytes.of_str("inue\r\n\r\n")))
+        } else {
+            .Ok(.Some(std.bytes.of_str("k\r\n0;tag=\"a:b\"\r\nX-End: first\r\nX-End: last\r\n\r\n")))
+        }
+    }) { _head, data =>
+        reply.push_bytes(data)
+        true
+    }?
+    assert pulls == 2
+    assert writes == 6
+    assert head.contains("multipart/form-data; boundary=sprig")
+    let decoder = http.ChunkedDecoder.new()
+    let decoded = std.bytes.Bytes.new()
+    assert decoder.feed(frames, mut decoded)? == frames.len()
+    decoder.finish()?
+    let expected = std.bytes.of_str("--sprig\r\nContent-Disposition: form-data; name=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    expected.push_bytes([0, 255, 128, 1])
+    expected.push_bytes(b"\r\n--sprig--\r\n")
+    assert std.bytes.eq(decoded.view_of(), expected)
+    assert result.head.status == 201
+    assert result.received == 2
+    assert std.bytes.eq(reply, b"ok")
+    assert !result.head.headers.contains("X-End")
+    let fields = result.trailers.get_all("x-end")
+    assert fields.len() == 2
+    assert fields[0] == "first"
+    assert fields[1] == "last"
+}
+
+test "early 302 stops the source and keeps Location verbatim" {
+    let local = Client.new(Policy { redirects: 0 }).loopback(.Post, "http://[::1]:8080/path")?
+    let upload = Upload.raw("text/plain")?
+    let pulls: u64 = 0
+    let result = local.exchange_h1(move upload, { _ask =>
+        pulls += 1
+        .Err(Error.Transport)
+    }, { phase, _frame =>
+        if phase == .Write { .Ok(.Some(std.bytes.of_str("HTTP/1.1 30"))) }
+        else { .Ok(.Some(std.bytes.of_str("2 Found\r\nLocation: http://else.invalid/x%20y#z\r\nContent-Length: 0\r\n\r\n"))) }
+    }) { _head, _data => false }?
+    assert pulls == 0
+    assert result.head.status == 302
+    assert result.head.redirects == 0
+    assert result.head.headers.get("Location") == .Some("http://else.invalid/x%20y#z")
+}
+
+test "cancelling first reply delivery prevents another upload pull" {
+    let local = Client.new().loopback(.Post, "http://127.0.0.1/")?
+    let upload = Upload.raw("text/plain")?
+    let pulls: u64 = 0
+    let writes: u64 = 0
+    let received: u64 = 0
+    let result = try local.exchange_h1(move upload, { _ask =>
+        pulls += 1
+        .Ok(Chunk { data: [1] })
+    }, { _phase, _frame =>
+        writes += 1
+        if writes == 1 { .Ok(.None) }
+        else { .Ok(.Some(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na"))) }
+    }) { _head, data =>
+        received += data.len()
+        false
+    }
+    assert result.err() == .Some(Error.Cancelled)
+    assert pulls == 1
+    assert writes == 2
+    assert received == 1
+}
+
+test "producer failure never terminates a truncated upload or reads a reply" {
+    let local = Client.new().loopback(.Post, "http://127.0.0.1/")?
+    let upload = Upload.raw("text/plain")?
+    let pulls: u64 = 0
+    let writes: u64 = 0
+    let result = try local.exchange_h1(move upload, { _ask =>
+        pulls += 1
+        if pulls == 1 { .Ok(Chunk { data: [65] }) } else { .Err(Error.Decode) }
+    }, { _phase, _frame =>
+        writes += 1
+        .Ok(.None)
+    }) { _head, _data => true }
+    assert result.err() == .Some(Error.Decode)
+    assert pulls == 2
+    assert writes == 2
+}
+
+test "one-byte reads accept complete bodies and reject truncation" {
+    let fixed = read_fixture(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", 3, 1)?
+    assert fixed.received == 3
+    let closed = read_fixture(b"HTTP/1.1 200 OK\r\n\r\nabc", 3, 1)?
+    assert closed.received == 3
+    let chunked = read_fixture(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\nX-A: yes\r\n\r\n", 1, 1)?
+    assert chunked.trailers.get("x-a") == .Some("yes")
+    for raw in ["HTTP/1.1 200 OK\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nx",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-A: yes\r\n"] {
+        assert (try read_fixture(raw, 8, 1)).err() == .Some(Error.Transport)
+    }
+}
+
+test "response limits apply across reads and to declared lengths before delivery" {
+    for raw in ["HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\n\r\nabcd"] {
+        assert (try read_fixture(raw, 3, 1)).err() == .Some(Error.TooLarge)
+    }
+}
+
+test "malformed framing, forbidden trailers and extra bytes are refused" {
+    for raw in ["HTTP/1.1 101 Upgrade\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nbad",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 4\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\njunk"] {
+        assert (try read_fixture(raw, 8, 512)).err() == .Some(Error.Transport)
+    }
+}
+
+test "oversized heads and excessive informational responses have finite limits" {
+    let raw = std.bytes.of_str("HTTP/1.1 200 OK\r\nX-Padding: ")
+    let padding = Vec.filled<u8>(65_536, 'a')
+    raw.push_bytes(padding)
+    raw.push_bytes(b"\r\n\r\n")
+    assert (try read_fixture(raw, 8, 4096)).err() == .Some(Error.TooLarge)
+    let interim: Vec<u8> = []
+    for _i in 0..9 { interim.push_bytes(b"HTTP/1.1 100 Continue\r\n\r\n") }
+    interim.push_bytes(b"HTTP/1.1 204 No Content\r\n\r\n")
+    assert (try read_fixture(interim, 8, 1024)).err() == .Some(Error.Transport)
+}

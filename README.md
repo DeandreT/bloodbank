@@ -88,6 +88,39 @@ use `efferent.send_all(requests, 4)` under the same provider; it clones the
 requests and returns one `Result` per input in order. Each body has its own
 limit, so size the batch for the total retained data.
 
+### Await and cancel individual requests
+
+Keep one `http.Client` provider around the scope. Each `fork` owns its task
+handle, and each request borrows its own `std.tasks.CancelSource`. Join in the
+order your application needs. Sending a cancellation signal leaves the other
+requests and the shared provider available.
+
+```blood
+namespace example
+
+pub fn read_pair(client: efferent.Client, first: str, second: str)
+    -> (Result<efferent.Response, efferent.Error>, Result<efferent.Response, efferent.Error>)
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let a = std.tasks.CancelSource.new()
+    defer a.close()
+    let b = std.tasks.CancelSource.new()
+    defer b.close()
+    scope {
+        let left = fork { client.get(first)?.send_until(a)? }
+        let right = fork { client.get(second)?.send_until(b)? }
+        let answer = std.tasks.Task.join(move right)
+        if answer.is_err() { a.cancel() }
+        (std.tasks.Task.join(move left), move answer)
+    }
+}
+```
+
+`send_until` and `stream_until` observe cancellation before opening each hop,
+after opening, between reads and after each callback. The provider retains
+control during an outstanding read, open or retry delay. Set timeouts for
+those waits. Use the request's cancellation source for independent control;
+`Task.cancel` signals its enclosing scope.
+
 ## Choose a body
 
 `client.request(.Put, url)` accepts an `http.Method`. `get` and `post` are
@@ -154,6 +187,49 @@ chunks and final terminator separately. Return `.Ok(())` to acknowledge each
 write, or `.Err(efferent.Error.Cancelled)` to stop. The ordinary `http.Client`
 service accepts complete request bodies only, so `send` keeps its existing
 buffered upload behavior.
+
+### Read the reply while uploading
+
+`request.exchange_h1(move stream, move upload, next, consume)` takes ownership
+of a fresh authenticated `http.TlsStream` for that exact origin. It applies
+the same hostname and ALPN checks as `write_h1`, probes for a reply after
+each flushed write and closes the stream on every exit. The configured total
+timeout covers the exchange. A completed final head stops any remaining
+upload, including on a redirect. There is no replay or redirect follow-up.
+The response consumer borrows `(Head, [u8])` and returns `false` to cancel.
+On completion, `Exchange` contains the final `head`, decoded byte count
+`received` and separate `trailers`.
+
+The local version accepts an in-process handler in place of the TLS stream:
+
+```blood
+namespace example
+
+test "local early response" {
+    let client = efferent.Client.new(efferent.Policy { redirects: 0 })
+    let local = client.loopback(.Post, "http://127.0.0.1:8080/data")?
+    let upload = efferent.Upload.raw("application/octet-stream")?
+    let reply = local.exchange_h1(move upload, { _ask =>
+        .Ok(efferent.Chunk { data: [0, 255], done: true })
+    }, { phase, _bytes =>
+        if phase == .Write {
+            .Ok(.Some(std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: /later\r\nContent-Length: 0\r\n\r\n")))
+        } else { .Err(efferent.Error.Transport) }
+    }) { _head, _bytes => true }?
+    assert reply.head.status == 302
+    assert reply.head.headers.get("Location") == .Some("/later")
+}
+```
+
+For `.Write`, acknowledge all bytes with `.Ok(.None)` or include an immediate
+reply fragment in `.Ok(.Some(bytes))`. `.Headers` and `.Body` request another
+fragment. An empty vector denotes EOF. A partial response head must complete
+before the next producer pull. Each fragment is limited to 16 KiB, each head
+to 64 KiB, and up to eight interim responses are accepted. The body limit
+applies across fragments. Sized and chunked bodies must finish explicitly;
+close-delimited bodies require EOF. Malformed framing, a truncated stream
+or a rejected trailer fails the exchange, even after partial delivery.
+The local handler performs no network I/O and controls its own timing.
 
 ## Require HTTP/2
 
@@ -223,6 +299,11 @@ For buffered responses, `text` handles UTF-8, UTF-16LE/BE and Latin-1;
 a Unicode byte order mark takes precedence. Malformed or unsupported text
 fails with `Error.Decode`. `json` expects UTF-8.
 
+Use `response.text_lossy()` for display. It honors Unicode byte order marks,
+replaces malformed UTF-8 and UTF-16 with U+FFFD and maps web Latin-1 and
+ASCII labels to Windows-1252. Unknown labels use UTF-8. This option leaves
+`text()` and `json()` strict.
+
 ## Policy
 
 - Live requests require HTTPS. The live provider blocks private addresses by default. Supply a
@@ -251,12 +332,12 @@ Use Blood 0.0.23 with the locked official `http` and `tls` dependencies.
 Run both selections from the repository root:
 
 ```sh
-blood test src/h1_tests.blood src/h2_tests.blood src/request_tests.blood src/response_tests.blood --engine native
+blood test src/h1_tests.blood src/h2_tests.blood src/request_tests.blood src/response_tests.blood src/exchange_tests.blood --engine native
 blood test src/fibers_tests.blood --engine vm
 ```
 
-The concurrent request fixture uses `std.tasks.Tasks.Deterministic`. The VM
-interleaves its fibers so the fixture can check result order and failure
+The concurrent request fixtures use `std.tasks.Tasks.Deterministic`. The VM
+interleaves their fibers to check result order, cancellation and failure
 isolation. Both selections use synthetic services and need no external hosts
 or credentials.
 

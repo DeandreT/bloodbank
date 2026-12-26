@@ -1,0 +1,148 @@
+namespace efferent
+
+/// Trailers remain separate from the fields used for framing and status.
+pub struct Exchange {
+    pub head: Head,
+    pub trailers: http.ClientHeaders,
+    pub received: u64,
+}
+
+priv struct ReplyState {
+    priv head: Head,
+    priv limit: u64,
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv interim: u8 = 0,
+    priv framing: http.BodyFraming = .Empty,
+    priv chunks: http.ChunkedDecoder = http.ChunkedDecoder.new(),
+    priv tail: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv received: u64 = 0,
+    priv done: bool = false,
+}
+
+priv fn reply_state(wire: http.ClientRequest) -> ReplyState {
+    let head = Head {
+        method: wire.method, url: wire.url.clone(), status: 0,
+        headers: http.ClientHeaders.new(), redirects: 0,
+    }
+    ReplyState { head, limit: wire.max_response_bytes }
+}
+
+priv fn read_fields(raw: [u8], trailers: bool) -> http.ClientHeaders fails { Error } {
+    let fields = http.ClientHeaders.new()
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.bytes.find(raw, at, raw.len(), b"\r\n")
+        if end == raw.len() || fields.len() >= http.MAX_REPLY_HEADERS { fail .Transport }
+        let colon = std.bytes.find_byte(raw, at, end, ':')
+        if colon == at || colon == end { fail .Transport }
+        if trailers && http.is_forbidden_trailer(raw[at..colon]) { fail .Transport }
+        let name = std.text.from_utf8_slice(raw[at..colon]) catch { std.Malformed { .. } => fail .Transport }
+        let value = std.bytes.trim_ascii(raw[colon + 1..end])
+        fields.append_bytes(name, value) catch { err => fail .Transport }
+        at = end + 2
+    }
+    fields
+}
+
+// The decoder validates the size line, extensions and trailer block but discards
+// field values. Retain only the bounded wire suffix needed to recover them.
+priv fn read_trailers(tail: [u8]) -> http.ClientHeaders fails { Error } {
+    if tail.len() < 5 || !std.bytes.ends_with(tail, b"\r\n\r\n") { fail .Transport }
+    let end = tail.len() - 2
+    let stop = end - 2
+    loop {
+        let start = match std.bytes.rfind(tail[0..stop], b"\r\n") {
+            .Some(pos) => pos + 2,
+            .None => 0,
+        }
+        // A validated last-chunk line begins with zeros, optionally followed by
+        // whitespace or a semicolon. A field named "0" instead has a colon.
+        let i = start
+        while i < stop && tail[i] == '0' { i += 1 }
+        if i > start && (i == stop || tail[i] == ';' || tail[i] == ' ' || tail[i] == '\t') {
+            return read_fields(tail[stop + 2..end], true)?
+        }
+        if start < 2 { fail .Transport }
+        stop = start - 2
+    }
+}
+
+priv fn receive_bytes(mut state: ReplyState, data: [u8], consume: (Head, [u8]) -> bool) fails { Error } {
+    if data.len() > state.limit - state.received { fail .TooLarge }
+    if data.len() == 0 { return }
+    state.received += data.len()
+    if !consume(state.head, data) { fail .Cancelled }
+}
+
+priv fn receive_body(mut state: ReplyState, data: [u8], consume: (Head, [u8]) -> bool) fails { Error } {
+    match state.framing {
+        .Empty => {
+            if data.len() != 0 { fail .Transport }
+            state.done = true
+        },
+        .Sized(len) => {
+            if len > state.limit { fail .TooLarge }
+            if data.len() > len - state.received { fail .Transport }
+            receive_bytes(mut state, data, consume)?
+            state.done = state.received == len
+        },
+        .UntilClose => receive_bytes(mut state, data, consume)?,
+        .Chunked => {
+            let decoded = std.bytes.Bytes.new()
+            let left = state.limit - state.received
+            let used = state.chunks.feed_bounded(data, mut decoded, left) catch {
+                http.BodyTooLarge { .. } => fail .TooLarge,
+                http.BadReply { .. } => fail .Transport,
+            }
+            if used != data.len() { fail .Transport }
+            if state.tail.len() > 49_152 {
+                let start = state.tail.len() - 24_576
+                state.tail.copy_within(0, start, 24_576)
+                state.tail.truncate(24_576)
+            }
+            state.tail.push_bytes(data)
+            receive_bytes(mut state, decoded.view_of(), consume)?
+            state.done = state.chunks.is_done()
+        },
+    }
+}
+
+priv fn receive_reply(mut state: ReplyState, bytes: [u8], consume: (Head, [u8]) -> bool) fails { Error } {
+    if bytes.len() > 16_384 { fail .TooLarge }
+    if bytes.len() == 0 {
+        if state.head.status == 0 || !(state.framing is .UntilClose) { fail .Transport }
+        state.done = true
+        return
+    }
+    let at: u64 = 0
+    while state.head.status == 0 {
+        if at == bytes.len() { return }
+        if state.pending.len() >= 65_536 { fail .TooLarge }
+        state.pending.push_byte(bytes[at])
+        at += 1
+        if !std.bytes.ends_with(state.pending.view_of(), b"\r\n\r\n") { continue }
+        let raw = state.pending.view_of()
+        let parsed = http.parse_reply_head_span(raw, state.head.method == .Head) catch {
+            http.BadReply { .. } => fail .Transport,
+        }
+        if parsed.status < 200 {
+            if parsed.status == 101 || state.interim == 8 { fail .Transport }
+            state.interim += 1
+        } else {
+            state.head.headers = read_fields(raw[parsed.head_start..parsed.head_end], false)?
+            state.head.status = parsed.status
+            state.framing = parsed.framing
+        }
+        state.pending.clear()
+    }
+    receive_body(mut state, bytes[at..bytes.len()], consume)?
+}
+
+priv fn finish_reply(move state: ReplyState) -> Exchange fails { Error } {
+    if !state.done { fail .Transport }
+    let trailers = if state.framing is .Chunked {
+        read_trailers(state.tail.view_of())?
+    } else { http.ClientHeaders.new() }
+    let ReplyState { head, received, .. } = move state
+    Exchange { head, trailers, received }
+}

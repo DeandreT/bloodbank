@@ -1,5 +1,53 @@
 namespace efferent
 
+priv fn display_fixture(label: str, move body: Vec<u8>) -> Response fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "text/plain; charset=\"$label\"")?
+    let head = Head { status: 200, headers, url: "https://pine.invalid/", method: .Get, redirects: 0 }
+    Response { head, body }
+}
+
+test "lossy text maps web Latin-1 labels to Windows-1252" {
+    for label in ["windows-1252", "ISO-8859-1", "latin1", "us-ascii"] {
+        let reply = display_fixture(label, [128, 147, 148])?
+        assert reply.text_lossy() == "€“”"
+    }
+    let strict = display_fixture("latin1", [128])?
+    assert strict.text()? != strict.text_lossy()
+}
+
+test "lossy text prioritizes byte order marks and replaces malformed units" {
+    let little = display_fixture("windows-1252", [255, 254, 65, 0, 0, 216, 66, 0, 1])?
+    assert little.text_lossy() == "A�B�"
+    let big = display_fixture("utf-8", [254, 255, 0, 65, 220, 0])?
+    assert big.text_lossy() == "A�"
+    let unicode = display_fixture("latin1", [239, 187, 191, 195, 169])?
+    assert unicode.text_lossy() == "é"
+}
+
+test "unknown labels use UTF-8 replacement without relaxing JSON" {
+    let reply = display_fixture("x-unrecognized", [34, 195, 169, 255, 34])?
+    assert reply.text_lossy() == "\"é�\""
+    assert (try reply.json<str>()).err() == .Some(Error.Decode)
+    let valid = display_fixture("x-unrecognized", [34, 195, 169, 34])?
+    assert valid.json<str>()? == "é"
+}
+
+test "a cancelled request never opens a body or affects another send" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let client = Client.new()
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        stop.cancel()
+        let request = client.get("https://pine.invalid/")?
+        assert (try request.send_until(stop)).err() == .Some(Error.Cancelled)
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_get("/", 200, "ok")
+        let reply = client.get("https://pine.invalid/")?.send()?
+        assert reply.text()? == "ok"
+    }
+}
+
 priv fn redirect(method: http.Method, code: u16, location: str)
     needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
     let headers = http.ClientHeaders.new()
