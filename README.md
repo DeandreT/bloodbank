@@ -22,6 +22,27 @@ before running it:
 blood test native_integration_tests.blood --engine native
 ```
 
+## Consumer permissions
+
+Carmine includes file-backed storage. Set `caps: [.Fs]` on the application
+and its `carmine` dependency. For a Git dependency, also set
+`allow_ffi: true` on the `carmine` edge. When importing `ui` directly,
+set `allow_ffi: true` and `allow_callbacks: ["blood_ui_live_relayout_cb"]`
+on `ui`. Approve indirect native dependencies in the root manifest
+(`workspace.blood` for a workspace):
+
+```blood
+grants: [
+    Grant { via: ["carmine", "ui.app"], allow_ffi: true }
+    Grant { via: ["carmine", "ui.web"], allow_ffi: true }
+]
+```
+
+For each directly imported `ui.app` or `ui.web`, put `allow_ffi: true`
+on its dependency and omit its indirect grant. Refresh the consumer lock
+after changing permissions. A headless application can use `Storage.new()`
+and explicit timestamps without opening a file or display.
+
 ## Run the desktop counter
 
 The [counter](examples/counter.blood) is a separate executable package.
@@ -47,9 +68,9 @@ blood run carmine.counter.main
 )
 ```
 
-The counter keeps its snapshot in memory. To use the file-backed variant
-below, grant `.Fs` in the executable's `caps` and provide `std.sys.Fs`
-alongside `ui.WindowHost`.
+The counter keeps its snapshot in memory and provides only `ui.WindowHost`.
+Its manifest already grants filesystem access. The file-backed variant
+below also needs a `std.sys.Fs` provider at runtime.
 
 ## Lifecycle
 
@@ -165,7 +186,7 @@ runner or request a repaint. `Runner.open_headless` still opens native
 offscreen handles. The runner owns native input routing and presentation.
 
 For file persistence, provide `ui.WindowHost` and `std.sys.Fs` in the
-executable and grant filesystem access. In the counter, replace startup and
+executable. In the counter, replace startup and
 the run call with:
 
 ```blood
