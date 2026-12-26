@@ -23,6 +23,7 @@ pub struct Writer {
     priv pending: Pending
 }
 
+@derive(Copy)
 priv struct Pending {
     priv raw: [u8; 3]
     priv encoded: [u8; 4]

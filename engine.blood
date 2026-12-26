@@ -149,6 +149,7 @@ pub fn Engine.encode(e: Engine, src: [u8]) -> str {
 }
 
 /// A lazy text argument. Keep the input and engine alive while using it.
+@derive(Copy)
 pub struct Display {
     priv engine: view Engine
     priv bytes: [u8]
