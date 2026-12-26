@@ -106,6 +106,18 @@ it for GET/HEAD or a URL-encoded body for writes. JSON accepts
 returns 415, invalid syntax 400, and incompatible values 422. Build replies
 with `http.Response`, `afferent.redirect`, or `fail afferent.reject(status)`.
 
+For a buffered endpoint that accepts an omitted Content-Type, use
+`optional_json`. Only an absent header produces `None`, even if bytes
+were sent. A present header follows the same checks as `json`, including
+400 for an empty JSON body. The router still applies its body limit.
+
+```blood
+let .Some(reading) = afferent.optional_json<Reading>(req)? else {
+    return .Reply(http.Response.empty(204))
+}
+return .Reply(http.Response.json(200, reading))
+```
+
 ## Streams and protocol boundaries
 
 For incremental HTTP/1.1 input and output, give `Router.stream_one` a
@@ -206,6 +218,24 @@ for a transport that withholds the second packet until the first reply arrives.
 topic, declare `needs { http.SseHub }` on the handler layer, provide an
 active hub and return `afferent.events(ctx, "readings")?`. An inactive or
 full hub returns 503. Pass `http.SseConfig` to set heartbeat and queue limits.
+
+For a finite snapshot in delivery order, give each event a unique,
+nonempty ID. A handler can resume after the client's last accepted ID:
+
+```blood
+let rows: Vec<http.SseEvent> = [
+    http.SseEvent { id: "9", data: "first" },
+    http.SseEvent { id: "10", data: "second" },
+]
+let cursor = req.header("Last-Event-ID")
+return .Reply(afferent.replay_after(rows, cursor, 65536)?)
+```
+
+IDs match exactly. An absent cursor selects all events; the newest ID
+selects an empty body. An unknown ID returns 409 so the client can request
+a fresh snapshot. Invalid snapshots return 500. The byte cap includes all
+encoded fields and line breaks in the selected body. Overflow returns 413
+without a partial body. Joining a live subscription is a separate step.
 
 For an HTTP/1.1 upgrade return
 `afferent.websocket(req, http.FlightId.new(7), ["samples"])?` from a GET

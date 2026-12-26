@@ -7,14 +7,18 @@ pub fn events(ctx: Context, topic: str, config: http.SseConfig = http.SseConfig 
     .Sse { head: http.ResponseHead.sse(), config }
 }
 
+priv fn check_event(item: view http.SseEvent) fails { http.Answered } {
+    if item.event.contains("\r") || item.event.contains("\n") || item.id.contains("\r")
+        || item.id.contains("\n") || std.bytes.find_byte(item.id, 0, item.id.len(), 0) < item.id.len() {
+        fail reject(500)
+    }
+}
+
 /// A finite event source, also useful for replaying a batch after reconnect.
 pub fn replay(batch: [http.SseEvent]) -> http.Response fails { http.Answered } {
     let out = std.bytes.Bytes.new()
     for item in batch {
-        if item.event.contains("\r") || item.event.contains("\n") || item.id.contains("\r")
-            || item.id.contains("\n") || std.bytes.find_byte(item.id, 0, item.id.len(), 0) < item.id.len() {
-            fail reject(500)
-        }
+        check_event(item)?
         if item.retry is .Some(ms) {
             out.push_str("retry: $ms\n")
         }
@@ -23,6 +27,54 @@ pub fn replay(batch: [http.SseEvent]) -> http.Response fails { http.Answered } {
     http.Response.bytes(200, std.bytes.Bytes.into_vec(move out))
         .with_content_type("text/event-stream; charset=utf-8")
         .with_header("Cache-Control", "no-cache")
+}
+
+priv fn charge_replay(mut remaining: u64, n: u64) fails { http.Answered } {
+    if n > remaining { fail reject(413) }
+    remaining -= n
+}
+
+// Count wire bytes before allocating the response, including the final blank line.
+priv fn count_event(item: view http.SseEvent, mut remaining: u64) fails { http.Answered } {
+    if item.retry is .Some(ms) {
+        let line = "retry: $ms\n"
+        charge_replay(mut remaining, line.len())?
+    }
+    if !item.event.is_empty() {
+        charge_replay(mut remaining, 8)?
+        charge_replay(mut remaining, item.event.len())?
+    }
+    charge_replay(mut remaining, 5)?
+    charge_replay(mut remaining, item.id.len())?
+    charge_replay(mut remaining, 8)?
+    charge_replay(mut remaining, item.data.len())?
+    // A line break becomes LF plus another "data: ". CRLF uses two input bytes.
+    let at: u64 = 0
+    while at < item.data.len() {
+        let hit = std.bytes.find_byte2(item.data, at, item.data.len(), 13, 10)
+        if hit == item.data.len() { break }
+        at = hit + 1
+        let pair = item.data.byte(hit) == 13 && at < item.data.len() && item.data.byte(at) == 10
+        if pair { at += 1 }
+        charge_replay(mut remaining, if pair { 5 } else { 6 })?
+    }
+}
+
+/// Resume in snapshot order. A missing cursor target requires a fresh snapshot (409).
+pub fn replay_after(batch: [http.SseEvent], last_id: Option<str>, max_bytes: u64)
+    -> http.Response fails { http.Answered } {
+    let seen: Set<str> = Set.new()
+    let start: u64 = 0
+    for item in batch {
+        check_event(item)?
+        if item.id.is_empty() || !seen.insert_str_view(item.id) { fail reject(500) }
+        if last_id is .Some(cursor) && cursor == item.id { start = seen.len() }
+    }
+    if last_id.is_some() && start == 0 { fail reject(409) }
+    let remaining = max_bytes
+    let suffix = batch[start..batch.len()]
+    for item in suffix { count_event(item, mut remaining)? }
+    replay(suffix)?
 }
 
 priv fn handshake(key: str, protocol: str) -> http.ResponseHead fails { http.InvalidHeader } {
