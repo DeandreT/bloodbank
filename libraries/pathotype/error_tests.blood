@@ -380,3 +380,142 @@ test "padded hexadecimal and computed display preserve the original input" {
     let wrapper = Mismatch<Formatted<Vec<u64>>> { value: fault.details }
     assert display(wrapper) == "check {β} 0 samples = 0 samples"
 }
+
+@derive(pathotype.Error)
+@pathotype.Error(message: "unavailable")
+priv struct WorkerFault {
+    priv id: u64,
+    priv station: str,
+}
+
+@derive(pathotype.Error)
+@pathotype.Error(message: "unavailable")
+priv struct DeviceFault {
+    priv id: u64,
+    priv serial: str,
+}
+
+@derive(Copy)
+priv enum JobSource {
+    Worker { cause: view WorkerFault },
+    Device { cause: view DeviceFault },
+    Waiting { cause: view WorkerFault },
+}
+
+@deriver(pathotype.derive_source, attr_owner: pathotype.Error, uses: [std.Option])
+priv trait JobInspection {
+    fn source(x: Self) -> Option<JobSource> from { x }
+}
+
+@derive(pathotype.Error, pathotype.Display, JobInspection)
+priv enum JobFault {
+    @pathotype.Error(message: "interrupted", source)
+    Worker(WorkerFault),
+    @pathotype.Error(message: "interrupted")
+    Device { @pathotype.Error(source) problem: DeviceFault },
+    @pathotype.Error(computed)
+    Waiting { done: u64, total: u64, source: Option<WorkerFault>, trace: Backtrace },
+    @pathotype.Error(message: "cancelled {0}")
+    Cancelled(u64),
+}
+
+impl pathotype.Message for JobFault {
+    fn message(x: Self) -> str {
+        let .Waiting { done, total, .. } = x else { return "unexpected job state" }
+        if done >= total { return "complete" }
+        "${total - done} remaining"
+    }
+}
+
+@derive(pathotype.Error, JobInspection)
+@pathotype.Error(transparent)
+priv struct WrappedJob {
+    priv detail: JobFault,
+}
+
+test "borrowed choices distinguish equal messages without inspecting the snapshot" {
+    let a: JobFault = .Worker(WorkerFault { id: 4, station: "east" })
+    let b: JobFault = .Device { problem: DeviceFault { id: 9, serial: "D9" } }
+    assert Error.report(a).chain(": ") == Error.report(b).chain(": ")
+    let .Some(first) = JobInspection.source(a) else { fail NotFound {} }
+    let .Worker { cause: worker } = first else { fail NotFound {} }
+    let .Some(second) = JobInspection.source(b) else { fail NotFound {} }
+    let .Device { cause: device } = second else { fail NotFound {} }
+    assert worker.id == 4
+    assert worker.station == "east"
+    assert device.id == 9
+    assert device.serial == "D9"
+    let wrapped = WrappedJob { detail: b }
+    let .Some(delegated) = JobInspection.source(wrapped) else { fail NotFound {} }
+    let .Device { cause } = delegated else { fail NotFound {} }
+    assert cause.id == 9
+    assert Error.report(wrapped).len() == 2
+}
+
+test "computed variant borrows both counts and preserves its optional cause and trace" {
+    let e: JobFault = .Waiting {
+        done: 2, total: 5,
+        source: .Some(WorkerFault { id: 4, station: "west" }),
+        trace: Backtrace { sites: ["shift"] },
+    }
+    let snapshot = Error.report(e)
+    assert "$e" == "3 remaining"
+    assert snapshot.current.tag == "JobFault.Waiting"
+    assert snapshot.chain(": ") == "3 remaining: unavailable"
+    let .Some(trace) = snapshot.backtrace() else { fail NotFound {} }
+    assert trace.sites[0] == "shift"
+    let .Some(present) = JobInspection.source(e) else { fail NotFound {} }
+    let .Waiting { cause } = present else { fail NotFound {} }
+    assert cause.id == 4
+    let .Waiting { done, total, .. } = e else { fail NotFound {} }
+    assert done == 2
+    assert total == 5
+    e = .Waiting { done: 5, total: 5, source: .None, trace: Backtrace { sites: [] } }
+    assert display(e) == "complete"
+    assert JobInspection.source(e).is_none()
+    assert Error.report(e).len() == 1
+    let wrapped = WrappedJob { detail: e }
+    assert JobInspection.source(wrapped).is_none()
+    assert display(wrapped) == "complete"
+    assert snapshot.chain(": ") == "3 remaining: unavailable"
+}
+
+test "unmarked sibling retains its template and has no immediate cause" {
+    let e: JobFault = .Cancelled(21)
+    assert display(e) == "cancelled 21"
+    assert JobInspection.source(e).is_none()
+    let past: JobFault = .Waiting {
+        done: std.u64.MAX, total: 1, source: .None, trace: Backtrace { sites: [] },
+    }
+    assert display(past) == "complete"
+}
+
+@deriver(pathotype.derive_source, attr_owner: pathotype.Error, uses: [std.Option])
+priv trait WorkerInspection {
+    fn source(x: Self) -> Option<view WorkerFault> from { x }
+}
+
+@derive(pathotype.Error, WorkerInspection)
+@pathotype.Error(computed)
+priv struct AssignmentFault {
+    priv desk: str,
+    priv shift: u64,
+    priv source: WorkerFault,
+}
+
+impl pathotype.Message for AssignmentFault {
+    fn message(x: Self) -> str { "${x.desk}, shift ${x.shift}" }
+}
+
+test "a single source type can be borrowed directly from a struct" {
+    let e = AssignmentFault {
+        desk: "dispatch", shift: 3, source: WorkerFault { id: 7, station: "north" },
+    }
+    let .Some(worker) = WorkerInspection.source(e) else { fail NotFound {} }
+    assert worker.id == 7
+    let snapshot = Error.report(e)
+    e.source.id = 8
+    let .Some(updated) = WorkerInspection.source(e) else { fail NotFound {} }
+    assert updated.id == 8
+    assert snapshot.chain(": ") == "dispatch, shift 3: unavailable"
+}

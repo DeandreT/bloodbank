@@ -172,3 +172,10 @@ test "reject transparent messages and unexpected conversion payloads" {
     let fields: Vec<std.meta.Field> = [string_field("source", []), string_field("label", [])]
     assert invalid_shape([flag("convert")], move fields).starts_with("label: conversion only")
 }
+
+test "computed formatting cannot hide another requested message or transparency" {
+    let msg = std.meta.AttrArg { key: "message", value: .Str { value: "ignored" } }
+    assert invalid_shape([flag("computed"), msg], []).contains("computed cannot be combined")
+    assert invalid_shape([flag("transparent"), flag("computed")], [string_field("x", [])]).contains("computed cannot be combined")
+    assert invalid_shape([], [string_field("x", [flag("computed")])]).starts_with("x: put computed")
+}
