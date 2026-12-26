@@ -1,0 +1,76 @@
+namespace porta
+
+// RFC 5892 Appendix A: a virama licenses either joiner immediately after it.
+// Otherwise ZWNJ requires (L|D) T* before and T* (R|D) after. The pending
+// right side is checked on the next nontransparent scalar in the same label.
+priv fn joiners_valid(label: str) -> bool {
+    let virama = false
+    let can_join_left = false
+    let need_right = false
+    for scalar in label.chars() {
+        let flags = host_properties(scalar)
+        let joining = flags & 56
+        if joining != 32 {
+            if need_right && joining != 24 && joining != 8 { return false }
+            need_right = false
+            if scalar == 0x200D && !virama { return false }
+            if scalar == 0x200C && !virama {
+                if !can_join_left { return false }
+                need_right = true
+            }
+            can_join_left = joining == 16 || joining == 8
+        }
+        virama = (flags & 64) != 0
+    }
+    !need_right
+}
+
+// RFC 5893: a single R, AL or AN character activates the rule for the domain.
+priv fn bidi_domain(domain: str) -> bool {
+    for scalar in domain.chars() {
+        let direction = host_properties(scalar) & 7
+        if direction == 1 || direction == 3 { return true }
+    }
+    false
+}
+
+priv fn direction_valid(label: str) -> bool {
+    let first = true
+    let rtl = false
+    let european = false
+    let arabic = false
+    let valid_end = false
+    for scalar in label.chars() {
+        let direction = host_properties(scalar) & 7
+        if first {
+            if direction > 1 { return false }
+            rtl = direction == 1
+            first = false
+        }
+        // A final run of nonspacing marks inherits the preceding end class.
+        if direction == 4 { continue }
+        if direction == 6 { return false }
+        if rtl {
+            if direction == 0 { return false }
+            if direction == 2 { european = true }
+            if direction == 3 { arabic = true }
+            if european && arabic { return false }
+        } else if direction == 1 || direction == 3 {
+            return false
+        }
+        valid_end = direction <= 3
+    }
+    valid_end
+}
+
+/// Operate on mapped Unicode labels, including decoded ASCII A-labels.
+priv fn context_valid(domain: str) -> bool {
+    let check_direction = bidi_domain(domain)
+    let labels = domain.split(".")
+    for label in labels {
+        if label.is_empty() { continue }
+        if !joiners_valid(label) { return false }
+        if check_direction && !direction_valid(label) { return false }
+    }
+    true
+}

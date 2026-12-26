@@ -34,11 +34,8 @@ priv fn validated(move value: std.url.Url) -> Url fails { std.Malformed } {
             check_hyphens: false,
         }
         let decoded = std.url.domain_to_unicode_with(u.value.host, options)?
-        // No contextual validation is available. Reject either joiner, even in A-label form.
-        for scalar in decoded.chars() {
-            if scalar == 0x200C || scalar == 0x200D {
-                fail std.Malformed { at: u.position(.BeforeHost) }
-            }
+        if !context_valid(decoded) {
+            fail std.Malformed { at: u.position(.BeforeHost) }
         }
     }
     u

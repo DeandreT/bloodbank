@@ -1,0 +1,78 @@
+namespace porta
+
+priv fn accepts_host(name: str, ascii: str) fails { Error, std.Malformed } {
+    let expected = parse("https://$ascii/item")?
+    let parsed = parse("https://$name/item")?
+    assert parsed.host_str() == ascii
+    assert parsed == expected
+    assert parse_host(name)? == .Domain(ascii.clone())
+    assert parse_host(ascii)? == .Domain(ascii.clone())
+    let u = parse("https://archive.example/item")?
+    assert u.join("//$name/item")? == expected
+    assert u.join("//$ascii/item")? == expected
+    u.set_host(.Some(name.clone()))?
+    assert u == expected
+    u.set_host(.Some(ascii.clone()))?
+    assert u == expected
+}
+
+priv fn rejects_host(name: str) fails { std.Malformed } {
+    let original = parse("https://editor:token@archive.example:8443/report?x=1&x=2#note")?
+    let u = original.clone()
+    assert (try parse_host(name)).is_err()
+    assert (try parse("https://$name/item")).is_err()
+    assert (try u.join("//$name/item")).is_err()
+    assert (try u.set_host(.Some(name.clone()))).is_err()
+    assert u == original
+}
+
+test "virama permits either joiner and mapped labels survive reparsing" {
+    let conjunct = decode("क्%E2%80%8Dष")?
+    accepts_host("$conjunct.example", "xn--11b2ezcw70k.example")?
+    accepts_host("क्%E2%80%8Dष.example", "xn--11b2ezcw70k.example")?
+    accepts_host("bücher.example", "xn--bcher-kva.example")?
+    let separated = decode("क्%E2%80%8Cष")?
+    let payload = std.url.punycode_encode(separated)?
+    accepts_host("$separated.example", "xn--$payload.example")?
+}
+
+test "invalid joiner positions and mixed directions fail atomically in either spelling" {
+    let labels: Vec<str> = [decode("a%E2%80%8Db")?, decode("a%E2%80%8Cb")?, "אa", "aא"]
+    for label in labels {
+        rejects_host("$label.example")?
+        let payload = std.url.punycode_encode(label)?
+        rejects_host("xn--$payload.example")?
+    }
+    rejects_host("xn--")?
+}
+
+test "transparent marks preserve joining context within one label only" {
+    let zwnj = decode("%E2%80%8C")?
+    let label = "بَ${zwnj}َا"
+    let payload = std.url.punycode_encode(label)?
+    accepts_host("$label.example", "xn--$payload.example")?
+    rejects_host("ا${zwnj}ب.example")?
+    rejects_host("ب${zwnj}.ا.example")?
+    rejects_host("ب.${zwnj}ا.example")?
+    rejects_host("ب${zwnj}${zwnj}ا.example")?
+}
+
+test "direction rules apply across labels and distinguish digit families" {
+    let valid = parse("https://אב.example./")?
+    assert valid.unicode_host()? == "אב.example."
+    let marked = parse("https://אבְ.example/")?
+    assert marked.unicode_host()? == "אבְ.example"
+    rejects_host("אב1١.example")?
+    rejects_host("א-.example")?
+    rejects_host("123.אב.example")?
+    rejects_host("אב.a-.example")?
+    assert parse("https://123.a-.example/")?.host_str() == "123.a-.example"
+}
+
+test "opaque authorities retain literal A-label text without special-host checks" {
+    let u = parse("notes://xn--/item")?
+    assert u.host_str() == "xn--"
+    assert u.join("//xn--/other")?.as_str() == "notes://xn--/other"
+    u.set_host(.Some("a%E2%80%8Db.example"))?
+    assert u.host_str() == "a%E2%80%8Db.example"
+}
