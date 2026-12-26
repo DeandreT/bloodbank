@@ -1,0 +1,24 @@
+namespace hematocrit
+
+test "example: write and read a framed record" {
+    let sink: Vec<u8> = []
+    let writer = WriteStream.new(Encoder.new(.Gzip, FAST)?, move sink)
+    let payload = std.bytes.of_str("violet tide")
+    let pos: u64 = 0
+    while pos < payload.len() {
+        let step = writer.write(payload.view_of()[pos..payload.len()])?
+        assert step.progressed()
+        pos += step.consumed
+    }
+    writer.finish()?
+    let wire = writer.into_inner()
+    wire.push(42)
+
+    let reader = Reader.new(Decoder.new(.Gzip, Limits { output: 64 }), ByteSource.new(move wire))
+    let decoded: Vec<u8> = []
+    while reader.read(3, mut decoded)? != 0 {}
+    assert decoded == payload
+    let rest = reader.into_buffered()
+    let suffix = rest.fill()?
+    assert suffix.len() == 1 && suffix[0] == 42
+}

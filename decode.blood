@@ -25,6 +25,7 @@ pub struct Decoder {
     priv width: u64 = 32768,
     priv cursor: u64 = 0,
     priv preset: Option<u32> = .None,
+    priv requested: Option<u32> = .None,
     priv sum: u32 = 0,
     priv start: u64 = 0,
     priv metadata: Header = Header {},
@@ -47,14 +48,27 @@ pub fn Decoder.multi_gzip(limits: Limits) -> Decoder {
 pub fn Decoder.total_in(d: Decoder) -> u64 { d.received }
 pub fn Decoder.total_out(d: Decoder) -> u64 { d.produced }
 pub fn Decoder.member_count(d: Decoder) -> u64 { d.members }
+pub fn Decoder.needed_dictionary(d: Decoder) -> Option<u32> { d.requested }
+
+/// Discard unfinished input and history, retaining the limits and member mode.
+pub fn Decoder.reset(mut d: Decoder) {
+    let fresh = Decoder.new(d.format, d.limits)
+    fresh.multi = d.multi
+    d = move fresh
+}
 
 /// Most recently parsed gzip header, available through the member boundary.
 pub fn Decoder.header(d: view Decoder) -> view Header from { d } { d.metadata }
 
 pub fn Decoder.set_dictionary(mut d: Decoder, bytes: [u8]) fails { Error } {
-    if d.phase != .Header || d.received != 0 { fail .Closed }
+    if d.phase != .Header || (d.received != 0 && d.requested.is_none()) { fail .Closed }
     if d.format == .Gzip { fail .InvalidHeader }
-    d.preset = .Some(std.compress.deflate.adler32(bytes))
+    let id = std.compress.deflate.adler32(bytes)
+    if d.requested is .Some(want) {
+        if id != want { fail .DictionaryMismatch }
+    }
+    d.requested = .None
+    d.preset = .Some(id)
     d.cursor = std.num.min(bytes.len(), 32768)
     for i in 0..d.cursor { d.window[i] = bytes[bytes.len() - d.cursor + i] }
 }
@@ -235,7 +249,9 @@ priv fn pump(mut d: Decoder, stop: u64, mut out: Vec<u8>) fails { Error } {
 /// Stop before any bytes following a single member. Unconsumed bytes
 /// remain with the caller. On error discard the stream and its output.
 pub fn Decoder.push(mut d: Decoder, input: [u8], mut out: Vec<u8>) -> Step fails { Error } {
-    d.push_bounded(input, std.u64.MAX, mut out)?
+    let step = d.push_bounded(input, std.u64.MAX, mut out)?
+    if step.status == .NeedDictionary { fail .DictionaryRequired }
+    step
 }
 
 /// On NeedOutput, advance input by consumed and call again, even at EOF.
@@ -245,6 +261,7 @@ pub fn Decoder.push_bounded(mut d: Decoder, input: [u8], budget: u64, mut out: V
     let base = out.len()
     let stop = base + std.num.min(budget, std.u64.MAX - base)
     if budget == 0 { return Step { consumed: 0, written: 0, status: .NeedOutput } }
+    if d.requested.is_some() { return Step { consumed: 0, written: 0, status: .NeedDictionary } }
     let used: u64 = 0
     let full = false
     let resume = d.phase == .CopyMatch || d.phase == .Codes
@@ -256,10 +273,18 @@ pub fn Decoder.push_bounded(mut d: Decoder, input: [u8], budget: u64, mut out: V
             d.strings = 0
         }
         let take = std.num.min(8192, input.len() - used)
+        if d.phase == .Header && d.format == .Zlib && d.preset.is_none() {
+            take = std.num.min(take, 6 - d.pending.len())
+        }
         d.pending.push_bytes(input[used..used + take])
         used += take
         let result: Result<(), Error> = try pump(mut d, stop, mut out)
         if result is .Err(e) {
+            if e == .DictionaryRequired {
+                d.requested = dictionary_id(d.pending)?
+                d.received += used
+                return Step { consumed: used, written: 0, status: .NeedDictionary }
+            }
             if e != .Truncated { fail e }
             if d.phase == .Header && d.pending.len() >= d.limits.header && d.format == .Gzip {
                 fail .HeaderLimit
@@ -292,6 +317,7 @@ pub fn Decoder.push_bounded(mut d: Decoder, input: [u8], budget: u64, mut out: V
 /// Signal EOF. A partial header, token or trailer is an error.
 pub fn Decoder.finish(mut d: Decoder) -> Status fails { Error } {
     if d.phase == .Failed { fail .Closed }
+    if d.requested.is_some() { fail .DictionaryRequired }
     if d.phase != .Done && d.phase != .Between {
         d.phase = .Failed
         fail .Truncated

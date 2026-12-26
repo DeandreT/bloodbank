@@ -1,10 +1,17 @@
 namespace hematocrit
 
+pub const MAX_STREAM_HEADER: u64 = 262_144
+
 /// The encoder stages at most one 32 KiB block between calls.
 pub struct Encoder {
     priv format: Format,
     priv level: u8,
     priv header: Vec<u8>,
+    priv header_at: u64 = 0,
+    priv ready: Vec<u8> = [],
+    priv sent: u64 = 0,
+    priv after: Status = .NeedInput,
+    priv tail_bits: u64 = 0,
     priv history: Vec<u8> = [],
     priv pending: Vec<u8> = [],
     priv sum: u32,
@@ -32,6 +39,17 @@ pub fn Encoder.gzip(level: u8, metadata: Header) -> Encoder fails { Error } {
 
 pub fn Encoder.total_in(e: Encoder) -> u64 { e.received }
 pub fn Encoder.total_out(e: Encoder) -> u64 { e.produced }
+
+/// Reset to a fresh stream with the current format and level. Custom
+/// metadata, dictionaries, pending bytes and counters are discarded.
+pub fn Encoder.reset(mut e: Encoder) fails { Error } {
+    let fresh = Encoder.new(e.format, e.level)?
+    e = move fresh
+}
+
+pub fn Encoder.pending_output(e: Encoder) -> u64 {
+    e.header.len() - e.header_at + (e.ready.len() - e.sent)
+}
 
 pub fn Encoder.set_level(mut e: Encoder, level: u8) fails { Error } {
     if e.closed { fail .Closed }
@@ -73,7 +91,7 @@ priv fn match_code(mut w: Writer, mut out: Vec<u8>, length: u64, distance: u64) 
         std.compress.deflate.DIST_EXTRA[j].to_u64())
 }
 
-priv fn fixed_block(src: [u8], start: u64, level: u8, last: bool, mut out: Vec<u8>) {
+priv fn fixed_block(src: [u8], start: u64, level: u8, last: bool, partial: bool, mut out: Vec<u8>) -> u64 {
     let w = Writer {}
     put(mut w, mut out, if last { 3 } else { 2 }, 3)
     let heads: Vec<u64> = Vec.filled(8192, 0)
@@ -111,6 +129,13 @@ priv fn fixed_block(src: [u8], start: u64, level: u8, last: bool, mut out: Vec<u
         }
     }
     code(mut w, mut out, 256)
+    if partial {
+        // An empty fixed block makes the preceding EOB visible. Its
+        // remaining low-order bits (if any) are all zero.
+        put(mut w, mut out, 2, 3)
+        code(mut w, mut out, 256)
+        return w.count
+    }
     // A non-final empty stored block aligns the next block to a byte.
     if !last { put(mut w, mut out, 0, 3) }
     if w.count > 0 { out.push(w.acc.to_u8()) }
@@ -118,6 +143,7 @@ priv fn fixed_block(src: [u8], start: u64, level: u8, last: bool, mut out: Vec<u
         out.push_u16_le(0)
         out.push_u16_le(65535)
     }
+    0
 }
 
 priv fn stored(src: [u8], last: bool, mut out: Vec<u8>) {
@@ -127,7 +153,14 @@ priv fn stored(src: [u8], last: bool, mut out: Vec<u8>) {
     out.push_bytes(src)
 }
 
-priv fn block(mut e: Encoder, last: bool, mut out: Vec<u8>) {
+priv fn block(mut e: Encoder, last: bool, partial: bool, mut out: Vec<u8>) {
+    if e.tail_bits > 0 {
+        // Complete the fixed EOB and start an empty stored block in
+        // the same byte, then resume at a byte boundary.
+        if e.tail_bits > 5 { out.push(0) }
+        stored(b"", false, mut out)
+        e.tail_bits = 0
+    }
     let start = e.history.len()
     let n = e.pending.len()
     if last && (start == 0 || n == 0) {
@@ -135,11 +168,18 @@ priv fn block(mut e: Encoder, last: bool, mut out: Vec<u8>) {
     } else {
         e.history.push_bytes(e.pending)
         let base = out.len()
-        if e.level > 0 && n > 0 { fixed_block(e.history, start, e.level, last, mut out) }
+        if e.level > 0 && n > 0 {
+            e.tail_bits = fixed_block(e.history, start, e.level, last, partial, mut out)
+        }
         if out.len() == base || out.len() - base > n + 10 {
             out.truncate(base)
             if n > 0 { stored(e.pending, last, mut out) }
-            if !last { stored(b"", false, mut out) }
+            if partial {
+                out.push(2)
+                e.tail_bits = 2
+            } else if !last {
+                stored(b"", false, mut out)
+            }
         }
         if !last && e.history.len() > 32768 {
             let end = e.history.len()
@@ -149,25 +189,21 @@ priv fn block(mut e: Encoder, last: bool, mut out: Vec<u8>) {
     e.pending.clear()
 }
 
-/// Appends bytes; Finish seals the stream, Full forgets prior match history.
-pub fn Encoder.push(mut e: Encoder, input: [u8], flush: Flush, mut out: Vec<u8>) -> Step fails { Error } {
+priv fn generate(mut e: Encoder, input: [u8], flush: Flush, mut out: Vec<u8>) -> Status fails { Error } {
     if e.closed { fail .Closed }
-    let base = out.len()
-    out.push_bytes(e.header)
-    e.header.clear()
     e.sum = checksum(e.format, e.sum, input)
     e.received += input.len()
     let at: u64 = 0
-    if flush == .Finish && e.pending.is_empty() && e.history.is_empty() {
+    if flush == .Finish && e.pending.is_empty() && e.history.is_empty() && e.tail_bits == 0 {
         std.compress.deflate.deflate_level_into(input, e.level, mut out)
     } else {
         while at < input.len() {
-            if e.pending.len() == 32768 { block(mut e, false, mut out) }
+            if e.pending.len() == 32768 { block(mut e, false, false, mut out) }
             let n = std.num.min(32768 - e.pending.len(), input.len() - at)
             e.pending.push_bytes(input[at..at + n])
             at += n
         }
-        if flush != .None { block(mut e, flush == .Finish, mut out) }
+        if flush != .None { block(mut e, flush == .Finish, flush == .Partial, mut out) }
     }
     if flush == .Full { e.history.clear() }
     if flush == .Finish {
@@ -179,9 +215,69 @@ pub fn Encoder.push(mut e: Encoder, input: [u8], flush: Flush, mut out: Vec<u8>)
         }
         e.closed = true
     }
+    if e.closed { .StreamEnd } else if flush == .None { .NeedInput } else { .Flushed }
+}
+
+priv fn drain_bytes(bytes: [u8], mut pos: u64, budget: u64, mut out: Vec<u8>) -> u64 {
+    let n = std.num.min(budget, bytes.len() - pos)
+    out.push_bytes(bytes[pos..pos + n])
+    pos += n
+    n
+}
+
+/// Process at most a block per call. Repeat the same flush with the
+/// unconsumed suffix while NeedOutput is returned, including an empty suffix.
+pub fn Encoder.push_bounded(mut e: Encoder, input: [u8], flush: Flush, budget: u64, mut out: Vec<u8>) -> Step fails { Error } {
+    if e.closed && e.ready.is_empty() { fail .Closed }
+    let step = Step { consumed: 0, written: 0, status: .NeedOutput }
+    if budget == 0 { return step }
+    if e.header.len() > MAX_STREAM_HEADER { fail .HeaderLimit }
+    if e.header_at < e.header.len() {
+        step.written = drain_bytes(e.header, mut e.header_at, budget, mut out)
+        e.produced += step.written
+        if step.written == budget { return step }
+    }
+    if e.ready.is_empty() {
+        let n = std.num.min(input.len(), 32768 - e.pending.len())
+        let more = n < input.len()
+        let mode: Flush = if more { .Sync } else { flush }
+        let bytes = std.mem.take(mut e.ready)
+        let status = generate(mut e, input[0..n], mode, mut bytes)?
+        e.ready = move bytes
+        e.after = if more { .NeedOutput } else { status }
+        step.consumed = n
+    }
+    let n = drain_bytes(e.ready, mut e.sent, budget - step.written, mut out)
+    e.produced += n
+    step.written += n
+    if e.sent == e.ready.len() {
+        e.ready.clear()
+        e.sent = 0
+        step.status = e.after
+    }
+    step
+}
+
+/// Appends bytes; Finish seals the stream, Full forgets prior match history.
+pub fn Encoder.push(mut e: Encoder, input: [u8], flush: Flush, mut out: Vec<u8>) -> Step fails { Error } {
+    if !e.ready.is_empty() {
+        let base = out.len()
+        let used: u64 = 0
+        loop {
+            let step = e.push_bounded(input[used..input.len()], flush, std.u64.MAX, mut out)?
+            used += step.consumed
+            if step.status != .NeedOutput {
+                return Step { consumed: used, written: out.len() - base, status: step.status }
+            }
+        }
+    }
+    if e.closed { fail .Closed }
+    let base = out.len()
+    out.push_bytes(e.header.view_of()[e.header_at..e.header.len()])
+    e.header_at = e.header.len()
+    let status = generate(mut e, input, flush, mut out)?
     let written = out.len() - base
     e.produced += written
-    let status: Status = if e.closed { .StreamEnd } else if flush == .None { .NeedInput } else { .Flushed }
     Step { consumed: input.len(), written, status }
 }
 

@@ -7,14 +7,14 @@ pub enum Format { Raw, Zlib, Gzip }
 pub enum Error {
     InvalidLevel, InvalidHeader, HeaderLimit, DictionaryRequired, DictionaryMismatch,
     InvalidBlock, Truncated, ChecksumMismatch, SizeMismatch, TrailingBytes,
-    OutputLimit, BlockLimit, MemberLimit, Closed,
+    OutputLimit, BlockLimit, MemberLimit, Closed, InvalidProgress, WriteZero,
 }
 
 @derive(Copy, Eq, Show)
-pub enum Flush { None, Sync, Full, Finish }
+pub enum Flush { None, Partial, Sync, Full, Finish }
 
 @derive(Copy, Eq, Show)
-pub enum Status { NeedInput, NeedOutput, Flushed, MemberEnd, StreamEnd }
+pub enum Status { NeedInput, NeedOutput, NeedDictionary, Flushed, MemberEnd, StreamEnd }
 
 @derive(Copy, Eq, Show)
 pub struct Step {
@@ -22,6 +22,8 @@ pub struct Step {
     pub written: u64,
     pub status: Status,
 }
+
+pub fn Step.progressed(s: Step) -> bool { s.consumed != 0 || s.written != 0 }
 
 @derive(Copy, Eq, Show)
 pub struct Limits {
