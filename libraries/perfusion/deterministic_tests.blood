@@ -1,0 +1,141 @@
+namespace perfusion
+
+test "concurrent reads preserve per-file failures and submission order" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("tiny", "ab")?
+        std.sys.write_text("large", "abcdef")?
+        let names: Vec<str> = ["large", "tiny", "missing"]
+        let reads = read_files(names, 2, 3)
+        assert reads.len() == 3
+        assert reads[0].is_err()
+        assert reads[1].is_ok()
+        assert reads[2].is_err()
+        assert section("large", 2, 3)?.to_str()? == "cde"
+        let short = try section("tiny", 1, 2)
+        assert short.is_err()
+    }
+}
+
+test "an expired frame deadline does not consume a ready byte" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (writer, reader) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move writer)
+        defer std.sys.Net.close_quiet(move reader)
+        std.sys.Net.send(writer, "x")?
+        let expired = try {
+            let _ = read_until(reader, 1, Deadline { ns: 0 })?
+            false
+        } catch {
+            std.tasks.Timeout {} => true,
+            _ => ?,
+        }
+        assert expired
+        let byte = std.bytes.Bytes.new()
+        read_exact(reader, mut byte, 1)?
+        assert byte.to_str()? == "x"
+    }
+}
+
+test "duplex forwards independent streams and half closes on either EOF" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let (left, a) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move left)
+        defer std.sys.Net.close_quiet(move a)
+        let (right, b) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move right)
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.send(left, "AB")?
+        std.sys.Net.send(right, "CDE")?
+        std.sys.Net.shutdown_write(left)?
+        std.sys.Net.shutdown_write(right)?
+        let (sent, received) = duplex(a, b)?
+        assert sent == 2
+        assert received == 3
+        let bytes = std.bytes.Bytes.new()
+        read_exact(left, mut bytes, 3)?
+        read_exact(right, mut bytes, 2)?
+        assert bytes.to_str()? == "CDEAB"
+    }
+}
+
+test "join retains both ready results and does not flatten a failed sibling" {
+    provide { std.tasks.Tasks.Deterministic } {
+        scope {
+            let one = fork { square(3) }
+            let two = fork { square(4) }
+            let (a, b) = join_pair(move one, move two)
+            assert a == .Ok(9)
+            assert b == .Ok(16)
+        }
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        stop.cancel()
+        scope {
+            let one = fork { checkpoint(stop)? }
+            let two = fork { square(5) }
+            let (a, b) = join_pair(move one, move two)
+            assert a == .Err(std.tasks.Cancelled {})
+            assert b == .Ok(25)
+        }
+    }
+}
+
+test "linear collection drains tasks in submission order" {
+    provide { std.tasks.Tasks.Deterministic } {
+        scope {
+            let handles = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for i in 1..5 {
+                let task = fork { square(i) }
+                handles.push_linear(move task)
+            }
+            let results = join_all(move handles)
+            assert results.len() == 4
+            assert results[0] == .Ok(1)
+            assert results[3] == .Ok(16)
+        }
+    }
+}
+
+test "bounded workers keep order and first success tolerates failed attempts" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let batch = try_batch<u64, u64>(6, 2) { i => .Ok(i * i) }
+        assert batch == .Ok([0, 1, 4, 9, 16, 25])
+        let empty = try_batch<u64, u64>(0, 1) { i => .Err(i) }
+        assert empty == .Ok([])
+        let failed = try_batch<u64, u64>(7, 2) { i =>
+            if i == 3 { .Err(i) } else { .Ok(i) }
+        }
+        assert failed == .Err(3)
+        let win = first_success<u64, u64>(4, 2) { i =>
+            if i == 2 { .Ok(45) } else { .Err(i) }
+        }
+        assert win == .Ok(45)
+        let lost = first_success<u64, u64>(4, 2) { i => .Err(7 + i) }
+        assert lost == .Err(7)
+    }
+}
+
+test "ready timer ties rotate and empty input never blocks" {
+    provide { std.sys.Poll.Test } {
+        let slot = std.sync.IoSlot.new()
+        defer std.sync.IoSlot.close(move slot)?
+        let selector = Selector.new()
+        let sources: Vec<std.sync.WaitSource> = [slot.timer(0), slot.timer(0), slot.timer(0)]
+        for i in 0..7 {
+            assert selector.wait(mut slot, sources, .None)? == .Some(i % 3)
+        }
+        let empty: Vec<std.sync.WaitSource> = []
+        assert selector.wait(mut slot, empty, .None)?.is_none()
+        let dispatched = selector.drive(mut slot, sources, .None) { mut current, index =>
+            let _ = current.set_timer(sources[index], std.u64.MAX)
+            index != 0
+        }?
+        assert dispatched == 3
+    }
+}

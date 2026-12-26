@@ -1,0 +1,78 @@
+namespace perfusion
+
+test "TCP resumes after a short write and backpressure without duplicating bytes" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+    } {
+        std.sim.Env.replay([1])
+        let listener = listen(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let client = connect(address)?
+        defer std.sys.Net.close_quiet(move client)
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        std.sys.Net.set_nonblocking(client, true)?
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("violet")
+        let write = PendingWrite.new(move bytes)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true })
+        assert write.step(client)? == 1
+        assert write.remaining() == 5
+        std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 1 })
+        let blocked = try write.step(client)
+        assert blocked.is_err()
+        assert write.remaining() == 5
+        std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+        write.finish(client)?
+        assert write.remaining() == 0
+        assert write.step(client)? == 0
+        std.sys.Net.shutdown_write(client)?
+        let received = std.bytes.Bytes.new()
+        received.push_str(">")
+        read_exact(peer, mut received, 6)?
+        assert received.to_str()? == ">violet"
+        assert std.sys.Net.recv_upto(peer, mut received, 1)? == 0
+    }
+}
+
+test "short frame reports partial count and preserves received data" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+    } {
+        let (writer, reader) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move writer)
+        defer std.sys.Net.close_quiet(move reader)
+        std.sys.Net.send(writer, "abc")?
+        std.sys.Net.shutdown_write(writer)?
+        let bytes = std.bytes.Bytes.new()
+        read_exact(reader, mut bytes, 0)?
+        let partial = try {
+            read_exact(reader, mut bytes, 5)?
+            0
+        } catch {
+            EarlyEof { received } => received,
+            std.sys.IoError { .. } => 99,
+        }
+        assert partial == 3
+        assert bytes.to_str()? == "abc"
+    }
+}
+
+test "UDP preserves empty packets and the reply address" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+    } {
+        let sender = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sender)
+        let receiver = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move receiver)
+        let target = std.sys.SocketAddr.localhost(std.sys.Net.local_port(receiver)?)
+        assert std.sys.Net.send_to(sender, target, "")? == 0
+        let packet = receive_packet(receiver, 32)?
+        assert packet.bytes.is_empty()
+        reply_to(receiver, packet, "ack")?
+        let reply = receive_packet(sender, 32)?
+        assert reply.bytes.to_str()? == "ack"
+    }
+}
