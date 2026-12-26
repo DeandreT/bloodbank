@@ -183,16 +183,33 @@ characters `%FF` become `%25FF`. Both POSIX decoders reject malformed
 escapes, encoded slashes and NUL bytes. Only `to_file_path` also requires
 UTF-8. Device paths and filesystem access checks are outside this API.
 
-Special hosts use nontransitional UTS #46 mapping and NFC. Owned parsing,
-resolution and edits validate `xn--` labels with the standard domain decoder,
-without strict DNS length or hyphen checks. `unicode_host` uses stricter
-display defaults and can fail. Blood 0.0.23 omits Bidi and ContextJ/O checks.
-Porta rejects both joiner characters U+200C and U+200D in decoded labels,
-including contexts where they could be valid. The borrowed syntax view
-does not enforce this policy. Form and segment operations return owned
-collections.
+## Multilingual hosts
+
+```blood
+let u = porta.parse("https://bücher.example/catalog")?
+assert u.host_str() == "xn--bcher-kva.example"
+u.set_host(.Some("क्%E2%80%8Dष.example"))?
+assert u.host_str() == "xn--11b2ezcw70k.example"
+```
+
+For special schemes, `parse`, `parse_bytes`, `parse_host`, `join` and host
+replacement check the same mapped Unicode labels, including labels supplied
+as `xn--` text. An invalid replacement leaves the URL unchanged. A virama
+can precede either joiner. A zero-width non-joiner can also separate joining
+letters in the contexts defined by RFC 5892. An RTL domain activates the
+RFC 5893 direction rules for all its nonempty labels.
+
+Blood 0.0.23 supplies Unicode 18.0 nontransitional UTS #46 mapping, NFC and
+A-label validation. Direction, joining type and virama checks use Unicode
+17.0.0 properties and defaults. Characters first assigned later may have
+different properties. This policy does not apply ContextO checks, strict
+DNS length limits or strict hyphen checks. `unicode_host` uses stricter
+display defaults and can fail. Opaque hosts and the borrowed syntax view
+skip contextual domain validation.
 
 Run the local suite with `blood test`. DNS examples in the tests use an
 in-memory resolver.
 
-MIT licensed.
+Code is MIT licensed. `properties.blood` contains derived Unicode Character
+Database ranges for `Bidi_Class`, `Joining_Type` and
+`Canonical_Combining_Class` under [Unicode-3.0](LICENSE-UNICODE).
