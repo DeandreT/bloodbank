@@ -249,12 +249,12 @@ test "interleaved pending and ready polls always restore the scheduler" {
     assert recorder.drain().len() == 2
 }
 
-priv fn emit_one(active: view Atomic<bool>, meta: Metadata, tick: u64) needs { Subscriber, Context } {
-    active.store(tick % 2 == 0, .Release)
+priv fn emit_one(active: Switch, meta: Metadata, tick: u64) needs { Subscriber, Context } {
+    active.set(tick % 2 == 0)
     event(meta, [field("tick", .Unsigned(tick))])
 }
 
-priv fn record_pulses(active: view Atomic<bool>) needs { Subscriber, Context } {
+priv fn record_pulses(active: Switch) needs { Subscriber, Context } {
     let meta = site(.Error, "pump", "pulse")
     let s = span(meta, [])
     defer s.close()
@@ -264,19 +264,22 @@ priv fn record_pulses(active: view Atomic<bool>) needs { Subscriber, Context } {
     emit_one(active, meta, 3)
 }
 
-priv fn capture_pulses(active: view Atomic<bool>) -> Vec<Record> {
+priv fn capture_pulses(active: Switch) -> Vec<Record> {
     let recorder = Recorder.new()
     defer recorder.close()
+    let writer = active.share()
+    defer writer.close()
     provide { Context.Local, Subscriber.Recording(recorder), Subscriber.Switch(active) } {
-        record_pulses(active)
+        record_pulses(writer)
     }
     recorder.drain()
 }
 
 test "changing interest at a repeated site preserves open span lifetimes" {
-    let active = Atomic.new<bool>(true)
+    let active = Switch.new(true)
+    defer active.close()
     let rows = capture_pulses(active)
-    assert !active.load(.Acquire)
+    assert !active.is_enabled()
     assert rows.len() == 4
     assert rows[0].action == .Open
     assert rows[1].action == .Event
@@ -285,6 +288,51 @@ test "changing interest at a repeated site preserves open span lifetimes" {
     assert rows[2].find("tick") is .Some(.Unsigned(2))
     assert rows[3].action == .Close
     assert rows[3].id == rows[0].id
+}
+
+test "task field updates between polls preserve context and span identity" {
+    let recorder = Recorder.new()
+    defer recorder.close()
+    provide { Context.Local, Subscriber.Recording(recorder) } {
+        let work = span(site(.Info, "queue", "resume"), [
+            field("slot", .Unsigned(4)), field("ready", .Empty),
+        ])
+        let task = instrument(move work, 0u64)
+        let id = task.id()
+        let pending = task.poll { count => advance(mut count) }
+        assert pending.is_none()
+        assert Context.current().is_none()
+        let changed = try task.record("slot", .Unsigned(19))
+        assert changed.is_ok()
+        assert Context.current().is_none()
+        let batch = try task.record_all([field("ready", .Bool(true)), field("slot", .Unsigned(20))])
+        assert batch.is_ok()
+        let rejected = try task.record_all([field("slot", .Unsigned(21)), field("unknown", .Empty)])
+        if rejected is .Err(e) { assert e.key == "unknown" } else { assert false }
+        assert Context.current().is_none()
+        let ready = task.poll { count => advance(mut count) }
+        assert ready == .Some(2)
+        assert Context.current().is_none()
+        let state = task.close()
+        assert state == 2
+        let rows = recorder.drain()
+        assert rows.len() == 10
+        assert rows[0].find("slot") is .Some(.Unsigned(4))
+        assert rows[2].parent == id
+        assert rows[3].action == .Exit
+        assert rows[4].action == .Update
+        assert rows[4].id == id
+        assert rows[4].find("slot") is .Some(.Unsigned(19))
+        assert rows[5].action == .Update
+        assert rows[5].id == id
+        assert rows[5].fields.len() == 2
+        assert rows[6].action == .Enter
+        assert rows[7].parent == id
+        assert rows[9].action == .Close
+        assert rows[9].id == id
+        assert rows[9].find("slot") is .Some(.Unsigned(20))
+        assert rows[9].find("ready") is .Some(.Bool(true))
+    }
 }
 
 test "a failed poll exits before cancellation" {

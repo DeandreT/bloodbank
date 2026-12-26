@@ -70,14 +70,18 @@ avoid expensive span arguments. An accepted span still completes after the
 switch turns off. A disabled span runs its body in the existing context and
 emits no records.
 
-For live changes, let the caller own the atomic. Wire `Subscriber.Switch` in
-a function that receives a `view` parameter. Blood rejects a layer that
-borrows a locally owned atomic directly.
+For live changes, pass a `Switch` handle to `Subscriber.Switch`. The layer
+borrows it and reads its current setting for every new span or event. Call
+`share()` for another independently owned handle to the same setting. Close
+each owned handle once. The switch releases its mutex before calling the
+subscriber.
 
 ```blood
-pub fn sample(active: view Atomic<bool>) -> Vec<venogram.Record> {
+pub fn sample(active: venogram.Switch) -> Vec<venogram.Record> {
     let recorder = venogram.Recorder.new()
     defer recorder.close()
+    let writer = active.share()
+    defer writer.close()
     provide {
         venogram.Context.Local,
         venogram.Subscriber.Recording(recorder),
@@ -85,17 +89,18 @@ pub fn sample(active: view Atomic<bool>) -> Vec<venogram.Record> {
     } {
         let meta = venogram.site(.Info, "oven", "sample")
         venogram.event(meta, [venogram.message("first")])
-        active.store(false, .Release)
+        writer.set(false)
         venogram.event(meta, [venogram.message("second")])
     }
     recorder.drain()
 }
 
 test "disable samples after the first reading" {
-    let active = Atomic.new<bool>(true)
+    let active = venogram.Switch.new(true)
+    defer active.close()
     let rows = sample(active)
     assert rows.len() == 1
-    assert !active.load(.Acquire)
+    assert !active.is_enabled()
 }
 ```
 
@@ -108,12 +113,18 @@ capture `Context.current()` and pass `.Explicit(id)` in the receiving scope.
 `span.follows(id)` adds a causal edge without changing the tree.
 
 ```blood
-let work = venogram.span(venogram.site(.Info, "queue", "page"), [])
+let work = venogram.span(venogram.site(.Info, "queue", "page"), [
+    venogram.field("slot", .Unsigned(4)),
+])
 let task = venogram.instrument(move work, 0u64)
 let ready: Option<u64> = task.poll { page =>
     page += 1
     venogram.event(venogram.site(.Info, "queue", "read"), [])
     if page == 2 { .Some(page) } else { .None }
+}
+if ready.is_none() {
+    let update = try task.record("slot", .Unsigned(19))
+    assert update.is_ok()
 }
 let pages_read = task.close()
 ```
@@ -124,6 +135,11 @@ The caller controls scheduling and must stop polling after completion. Every
 step leaves its span before yielding. Keep a span under the same subscriber
 from creation through close. Use a fresh local context in each concurrent task;
 the subscriber can be shared. IDs are local to the runtime.
+
+Between polls, `task.record(key, value)` and `task.record_all(fields)` update
+the same span without entering it. Both need only `Subscriber`. An undeclared
+key fails with `Undeclared` and leaves the whole batch unapplied. Successful
+updates appear as `Update` records and in the final `Close` snapshot.
 
 ## Connect a sink
 

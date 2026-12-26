@@ -106,11 +106,40 @@ pub layer Subscriber.Filtered(filter: Filter): Subscriber needs { Subscriber } {
     ..
 }
 
-/// A live gate affects new spans and events. Already opened spans still close.
-/// Wire this layer from a function receiving `active: view Atomic<bool>`.
-pub layer Subscriber.Switch(active: Atomic<bool>): Subscriber needs { Subscriber } {
+priv struct SwitchState { priv active: bool }
+
+/// A shared control for live subscriber interest. Close each owned handle once.
+pub struct Switch {
+    priv state: std.sync.Shared<std.sync.Mutex<SwitchState>>,
+}
+
+pub fn Switch.new(active: bool) -> Switch {
+    Switch { state: std.sync.Shared.new_mutex<SwitchState>(SwitchState { active }) }
+}
+
+pub fn Switch.share(control: Switch) -> Switch {
+    Switch { state: std.sync.Shared.share<std.sync.Mutex<SwitchState>>(control.state) }
+}
+
+pub fn Switch.is_enabled(control: Switch) -> bool {
+    std.sync.Shared.with_mutex<SwitchState, bool>(control.state) { state => state.active }
+}
+
+pub fn Switch.set(control: Switch, active: bool) {
+    std.sync.Shared.with_mutex<SwitchState, ()>(control.state) { state =>
+        state.active = active
+    }
+}
+
+pub fn Switch.close(move control: Switch) {
+    let Switch { state } = move control
+    std.sync.Shared.release_mutex<SwitchState>(move state)
+}
+
+/// Recheck interest before each new span or event. Already opened spans still close.
+pub layer Subscriber.Switch(control: Switch): Subscriber needs { Subscriber } {
     fn enabled(kind: Kind, metadata: Metadata) -> bool {
-        active.load(.Acquire) && Subscriber.enabled(kind, metadata)
+        control.is_enabled() && Subscriber.enabled(kind, metadata)
     }
     ..
 }
@@ -278,6 +307,16 @@ pub fn instrument<S>(move scope: Span, move state: S) -> Instrumented<S> {
 }
 
 pub fn Instrumented.id<S>(task: Instrumented<S>) -> Option<Id> { task.scope.id() }
+
+/// Update a declared field between polls without entering the task's span.
+pub fn Instrumented.record<S>(mut task: Instrumented<S>, key: str, move value: Value) needs { Subscriber } fails { Undeclared } {
+    task.scope.record(key, move value)?
+}
+
+/// Validate and apply a batch to the task's span without changing the current context.
+pub fn Instrumented.record_all<S>(mut task: Instrumented<S>, move updates: Vec<Field>) needs { Subscriber } fails { Undeclared } {
+    task.scope.record_all(move updates)?
+}
 
 /// Return None to yield, Some to complete. Finish or cancel with close.
 pub fn Instrumented.poll<S, R>(mut task: Instrumented<S>, step: (mut S) -> Option<R> fails E) -> Option<R> needs { Subscriber, Context } fails E {
