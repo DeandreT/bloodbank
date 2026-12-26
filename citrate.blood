@@ -69,7 +69,37 @@ pub fn encode_bytes<T: std.Json>(value: T) -> Vec<u8> {
 }
 
 pub fn to_value<T: std.Json>(value: T) -> std.json.Value fails { Error } {
-    parse(encode(value))?
+    to_value_with(value, .Insertion)?
+}
+
+/// Apply the same recursive ordering rule at conversion and after edits.
+pub fn to_value_with<T: std.Json>(value: T, order: Order) -> std.json.Value fails { Error } {
+    parse_with(encode(value), order)?
+}
+
+pub fn object_with(fields: Map<str, std.json.Value>, order: Order) -> std.json.Value fails { Error } {
+    to_value_with(object(fields), order)?
+}
+
+/// Order just this object using a complete permutation of its keys.
+pub fn object_by_keys(fields: Map<str, std.json.Value>, keys: [str]) -> std.json.Value fails { Error } {
+    if keys.len != fields.len() { fail shape_error("expected one key for each field") }
+    let seen: Set<str> = Set.new()
+    let builder = std.json.object()
+    for key in keys {
+        let .Some(value) = fields.get_view(key) else { fail shape_error("unknown field in key order") }
+        if !seen.insert(key.clone()) { fail shape_error("repeated field in key order") }
+        builder.push(key, value)
+    }
+    builder.finish()
+}
+
+pub fn encode_ordered(value: std.json.Value, order: Order, layout: Layout) -> str fails { Error } {
+    let ordered = to_value_with(value, order)?
+    match layout {
+        .Compact => encode(ordered),
+        .Pretty => pretty(ordered),
+    }
 }
 
 pub fn from_value<T: std.Json>(value: std.json.Value) -> T fails { Error } {

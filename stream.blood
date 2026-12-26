@@ -21,6 +21,14 @@ priv fn advance(pos: Position, bytes: [u8]) -> Position {
     next
 }
 
+priv fn at_start(start: Position, e: Error) -> Error {
+    Error {
+        kind: e.kind, offset: start.offset + e.offset, line: start.line + e.line - 1,
+        column: if e.line == 1 { start.column + e.column - 1 } else { e.column },
+        message: e.message.clone(), field: e.field.clone(),
+    }
+}
+
 pub struct Stream {
     priv framer: std.json.Framer,
     priv position: Position = Position {},
@@ -77,12 +85,7 @@ pub fn Stream.feed(mut s: Stream, chunk: [u8], eof: bool) -> Step fails { Error 
                     Step { consumed, value: .Some(move value) }
                 },
                 .Err(e) => {
-                    let err = Error {
-                        kind: e.kind, offset: s.start.offset + e.offset,
-                        line: s.start.line + e.line - 1,
-                        column: if e.line == 1 { s.start.column + e.column - 1 } else { e.column },
-                        message: e.message.clone(), field: e.field.clone(),
-                    }
+                    let err = at_start(s.start, e)
                     s.failed = .Some(err.clone())
                     fail err
                 },
@@ -125,17 +128,22 @@ pub fn write<T: std.Json, S: Sink>(mut sink: S, value: T, layout: Layout) -> u64
         .Compact => encode(value),
         .Pretty => pretty(value),
     }
-    let bytes: [u8] = text
+    let written: u64 = 0
+    emit(mut sink, text, mut written)?
+    written
+}
+
+priv fn emit<S: Sink>(mut sink: S, bytes: [u8], mut written: u64) fails { WriteError } {
     let at: u64 = 0
     while at < bytes.len {
         let rest = bytes[at..bytes.len]
         let n = sink.write(rest) catch { e => {
-            fail WriteError { written: at + std.num.min(e.written, rest.len), message: e.message.clone() }
+            fail WriteError { written: written + std.num.min(e.written, rest.len), message: e.message.clone() }
         } }
         if n == 0 || n > rest.len {
-            fail WriteError { written: at, message: "invalid write count" }
+            fail WriteError { written, message: "invalid write count" }
         }
         at += n
+        written += n
     }
-    at
 }

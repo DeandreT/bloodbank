@@ -29,6 +29,58 @@ it exceeds its formatting budget. `to_value(record)` and
 `from_value<Sample>(tree)` cross the typed boundary through JSON text.
 Derived records follow the standard field and duplicate policies.
 
+## Checked raw payloads
+
+```blood
+@derive(std.Json)
+pub struct Notice {
+    pub payload: citrate.RawValue,
+}
+
+pub fn wrap(input: [u8]) -> str fails { citrate.Error } {
+    let value = citrate.RawValue.new(input)?
+    citrate.raw_field("payload", value, .Pretty)
+}
+```
+
+`RawValue.new` validates UTF-8, escapes and exactly one value. It removes
+outer JSON whitespace and owns the original interior, including repeated
+members and number spellings. `get()` lends that text. `encode` writes a
+checked field unquoted in a derived record. Use `raw_field` or
+`write_raw_field(mut sink, key, bytes, layout)` to indent an envelope
+while keeping its payload untouched. `write_raw(mut sink, bytes)` emits
+just the validated value. Both writers reject invalid bytes before the
+first sink call. For example, `1 2` fails with `Error`; a destination
+failure returns `WriteError` with the accepted prefix.
+
+Use `RawValue` when constructing records from untrusted input. The
+standard `@std.Json(raw: true)` string field has an infallible encoder
+that can substitute `null` for invalid input. A generic writer cannot
+recover the original string after this substitution. Generic `pretty`
+reformats embedded values. Typed decoding, including `RawValue` fields,
+uses the standard depth limit.
+
+## Externally tagged variants
+
+```blood
+pub fn location(bytes: [u8]) -> (u64, str) fails { citrate.Error } {
+    let v = citrate.variant(bytes)?
+    citrate.as_pair<u64, str>(v, "Point")?
+}
+```
+
+`newtype("Count", 8u64)?.render(.Compact)` emits `{"Count":8}`.
+`pair_variant("Point", 8u64, "east")?.render(.Compact)` emits
+`{"Point":[8,"east"]}`. Call `variant` on text or bytes, dispatch on
+`.name`, and use `as_newtype<T>`, `as_pair<A, B>` or
+`as_tuple(v, name, arity)` for the declared shape. `tuple_variant`
+takes a slice of checked values. `as_tuple` returns checked items.
+These helpers require exactly one member. Typed decoders see the original
+payload, so alias collisions and repeated known fields remain detectable.
+Payload errors use positions relative to that payload or tuple item.
+Use the declared variant name to distinguish an array-valued newtype
+from a tuple. Unit variants can use ordinary JSON strings.
+
 ## Objects and pointers
 
 ```blood
@@ -48,6 +100,15 @@ to it, recursively. `parse_with(bytes, .Sorted)` sorts keys at every
 level. `as_map` makes an editable `Map<str, std.json.Value>`; use
 `shift_remove` when deletion should retain order. Reserve this unseeded
 map for trusted keys. Parsing groups keys by sorting indices.
+
+Use `to_value_with(record, .Sorted)` at conversion and
+`object_with(fields, .Sorted)` after map edits. Both sort recursively.
+`encode_ordered(tree, .Sorted, .Pretty)` also applies the policy at
+output. `.Insertion` keeps current slots. An ordinary map stores no
+sorting policy, so pass it explicitly each time. `object_by_keys(fields,
+keys)` accepts a complete permutation for this object only; unknown,
+repeated or missing keys fail. These conversions use the owned-tree
+depth limit and resolve duplicate keys. Perform strict typed checks first.
 
 `value.get_view("id")` and `value.at_view(0)` borrow a child. An absent
 child gives `.None`; an explicit null gives `.Some` with `is_null()`
@@ -124,6 +185,42 @@ or fails with `WriteError { written, message }` for that call. Citrate
 retries short writes, rejects zero progress and returns the cumulative
 byte count on success or failure. A failed sink may contain a prefix.
 See `stream_tests.blood` for a bounded sink.
+
+## Pull readers and incremental formatting
+
+```blood
+pub fn next_sample<S: citrate.Source>(mut reader: citrate.Reader, mut source: S)
+    -> Option<Sample> fails { citrate.Error, citrate.ReadError } {
+    citrate.read_next<Sample, S>(mut reader, mut source)?
+}
+
+pub fn indent<S: citrate.Sink>(mut sink: S, bytes: [u8])
+    -> u64 fails { citrate.Error, citrate.WriteError } {
+    citrate.format_to(mut sink, bytes, citrate.Format {
+        indent: "\t", max_output: 65536,
+    })?
+}
+```
+
+Construct `Reader.new(max_value_bytes, max_depth)` and keep the same
+reader and source for the sequence. Implement `Source.read` by filling
+up to the destination length, returning zero only at EOF. Report a failed
+read separately from any delivered bytes. The reader retains up to 4096
+bytes of read-ahead plus the in-flight frame. `offset()` counts consumed
+input, excluding unread bytes. `ReadError.consumed` includes whitespace
+and any partial frame before a failed read. `next_raw(mut source)` permits
+the configured depth; `read_next` additionally applies typed limits.
+EOF and calls following a failure yield `.None`.
+
+`format_to` first validates a complete byte slice, then writes tokens
+and indentation incrementally. It preserves key order, repeats and
+scalar spellings. `Format.indent` accepts spaces and tabs, including an
+empty string. The byte budget defaults to `std.u64.MAX`. Exceeding it
+stops at the exact byte limit, which can split a UTF-8 sequence.
+`WriteError.written` counts all bytes accepted across fragments.
+Discard incomplete output. The formatter retains the validation document;
+it does not allocate the expanded output. See `contracts_tests.blood` for
+short reads, injected failures and example record adapters.
 
 `Error` carries a zero-based byte offset, one-based line and byte column,
 message, optional field and category (`.Syntax`, `.Eof`, `.Data` or
