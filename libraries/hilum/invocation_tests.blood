@@ -1,0 +1,243 @@
+namespace hilum
+
+priv fn catalog() -> Command {
+    let c = Command.new(cli.Header { name: "shelf", version: "2" })
+    c.arg(cli.ROOT_CMD, Arg { id: "zone", required: true, parser: .NonEmpty })
+    c.arg(cli.ROOT_CMD, Arg { id: "color", env: "TINT", fallback: .Some("gray") })
+    c.arg(cli.ROOT_CMD, Arg { id: "quiet", action: .SetTrue, conflicts: ["loud"] })
+    c.arg(cli.ROOT_CMD, Arg { id: "loud", action: .SetTrue })
+    c.arg(cli.ROOT_CMD, Arg { id: "trace", action: .Count, short: "t" })
+    c.arg(cli.ROOT_CMD, Arg { id: "mode", default_missing: "auto", fallback: .Some("off") })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "label", fallback: .Some("plain"),
+        defaults: [DefaultRule { condition: When { id: "mode", equals: .Some("auto") }, value: "ready" }],
+    })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "tile", action: .Append, delimiter: ",", range: .Some(CountRange { max: 3 }),
+    })
+    let put = c.sub(cli.ROOT_CMD, "put", ["add"], "Store an item")
+    c.arg(put, Arg { id: "size", required: true, parser: .Unsigned { low: 1, high: 9 } })
+    c.arg(put, Arg { id: "point", action: .Append, arity: 2 })
+    let show = c.sub(cli.ROOT_CMD, "show", [], "Inspect an item")
+    c.arg(show, Arg { id: "key", required: true })
+    c.children(cli.ROOT_CMD, .Required, ChildOptions { infer: true })
+    c
+}
+
+priv fn update_error(c: Command, mut m: Matches, args: Vec<str>) -> cli.Usage fails { cli.Usage } {
+    try {
+        c.update(mut m, args)?
+    } catch {
+        u => return u,
+    }
+    fail cli.refuse("expected an unsuccessful update")
+}
+
+priv fn dispatch_error(c: Command, argv: Vec<str>) -> cli.Usage fails { cli.Usage } {
+    try {
+        let _ = c.parse_multicall(argv)?
+    } catch {
+        u => return u,
+    }
+    fail cli.refuse("expected a dispatch diagnostic")
+}
+
+test "updates retain omitted choices and recompute conditional defaults" {
+    let c = catalog()
+    let m = c.parse_with(["--zone=A", "-tt", "put", "--size=3"], [cli.EnvVal { name: "TINT", value: "red" }])?
+    let put = m.child(cli.ROOT_CMD) ?? cli.ROOT_CMD
+    c.update(mut m, [])?
+    assert m.values(cli.ROOT_CMD, "label") == ["plain"]
+    c.update(mut m, ["--mode"])?
+    assert m.values(cli.ROOT_CMD, "mode") == ["auto"]
+    assert m.values(cli.ROOT_CMD, "label") == ["ready"]
+    assert m.source(cli.ROOT_CMD, "label") is .Some(.Default)
+    assert m.values(cli.ROOT_CMD, "color") == ["red"]
+    assert m.source(cli.ROOT_CMD, "color") is .Some(.Environment)
+    assert m.read<u8>(cli.ROOT_CMD, "trace")? == 2
+    assert m.child(cli.ROOT_CMD) == .Some(put)
+    assert m.indices(put, "size") == [4]
+    c.update(mut m, ["--color=", "--mode=off", "-t"])?
+    assert m.source(cli.ROOT_CMD, "color") is .Some(.CommandLine)
+    assert m.values(cli.ROOT_CMD, "color") == [""]
+    assert m.values(cli.ROOT_CMD, "label") == ["plain"]
+    assert m.read<u8>(cli.ROOT_CMD, "trace")? == 1
+    assert m.values(cli.ROOT_CMD, "zone") == ["A"]
+    assert m.read<u8>(put, "size")? == 3
+}
+
+test "updates replace repeated groups together and retain fixed slot positions" {
+    let c = catalog()
+    let m = c.parse(["--zone=A", "--tile=old", "put", "--size=1", "--point", "x", "y"])?
+    let put = m.child(cli.ROOT_CMD) ?? cli.ROOT_CMD
+    c.update(mut m, ["add", "--tile", "a", "b,c", "--tile=d", "--size=4"])?
+    assert m.value_groups(cli.ROOT_CMD, "tile") == [["a", "b", "c"], ["d"]]
+    assert m.indices(cli.ROOT_CMD, "tile") == [3, 5]
+    assert m.occurrences(cli.ROOT_CMD, "tile") == 2
+    assert m.indices(put, "point") == [7, 7]
+    c.update(mut m, ["put", "--point=1", "2", "--point", "3", "4"])?
+    assert m.value_groups(put, "point") == [["1", "2"], ["3", "4"]]
+    assert m.indices(put, "point") == [3, 3, 6, 6]
+    assert m.occurrences(put, "point") == 2
+    assert m.values(cli.ROOT_CMD, "tile") == ["a", "b", "c", "d"]
+    assert m.read<u8>(put, "size")? == 4
+}
+
+test "domain arity conflict duplicate and help failures leave the old result intact" {
+    let c = catalog()
+    let m = c.parse(["--zone=A", "--quiet", "put", "--size=7"])?
+    let put = m.child(cli.ROOT_CMD) ?? cli.ROOT_CMD
+    assert update_error(c, mut m, ["--zone=B", "put", "--size=0"])?.kind is .Error { err: .InvalidValue { .. } }
+    assert update_error(c, mut m, ["put", "--point", "x"])?.kind is .Error { err: .MissingValue { .. } }
+    assert update_error(c, mut m, ["--loud"])?.kind is .Error { err: .Conflict { .. } }
+    assert update_error(c, mut m, ["--zone=B", "--zone=C"])?.kind is .Error { err: .Duplicate { .. } }
+    assert update_error(c, mut m, ["--zone=B", "put", "--help"])?.kind is .Help { .. }
+    assert m.values(cli.ROOT_CMD, "zone") == ["A"]
+    assert m.present(cli.ROOT_CMD, "quiet")
+    assert !m.present(cli.ROOT_CMD, "loud")
+    assert m.read<u8>(put, "size")? == 7
+    assert m.indices(put, "size") == [4]
+}
+
+test "switching a child requires its own fields and discards the old branch" {
+    let c = catalog()
+    let m = c.parse(["--zone=A", "put", "--size=7"])?
+    let put = m.child(cli.ROOT_CMD) ?? cli.ROOT_CMD
+    assert update_error(c, mut m, ["show"])?.kind is .Error { err: .MissingRequired { .. } }
+    assert m.child(cli.ROOT_CMD) == .Some(put)
+    c.update(mut m, ["sh", "--key=card"])?
+    let show = m.child(cli.ROOT_CMD) ?? cli.ROOT_CMD
+    assert show != put
+    assert m.values(show, "key") == ["card"]
+    assert m.source(put, "size").is_none()
+    assert update_error(c, mut m, ["put"])?.kind is .Error { err: .MissingRequired { .. } }
+}
+
+test "updates preserve nontext paths and clear an overridden field" {
+    let c = Command.new(cli.Header { name: "shelf" })
+    c.arg(cli.ROOT_CMD, Arg { id: "path", parser: .OsPath, required: true })
+    c.arg(cli.ROOT_CMD, Arg { id: "auto", action: .SetTrue, overrides: ["path"] })
+    c.arg(cli.ROOT_CMD, Arg { id: "color" })
+    let args: Vec<std.bytes.Bytes> = [bytes_of("--path"), opaque_path("bin/")]
+    let m = c.parse_bytes(args.view_of())?
+    c.update(mut m, ["--color=blue"])?
+    assert m.paths(cli.ROOT_CMD, "path")[0].eq_bytes(args[1].view_of())
+    c.update(mut m, ["--auto"])?
+    assert m.source(cli.ROOT_CMD, "path").is_none()
+    c.update(mut m, ["--color=red"])?
+    assert m.present(cli.ROOT_CMD, "auto")
+    c.update(mut m, ["--path=out"])?
+    assert !m.present(cli.ROOT_CMD, "auto")
+    assert m.values(cli.ROOT_CMD, "path") == ["out"]
+}
+
+test "nested updates keep the route and recheck parent dependencies" {
+    let c = Command.new(cli.Header { name: "shelf" })
+    c.arg(cli.ROOT_CMD, Arg { id: "cache", action: .SetTrue, dependencies: ["dir"] })
+    c.arg(cli.ROOT_CMD, Arg { id: "dir" })
+    let book = c.sub(cli.ROOT_CMD, "book", [], "Select a book")
+    let page = c.sub(book, "page", [], "Select a page")
+    c.arg(book, Arg { id: "title", required: true })
+    c.arg(page, Arg { id: "number", required: true })
+    let m = c.parse_multicall(["book", "--title=trees", "page", "--number=3"])?
+    assert update_error(c, mut m, ["--cache"])?.kind is .Error { err: .MissingDependency { .. } }
+    assert !m.present(cli.ROOT_CMD, "cache")
+    c.update(mut m, ["--dir=store"])?
+    c.update(mut m, ["--cache", "book", "--title=birds"])?
+    assert m.child(cli.ROOT_CMD) == .Some(book)
+    assert m.child(book) == .Some(page)
+    assert m.values(book, "title") == ["birds"]
+    assert m.values(page, "number") == ["3"]
+    assert m.present(cli.ROOT_CMD, "cache")
+    assert m.values(cli.ROOT_CMD, "dir") == ["store"]
+    assert m.indices(page, "number") == [4]
+    assert m.occurrences(page, "number") == 1
+}
+
+test "program and child basenames dispatch through the same child declarations" {
+    let c = catalog()
+    let direct = c.parse_multicall(["/bin/shelf", "put", "--size=3", "--zone=A"])?
+    let put = direct.child(cli.ROOT_CMD) ?? cli.ROOT_CMD
+    let alias = c.parse_multicall(["./add", "--size=3", "--zone=A", "--point", "x", "y"])?
+    assert alias.child(cli.ROOT_CMD) == .Some(put)
+    assert alias.value_groups(put, "point") == [["x", "y"]]
+    assert alias.indices(put, "point") == [6, 6]
+    assert alias.values(cli.ROOT_CMD, "zone") == ["A"]
+    assert c.parse_multicall(["put", "--size=4", "--zone=B"])?.read<u8>(put, "size")? == 4
+    assert dispatch_error(c, ["put", "--zone=A"])?.kind is .Error { err: .MissingRequired { .. } }
+    assert dispatch_error(c, ["add", "--zone=A", "--size=10"])?.kind is .Error { err: .InvalidValue { .. } }
+}
+
+test "invalid program names cannot select options inferred commands or external tails" {
+    let c = catalog()
+    assert dispatch_error(c, [])?.code == 2
+    assert dispatch_error(c, [""])?.code == 2
+    assert dispatch_error(c, ["dir/"])?.code == 2
+    assert dispatch_error(c, ["--help"])?.kind is .Error { err: .UnknownSubcommand { .. } }
+    assert dispatch_error(c, ["pu"])?.kind is .Error { err: .UnknownSubcommand { .. } }
+    let open = Command.new(cli.Header { name: "open" })
+    open.children(cli.ROOT_CMD, .Optional, ChildOptions { external: true })
+    assert dispatch_error(open, ["other", "--help"])?.kind is .Error { err: .UnknownSubcommand { .. } }
+    assert open.parse_multicall(["open", "other", "--help"])?.external.is_some()
+}
+
+test "multicall help keeps root and alias usage separate" {
+    let c = catalog()
+    let root = dispatch_error(c, ["shelf", "--help"])?
+    let page = dispatch_error(c, ["/bin/add", "--help"])?
+    assert root.kind is .Help { .. }
+    assert page.kind is .Help { .. }
+    assert root.code == 0 && page.code == 0
+    assert root.message == stop(c, ["--help"]).message
+    assert page.message == stop(c, ["put", "--help"]).message
+    assert page.usage == stop(c, ["put", "--help"]).usage
+    assert page.message.contains("--size")
+    assert root.usage != page.usage
+}
+
+test "an inactive child environment cannot waive a newly selected path" {
+    let c = Command.new(cli.Header { name: "shelf" })
+    let show = c.sub(cli.ROOT_CMD, "show", [], "Inspect an item")
+    let put = c.sub(cli.ROOT_CMD, "put", [], "Store an item")
+    c.arg(put, Arg { id: "path", required: true })
+    c.arg(put, Arg { id: "auto", action: .SetTrue, env: "AUTO", overrides: ["path"] })
+    let m = c.parse_with(["show"], [cli.EnvVal { name: "AUTO", value: "true" }])?
+    assert m.child(cli.ROOT_CMD) == .Some(show)
+    assert m.source(put, "auto").is_none()
+    let u = update_error(c, mut m, ["put"])?
+    assert u.code == 2
+    assert u.kind is .Error { err: .MissingRequired { .. } }
+    assert u.message.contains("--path")
+    assert m.child(cli.ROOT_CMD) == .Some(show)
+    assert m.source(put, "auto").is_none()
+    assert m.source(put, "path").is_none()
+    c.update(mut m, ["put", "--path=x"])?
+    assert m.child(cli.ROOT_CMD) == .Some(put)
+    assert m.values(put, "path") == ["x"]
+    assert m.source(put, "path") is .Some(.CommandLine)
+    assert m.source(put, "auto").is_none()
+}
+
+test "displacing an active override restores the sibling default" {
+    let c = Command.new(cli.Header { name: "shelf" })
+    c.arg(cli.ROOT_CMD, Arg { id: "path", required: true })
+    c.arg(cli.ROOT_CMD, Arg { id: "format", fallback: .Some("plain") })
+    c.arg(cli.ROOT_CMD, Arg { id: "auto", action: .SetTrue, overrides: ["path", "format"] })
+    c.arg(cli.ROOT_CMD, Arg { id: "color" })
+    let m = c.parse(["--auto"])?
+    assert m.source(cli.ROOT_CMD, "format").is_none()
+    c.update(mut m, ["--path=out"])?
+    assert m.values(cli.ROOT_CMD, "path") == ["out"]
+    assert m.source(cli.ROOT_CMD, "auto").is_none()
+    assert m.values(cli.ROOT_CMD, "format") == ["plain"]
+    assert m.source(cli.ROOT_CMD, "format") is .Some(.Default)
+    assert !m.present(cli.ROOT_CMD, "format")
+    assert m.occurrences(cli.ROOT_CMD, "format") == 0
+    let retained = c.parse(["--auto"])?
+    c.update(mut retained, ["--color=blue"])?
+    assert retained.present(cli.ROOT_CMD, "auto")
+    assert retained.source(cli.ROOT_CMD, "auto") is .Some(.CommandLine)
+    assert retained.source(cli.ROOT_CMD, "path").is_none()
+    assert retained.source(cli.ROOT_CMD, "format").is_none()
+    assert retained.values(cli.ROOT_CMD, "color") == ["blue"]
+}

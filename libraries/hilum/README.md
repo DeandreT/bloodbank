@@ -104,6 +104,44 @@ environment values the later declaration wins. Use `last_wins` to allow
 repeating one scalar. `source` and `values` describe winners; `indices` and
 `occurrences` describe original input, including overridden arguments.
 
+### Repeated options and utility children
+
+```blood
+namespace app
+
+test "retain each pair and let info run without input" {
+    let c = hilum.Command.new(cli.Header { name: "bundle" })
+    c.arg(cli.ROOT_CMD, hilum.Arg { id: "input", required: true })
+    c.arg(cli.ROOT_CMD, hilum.Arg {
+        id: "pair", action: .Append, delimiter: ",",
+        range: .Some(hilum.CountRange { max: 3 }),
+    })
+    let info = c.sub(cli.ROOT_CMD, "info", [], "Inspect a record")
+    c.arg(info, hilum.Arg { id: "id", required: true })
+    c.children(cli.ROOT_CMD, .Optional, hilum.ChildOptions { negate_requirements: true })
+    let m = c.parse(["info", "--id", "7", "--pair", "a", "b", "--pair=c,d"])?
+    assert m.value_groups(cli.ROOT_CMD, "pair") == [["a", "b"], ["c", "d"]]
+    assert m.values(cli.ROOT_CMD, "pair") == ["a", "b", "c", "d"]
+    assert m.occurrences(cli.ROOT_CMD, "pair") == 2
+    assert m.indices(cli.ROOT_CMD, "pair") == [5, 7]
+}
+```
+
+`value_groups` keeps each selected occurrence together after splitting and
+normalization. A bare option with `default_missing` contributes one group.
+An environment value or fallback contributes one group and zero hits.
+An absent field without a default has no groups. Flags and counters expose
+their resolved scalar; `last_wins` keeps only the winning group. Each
+positional word is a hit. Fixed arity repeats the final word's index for
+each slot. A named range records its first word's index, including the
+option itself for an attached value.
+
+`negate_requirements` defaults to `false`. A named or external child can
+waive its immediate parent's required fields, conditional requirements,
+dependencies and required group membership. The parent's own unnamed
+action still needs them. Supplied values, conflicts, exclusive groups and
+the child's own rules remain checked.
+
 ### Arguments and matches
 
 | Declaration | Behavior |
@@ -179,11 +217,12 @@ test "a filename can end in a non-UTF-8 byte" {
 
 `path` returns the last selected path. `paths` returns all selected paths in
 argument order. `source` reports `.CommandLine`, `.Environment` or `.Default`.
-Use one unsplit word per occurrence and `.Append` for multiple paths. Path
-fields reject embedded NUL, delimiters, ranges and multiword arity. Option
+Use `path_groups` for ordered lists of paths per occurrence. Named path
+options support fixed arity or a word range and `.Append`. A delimiter
+splits the original bytes, including empty pieces. Paths reject embedded NUL. Option
 names, text fields and external command tails require UTF-8. If any selected
-path contains non-UTF-8 bytes, `values` returns an empty list and `read<T>`
-raises `cli.Usage`; use `path` or `paths` to retrieve the bytes.
+path contains non-UTF-8 bytes, `values` and `value_groups` return empty
+lists and `read<T>` raises `cli.Usage`; the path accessors retain all bytes.
 
 ## Derive a record
 
@@ -238,3 +277,43 @@ parent options marked local and do not express conditional rules or ranges.
 
 Run `blood test` in this directory. The fixtures use synthetic argument
 vectors and explicit environment entries.
+
+## Update a selection or dispatch by executable name
+
+```blood
+namespace app
+
+test "change a display setting without repeating the item" {
+    let c = hilum.Command.new(cli.Header { name: "shelf" })
+    let show = c.sub(cli.ROOT_CMD, "show", ["view"], "Display one item")
+    c.arg(show, hilum.Arg { id: "key", required: true })
+    c.arg(show, hilum.Arg { id: "width", parser: .Unsigned { low: 1 }, fallback: .Some("40") })
+    let m = c.parse_multicall(["/bin/view", "--key=card"])?
+    c.update(mut m, ["show", "--width=72"])?
+    assert m.values(show, "key") == ["card"]
+    assert m.read<u64>(show, "width")? == 72
+}
+```
+
+`parse_multicall` takes the **complete** text argument vector. The program
+basename runs the root parser: `shelf show --key=card`. An exact child
+name or alias selects that child directly: `view --key=card`. Only `/`
+separates path components. The basename must be present; unknown names
+raise `UnknownSubcommand` even when inference or external children are
+enabled. Help, usage and indices use the canonical command line, with
+the child name in slot one. No executable is launched.
+
+`update` takes words **after** the executable name. Use matches from the
+same unchanged declaration. Name the child to change its fields; a root
+update keeps the selected child. Switching branches drops the old child's
+values. Each supplied field replaces its entire selection, including
+repeated groups and counts. Omitted command-line and environment choices
+keep their values, sources and positions in the vector that supplied them.
+Only surviving choices in the active command can override another field.
+When an override loses, its other siblings regain their usual defaults
+and requirements. Defaults use the merged choices. No environment
+is read or refreshed. Existing byte paths survive text updates; use a fresh
+byte parse to supply new non-UTF-8 values.
+
+Invalid arguments, conflicts, missing requirements, help and version exits
+leave the original matches untouched. Handle `cli.Usage` as for `parse`.
