@@ -1,0 +1,203 @@
+namespace styptic
+
+priv fn raw_name(bytes: Vec<u8>) -> std.path.OsPath {
+    std.path.OsPath.from_bytes(bytes)
+}
+
+priv fn allocate_once(parent: std.path.OsPath, prefix: std.path.OsPath, suffix: std.path.OsPath)
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let options = Options { random_chars: 0, cleanup: false }
+    let (entry, fd) = options.named_with_os(parent, prefix, suffix)?
+    defer { let _ = OsEntry.close_quiet(move entry) }
+    std.sys.Fs.close(move fd)?
+}
+
+test "POSIX parent affixes and published name preserve exact bytes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Fixed } {
+        let fixture = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let root = std.path.OsPath.from_str(fixture.path())
+        let parent = root.join_path(raw_name([0xff]))
+        let prefix = raw_name([0x61, 0x80])
+        let suffix = raw_name([0xfe])
+        if std.path.host_flavor() is .Posix {
+            std.sys.Fs.create_dir_mode_os(parent, 448)?
+            let source = parent.join_path(raw_name([0x61, 0x80, 0xfe]))
+            let dest = parent.join_path(raw_name([0xfd]))
+            {
+                let options = Options { random_chars: 0 }
+                let (entry, fd) = options.named_with_os(parent, prefix, suffix)?
+                defer { let _ = OsEntry.close_quiet(move entry) }
+                defer std.sys.Fs.close_quiet(move fd)
+                assert entry.path() == source
+                std.sys.Fs.write_all(fd, "payload")?
+                let collision = try allocate_once(parent, prefix, suffix)
+                assert collision is .Err(std.sys.IoError { kind: .Exists, .. })
+                assert std.sys.Fs.read_text_os(source)? == "payload"
+                entry.persist_os(dest)?
+                assert entry.path() == dest
+                assert (try entry.persist_os(source)).is_err()
+            }
+            assert !std.sys.Fs.exists_os(source)?
+            assert std.sys.Fs.read_text_os(dest)? == "payload"
+            std.sys.Fs.remove_os(dest)?
+            std.sys.Fs.remove_os(parent)?
+        } else {
+            let refused = try allocate_once(parent, prefix, suffix)
+            assert refused is .Err(std.sys.IoError { kind: .Invalid, .. })
+        }
+    }
+}
+
+test "byte paths reject NUL and escaping leaves before creating any name" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let parent = std.path.OsPath.from_str("/lab")
+        let bad = raw_name([0x61, 0, 0xfe])
+        let empty = std.path.OsPath.new()
+        let nul_parent = raw_name([47, 108, 97, 98, 0, 0xff])
+        let leaf = std.path.OsPath.from_str("safe")
+        let a = try allocate_once(nul_parent, leaf, empty)
+        let b = try allocate_once(parent, bad, empty)
+        let c = try allocate_once(parent, leaf, bad)
+        let d = try allocate_once(parent, std.path.OsPath.from_str("inner/leaf"), empty)
+        assert a is .Err(std.sys.IoError { kind: .Invalid, .. })
+        assert b is .Err(std.sys.IoError { kind: .Invalid, .. })
+        assert c is .Err(std.sys.IoError { kind: .Invalid, .. })
+        assert d is .Err(std.sys.IoError { kind: .Invalid, .. })
+        assert std.sys.Fs.list("/lab")?.is_empty()
+    }
+}
+
+test "failed byte rename keeps the original retryable and cleans only unpublished names" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let root = std.path.OsPath.from_str("/lab")
+        let parent = root.join_path(raw_name([0xff]))
+        if std.path.host_flavor() is .Posix {
+            std.sys.Fs.create_dir_mode_os(parent, 448)?
+            let blocked = parent.join_path(raw_name([0xfc]))
+            std.sys.Fs.create_dir_mode_os(blocked, 448)?
+            let options = Options { random_chars: 0, prefix: "part" }
+            let source = parent.join_str("part")
+            let dest = parent.join_path(raw_name([0xfd]))
+            for retry in [false, true] {
+                {
+                    let (entry, fd) = options.named_in_os(parent)?
+                    defer { let _ = OsEntry.close_quiet(move entry) }
+                    defer std.sys.Fs.close_quiet(move fd)
+                    std.sys.Fs.write_all(fd, "record")?
+                    let bad = parent.join_path(raw_name([0xfd, 0, 0x61]))
+                    let invalid = try entry.persist_os(bad)
+                    assert invalid is .Err(std.sys.IoError { kind: .Invalid, .. })
+                    assert !std.sys.Fs.exists_os(dest)?
+                    assert (try entry.persist_os(blocked)).is_err()
+                    assert entry.path() == source
+                    assert std.sys.Fs.read_text_os(source)? == "record"
+                    if retry { entry.persist_os(dest)? }
+                }
+                assert !std.sys.Fs.exists_os(source)?
+                assert std.sys.Fs.stat_os(blocked)?.kind is .Dir
+                assert std.sys.Fs.exists_os(dest)? == retry
+            }
+            assert std.sys.Fs.read_text_os(dest)? == "record"
+        } else {
+            assert (try allocate_once(parent, raw_name([0x61]), raw_name([0xfe]))).is_err()
+        }
+    }
+}
+
+test "a substituted byte name survives cleanup and cannot be published" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let parent = std.path.OsPath.from_str("/lab")
+        let prefix = raw_name([0xfb])
+        let suffix = raw_name([0xfe])
+        if std.path.host_flavor() is .Posix {
+            let options = Options { random_chars: 0, append: true }
+            let name = parent.join_path(raw_name([0xfb, 0xfe]))
+            let dest = parent.join_path(raw_name([0xfd]))
+            let cleanup: Option<std.sys.IoError> = .None
+            {
+                let (entry, fd) = options.named_with_os(parent, prefix, suffix)?
+                defer { cleanup = OsEntry.close_quiet(move entry) }
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, "original")?
+                assert std.sys.Fs.read_text_os(name)? == "original"
+                std.sys.Fs.remove_os(name)?
+                std.sys.Fs.write_os(name, std.bytes.of_str("foreign"))?
+                let denied = try entry.persist_os(dest)
+                assert denied is .Err(std.sys.IoError { kind: .Denied, .. })
+            }
+            assert cleanup is .Some(std.sys.IoError { kind: .Denied, .. })
+            assert !std.sys.Fs.exists_os(dest)?
+            assert std.sys.Fs.read_text_os(name)? == "foreign"
+        } else {
+            assert (try allocate_once(parent, prefix, suffix)).is_err()
+        }
+    }
+}
+
+test "distinct byte hard links refuse publication and preserve source ownership" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let parent = std.path.OsPath.from_str("/lab")
+        let prefix = raw_name([0xff])
+        let suffix = raw_name([0xfe])
+        if std.path.host_flavor() is .Posix {
+            let options = Options { random_chars: 0 }
+            let source = parent.join_path(raw_name([0xff, 0xfe]))
+            let dest = parent.join_path(raw_name([0xfd]))
+            for retry in [false, true] {
+                let other = if retry { parent.join_str("second") } else { parent.join_str("first") }
+                {
+                    let (entry, fd) = options.named_with_os(parent, prefix, suffix)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    defer { let _ = OsEntry.close_quiet(move entry) }
+                    std.sys.Fs.write_all(fd, "saved")?
+                    std.sys.Fs.link_os(source, other)?
+                    let refused = try entry.persist_os(other)
+                    assert refused is .Err(std.sys.IoError { kind: .Exists, .. })
+                    assert entry.path() == source
+                    assert std.sys.Fs.read_text_os(source)? == "saved"
+                    assert std.sys.Fs.read_text_os(other)? == "saved"
+                    if retry { entry.persist_os(dest)? }
+                }
+                assert !std.sys.Fs.exists_os(source)?
+                assert std.sys.Fs.read_text_os(other)? == "saved"
+                assert std.sys.Fs.exists_os(dest)? == retry
+            }
+            assert std.sys.Fs.read_text_os(dest)? == "saved"
+        } else {
+            assert (try allocate_once(parent, prefix, suffix)).is_err()
+        }
+    }
+}
+
+test "publishing the identical byte path keeps the name and consumes publication" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let parent = std.path.OsPath.from_str("/lab")
+        let prefix = raw_name([0xff])
+        let suffix = raw_name([0xfe])
+        if std.path.host_flavor() is .Posix {
+            let source = parent.join_path(raw_name([0xff, 0xfe]))
+            let unused = parent.join_path(raw_name([0xfd]))
+            {
+                let options = Options { random_chars: 0 }
+                let (entry, fd) = options.named_with_os(parent, prefix, suffix)?
+                defer std.sys.Fs.close_quiet(move fd)
+                defer { let _ = OsEntry.close_quiet(move entry) }
+                std.sys.Fs.write_all(fd, "in place")?
+                entry.persist_os(source)?
+                assert entry.path() == source
+                let again = try entry.persist_os(unused)
+                assert again is .Err(std.sys.IoError { kind: .Invalid, .. })
+            }
+            assert std.sys.Fs.read_text_os(source)? == "in place"
+            assert !std.sys.Fs.exists_os(unused)?
+        } else {
+            assert (try allocate_once(parent, prefix, suffix)).is_err()
+        }
+    }
+}

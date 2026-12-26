@@ -1,0 +1,154 @@
+namespace styptic
+
+/// A POSIX file name with a cleanup obligation independent of the open descriptor.
+pub linear struct OsEntry {
+    priv name: std.path.OsPath,
+    priv id: std.sys.FileId,
+    priv state: Publication,
+    priv cleanup: bool,
+}
+
+pub fn OsEntry.path(entry: OsEntry) -> std.path.OsPath { entry.name.clone() }
+
+pub fn OsEntry.keep(move entry: OsEntry) -> std.path.OsPath {
+    let OsEntry { name, .. } = entry
+    name
+}
+
+priv fn verify_os(name: std.path.OsPath, id: std.sys.FileId)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat_os(name)?
+    if identity(st, .File, name.display_safe())? != id {
+        fail std.sys.io(.Denied, name.display_safe())
+    }
+}
+
+pub fn OsEntry.close(move entry: OsEntry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let OsEntry { name, id, state, cleanup } = entry
+    if (state is .Published) || ((state is .Pending) && !cleanup) { return }
+    verify_os(name, id) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        e => fail e,
+    }
+    std.sys.Fs.remove_os(name)?
+}
+
+pub fn OsEntry.close_quiet(move entry: OsEntry) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    (try OsEntry.close(move entry)).err()
+}
+
+// A rename between hard links to one inode can succeed without moving either
+// name. Refuse that destination while the source is still owned and retryable.
+priv fn reject_alias(dest: std.path.OsPath, id: std.sys.FileId)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat_os(dest) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        e => fail e,
+    }
+    if st.kind is .File {
+        let dest_id = identity(st, .File, dest.display_safe())?
+        if dest_id == id { fail std.sys.io(.Exists, dest.display_safe()) }
+    }
+}
+
+priv fn publishable_os(entry: OsEntry, dest: std.path.OsPath)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(entry.state is .Pending) || dest.is_empty() || dest.has_nul() {
+        fail std.sys.io(.Invalid, dest.display_safe())
+    }
+    verify_os(entry.name, entry.id)?
+}
+
+/// Link exclusively. A returned error value concerns only the committed source cleanup.
+pub fn OsEntry.persist_new_os(mut entry: OsEntry, dest: std.path.OsPath) -> Option<std.sys.IoError>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    publishable_os(entry, dest)?
+    std.sys.Fs.link_os(entry.name, dest)?
+    entry.state = .Linked
+    verify_os(entry.name, entry.id) catch { e => return .Some(e) }
+    std.sys.Fs.remove_os(entry.name) catch { e => return .Some(e) }
+    entry.name = dest.clone()
+    entry.state = .Published
+    .None
+}
+
+/// Publish the exact current name in place or replace a different file by rename.
+pub fn OsEntry.persist_os(mut entry: OsEntry, dest: std.path.OsPath)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    publishable_os(entry, dest)?
+    if !entry.name.eq_bytes(dest.view_of()) {
+        reject_alias(dest, entry.id)?
+        std.sys.Fs.rename_os(entry.name, dest)?
+        entry.name = dest.clone()
+    }
+    entry.state = .Published
+}
+
+priv fn own_os(o: Options, name: std.path.OsPath, move fd: std.os.Fd) -> (OsEntry, std.os.Fd)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd) catch { e => fail e.with_path(name.display_safe()) }
+        identity(st, .File, name.display_safe())?
+    }
+    let entry = OsEntry { name: name.clone(), id, state: .Pending, cleanup: true }
+    errdefer { let _ = OsEntry.close_quiet(move entry) }
+    let owned = if o.append {
+        let writer = {
+            errdefer std.sys.Fs.close_quiet(move fd)
+            verify_os(name, id)?
+            checked_append(name, id, o.file_mode, name.display_safe())?
+        }
+        errdefer std.sys.Fs.close_quiet(move writer)
+        std.sys.Fs.close(move fd)?
+        move writer
+    } else {
+        move fd
+    }
+    entry.cleanup = o.cleanup
+    (move entry, move owned)
+}
+
+/// Use the configured text affixes beneath a byte-preserving POSIX parent.
+pub fn Options.named_in_os(o: Options, parent: std.path.OsPath) -> (OsEntry, std.os.Fd)
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    o.named_with_os(parent, std.path.OsPath.from_str(o.prefix), std.path.OsPath.from_str(o.suffix))?
+}
+
+priv fn validate_parts(parent: std.path.OsPath, prefix: std.path.OsPath, suffix: std.path.OsPath)
+    fails { std.sys.IoError } {
+    let label = parent.display_safe()
+    if !(std.path.host_flavor() is .Posix) || parent.is_empty() || parent.has_nul()
+        || prefix.has_nul() || suffix.has_nul() {
+        fail std.sys.io(.Invalid, label)
+    }
+}
+
+priv fn candidate_os(o: Options, parent: std.path.OsPath, prefix: std.path.OsPath, suffix: std.path.OsPath)
+    -> std.path.OsPath needs { std.sys.Random } fails { std.sys.IoError } {
+    let label = parent.display_safe()
+    let leaf = std.bytes.Bytes.new()
+    leaf.push_bytes(prefix.view_of())
+    leaf.push_str(random_part(o, label)?)
+    leaf.push_bytes(suffix.view_of())
+    std.os.validate_single_leaf_bytes_in(false, leaf.view_of()) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, label),
+    }
+    parent.join_in(.Posix, leaf.view_of())
+}
+
+/// Explicit byte affixes replace both configured text affixes for this allocation.
+pub fn Options.named_with_os(o: Options, parent: std.path.OsPath,
+    prefix: std.path.OsPath, suffix: std.path.OsPath) -> (OsEntry, std.os.Fd)
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    validate_parts(parent, prefix, suffix)?
+    for _ in 0..attempts(o) {
+        let name = candidate_os(o, parent, prefix, suffix)?
+        let opened = try std.sys.Fs.open_mode_os(name, .ReadWriteCreateNew, o.file_mode)
+        match move opened {
+            .Ok(fd) => return own_os(o, name, move fd)?,
+            .Err(e) => if !(e.kind is .Exists) { fail e },
+        }
+    }
+    fail std.sys.io(.Exists, parent.display_safe())
+}
