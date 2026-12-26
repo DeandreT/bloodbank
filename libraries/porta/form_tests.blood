@@ -42,3 +42,61 @@ test "append preserves existing escaping and replace distinguishes empty and abs
     u.append_pair("x&", "#=+")?
     assert u.as_str() == "https://lab.example/?x%26=%23%3D%2B#here"
 }
+
+test "raw form bytes join escaped leads to literal tails before UTF-8 decoding" {
+    let body: Vec<u8> = [
+        'k', '=', '%', 'C', '3', 0xA9, '&', 'k', '=', '+', '%', '2', 'B',
+        '&', 'b', '=', 0xFF, '&', 'x', '=', '%', 'Z', 'Z',
+    ]
+    let pairs = parse_form_bytes(body)
+    assert pairs.len() == 4
+    assert pairs[0].key == "k" && pairs[0].value == "é"
+    assert pairs[1].key == "k" && pairs[1].value == " +"
+    assert pairs[2].key == "b" && pairs[2].value == "�"
+    assert pairs[3].key == "x" && pairs[3].value == "%ZZ"
+    assert serialize_form(pairs) == "k=%C3%A9&k=+%2B&b=%EF%BF%BD&x=%25ZZ"
+}
+
+test "raw form names and values accept alternating literal and escaped octets" {
+    let body: Vec<u8> = [
+        0xC3, '%', 'b', '1', '=', 'p', 0xF0, '%', '9', 'f', 0x9A, '%', '8', '0', 'q',
+        '&', 0xC3, 0xB1, '=', 'a', 0, 'b', '%', '0', '0',
+    ]
+    let pairs = parse_form_bytes(body)
+    assert pairs.len() == 2
+    assert pairs[0].key == "ñ" && pairs[0].value == "p🚀q"
+    assert pairs[1].key == "ñ"
+    assert encode(pairs[1].value) == "a%00b%00"
+}
+
+test "raw form separators are recognized only before unescaping" {
+    let pairs = parse_form_bytes(b"&&%26%3D=one%26two=3&=x&flag&&=&q=+%2b%2526&")
+    assert pairs.len() == 5
+    assert pairs[0].key == "&=" && pairs[0].value == "one&two=3"
+    assert pairs[1].key == "" && pairs[1].value == "x"
+    assert pairs[2].key == "flag" && pairs[2].value == ""
+    assert pairs[3].key == "" && pairs[3].value == ""
+    assert pairs[4].key == "q" && pairs[4].value == " +%26"
+    assert parse_form_bytes(b"").is_empty()
+    assert parse_form_bytes(b"&&&").is_empty()
+}
+
+test "malformed form escapes recover locally and strict component decoding still fails" {
+    let input = "x=pre%%41%+tail&b=%A&c=%&d=%Q%2B&e=北+sea"
+    let pairs = parse_form_bytes(input)
+    assert pairs == parse_form(input)
+    assert pairs.len() == 5
+    assert pairs[0].value == "pre%A% tail"
+    assert pairs[1].value == "%A" && pairs[2].value == "%"
+    assert pairs[3].value == "%Q+" && pairs[4].value == "北 sea"
+    assert (try decode("%Q%2B")).is_err()
+}
+
+test "invalid UTF-8 cannot borrow continuation bytes across field boundaries" {
+    let body: Vec<u8> = [0xC3, '=', 0xA9, '&', 'x', '=', '%', 'E', '2', 0x82, '&', 0xAC, '=', 'y']
+    let pairs = parse_form_bytes(body)
+    assert pairs.len() == 3
+    assert pairs[0].key == "�" && pairs[0].value == "�"
+    assert pairs[1].key == "x" && pairs[1].value == "�"
+    assert pairs[2].key == "�" && pairs[2].value == "y"
+}

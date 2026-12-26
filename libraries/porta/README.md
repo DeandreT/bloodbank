@@ -158,10 +158,28 @@ reparse edits before replacing the original. Invalid edits raise `porta.Error`.
 Pass `.None` to remove optional fields; an empty query or fragment keeps its
 delimiter. Empty passwords normalize away.
 
-`parse_form` takes the body without `?`. It keeps repeated fields in order,
-skips empty fields, splits on the first `=` and decodes `+` as space.
-Malformed escapes remain literal; invalid UTF-8 becomes `�`. `serialize_form`
-always emits `key=value`. `append_pairs` preserves existing query spelling.
+Use `parse_form_bytes` for a raw form body and `parse_form` for UTF-8 text.
+Pass the body without a leading `?`. Both return ordered, owned key-value
+pairs. They split on literal `&`, skip empty fields, and split each remaining
+field at its first literal `=`. A missing value becomes the empty string.
+Repeated keys and empty names are preserved.
+
+The installation example above pins an earlier revision. To use
+`parse_form_bytes`, choose a commit that includes it and refresh your lock.
+
+```blood
+let body: Vec<u8> = ['q', '=', '%', 'C', '3', 0xA9, '&', 'q', '=', '+', '%', '2', 'B']
+let fields = porta.parse_form_bytes(body)
+assert fields[0].value == "é"
+assert fields[1].value == " +"
+```
+
+Within each name and value, a literal `+` becomes a space and each `%HH`
+contributes one byte. The parser decodes UTF-8 after combining escaped and
+literal bytes. Malformed escapes stay literal and invalid UTF-8 becomes `�`.
+Neither parser raises a decoding error. Keep the original bytes if you need
+exact input spelling. `serialize_form` always emits `key=value`.
+`append_pairs` preserves existing query spelling.
 For individual UTF-8 components, `encode`, `decode` and `decode_lossy` treat
 plus literally. `decode` rejects malformed escapes and invalid UTF-8.
 
