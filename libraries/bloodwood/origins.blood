@@ -1,0 +1,86 @@
+namespace bloodwood
+
+@derive(Copy, Eq, Show)
+pub struct TextOrigin {
+    pub span: Span
+    pub invocation: Option<Span>
+}
+
+@derive(Copy)
+priv struct OriginRun {
+    priv id: u64
+    priv start: u64
+    priv origin: TextOrigin
+    priv literal: bool
+}
+
+priv fn record_run(mut b: Builder, s: str, id: u64, start: u64, span: Span, literal: bool, limit: u64) fails { Error } {
+    if b.origins.len() >= limit { fail problem(s, .Limit, span.start, span.end) }
+    let origin = TextOrigin { span, invocation: b.invocation }
+    b.origins.push(OriginRun { id, start, origin, literal })
+}
+
+priv fn emit_reference(mut b: Builder, s: str, span: Span, value: str, catalog: bool) fails { Error } {
+    let outer = b.invocation
+    if catalog && outer.is_none() { b.invocation = .Some(span) }
+    emit_text(mut b, s, span, span, value, true)?
+    b.invocation = outer
+}
+
+// Keep the original coalescing path. A new run starts at the previous
+// decoded length, even when its source lies earlier in the document.
+priv fn emit_text(mut b: Builder, s: str, span: Span, body: Span, value: str, reference: bool) fails { Error } {
+    add_text(mut b, s, span, value)?
+    let .Some(limit) = b.origin_limit else { return }
+    if value.is_empty() { return }
+    let .Some(id) = b.nodes[b.current].last else { return }
+    let start = b.nodes[id].value.len() - value.len()
+    if reference {
+        record_run(mut b, s, id, start, body, false, limit)?
+        return
+    }
+    let first = body.start
+    let at = first
+    while at < body.end {
+        if s.byte(at) == '\r' && at + 1 < body.end && s.byte(at + 1) == '\n' {
+            if first < at {
+                record_run(mut b, s, id, start, Span { start: first, end: at }, true, limit)?
+                start += at - first
+            }
+            record_run(mut b, s, id, start, Span { start: at, end: at + 2 }, false, limit)?
+            start += 1
+            at += 2
+            first = at
+        } else {
+            at += 1
+        }
+    }
+    if first < at {
+        record_run(mut b, s, id, start, Span { start: first, end: at }, true, limit)?
+    }
+}
+
+/// Look up a decoded byte in a text node. Runs are ordered by node and byte.
+pub fn Document.text_origin(d: Document, id: u64, decoded_byte: u64) -> Option<TextOrigin> {
+    let .Some(n) = d.node(id) else { return .None }
+    if !(n.kind is .Text) || decoded_byte >= n.value.len() { return .None }
+    let lo: u64 = 0
+    let hi = d.origins.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let run = d.origins[mid]
+        if run.id < id || (run.id == id && run.start <= decoded_byte) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 { return .None }
+    let run = d.origins[lo - 1]
+    if run.id != id { return .None }
+    if !run.literal { return .Some(run.origin) }
+    let offset = run.origin.span.start + (decoded_byte - run.start)
+    let start = d.source.floor_char_boundary(offset)
+    let end = start + std.text.decode_char_bounded(d.source, start, run.origin.span.end).len
+    .Some(TextOrigin { span: Span { start, end }, invocation: run.origin.invocation })
+}

@@ -1,0 +1,94 @@
+namespace bloodwood
+
+priv fn check_origin(d: Document, id: u64, at: u64, raw: str, invocation: Option<Span>) {
+    let hit = d.text_origin(id, at)
+    assert hit.is_some()
+    if hit is .Some(o) {
+        assert d.source_text(o.span) is .Some(v) && v == raw
+        assert o.invocation == invocation
+    }
+}
+
+test "one text node traces references and each byte inside CDATA" {
+    let s = "<r>A&amp;<![CDATA[雪]]>B</r>"
+    let d = parse_with_origins(s, Options {}, [], 4)?
+    assert d.children(1) == [2]
+    assert d.text(2) is .Some(v) && v == "A&雪B"
+    check_origin(d, 2, 0, "A", .None)
+    check_origin(d, 2, 1, "&amp;", .None)
+    for i in 2..5 { check_origin(d, 2, i, "雪", .None) }
+    check_origin(d, 2, 5, "B", .None)
+    assert d.text_origin(2, 6).is_none()
+    assert d.text_origin(2, std.u64.MAX).is_none()
+    assert d.text_origin(1, 0).is_none()
+    assert d.text_origin(std.u64.MAX, 0).is_none()
+    let plain = parse(s)?
+    assert plain.text_origin(2, 1).is_none()
+    assert plain.descendants(0)[2].span == d.descendants(0)[2].span
+}
+
+test "literal line endings and numeric references keep their original widths" {
+    let d = parse_with_origins("<r>é\r\n雪\rX&#x1F341;<![CDATA[\r\nZ]]></r>", Options {}, [], 6)?
+    assert d.text(2) is .Some(v) && v == "é\n雪\nX🍁\nZ"
+    check_origin(d, 2, 1, "é", .None)
+    check_origin(d, 2, 2, "\r\n", .None)
+    check_origin(d, 2, 5, "雪", .None)
+    check_origin(d, 2, 6, "\r", .None)
+    check_origin(d, 2, 7, "X", .None)
+    for i in 8..12 { check_origin(d, 2, i, "&#x1F341;", .None) }
+    check_origin(d, 2, 12, "\r\n", .None)
+    check_origin(d, 2, 13, "Z", .None)
+}
+
+test "repeated uses share declaration bytes and retain separate outer invocations" {
+    let s = "<!DOCTYPE r [<!ENTITY k '雪&amp;'><!ENTITY x '&k;'>]><r>&x;&x;!</r>"
+    let d = parse_with_origins(s, Options { allow_dtd: true }, [], 5)?
+    let at = s.find("&x;")?
+    let first = Span { start: at, end: at + 3 }
+    let second = Span { start: at + 3, end: at + 6 }
+    assert d.text(2) is .Some(v) && v == "雪&雪&!"
+    check_origin(d, 2, 0, "雪", .Some(first))
+    check_origin(d, 2, 3, "&amp;", .Some(first))
+    check_origin(d, 2, 5, "雪", .Some(second))
+    check_origin(d, 2, 7, "&amp;", .Some(second))
+    check_origin(d, 2, 8, "!", .None)
+    if d.text_origin(2, 0) is .Some(a) {
+        assert d.text_origin(2, 4) is .Some(b) && a.span == b.span
+    }
+}
+
+test "markup expansion keeps text IDs separate and restores the calling scope" {
+    let s = "<!DOCTYPE r [<!ENTITY x '<i>ok</i>'>]><r>a&x;b</r>"
+    let d = parse_with_origins(s, Options { allow_dtd: true }, [], 3)?
+    let at = s.find("&x;")?
+    check_origin(d, 2, 0, "a", .None)
+    check_origin(d, 4, 1, "k", .Some(Span { start: at, end: at + 3 }))
+    check_origin(d, 5, 0, "b", .None)
+    assert d.text_origin(3, 0).is_none()
+}
+
+test "catalog text identifies its reference and leaves the next literal independent" {
+    let s = "<!DOCTYPE r [<!ENTITY x SYSTEM 'u'>]><r>&x;!</r>"
+    let items: Vec<EntityText> = [EntityText { system_id: "u", text: "雪\r\n" }]
+    let d = parse_with_origins(s, Options { allow_dtd: true }, items, 2)?
+    let at = s.find("&x;")?
+    let call = Span { start: at, end: at + 3 }
+    assert d.text(2) is .Some(v) && v == "雪\n!"
+    check_origin(d, 2, 2, "&x;", .Some(call))
+    check_origin(d, 2, 3, "&x;", .Some(call))
+    check_origin(d, 2, 4, "!", .None)
+}
+
+test "record limits count the whole document and exclude nontext values" {
+    let empty = parse_with_origins("<r a='&amp;'><!--ok--><![CDATA[]]></r>", Options {}, [], 0)?
+    assert empty.text_origin(2, 0).is_none()
+    let zero = try parse_with_origins("<r>x</r>", Options {}, [], 0)
+    assert zero is .Err(e) && e.fault is .Limit
+    let s = "<r>many bytes<b/>&amp;</r>"
+    let d = parse_with_origins(s, Options {}, [], 2)?
+    check_origin(d, 4, 0, "&amp;", .None)
+    let short = try parse_with_origins(s, Options {}, [], 1)
+    assert short is .Err(e) && e.fault is .Limit && e.span.start == 17
+    let denied = try parse_with_origins("<!DOCTYPE r><r/>", Options {}, [], 10)
+    assert denied is .Err(e) && e.fault is .DtdDenied
+}

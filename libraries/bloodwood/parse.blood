@@ -55,6 +55,9 @@ priv struct Builder {
     priv references: u64 = 0
     priv expanded: u64 = 0
     priv uri_bytes: u64 = 0
+    priv origin_limit: Option<u64> = .None
+    priv origins: Vec<OriginRun> = []
+    priv invocation: Option<Span> = .None
 }
 
 pub fn parse(source: str) -> Document fails { Error } {
@@ -67,6 +70,19 @@ pub fn parse_with(source: str, options: Options) -> Document fails { Error } {
 
 /// Resolve only exact SYSTEM identifiers in the supplied text catalog.
 pub fn parse_with_entities(source: str, options: Options, catalog: Vec<EntityText>) -> Document fails { Error } {
+    let b = build_tree(source, options, catalog, .None)?
+    let element = b.element
+    document(source, move b.nodes, element, move b.xml_uri, move b.origins)
+}
+
+/// Index decoded text up to a document-wide record limit.
+pub fn parse_with_origins(source: str, options: Options, catalog: Vec<EntityText>, max_records: u64) -> Document fails { Error } {
+    let b = build_tree(source, options, catalog, .Some(max_records))?
+    let element = b.element
+    document(source, move b.nodes, element, move b.xml_uri, move b.origins)
+}
+
+priv fn build_tree(source: str, options: Options, catalog: Vec<EntityText>, origin_limit: Option<u64>) -> Builder fails { Error } {
     let size = source.len()
     if size > options.max_bytes || options.max_nodes == 0 {
         fail problem(source, .Limit, 0, size)
@@ -74,6 +90,7 @@ pub fn parse_with_entities(source: str, options: Options, catalog: Vec<EntityTex
     check_catalog(source, options, catalog)?
     let b = Builder {
         options: options.clone()
+        origin_limit
         xml_uri: XML_URI.clone()
         entities: Map.new()
         catalog: catalog.clone()
@@ -83,8 +100,7 @@ pub fn parse_with_entities(source: str, options: Options, catalog: Vec<EntityTex
     if b.element == 0 { fail problem(source, .MissingRoot, size, size) }
     let count = b.nodes.len()
     finish_node(mut b.nodes[0], size, count)
-    let element = b.element
-    document(source, move b.nodes, element, move b.xml_uri)
+    b
 }
 
 priv fn step(mut scanner: xml.Scanner, s: str, base: u64) -> xml.Step fails { Error } {
@@ -168,7 +184,7 @@ priv fn scan(mut b: Builder, s: str, fragment: Span, nesting: u64) fails { Error
             .Cdata => {
                 if b.current == 0 { fail problem(s, .UnexpectedText, start, end) }
                 let raw = s[body.start..body.end].clone()
-                add_text(mut b, s, span, normalize(raw, false))?
+                emit_text(mut b, s, span, body, normalize(raw, false), false)?
             },
             .Comment => {
                 let raw = s[body.start..body.end].clone()
@@ -346,7 +362,7 @@ priv fn expand(mut b: Builder, s: str, fragment: Span, attr: bool, nesting: u64)
             if attr && raw.contains("<") { fail problem(s, .BadReference, start, at) }
             let text = normalize(raw, attr)
             if attr { result.push(text) }
-            else { add_text(mut b, s, Span { start, end: at }, text)? }
+            else { emit_text(mut b, s, Span { start, end: at }, Span { start, end: at }, text, false)? }
         }
         if at == end { break }
         let amp = at
@@ -362,7 +378,7 @@ priv fn expand(mut b: Builder, s: str, fragment: Span, attr: bool, nesting: u64)
         if decoded != raw {
             if key.contains("&") { fail problem(s, .BadReference, amp, at) }
             if attr { result.push(decoded) }
-            else { add_text(mut b, s, Span { start: amp, end: at }, decoded)? }
+            else { emit_reference(mut b, s, Span { start: amp, end: at }, decoded, false)? }
             continue
         }
         let .Some(entry) = b.entities.lookup(key) else { fail problem(s, .BadReference, amp, at) }
@@ -375,7 +391,7 @@ priv fn expand(mut b: Builder, s: str, fragment: Span, attr: bool, nesting: u64)
             b.expanded += bytes
             let raw_text = b.catalog[index].text.clone()
             let text = normalize(raw_text, false)
-            add_text(mut b, s, Span { start: amp, end: at }, text)?
+            emit_reference(mut b, s, Span { start: amp, end: at }, text, true)?
             continue
         }
         let .Internal { replacement } = entry else { fail problem(s, .BadReference, amp, at) }
@@ -388,7 +404,9 @@ priv fn expand(mut b: Builder, s: str, fragment: Span, attr: bool, nesting: u64)
             let text = expand(mut b, s, replacement, true, nesting + 1)?
             result.push(text)
         } else {
+            if nesting == 0 { b.invocation = .Some(Span { start: amp, end: at }) }
             scan(mut b, s, replacement, nesting + 1)?
+            if nesting == 0 { b.invocation = .None }
         }
     }
     result
