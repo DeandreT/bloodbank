@@ -75,6 +75,11 @@ leaves the accepted prefix intact.
   retains the original bytes. `ctx.pattern` includes the mount. Captures
   decode once after matching; `+` remains literal. A malformed capture
   produces 400. Treat captures as untrusted input, especially in file paths.
+- The buffered HTTP host accepts `%2F` and `%2f` inside named captures
+  and wildcard components. Only literal `/` separates route segments.
+  For paths containing encoded slashes, the host allows up to 16 capture
+  slots, counting each wildcard component separately. It rejects empty
+  or dot/space-terminated encoded subsegments, controls and backslashes.
 - Missing paths return 404. Unsupported methods on a matched path return
   405 with `Allow`. HEAD uses GET unless explicitly registered. Assign
   `app.missing` or `app.disallowed` a `.Some("handler")` to customize these

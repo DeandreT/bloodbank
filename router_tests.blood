@@ -93,6 +93,11 @@ test "wildcards require a nonempty suffix and decode percent escapes exactly onc
         assert app.call(http.TestReq.get("/logs")).status == 404
         assert app.call(http.TestReq.get("/logs/")).status == 404
         assert app.call(http.TestReq.get("/logs/a+b/d%2Fe/%2520")).body_text()? == "a+b/d/e/%20"
+        assert app.call(http.TestReq.get("/logs/a%2fb/%252F")).body_text()? == "a/b/%2F"
+        assert app.call(http.TestReq.get("/logs/a%2Fb%ZZ")).status == 400
+        assert app.call(http.TestReq.get("/logs/a%2F..")).status == 400
+        assert app.call(http.TestReq.get("/logs/a%2F%5Cb")).status == 400
+        assert app.call(http.TestReq.get("/logs%2Fother/a")).status == 400
         assert app.call(http.TestReq.get("/logs/%FF")).status == 400
         assert app.call(http.TestReq.get("/samples/%37")).body_text()? == "lake/7"
     }
@@ -111,6 +116,9 @@ test "nested routes strip the mount, retain outer captures and scope fallback" {
         assert app.call(http.TestReq.get("/zone/north")).body_text()? == "home"
         assert app.call(http.TestReq.get("/zone/north/")).body_text()? == "local"
         assert app.call(http.TestReq.get("/zone/north/data/r%2Fs?x=1")).body_text()? == "north:r/s:/data/r%2Fs"
+        assert app.call(http.TestReq.get("/zone/north/data/r/s")).body_text()? == "local"
+        assert app.call(http.TestReq.get("/zone/north/data/r%252Fs")).body_text()? == "north:r%2Fs:/data/r%252Fs"
+        assert app.call(http.TestReq.post("/zone/north/data/r%2Fs")).status == 405
         assert app.call(http.TestReq.get("/outside")).body_text()? == "global"
         assert app.call(http.TestReq.put("/zone/north")).status == 405
     }

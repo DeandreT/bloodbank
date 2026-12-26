@@ -304,9 +304,55 @@ pub fn Router.dispatch(router: Router, req: http.Request, meta: http.RequestMeta
     result
 }
 
-/// The exchange calls handle even on a host route miss. Keep a single routing table here.
+// The HTTP host validates the target before calling handle. Its encoded-slash
+// policy applies only to named parameters, with 16 slots per pattern.
+priv const HOST_SLOTS: u64 = 16
+
+priv fn admit_pattern(mut builder: http.RouterBuilder, mut seen: Set<str>, method: http.Method, path: str)
+    fails { http.RouteConflict } {
+    if !seen.insert("${http.method_name(method)} $path") { return }
+    let id = builder.len().to_u32()
+    builder.add(method, path, id, http.RoutePolicy { encoding: .Encoded })?
+}
+
+priv fn admit_captures(mut builder: http.RouterBuilder, mut seen: Set<str>, route: Route)
+    fails { http.RouteConflict } {
+    if route.fallback { return }
+    let path = ""
+    let slots: u64 = 0
+    for i in 1..route.parts.len() {
+        if route.parts[i].starts_with("{*") {
+            // A host wildcard rejects encoded slashes. Admit each supported
+            // depth as raw segments; capture() still joins the original tail.
+            while slots < HOST_SLOTS {
+                path.push("/{p$slots}")
+                slots += 1
+                admit_pattern(mut builder, mut seen, route.method, path)?
+            }
+            return
+        }
+        if route.parts[i].starts_with("{") {
+            if slots == HOST_SLOTS { return }
+            // Canonical names let different endpoints share a host trie prefix.
+            path.push("/{p$slots}")
+            slots += 1
+        } else {
+            if route.parts[i] == ".." || route.parts[i].contains("*") { return }
+            path.push("/")
+            path.push(route.parts[i])
+        }
+    }
+    if slots > 0 { admit_pattern(mut builder, mut seen, route.method, path)? }
+}
+
+/// Host patterns control target admission. Dispatch always matches the original raw path.
 pub layer Host(router: Router): http.Exchange needs { Handlers } {
-    fn routes(mut _builder: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        let seen: Set<str> = Set.new()
+        for route in router.routes {
+            admit_captures(mut builder, mut seen, route)?
+        }
+    }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         router.dispatch(req, meta)
