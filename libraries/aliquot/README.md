@@ -1,6 +1,6 @@
 # Aliquot
 
-Aliquot builds binary records and reads fields from one or two contiguous regions.
+Aliquot builds binary records and reads fields from contiguous or segmented input.
 It uses Blood 0.0.23, the standard library, and no host capabilities.
 
 ## Build a record
@@ -115,6 +115,131 @@ as much as possible and returns the count, including zero at end of input.
   range. `write_spare(n, callback)` supplies a zeroed mutable slice; the callback
   returns the prefix length to keep. Overreporting commits nothing.
 
-See `storage_tests.blood` and `cursor_tests.blood` for boundary cases.
+## Share an immutable allocation
+
+`Frozen.retain()` transfers the vector into a linear `Retained` handle.
+It compacts any already-consumed prefix. `Retained.from_vec(move data)` takes
+a vector directly. Both create a standard atomic shared owner. `slice`,
+`split_to` and `split_off` create another handle with its own bounds over
+the same vector. An invalid range returns `.None` and leaves the source
+unchanged. Even an empty successful range holds one reference.
+
+```blood
+namespace sample
+
+pub fn has_tag(move packet: aliquot.Frozen) -> bool {
+    let root = packet.retain()
+    let .Some(tag) = root.slice(0, 3) else {
+        aliquot.Retained.release(move root)
+        return false
+    }
+    aliquot.Retained.release(move root)
+    let ok = tag.inspect({ src => std.bytes.eq(src, "map") })
+    aliquot.Retained.release(move tag)
+    ok
+}
+```
+
+`inspect` takes a `[u8] -> bool` predicate and returns its boolean result.
+The predicate borrows just the selected range during the call. You can inspect
+the same handle repeatedly without copying its contents or changing the owner
+count. For other results, compute them inside the predicate and store owned
+values in a captured local. Consume each handle
+once with `Retained.release(move handle)` or `Retained.try_thaw(move handle)`.
+`owners()` reads the current strong count. Only the atomic unwrap decides
+whether thaw succeeds. `.Err(held)` gives the live handle back for later use
+or release. `.Ok(writer)` contains only the selected range; a nonzero start
+requires shifting that range to the front. No mutable view exists while a
+second owner remains.
+
+## Partition writable capacity
+
+```blood
+namespace sample
+
+pub fn record() -> aliquot.Buffer fails { aliquot.Error } {
+    let b = aliquot.Buffer.with_capacity(16)
+    let parts = b.partition(4)?
+    parts.put(.Right, "river")?
+    parts.put(.Left, "0005")?
+    parts.reunite()
+}
+```
+
+On success `partition(at)` leaves a fresh empty writer in `b`. One `Partition`
+owns both ranges, with capacities `at` and `old_capacity - at`. The split uses
+the unread start, and both sides spend the same append budget. `put` rejects
+overflow. `view_of(side)` and `edit(side, start, end)` show only initialized
+content. Finish an exclusive edit before accessing either side again.
+Writing past an unfilled left side initializes an invisible gap. `reunite()`
+transfers adjacent content directly; a remaining gap requires an in-place
+shift of the right content. Explicit cloning duplicates initialized data and
+retains logical limits; a clone may need to allocate on append.
+
+## Borrow a sequence of runs
+
+```blood
+namespace sample
+
+pub fn forward(parts: [Vec<u8>], mut at: u64, mut out: aliquot.Buffer) -> u64 fails { aliquot.Error } {
+    let input = aliquot.Runs.new(parts)?
+    let window = input.window(at, 4096)?
+    window.pump(mut at, { src => try out.write(src) })?
+}
+```
+
+`Runs` borrows the vector list and its contents. Keep them stable for the
+view's lifetime. The caller owns `at`, an absolute offset shared by the full
+input and any limited windows. Each operation scans from the first run to
+locate the offset. `vectors(at, max_runs, visit)` visits up to `max_runs`
+nonempty slices in order and returns the run count. It leaves `at` unchanged.
+Call `advance(mut at, n)` after a consumer accepts `n` octets.
+
+`read`, `copy_to_slice` and `get_uint` advance the supplied offset across
+empty and partial runs. `pump` passes each slice to a callback returning
+`Result<u64, aliquot.Error>`. It stops on a short write. An error or an
+overreported length leaves earlier runs committed and the current run
+unconsumed. Callback side effects belong to the caller. `Buffer.write`
+accepts the prefix that fits its remaining budget.
+
+## Binary fields
+
+`Frozen.serialize` supplies raw octets to a fallible encoder. For example,
+`payload.serialize({ src => out.put_field(src)? })?` writes a big-endian
+eight-octet length and the payload to a `Buffer`. `Cursor.get_field()`
+returns a `Frozen` and leaves the position unchanged on a short header or
+body. Empty and non-UTF-8 fields need no text conversion.
+
+## Read and write within a frame
+
+`with_read_limit` and `with_put_limit` lend a restricted reader or writer
+to a callback. The parent resumes at the first unconsumed octet or after
+the last accepted append. An unused allowance expires when the callback
+ends. A failed exact operation makes no progress; earlier successes stay
+committed even if the callback propagates an error.
+
+```blood
+namespace sample
+
+pub fn relay(mut input: aliquot.Cursor, mut out: aliquot.Buffer) fails { aliquot.Error } {
+    let tag: u16 = 0
+    input.with_read_limit(3, { mut frame =>
+        tag = frame.get_u16(.Big)?
+    })?
+    out.with_put_limit(5, { mut packet =>
+        packet.with_put_limit(2, { mut field =>
+            field.put_u16(tag, .Big)?
+        })?
+        packet.put_slice("end")?
+    })?
+}
+```
+
+Nested scopes cannot enlarge the enclosing allowance. `read` and `write`
+accept a fitting prefix and return its length. `copy_to_slice`, `put_slice`
+and numeric operations are exact. Keep each linear handle in its callback.
+Do not swap handles between active scopes. The API returns no borrowed
+byte views. `Cursor.take` still creates an independent
+snapshot. `Buffer.limit` still sets a replacement append budget on the parent.
 
 MIT licensed.
