@@ -1,0 +1,39 @@
+namespace graft
+
+pub struct Segments {
+    priv pending: Vec<Vec<u8>>,
+    priv current: Write,
+    priv done: bool = false,
+}
+
+/// Reverse the vector headers once so the next segment can move out in O(1).
+pub fn write_all_vectored(move segments: Vec<Vec<u8>>) -> Segments {
+    segments.reverse()
+    Segments { pending: segments, current: write_all([]) }
+}
+
+/// At most 64 segment transitions and one destination call per turn.
+pub fn Segments.poll<D: ByteOutput>(mut s: Segments, mut dest: D, stop: std.tasks.CancelSource)
+    -> Turn<()> fails { Error } {
+    if s.done { return .End }
+    if stop.is_cancelled() { fail .Aborted }
+    for i in 0..64 {
+        if s.current.remaining() != 0 { break }
+        let next = s.pending.try_pop()
+        match move next {
+            .None => break,
+            .Some(bytes) => { s.current = write_all(move bytes) },
+        }
+    }
+    let before = s.current.remaining()
+    if before != 0 {
+        let finished = s.current.poll(mut dest, stop)?
+        if !finished {
+            if s.current.remaining() == before { return .Idle }
+            return .Yield
+        }
+    }
+    if !s.pending.is_empty() { return .Yield }
+    s.done = true
+    .Item(())
+}

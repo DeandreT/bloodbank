@@ -8,12 +8,17 @@ pub trait Destination<T> {
     fn finish_output(mut d: Self) -> bool fails { Error };
 }
 
+/// The caller schedules another turn or supplies the indicated readiness wake.
+@derive(Copy, Eq, Show)
+pub enum ForwardStep { Again, WaitInput, WaitOutput, Done }
+
 pub struct Sink<T> {
     priv queue: std.VecDeque<T>,
     priv limit: u64,
     priv closing: bool = false,
     priv flushed: bool = false,
     priv closed: bool = false,
+    priv after_flush: Option<ForwardStep> = .None,
 }
 
 pub fn Sink.new<T>(limit: u64) -> Sink<T> fails { Error } {
@@ -81,6 +86,36 @@ pub fn Sink.forward<T, S: Source<T>, D: Destination<T>>(mut s: Sink<T>,
     }
     let _ = s.flush(mut dest, stop)?
     false
+}
+
+/// Drive one batch. A stalled flush keeps its continuation across retries.
+pub fn Sink.forward_step<T, S: Source<T>, D: Destination<T>>(mut s: Sink<T>,
+    mut input: Stream<S, T>, mut dest: D, stop: std.tasks.CancelSource) -> ForwardStep fails { Error } {
+    if !s.closing && s.after_flush.is_none() {
+        while s.is_ready() {
+            if stop.is_cancelled() { fail .Aborted }
+            match input.poll()? {
+                .Item(x) => { let _ = s.feed(move x) },
+                .Pending => {
+                    s.after_flush = .Some(.WaitInput)
+                    break
+                },
+                .End => {
+                    s.closing = true
+                    break
+                },
+            }
+        }
+    }
+    if s.closing {
+        if s.close(mut dest, stop)? { return .Done }
+        return .WaitOutput
+    }
+    if s.after_flush.is_none() { s.after_flush = .Some(.Again) }
+    if !s.flush(mut dest, stop)? { return .WaitOutput }
+    let next = s.after_flush
+    s.after_flush = .None
+    next.unwrap_or(.Again)
 }
 
 /// Transfer directly into a bounded channel; a failed send returns its item.

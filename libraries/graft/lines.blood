@@ -1,0 +1,92 @@
+namespace graft
+
+@derive(Copy, Eq, Show)
+pub enum LineError {
+    InvalidLimit,
+    Aborted,
+    Input { cause: Error },
+    TooLong,
+    InvalidUtf8 { at: u64 },
+}
+
+pub struct Lines<S> {
+    priv input: Reader<S>,
+    priv limit: u64,
+    priv bytes: Vec<u8>,
+    priv cr: bool = false,
+    priv skipping: bool = false,
+    priv ended: bool = false,
+}
+
+/// Continue at the reader's current position, including any unread suffix.
+pub fn Reader.lines<S: Source<Vec<u8>>>(move input: Reader<S>, max_bytes: u64)
+    -> Lines<S> fails { LineError } {
+    if max_bytes == 0 { fail .InvalidLimit }
+    Lines { input, limit: max_bytes, bytes: [] }
+}
+
+priv fn append_byte<S>(mut s: Lines<S>, byte: u8) fails { LineError } {
+    if s.bytes.len() == s.limit {
+        s.bytes.clear()
+        s.skipping = true
+        fail .TooLong
+    }
+    s.bytes.push(byte)
+}
+
+priv fn finish_line<S>(mut s: Lines<S>) -> Turn<str> from {} fails { LineError } {
+    let text = try s.bytes.to_str()
+    s.bytes.clear()
+    match move text {
+        .Ok(value) => .Item(move value),
+        .Err(e) => fail .InvalidUtf8(e.at),
+    }
+}
+
+/// Count a pull or one consumed byte as one step, including during recovery.
+pub fn Lines.poll<S: Source<Vec<u8>>>(mut s: Lines<S>, stop: std.tasks.CancelSource)
+    -> Turn<str> from {} fails { LineError } {
+    if s.ended { return .End }
+    for i in 0..256 {
+        if stop.is_cancelled() { fail .Aborted }
+        if s.input.offset == s.input.current.len() {
+            let fetched = try s.input.chunks.poll()
+            let step = match move fetched {
+                .Err(e) => fail .Input(e),
+                .Ok(v) => v,
+            }
+            match move step {
+                .Pending => return .Idle,
+                .End => {
+                    s.ended = true
+                    if s.skipping { return .End }
+                    if s.cr { append_byte(mut s, 13)? }
+                    if s.bytes.is_empty() { return .End }
+                    return finish_line(mut s)?
+                },
+                .Item(chunk) => {
+                    s.input.current = chunk
+                    s.input.offset = 0
+                },
+            }
+            continue
+        }
+        let byte = s.input.current[s.input.offset]
+        s.input.offset += 1
+        if s.skipping {
+            if byte == 10 { s.skipping = false }
+            continue
+        }
+        if byte == 10 {
+            s.cr = false
+            return finish_line(mut s)?
+        }
+        // Delay CR until the next byte distinguishes data from a delimiter.
+        if s.cr {
+            s.cr = false
+            append_byte(mut s, 13)?
+        }
+        if byte == 13 { s.cr = true } else { append_byte(mut s, byte)? }
+    }
+    .Yield
+}

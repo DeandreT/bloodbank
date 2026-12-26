@@ -1,0 +1,63 @@
+namespace graft
+
+/// Drive a stream of unit jobs. Each admission hands the producer a registration.
+pub linear struct Consume<A, J> {
+    priv input: Vec<Stream<A, J>>,
+    priv active: WakeQueue<J, ()>,
+    priv pulls: u64 = 0,
+}
+
+pub fn consume<A: Source<J>, J: Runnable<()>>(move input: Stream<A, J>, limit: u64)
+    -> Consume<A, J> fails { Error } {
+    let active = WakeQueue.new<J, ()>(limit)?
+    let sources: Vec<Stream<A, J>> = []
+    sources.push(move input)
+    Consume { input: sources, active }
+}
+
+pub fn Consume.len<A, J>(c: Consume<A, J>) -> u64 { c.active.len() }
+pub fn Consume.pulls<A, J>(c: Consume<A, J>) -> u64 { c.pulls }
+pub fn Consume.polls<A, J>(c: Consume<A, J>) -> u64 { c.active.polls() }
+
+pub fn Consume.close<A, J>(move c: Consume<A, J>) {
+    let Consume { active, .. } = move c
+    WakeQueue.close(move active)
+}
+
+/// Stop admission and retire every outstanding registration without polling.
+pub fn Consume.cancel<A, J>(mut c: Consume<A, J>) {
+    stop_queue(mut c.active)
+    c.input.clear()
+}
+
+/// Admit at most one job, or drive at most one notified job. A failure is terminal.
+pub fn Consume.poll<A: Source<J>, J: Runnable<()>>(mut c: Consume<A, J>)
+    -> Turn<Registration> from {} fails { Error } {
+    if c.input.is_empty() { return .End }
+    errdefer Consume.cancel(mut c)
+    if c.active.len() < c.active.limit && !c.input[0].is_done() {
+        c.pulls += 1
+        let step = c.input[0].poll()?
+        match move step {
+            .Item(job) => {
+                let offered = c.active.offer(move job)
+                match move offered {
+                    .Ok(r) => return .Item(move r),
+                    .Err(_) => fail .Closed,
+                }
+            },
+            .Pending | .End => {},
+        }
+    }
+    let turn = c.active.poll()?
+    match turn {
+        .Item(_) => .Yield,
+        .Yield => .Yield,
+        .Idle => .Idle,
+        .End => {
+            if !c.input[0].is_done() { return .Idle }
+            c.input.clear()
+            .End
+        },
+    }
+}

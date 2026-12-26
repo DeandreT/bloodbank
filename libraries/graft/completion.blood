@@ -1,0 +1,184 @@
+namespace graft
+
+priv linear struct Listener {
+    priv id: u64,
+    priv bell: std.sync.Sink<bool>,
+}
+
+priv linear struct Completion<T> {
+    priv outcome: Option<Result<T, Error>> = .None,
+    priv listeners: Vec<Listener>,
+    priv serial: u64 = 0,
+}
+
+/// Sole owner of the job. Only the outcome and listener list are shared.
+pub linear struct SharedJob<J, T> {
+    priv driver: WakeQueue<J, T>,
+    priv cell: std.sync.Shared<std.sync.Mutex<Completion<T>>>,
+}
+
+/// A subscription owns a single notification channel and one cell reference.
+pub linear struct Subscription<T> {
+    priv cell: std.sync.Shared<std.sync.Mutex<Completion<T>>>,
+    priv receiver: std.sync.Channel<bool>,
+    priv id: u64,
+}
+
+/// A scoped reader borrows its subscription while the driver stays local.
+@derive(Copy)
+pub struct CompletionReader<T> {
+    priv cell: view std.sync.Shared<std.sync.Mutex<Completion<T>>>,
+    priv receiver: view std.sync.Channel<bool>,
+}
+
+pub fn Subscription.reader<T>(s: Subscription<T>) -> CompletionReader<T> from { s } {
+    CompletionReader { cell: s.cell, receiver: s.receiver }
+}
+
+priv fn release_listener(move listener: Listener) {
+    let Listener { bell, .. } = move listener
+    std.sync.Sink.release(move bell)
+}
+
+priv fn release_completion<T: std.Portable>(move cell: std.sync.Shared<std.sync.Mutex<Completion<T>>>) {
+    std.sync.Shared.release_mutex_with<Completion<T>>(move cell, |move state: Completion<T>| {
+        let Completion { listeners, .. } = move state
+        Vec.drain_with(move listeners, |move entry| release_listener(move entry))
+    })
+}
+
+pub fn share_job<J: Runnable<T>, T: Payload + std.Portable>(move job: J)
+    -> (SharedJob<J, T>, Registration) fails { Error } {
+    let driver = WakeQueue.new<J, T>(1)?
+    errdefer WakeQueue.close(move driver)
+    let offered = driver.offer(move job)
+    match move offered {
+        .Err(_) => fail .Closed,
+        .Ok(r) => {
+            let state: Completion<T> = Completion { listeners: Vec.new_linear<Listener>() }
+            let cell = std.sync.Shared.new_mutex<Completion<T>>(move state)
+            (SharedJob { driver, cell }, r)
+        },
+    }
+}
+
+/// Register and check for a prior publication in the same critical section.
+pub fn SharedJob.subscribe<J, T: std.Portable>(s: SharedJob<J, T>) -> Subscription<T> from {} fails { Error } {
+    let receiver = std.sync.Channel.new<bool>(1)
+    errdefer std.sync.Channel.release(move receiver)
+    let id = std.sync.Shared.with_mutex(s.cell, |mut state: Completion<T>| -> Option<u64> {
+        if state.outcome.is_some() { return .Some(0) }
+        if state.serial == std.u64.MAX { return .None }
+        state.serial += 1
+        let number = state.serial
+        state.listeners.push_linear(Listener { id: number, bell: receiver.sink() })
+        .Some(number)
+    })
+    let .Some(number) = id else { fail .Closed }
+    let cell = std.sync.Shared.share<std.sync.Mutex<Completion<T>>>(s.cell)
+    Subscription { cell, receiver, id: number }
+}
+
+pub fn SharedJob.waiting<J, T: std.Portable>(s: SharedJob<J, T>) -> u64 {
+    std.sync.Shared.with_mutex(s.cell, |mut state: Completion<T>| state.listeners.len())
+}
+
+pub fn SharedJob.polls<J, T>(s: SharedJob<J, T>) -> u64 { s.driver.polls() }
+
+/// Withdraw a pending listener or release a completed subscription.
+pub fn Subscription.close<T: std.Portable>(move sub: Subscription<T>) {
+    let Subscription { cell, receiver, id } = move sub
+    if id != 0 {
+        std.sync.Shared.with_mutex(cell, |mut state: Completion<T>| {
+            for i in 0..state.listeners.len() {
+                if state.listeners[i].id == id {
+                    let removed = try state.listeners.swap_remove(i)
+                    match move removed {
+                        .Ok(entry) => release_listener(move entry),
+                        .Err(_) => {},
+                    }
+                    break
+                }
+            }
+        })
+    }
+    std.sync.Channel.release(move receiver)
+    release_completion(move cell)
+}
+
+priv fn publish<T: Payload + std.Portable>(cell: std.sync.Shared<std.sync.Mutex<Completion<T>>>,
+    outcome: Result<T, Error>) {
+    std.sync.Shared.with_mutex(cell, |mut state: Completion<T>| {
+        if state.outcome.is_none() {
+            state.outcome = .Some(Payload.owned(outcome))
+            while !state.listeners.is_empty() {
+                let next = state.listeners.try_pop()
+                match move next {
+                    .None => break,
+                    .Some(entry) => {
+                        let _ = entry.bell.try_send(true)
+                        release_listener(move entry)
+                    },
+                }
+            }
+        }
+    })
+}
+
+/// A terminal result is published once. Later polls see the empty driver.
+pub fn SharedJob.poll<J: Runnable<T>, T: Payload + std.Portable>(mut s: SharedJob<J, T>)
+    -> Turn<()> fails { Error } {
+    let attempt = try s.driver.poll()
+    match move attempt {
+        .Err(e) => {
+            publish(s.cell, Result<T, Error>.Err(e))
+            fail e
+        },
+        .Ok(step) => match move step {
+            .Idle => .Idle,
+            .Yield => .Yield,
+            .End => .End,
+            .Item(x) => {
+                publish(s.cell, Result<T, Error>.Ok(move x))
+                .Item(())
+            },
+        },
+    }
+}
+
+/// Closing a pending owner wakes its subscribers with Aborted.
+pub fn SharedJob.close<J, T: Payload + std.Portable>(move s: SharedJob<J, T>) {
+    let SharedJob { driver, cell } = move s
+    WakeQueue.close(move driver)
+    publish(cell, Result<T, Error>.Err(.Aborted))
+    release_completion(move cell)
+}
+
+/// Every read materializes a fresh payload. Reading never drives the job.
+pub fn CompletionReader.read<T: Payload + std.Portable>(sub: CompletionReader<T>) -> Poll<T> from {} fails { Error } {
+    let snapshot = std.sync.Shared.with_mutex(sub.cell, |mut state: Completion<T>| {
+        Payload.owned(state.outcome)
+    })
+    match move snapshot {
+        .None => .Pending,
+        .Some(result) => .Item(result?),
+    }
+}
+
+/// The buffered signal covers publication between the first read and parking.
+pub fn CompletionReader.wait<T: Payload + std.Portable>(sub: CompletionReader<T>, timeout_ns: u64)
+    -> Poll<T> from {} fails { Error } {
+    let snapshot = sub.read()?
+    if !(snapshot is .Pending) || timeout_ns == 0 { return snapshot }
+    let _ = sub.receiver.recv_timeout(timeout_ns)
+    sub.read()?
+}
+
+pub fn Subscription.read<T: Payload + std.Portable>(sub: Subscription<T>) -> Poll<T> from {} fails { Error } {
+    sub.reader().read()?
+}
+
+pub fn Subscription.wait<T: Payload + std.Portable>(sub: Subscription<T>, timeout_ns: u64)
+    -> Poll<T> from {} fails { Error } {
+    sub.reader().wait(timeout_ns)?
+}
