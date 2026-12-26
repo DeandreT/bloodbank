@@ -338,7 +338,7 @@ pub fn Instrumented.close<S>(move task: Instrumented<S>) -> S needs { Subscriber
 
 /// A task with a retained recorder for its entire span lifecycle.
 pub linear struct Bound<S> {
-    priv owner: Recorder,
+    priv ctx: PollContext,
     priv task: Instrumented<S>,
 }
 
@@ -347,7 +347,7 @@ pub fn Recorder.bind<S>(owner: Recorder, metadata: Metadata, move fields: Vec<Fi
     move state: S, parent: Parent = .Current) -> Bound<S> needs { Context } {
     provide { Subscriber.Recording(owner) } {
         let work = span(metadata, move fields, parent)
-        Bound<S> { owner: owner.share(), task: instrument(move work, move state) }
+        Bound<S> { ctx: PollContext { owner: owner.share() }, task: instrument(move work, move state) }
     }
 }
 
@@ -360,7 +360,7 @@ priv fn bound_update<S>(owner: Recorder, mut task: Instrumented<S>, move updates
 }
 
 pub fn Bound.record_all<S>(mut bound: Bound<S>, move updates: Vec<Field>) fails { Undeclared } {
-    bound_update(bound.owner, mut bound.task, move updates)?
+    bound_update(bound.ctx.owner, mut bound.task, move updates)?
 }
 
 pub fn Bound.record<S>(mut bound: Bound<S>, key: str, move value: Value) fails { Undeclared } {
@@ -376,7 +376,7 @@ priv fn bound_poll<S, R>(owner: Recorder, mut task: Instrumented<S>,
 
 /// Enter and exit on the creator's recorder. The caller supplies the local context.
 pub fn Bound.poll<S, R>(mut bound: Bound<S>, step: (mut S) -> Option<R> fails E) -> Option<R> needs { Context } fails E {
-    bound_poll(bound.owner, mut bound.task, step)?
+    bound_poll(bound.ctx.owner, mut bound.task, step)?
 }
 
 priv fn bound_scope<R>(owner: Recorder, work: Span, body: () -> R fails E) -> R needs { Context } fails E {
@@ -387,14 +387,139 @@ priv fn bound_scope<R>(owner: Recorder, work: Span, body: () -> R fails E) -> R 
 
 /// Synchronous entry uses the same recorder as polling.
 pub fn Bound.in_scope<S, R>(bound: Bound<S>, body: () -> R fails E) -> R needs { Context } fails E {
-    bound_scope(bound.owner, bound.task.scope, body)?
+    bound_scope(bound.ctx.owner, bound.task.scope, body)?
 }
 
 /// End the original span before releasing the retained handle, including cancellation.
 pub fn Bound.close<S>(move bound: Bound<S>) -> S {
-    let Bound { owner, task } = move bound
+    let Bound { ctx, task } = move bound
+    let PollContext { owner } = move ctx
     defer owner.close()
     provide { Subscriber.Recording(owner) } {
         task.close()
+    }
+}
+
+/// Borrowed by one poll. Only explicit calls through this handle use its recorder.
+pub linear struct PollContext { priv owner: Recorder }
+
+priv fn routed_event(owner: Recorder, metadata: Metadata, move fields: Vec<Field>,
+    parent: Parent) needs { Context } {
+    provide { Subscriber.Recording(owner) } {
+        event(metadata, move fields, parent)
+    }
+}
+
+pub fn PollContext.event(ctx: PollContext, metadata: Metadata, move fields: Vec<Field>,
+    parent: Parent = .Current) needs { Context } {
+    routed_event(ctx.owner, metadata, move fields, parent)
+}
+
+/// Open a child with its own lifetime on the task's recorder.
+pub fn PollContext.child(ctx: PollContext, metadata: Metadata, move fields: Vec<Field>,
+    parent: Parent = .Current) -> SharedSpan needs { Context } {
+    ctx.owner.shared_span(metadata, move fields, parent)
+}
+
+priv fn routed_poll<S, R>(ctx: PollContext, mut task: Instrumented<S>,
+    step: (mut S, PollContext) -> Option<R> fails E) -> Option<R> needs { Context } fails E {
+    provide { Subscriber.Recording(ctx.owner) } {
+        let previous = Context.replace(task.scope.id())
+        defer leave(task.scope, previous)
+        notify(task.scope, .Enter, [])
+        step(mut task.state, ctx)?
+    }
+}
+
+/// Enter once for this step, restoring the caller on yield, completion and failure.
+pub fn Bound.poll_with<S, R>(mut bound: Bound<S>,
+    step: (mut S, PollContext) -> Option<R> fails E) -> Option<R> needs { Context } fails E {
+    routed_poll(bound.ctx, mut bound.task, step)?
+}
+
+priv linear struct LiveSpan {
+    priv owner: Recorder,
+    priv work: Span,
+}
+
+/// Each handle owns one reference. The shared state holds the only underlying span.
+pub linear struct SharedSpan {
+    priv inner: std.sync.Shared<std.sync.Mutex<LiveSpan>>,
+    priv id: Option<Id>,
+}
+
+pub fn Recorder.shared_span(owner: Recorder, metadata: Metadata, move fields: Vec<Field>,
+    parent: Parent = .Current) -> SharedSpan needs { Context } {
+    provide { Subscriber.Recording(owner) } {
+        let work = span(metadata, move fields, parent)
+        let id = work.id()
+        let live = LiveSpan { owner: owner.share(), work: move work }
+        SharedSpan { inner: std.sync.Shared.new_mutex<LiveSpan>(move live), id }
+    }
+}
+
+pub fn SharedSpan.id(s: SharedSpan) -> Option<Id> { s.id }
+
+pub fn SharedSpan.share(s: SharedSpan) -> SharedSpan {
+    SharedSpan { inner: std.sync.Shared.share<std.sync.Mutex<LiveSpan>>(s.inner), id: s.id }
+}
+
+priv fn update_live(owner: Recorder, mut work: Span, updates: Vec<Field>) fails { Undeclared } {
+    provide { Subscriber.Recording(owner) } {
+        work.record_all(updates.clone())?
+    }
+}
+
+/// Serialize validation, mutation and recording of each entire batch.
+pub fn SharedSpan.record_all(s: SharedSpan, move updates: Vec<Field>) fails { Undeclared } {
+    let result = std.sync.Shared.with_mutex<LiveSpan, Result<(), Undeclared>>(s.inner) { live =>
+        try update_live(live.owner, mut live.work, updates)
+    }
+    result?
+}
+
+pub fn SharedSpan.record(s: SharedSpan, key: str, move value: Value) fails { Undeclared } {
+    s.record_all([field(key, move value)])?
+}
+
+priv fn live_transition(owner: Recorder, work: Span, action: Action) {
+    provide { Subscriber.Recording(owner) } {
+        notify(work, action, [])
+    }
+}
+
+priv fn transition(s: SharedSpan, action: Action) {
+    std.sync.Shared.with_mutex<LiveSpan, ()>(s.inner) { live =>
+        live_transition(live.owner, live.work, action)
+    }
+}
+
+priv fn leave_shared(s: SharedSpan, previous: Option<Id>) needs { Context } {
+    let _ = Context.replace(previous)
+    transition(s, .Exit)
+}
+
+/// The body runs outside the mutex. Reentry through another share is transparent.
+pub fn SharedSpan.in_scope<R>(s: SharedSpan, body: () -> R fails E) -> R needs { Context } fails E {
+    if Context.current() == s.id { return body()? }
+    let previous = Context.replace(s.id)
+    defer leave_shared(s, previous)
+    transition(s, .Enter)
+    body()?
+}
+
+priv fn finish_live(move live: LiveSpan) {
+    let LiveSpan { owner, work } = move live
+    defer owner.close()
+    provide { Subscriber.Recording(owner) } {
+        work.close()
+    }
+}
+
+/// Only the last release consumes the span and emits its final field snapshot.
+pub fn SharedSpan.close(move s: SharedSpan) {
+    let SharedSpan { inner, id: _ } = move s
+    std.sync.Shared.release_mutex_with<LiveSpan>(move inner) { move live =>
+        finish_live(move live)
     }
 }
