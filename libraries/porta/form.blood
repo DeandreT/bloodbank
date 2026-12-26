@@ -20,22 +20,58 @@ pub fn decode_lossy(input: str) -> str {
     out
 }
 
-priv fn form_field(input: str) -> str {
-    let out = ""
-    std.enc.push_percent_decode_form_lossy(mut out, input)
-    out
+// Keep literal and escaped octets together: either can complete a UTF-8 sequence.
+priv fn form_field(input: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < input.len() {
+        if input[i] == '+' {
+            out.push_bytes(input[start..i])
+            out.push_byte(' ')
+            i += 1
+            start = i
+            continue
+        }
+        if input[i] == '%' && input.len() - i >= 3 {
+            if std.enc.hex_nibble(input[i + 1]) is .Some(high) {
+                if std.enc.hex_nibble(input[i + 2]) is .Some(low) {
+                    out.push_bytes(input[start..i])
+                    out.push_byte(high * 16 + low)
+                    i += 3
+                    start = i
+                    continue
+                }
+            }
+        }
+        // An invalid percent stays in the literal run. Scan its next byte normally.
+        i += 1
+    }
+    if start == 0 { return std.text.from_utf8_lossy(input) }
+    out.push_bytes(input[start..input.len()])
+    out.into_str_lossy()
 }
 
 /// Decode a form body without a leading question mark. Keep duplicates and empty values.
 pub fn parse_form(input: str) -> Vec<std.url.Param> {
+    parse_form_bytes(input)
+}
+
+/// Split raw form bytes before decoding. Invalid escapes stay literal and malformed
+/// UTF-8 becomes U+FFFD. Each returned key and value owns its text.
+pub fn parse_form_bytes(input: [u8]) -> Vec<std.url.Param> {
     let pairs: Vec<std.url.Param> = []
-    let fields = input.split("&")
-    for field in fields {
-        if field.is_empty() { continue }
-        let at = field.find("=") ?? field.len()
-        let key = form_field(field[0..at])
-        let value = if at < field.len() { form_field(field[at + 1..field.len()]) } else { "" }
-        pairs.push(std.url.Param { key: move key, value: move value })
+    let start: u64 = 0
+    while start < input.len() {
+        let end = std.bytes.find_byte(input, start, input.len(), '&')
+        if start < end {
+            let at = std.bytes.find_byte(input, start, end, '=')
+            let key = form_field(input[start..at])
+            let value = if at < end { form_field(input[at + 1..end]) } else { "" }
+            pairs.push(std.url.Param { key: move key, value: move value })
+        }
+        if end == input.len() { break }
+        start = end + 1
     }
     pairs
 }
