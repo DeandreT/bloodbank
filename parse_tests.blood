@@ -64,7 +64,7 @@ test "empty subsets and unused element declarations remain bounded" {
 
 test "a SYSTEM identifier must have an exact authorized text entry" {
     let s = "<!DOCTYPE r [<!ENTITY label SYSTEM 'urn:label'>]><r>&label;</r>"
-    let catalog = [EntityText { system_id: "urn:label", text: "<b/>&label;\r\n雪" }]
+    let catalog: Vec<EntityText> = [EntityText { system_id: "urn:label", text: "<b/>&label;\r\n雪" }]
     let opts = Options { allow_dtd: true }
     let disabled = try parse_with_entities(s, Options {}, catalog)
     assert disabled is .Err(e) && e.fault is .DtdDenied
@@ -80,7 +80,7 @@ test "a SYSTEM identifier must have an exact authorized text entry" {
 
 test "catalog bytes, repeated references and node boundaries are cumulative" {
     let s = "<!DOCTYPE r [<!ENTITY x SYSTEM 'u'>]><r>&x;&x;</r>"
-    let items = [EntityText { system_id: "u", text: "abc" }]
+    let items: Vec<EntityText> = [EntityText { system_id: "u", text: "abc" }]
     let exact = Options { allow_dtd: true, max_bytes: s.len() + 4, max_references: 2, max_nodes: 3, max_expansion_bytes: 6 }
     let d = parse_with_entities(s, exact, items)?
     assert d.text_content(1) == "abcabc"
@@ -108,7 +108,7 @@ test "catalog rejects duplicate identifiers, illegal scalars and attribute use" 
     let control = std.text.from_utf8_slice(b"\x01")?
     let bad = try parse_with_entities("<r/>", opts, [EntityText { system_id: "a", text: move control }])
     assert bad is .Err(e) && e.fault is .BadReference
-    let items = [EntityText { system_id: "a", text: "safe" }]
+    let items: Vec<EntityText> = [EntityText { system_id: "a", text: "safe" }]
     for s in ["<!DOCTYPE r [<!ENTITY x SYSTEM 'a'>]><r v='&x;'/>", "<!DOCTYPE r SYSTEM 'a'><r/>", "<!DOCTYPE r [<!ENTITY % x SYSTEM 'a'>]><r/>", "<!DOCTYPE r [<!ENTITY x SYSTEM 'unknown'>]><r/>"] {
         let denied = try parse_with_entities(s, opts, items)
         assert denied.is_err()
