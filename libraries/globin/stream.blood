@@ -1,0 +1,205 @@
+namespace globin
+
+/// Return the accepted prefix length, or None for an interrupted attempt.
+pub service Output {
+    fn send(bytes: [u8]) -> Option<u64> fails { std.sys.IoError }
+    fn flush() fails { std.sys.IoError }
+}
+
+pub layer Stdout: Output needs { std.sys.Stdio } {
+    fn send(bytes: [u8]) -> Option<u64> fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        return .Some(bytes.len)
+    }
+    fn flush() fails { std.sys.IoError } {}
+}
+
+@derive(Eq, Show, Copy)
+pub enum WriteError { Closed, WriteZero, InvalidCount }
+
+/// A writer accepts up to one group per write. Pending bytes survive I/O errors.
+pub struct Writer {
+    priv engine: Engine
+    priv pending: Pending
+}
+
+@derive(Copy)
+priv struct Pending {
+    priv raw: [u8; 3]
+    priv encoded: [u8; 4]
+    priv count: u64 = 0
+    priv start: u64 = 0
+    priv end: u64 = 0
+    priv ending: bool = false
+    priv closed: bool = false
+}
+
+pub fn Engine.writer(e: Engine) -> Writer {
+    Writer { engine: e.clone(), pending: empty_pending() }
+}
+
+priv fn empty_pending() -> Pending {
+    Pending { raw: [0; 3], encoded: [0; 4] }
+}
+
+/// Transform one to three bytes into a prefix of a four-byte destination.
+/// Return four for a complete triple, and either input length + 1 or four otherwise.
+/// The built-in engine returns zero for invalid source or destination lengths.
+pub trait GroupEncoder {
+    fn encode_group(e: Self, src: [u8], mut dst: [u8]) -> u64
+}
+
+impl GroupEncoder for Engine {
+    fn encode_group(e: Engine, src: [u8], mut dst: [u8]) -> u64 {
+        if src.len == 0 || src.len > 3 || dst.len < 4 { return 0 }
+        pack(e, src, mut dst)
+    }
+}
+
+priv fn queue<E: GroupEncoder>(e: E, mut w: Pending) fails { WriteError } {
+    let n = e.encode_group(w.raw[0..w.count], mut w.encoded[0..4])
+    if n != 4 && n != w.count + 1 { fail .InvalidCount }
+    w.start = 0
+    w.end = n
+    w.count = 0
+}
+
+priv fn stage<E: GroupEncoder>(e: E, mut w: Pending, src: [u8]) -> u64 fails { WriteError } {
+    let old = w.count
+    let n = std.num.min(src.len, 3 - old)
+    for i in 0..n { w.raw[old + i] = src[i] }
+    w.count += n
+    if w.count == 3 {
+        queue(e, mut w) catch {
+            err => {
+                w.count = old
+                fail err
+            }
+        }
+    }
+    n
+}
+
+priv fn advance(mut w: Pending, sent: Option<u64>) fails { WriteError } {
+    if sent is .Some(n) {
+        if n == 0 { fail .WriteZero }
+        if n > w.end - w.start { fail .InvalidCount }
+        w.start += n
+    }
+}
+
+priv fn drain(mut w: Pending) needs { Output } fails { WriteError, std.sys.IoError } {
+    while w.start < w.end {
+        let sent = Output.send(w.encoded[w.start..w.end])?
+        advance(mut w, sent)?
+    }
+}
+
+/// Errors consume none of this call's input. Retry with the same slice.
+pub fn Writer.write(mut w: Writer, src: [u8]) -> u64 needs { Output } fails { WriteError, std.sys.IoError } {
+    if w.pending.ending { fail WriteError.Closed }
+    if src.len == 0 { return 0 }
+    drain(mut w.pending)?
+    stage(w.engine, mut w.pending, src)?
+}
+
+pub fn Writer.write_all(mut w: Writer, src: [u8]) needs { Output } fails { WriteError, std.sys.IoError } {
+    if w.pending.ending { fail WriteError.Closed }
+    let pos: u64 = 0
+    while pos < src.len { pos += w.write(src[pos..src.len])? }
+}
+
+/// Emit only complete triples, preserving any partial input.
+pub fn Writer.flush(mut w: Writer) needs { Output } fails { WriteError, std.sys.IoError } {
+    if w.pending.ending { fail WriteError.Closed }
+    drain(mut w.pending)?
+    Output.flush()?
+}
+
+/// Retry after transport failure to resume at the first unsent byte.
+pub fn Writer.finish(mut w: Writer) needs { Output } fails { WriteError, std.sys.IoError } {
+    if w.pending.closed { fail WriteError.Closed }
+    w.pending.ending = true
+    drain(mut w.pending)?
+    if w.pending.count > 0 {
+        queue(w.engine, mut w.pending)?
+        drain(mut w.pending)?
+    }
+    Output.flush()?
+    w.pending.closed = true
+}
+
+/// None signals an interruption with no progress. Errors also accept no bytes.
+pub trait ByteSink {
+    fn send(mut sink: Self, bytes: [u8]) -> Option<u64> fails { std.sys.IoError }
+    fn flush(mut sink: Self) fails { std.sys.IoError }
+}
+
+impl ByteSink for std.bytes.Bytes {
+    fn send(mut sink: std.bytes.Bytes, bytes: [u8]) -> Option<u64> fails { std.sys.IoError } {
+        sink.push_bytes(bytes)
+        return .Some(bytes.len)
+    }
+    fn flush(mut _sink: std.bytes.Bytes) fails { std.sys.IoError } {}
+}
+
+// Keep the sink and its retry position under one owner. An implicit copy could resend a suffix.
+/// A stream that owns its encoder and destination. Finish explicitly before extraction.
+pub struct Encoder<E: GroupEncoder, S: ByteSink> {
+    priv codec: E
+    priv sink: S
+    priv pending: Pending
+}
+
+pub fn Encoder.new<E: GroupEncoder, S: ByteSink>(move codec: E, move sink: S) -> Encoder<E, S> {
+    Encoder { codec: codec, sink: sink, pending: empty_pending() }
+}
+
+pub fn Engine.with_sink<S: ByteSink>(e: Engine, move sink: S) -> Encoder<Engine, S> {
+    Encoder.new(e.clone(), move sink)
+}
+
+priv fn deliver<S: ByteSink>(mut sink: S, mut w: Pending) fails { WriteError, std.sys.IoError } {
+    while w.start < w.end {
+        let sent = sink.send(w.encoded[w.start..w.end])?
+        advance(mut w, sent)?
+    }
+}
+
+pub fn Encoder.write<E: GroupEncoder, S: ByteSink>(mut w: Encoder<E, S>, src: [u8]) -> u64 fails { WriteError, std.sys.IoError } {
+    if w.pending.ending { fail WriteError.Closed }
+    if src.len == 0 { return 0 }
+    deliver(mut w.sink, mut w.pending)?
+    stage(w.codec, mut w.pending, src)?
+}
+
+pub fn Encoder.write_all<E: GroupEncoder, S: ByteSink>(mut w: Encoder<E, S>, src: [u8]) fails { WriteError, std.sys.IoError } {
+    if w.pending.ending { fail WriteError.Closed }
+    let pos: u64 = 0
+    while pos < src.len { pos += w.write(src[pos..src.len])? }
+}
+
+pub fn Encoder.flush<E: GroupEncoder, S: ByteSink>(mut w: Encoder<E, S>) fails { WriteError, std.sys.IoError } {
+    if w.pending.ending { fail WriteError.Closed }
+    deliver(mut w.sink, mut w.pending)?
+    w.sink.flush()?
+}
+
+/// A failed finish keeps both the sink and unsent suffix for another finish call.
+pub fn Encoder.finish<E: GroupEncoder, S: ByteSink>(mut w: Encoder<E, S>) fails { WriteError, std.sys.IoError } {
+    if w.pending.closed { fail WriteError.Closed }
+    w.pending.ending = true
+    deliver(mut w.sink, mut w.pending)?
+    if w.pending.count > 0 {
+        queue(w.codec, mut w.pending)?
+        deliver(mut w.sink, mut w.pending)?
+    }
+    w.sink.flush()?
+    w.pending.closed = true
+}
+
+/// Extract without any I/O. Before successful finish this abandons pending bytes.
+pub fn Encoder.into_sink<E: GroupEncoder, S: ByteSink>(move w: Encoder<E, S>) -> S {
+    let Encoder { sink, .. } = move w
+    sink
+}

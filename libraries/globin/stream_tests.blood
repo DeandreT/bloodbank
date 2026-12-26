@@ -1,0 +1,134 @@
+namespace globin
+
+test "one byte writes and flushes keep a partial triple open" {
+    provide { std.sys.Stdio.Capture, Stdout } {
+        let w = standard().writer()
+        let a: Vec<u8> = [251]
+        let b: Vec<u8> = [255]
+        assert w.write(a)? == 1
+        w.flush()?
+        assert w.write(b)? == 1
+        w.flush()?
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        w.finish()?
+        assert std.sys.Stdio.Capture.stdout_text()? == "+/8="
+    }
+}
+
+test "writer boundaries match one shot for every tail size" {
+    provide { std.sys.Stdio.Capture, Stdout } {
+        let raw = "river:7"
+        let e = url_unpadded()
+        for n in 0..=raw.len() {
+            for i in 0..=n {
+                std.sys.Stdio.Capture.clear_stdout()
+                let w = e.writer()
+                w.write_all(raw[0..i])?
+                w.flush()?
+                w.write_all(raw[i..n])?
+                w.finish()?
+                assert std.sys.Stdio.Capture.stdout_text()? == e.encode(raw[0..n])
+            }
+        }
+    }
+}
+
+// The control stream scripts one attempt at a time. A dot takes one byte.
+priv layer Scripted: Output needs { std.sys.Stdio } {
+    fn send(bytes: [u8]) -> Option<u64> fails { std.sys.IoError } {
+        let step = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in_max(mut step, 1)? == 1 {
+            let op = step.view_of()[0]
+            if op == '!' { return .None }
+            if op == '0' { return .Some(0) }
+            if op == '?' { return .Some(bytes.len + 1) }
+            if op == 'x' { fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
+        }
+        std.sys.Stdio.write_out(bytes[0..1])?
+        return .Some(1)
+    }
+    fn flush() fails { std.sys.IoError } {}
+}
+
+test "interrupted short sends and a failed finish never duplicate output" {
+    provide { std.sys.Stdio.Capture, Scripted } {
+        std.sys.Stdio.Capture.feed_text("!.!..!.!.x")
+        let w = standard().writer()
+        w.write_all("icei")?
+        let stopped = try {
+            w.finish()?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+            err => fail err
+        }
+        assert stopped
+        assert std.sys.Stdio.Capture.stdout_text()? == "aWNla"
+        w.finish()?
+        assert std.sys.Stdio.Capture.stdout_text()? == "aWNlaQ=="
+    }
+}
+
+test "zero and oversized send counts fail without consuming new input" {
+    provide { std.sys.Stdio.Capture, Scripted } {
+        std.sys.Stdio.Capture.feed_text("0?")
+        let w = standard().writer()
+        w.write_all("ice")?
+        let first = w.write("i") catch {
+            WriteError.WriteZero => 0,
+            err => fail err
+        }
+        assert first == 0
+        let second = w.write("i") catch {
+            WriteError.InvalidCount => 0,
+            err => fail err
+        }
+        assert second == 0
+        assert w.write("i")? == 1
+        w.finish()?
+        assert std.sys.Stdio.Capture.stdout_text()? == "aWNlaQ=="
+    }
+}
+
+priv layer SingleByte: Input needs { std.sys.Stdio } {
+    fn receive(mut bytes: std.bytes.Bytes) fails { std.sys.IoError } {
+        let _n = std.sys.Stdio.read_in_max(mut bytes, 1)?
+    }
+}
+
+test "reader handles bytewise input, tiny destinations and repeated EOF" {
+    provide { std.sys.Stdio.Capture, SingleByte } {
+        std.sys.Stdio.Capture.feed_text("aWNlaWM=")
+        let r = standard().reader()
+        let dst: [u8; 1] = [0]
+        assert r.read(mut dst[0..0])? == 0
+        assert std.sys.Stdio.Capture.stdin_left() == 8
+        let raw = std.bytes.of_str("iceic")
+        for b in raw {
+            assert r.read(mut dst[0..1])? == 1
+            assert dst[0] == b
+        }
+        assert r.read(mut dst[0..1])? == 0
+        assert r.read(mut dst[0..1])? == 0
+    }
+}
+
+test "a reader crossing the input buffer boundary checks the final symbol" {
+    provide { std.sys.Stdio.Capture, Stdin } {
+        let text = ""
+        for _ in 0..256 { text.push("aWNl") }
+        text.push("aR==")
+        std.sys.Stdio.Capture.feed_text(text)
+        let r = standard().reader()
+        let dst: [u8; 3] = [0; 3]
+        for _ in 0..256 {
+            assert r.read(mut dst[0..3])? == 3
+            assert std.text.from_utf8_slice(dst[0..3])? == "ice"
+        }
+        let at = r.read(mut dst[0..3]) catch {
+            DecodeError.InvalidLastSymbol { at, .. } => at,
+            err => fail err
+        }
+        assert at == 1025
+    }
+}

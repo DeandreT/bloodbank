@@ -1,0 +1,168 @@
+namespace globin
+
+priv struct Narrow {
+    priv data: std.bytes.Bytes
+    priv sends: u64 = 0
+    priv flushes: u64 = 0
+    priv interrupt: bool = false
+    priv stop_at: u64 = 0
+    priv zero_at: u64 = 0
+    priv fail_flush: u64 = 0
+    priv first_flush_len: u64 = 0
+}
+
+impl ByteSink for Narrow {
+    fn send(mut s: Narrow, bytes: [u8]) -> Option<u64> fails { std.sys.IoError } {
+        s.sends += 1
+        if s.interrupt {
+            s.interrupt = false
+            return .None
+        }
+        if s.sends == s.stop_at { fail std.sys.IoError { kind: .WouldBlock, path: "" } }
+        if s.sends == s.zero_at { return .Some(0) }
+        s.data.push_byte(bytes[0])
+        return .Some(1)
+    }
+
+    fn flush(mut s: Narrow) fails { std.sys.IoError } {
+        s.flushes += 1
+        if s.flushes == 1 { s.first_flush_len = s.data.len() }
+        if s.flushes == s.fail_flush { fail std.sys.IoError { kind: .WouldBlock, path: "" } }
+    }
+}
+
+test "retry finish after interruption, a single byte and a transient failure" {
+    let sink = Narrow { data: std.bytes.Bytes.new(), interrupt: true, stop_at: 3 }
+    let w = standard().with_sink(move sink)
+    assert w.write("f")? == 1
+    w.flush()?
+    let blocked = try {
+        w.finish()?
+        false
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => true,
+        err => fail err
+    }
+    assert blocked
+    let closed = w.write("x") catch {
+        WriteError.Closed => 0,
+        err => fail err
+    }
+    assert closed == 0
+    w.finish()?
+    let done = Encoder.into_sink(move w)
+    assert done.first_flush_len == 0
+    assert done.flushes == 2
+    assert done.sends == 6
+    assert done.data.to_str()? == "Zg=="
+}
+
+test "retry both flush failures without losing raw bytes or repeating encoded output" {
+    let w = standard().with_sink(Narrow { data: std.bytes.Bytes.new(), fail_flush: 1 })
+    w.write_all("f")?
+    let blocked = try {
+        w.flush()?
+        false
+    } catch {
+        std.sys.IoError { .. } => true,
+        err => fail err
+    }
+    assert blocked
+    w.flush()?
+    w.write_all("ix")?
+    w.finish()?
+    let done = Encoder.into_sink(move w)
+    assert done.data.to_str()? == "Zml4"
+    let last = standard().with_sink(Narrow { data: std.bytes.Bytes.new(), fail_flush: 1 })
+    last.write_all("f")?
+    let failed = try {
+        last.finish()?
+        false
+    } catch {
+        std.sys.IoError { .. } => true,
+        err => fail err
+    }
+    assert failed
+    last.finish()?
+    let final_sink = Encoder.into_sink(move last)
+    assert final_sink.sends == 4
+    assert final_sink.data.to_str()? == "Zg=="
+}
+
+test "zero progress leaves the next partial write untouched and extraction can abandon a tail" {
+    let w = standard().with_sink(Narrow { data: std.bytes.Bytes.new(), zero_at: 2 })
+    assert w.write("icef")? == 3
+    let refused = w.write("f") catch {
+        WriteError.WriteZero => 0,
+        err => fail err
+    }
+    assert refused == 0
+    assert w.write("f")? == 1
+    let sink = Encoder.into_sink(move w)
+    assert sink.data.to_str()? == "aWNl"
+    assert sink.flushes == 0
+}
+
+priv struct TicketCodec { priv inner: Engine }
+
+impl GroupEncoder for TicketCodec {
+    fn encode_group(c: TicketCodec, src: [u8], mut dst: [u8]) -> u64 {
+        c.inner.encode_group(src, mut dst)
+    }
+}
+
+test "custom and URL alphabets use the same owned destination" {
+    let raw: Vec<u8> = [251, 255]
+    let alphabet = Alphabet.parse("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789~.")?
+    let custom = Engine { alphabet: alphabet, config: Config.unpadded() }
+    let codec = TicketCodec { inner: custom }
+    let w = Encoder.new(move codec, std.bytes.Bytes.new())
+    w.write_all(raw)?
+    w.finish()?
+    let buffer = Encoder.into_sink(move w)
+    assert buffer.to_str()? == "~.8"
+    let url_writer = url_unpadded().with_sink(move buffer)
+    url_writer.write_all(raw)?
+    url_writer.finish()?
+    let result = Encoder.into_sink(move url_writer)
+    assert result.to_str()? == "~.8-_8"
+}
+
+test "display appends lazily to surrounding text with either padding policy" {
+    let e = standard()
+    let bytes = std.bytes.of_str("f")
+    let shown = e.display(bytes)
+    assert "a:$shown" == "a:Zg=="
+    let short = url_unpadded()
+    let raw: Vec<u8> = [251, 255]
+    let text = "b:"
+    std.Show.show(short.display(raw), mut text)
+    assert text == "b:-_8"
+}
+
+priv fn replace_decoded(e: Engine, src: [u8], mut dst: Vec<u8>) fails { DecodeError } {
+    dst = e.decode(src)?
+}
+
+test "bounded decoding commits only complete groups before short storage or a malformed suffix" {
+    let dst: [u8; 4] = [42; 4]
+    let e = standard()
+    let short = e.decode_into("aWNlaWNl", mut dst[0..3]) catch {
+        OutputTooSmall {} => 0,
+        err => fail err
+    }
+    assert short == 0
+    assert std.text.from_utf8_slice(dst[0..4])? == "ice*"
+    let invalid = e.decode_into("Zml4Zh==", mut dst[0..4]) catch {
+        DecodeError.InvalidLastSymbol { at, .. } => at,
+        err => fail err
+    }
+    assert invalid == 5
+    assert std.text.from_utf8_slice(dst[0..4])? == "fix*"
+    let saved = std.bytes.of_str("fix*")
+    let staged = try replace_decoded(e, "aWNlZh==", mut saved)
+    assert staged.is_err()
+    assert saved == std.bytes.of_str("fix*")
+    replace_decoded(e, "aWNl", mut saved)?
+    assert saved == std.bytes.of_str("ice")
+}
