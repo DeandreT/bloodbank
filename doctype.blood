@@ -1,0 +1,108 @@
+namespace ligature
+
+// Reuse the scanner's Unicode Name grammar without granting the name
+// any namespace or entity semantics. Require one exact name and no suffix.
+priv fn xml_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    let probe = "<$s/>"
+    let scanner = xml.Scanner.with_options(xml.Options { max_token_bytes: probe.len(), max_attributes: 0 })
+    scanner.push(probe)
+    scanner.finish()
+    let step = scanner.next() ?? xml.Step.Eof
+    if step is .Token { token } {
+        return token.kind == xml.TokenKind.EmptyTag && token.name_end == s.len() + 1 && token.end == probe.len()
+    }
+    false
+}
+
+priv fn literal_end(s: str, i: u64, base: u64) -> u64 fails { Error } {
+    if i >= s.len() || (s.byte(i) != '"' && s.byte(i) != '\'') {
+        fail Error { at: base + i, fault: .Doctype }
+    }
+    let j = i + 1
+    while j < s.len() && s.byte(j) != s.byte(i) { j += 1 }
+    if j == s.len() { fail Error { at: base + i, fault: .Doctype } }
+    j + 1
+}
+
+// Check only the boundaries of inert declarations. No replacement text is
+// stored, interpreted, or passed to the document reader.
+priv fn subset_end(s: str, begin: u64, base: u64, opts: Options) -> u64 fails { Error } {
+    let i = begin
+    loop {
+        i = skip_space(s, i)
+        if i >= s.len() { fail Error { at: base + i, fault: .Doctype } }
+        if s.byte(i) == ']' { return i + 1 }
+        if s.byte(i) == '%' {
+            let j = s.find_from(";", i + 1) ?? s.len()
+            if j == s.len() || j - i - 1 > opts.name_bytes || !xml_name(s[i + 1..j]) {
+                fail Error { at: base + i, fault: .Doctype }
+            }
+            i = j + 1
+            continue
+        }
+        let rest = s[i..s.len()]
+        if rest.starts_with("<!--") || rest.starts_with("<?") {
+            let delimiter = if rest.starts_with("<!--") { "-->" } else { "?>" }
+            let j = s.find_from(delimiter, i + 2) ?? s.len()
+            if j == s.len() { fail Error { at: base + i, fault: .Doctype } }
+            i = j + delimiter.len()
+            continue
+        }
+        if !rest.starts_with("<!") { fail Error { at: base + i, fault: .Doctype } }
+        let key = i + 2
+        i = key
+        while i < s.len() && !space(s.byte(i)) && s.byte(i) != '>' { i += 1 }
+        let word = s[key..i]
+        if word != "ENTITY" && word != "ATTLIST" && word != "NOTATION" && word != "ELEMENT" {
+            fail Error { at: base + key, fault: .Doctype }
+        }
+        i = skip_space(s, i)
+        if i == s.len() || s.byte(i) == '>' { fail Error { at: base + i, fault: .Doctype } }
+        while i < s.len() && s.byte(i) != '>' {
+            let b = s.byte(i)
+            if b == '"' || b == '\'' {
+                i = literal_end(s, i, base)?
+            } else {
+                if b == '[' || b == ']' || b == '<' { fail Error { at: base + i, fault: .Doctype } }
+                i += 1
+            }
+        }
+        if i == s.len() { fail Error { at: base + i, fault: .Doctype } }
+        i += 1
+    }
+}
+
+priv fn read_doctype(mut e: Event, opts: Options) fails { Error } {
+    let s = e.raw[0..e.raw.len() - 1]
+    if !s.starts_with("<!DOCTYPE") || s.len() <= 9 || !space(s.byte(9)) {
+        fail Error { at: e.start, fault: .Doctype }
+    }
+    let begin = skip_space(s, 9)
+    let i = begin
+    while i < s.len() && !space(s.byte(i)) && s.byte(i) != '[' { i += 1 }
+    if i - begin > opts.name_bytes { fail Error { at: e.start + begin, fault: .Limit } }
+    let q = s[begin..i]
+    if !xml_name(q) { fail Error { at: e.start + begin, fault: .Doctype } }
+    e.name = split_name(q, e.start + begin, opts)?
+    i = skip_space(s, i)
+    if i < s.len() && s.byte(i) != '[' {
+        let tail = s[i..s.len()]
+        let public_id = tail.starts_with("PUBLIC")
+        if (!public_id && !tail.starts_with("SYSTEM")) || tail.len() <= 6 || !space(tail.byte(6)) {
+            fail Error { at: e.start + i, fault: .Doctype }
+        }
+        i = literal_end(s, skip_space(s, i + 6), e.start)?
+        if public_id {
+            if i == s.len() || !space(s.byte(i)) { fail Error { at: e.start + i, fault: .Doctype } }
+            i = literal_end(s, skip_space(s, i), e.start)?
+        }
+        i = skip_space(s, i)
+    }
+    if i < s.len() && s.byte(i) == '[' {
+        i = skip_space(s, subset_end(s, i + 1, e.start, opts)?)
+    }
+    if i != s.len() { fail Error { at: e.start + i, fault: .Doctype } }
+    e.kind = .Doctype
+    e.value = s[begin..s.len()].clone()
+}

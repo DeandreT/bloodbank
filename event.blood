@@ -48,6 +48,9 @@ pub struct Options {
     pub split_references: bool = true
     pub trim_start: bool = false
     pub trim_end: bool = false
+    pub allow_doctype: bool = false
+    pub lexical_references: bool = false
+    pub fragment: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -62,6 +65,20 @@ pub enum Kind {
     Cdata
     Comment
     Instruction
+    Doctype
+    GeneralRef
+}
+
+@derive(Copy, Eq, Show)
+pub enum Version {
+    Xml10
+    Xml11
+}
+
+priv fn normalize_lines(s: str, version: Version) -> str {
+    let lines = s.replace("\r\n", "\n")
+    if version == Version.Xml10 { return lines.replace("\r", "\n") }
+    lines.replace("\r\u{85}", "\n").replace("\r", "\n").replace("\u{85}", "\n").replace("\u{2028}", "\n")
 }
 
 @derive(Eq, Show)
@@ -103,6 +120,20 @@ pub struct Event {
     pub declaration: Option<Declaration> = .None
 }
 
+/// Apply line-end rules to literal content before resolving character
+/// references. The event and its original byte range stay unchanged.
+pub fn Event.normalized(e: Event, version: Version) -> str {
+    match e.kind {
+        .Text => xml.decode(normalize_lines(e.raw, version))
+        .Cdata | .Comment | .Instruction => normalize_lines(e.value, version)
+        .Reference | .GeneralRef | .Bom | .Doctype | .Declaration | .Start | .End | .Empty => e.value.clone()
+    }
+}
+
+pub fn Attribute.normalized(a: Attribute, version: Version) -> str {
+    xml.decode(normalize_lines(a.raw, version))
+}
+
 pub fn Event.attribute(e: Event, qualified: str) -> Option<Attribute> {
     for a in e.attributes {
         if a.name.qualified == qualified { return .Some(a.clone()) }
@@ -133,12 +164,17 @@ priv fn skip_space(s: str, from_at: u64) -> u64 {
     i
 }
 
-priv fn reference_end(s: str, i: u64, base: u64) -> u64 fails { Error } {
+priv fn reference_end(s: str, i: u64, base: u64, lexical: bool = false, limit: u64 = 1024) -> u64 fails { Error } {
     let j = s.find_from(";", i + 1) ?? s.len()
     if j == s.len() { fail Error { at: base + i, fault: .Reference } }
     let spelling = s[i..j + 1]
-    if s[i + 1..j].contains("&") || xml.decode(spelling) == spelling {
+    if s[i + 1..j].contains("&") {
         fail Error { at: base + i, fault: .Reference }
+    }
+    if xml.decode(spelling) == spelling {
+        if !lexical { fail Error { at: base + i, fault: .Reference } }
+        if j - i - 1 > limit { fail Error { at: base + i, fault: .Limit } }
+        if !xml_name(s[i + 1..j]) { fail Error { at: base + i, fault: .Reference } }
     }
     j + 1
 }

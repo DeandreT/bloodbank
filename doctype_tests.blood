@@ -1,0 +1,182 @@
+namespace ligature
+
+priv fn replay_split(s: str, cut: u64, expected: Document, opts: Options) -> bool fails { Error } {
+    let bytes = std.bytes.of_str(s)
+    let r = Reader.new(opts)
+    let w = Writer.new(opts)
+    let output = ""
+    let index: u64 = 0
+    r.push(bytes.view_of()[0..cut])?
+    while r.next()? is .Item { event } {
+        if expected.event(index) != .Some(event.clone()) { return false }
+        w.write(event)?
+        output.push(w.drain())
+        index += 1
+    }
+    if !(r.next()? is .NeedMore) { return false }
+    r.push(bytes.view_of()[cut..bytes.len()])?
+    r.finish()
+    while r.next()? is .Item { event } {
+        if expected.event(index) != .Some(event.clone()) { return false }
+        w.write(event)?
+        output.push(w.drain())
+        index += 1
+    }
+    if !(r.next()? is .Eof) || index != expected.len() { return false }
+    output.push(Writer.finish(move w)?)
+    output == s
+}
+
+test "inert doctype and following empty element at every split" {
+    let opts = Options { allow_doctype: true }
+    for raw in ["<!DOCTYPE r>", "<!DOCTYPE r SYSTEM 'urn:[]>x'>",
+        "<!DOCTYPE r PUBLIC 'catalog' \"urn:map>\" [<!-- ]> --><?note ]> ?><!ELEMENT r EMPTY><!ENTITY sky '雪]>['>]>"] {
+        let s = "$raw<r/>"
+        let d = deserialize(s, opts)?
+        assert d.root() == 1 && d.len() == 2
+        let .Some(dt) = d.event(0) else { assert false; return }
+        assert dt.kind == Kind.Doctype && dt.raw == raw && dt.name.qualified == "r"
+        assert dt.start == 0 && dt.end == raw.len()
+        let .Some(root) = d.event(1) else { assert false; return }
+        assert root.kind == Kind.Empty && root.start == dt.end && root.end == s.len()
+        for cut in 0..=s.len() { assert replay_split(s, cut, d, opts)? }
+    }
+}
+
+test "single byte subsets retain absolute positions and bindings" {
+    let opts = Options { allow_doctype: true }
+    let before = "<?xml version='1.0'?>\n"
+    let raw = "<!DOCTYPE p:r [<!ENTITY x \"a>b]\"> <!-- ] --> <?p ]?>]>"
+    let s = "$before$raw<p:r xmlns:p='urn:x'/>"
+    let bytes = std.bytes.of_str(s)
+    let r = Reader.new(opts)
+    let n: u64 = 0
+    for i in 0..bytes.len() {
+        r.push(bytes.view_of()[i..i + 1])?
+        while r.next()? is .Item { event } {
+            if n == 2 {
+                assert event.kind == Kind.Doctype && event.name.prefix == "p"
+                assert event.start == before.len() && event.end == before.len() + raw.len()
+                assert event.raw == raw && event.value.starts_with("p:r [")
+            }
+            if n == 3 { assert event.kind == Kind.Empty && event.name.uri == "urn:x" }
+            n += 1
+        }
+    }
+    r.finish()
+    assert r.next()? is .Eof && n == 4
+}
+
+test "doctype policy rejects misplaced malformed and oversized declarations" {
+    let opts = Options { allow_doctype: true }
+    assert fault_of("<!DOCTYPE r><r/>").fault == Fault.Doctype
+    for s in ["<!DOCTYPE><r/>", "<!doctype r><r/>", "<!OTHER r><r/>", "<!DOCTYPE 2r><r/>",
+        "<!DOCTYPE r PUBLIC 'id'><r/>", "<!DOCTYPE r SYSTEM unquoted><r/>", "<!DOCTYPE r junk><r/>",
+        "<!DOCTYPE r [oops]><r/>", "<!DOCTYPE r [<!ENTITY >]><r/>", "<!DOCTYPE r [ [ ] ]><r/>",
+        "<!DOCTYPE r><!DOCTYPE r><r/>", "<r><!DOCTYPE r></r>", "<r/><!DOCTYPE r>"] {
+        assert fault_of(s, opts).fault == Fault.Doctype
+    }
+    for s in ["<!DOCTYPE r [", "<!DOCTYPE r [<!-- ", "<!DOCTYPE r [<?p", "<!DOCTYPE r SYSTEM 'x>"] {
+        assert fault_of(s, opts).fault == Fault.Incomplete
+    }
+    assert fault_of("<!DOCTYPE r>", opts).fault == Fault.MissingRoot
+    let small = Options { allow_doctype: true, token_bytes: 12 }
+    assert deserialize("<!DOCTYPE r><r/>", small)?.len() == 2
+    assert fault_of("<!DOCTYPE r [<!ENTITY v 'very long'>]><r/>", small).fault == Fault.Limit
+    let r = Reader.new(Options { allow_doctype: true, buffer_bytes: 12 })
+    r.push("<!DOCTYPE r")?
+    assert r.next()? is .NeedMore
+    assert (try r.push("><r/>")).is_err()
+    r.push(">")?
+    assert item(mut r)?.kind == Kind.Doctype
+    r.push("<r/>")?
+    r.finish()
+    assert item(mut r)?.kind == Kind.Empty
+    assert r.next()? is .Eof
+}
+
+test "inert entities stay unresolved even with external identifiers" {
+    let s = "<!DOCTYPE r [<!ENTITY word 'value'><!ENTITY ext SYSTEM 'urn:unread'>]><r>&word;&ext;&nbsp;&amp;</r>"
+    assert fault_of(s, Options { allow_doctype: true }).fault == Fault.Reference
+    let opts = Options { allow_doctype: true, lexical_references: true, split_references: false }
+    let d = deserialize(s, opts)?
+    assert d.text(d.root())? == "&word;&ext;&nbsp;&"
+    assert serialize(d)? == s
+    let .Some(e) = d.event(2) else { assert false; return }
+    assert e.kind == Kind.GeneralRef && e.name.qualified == "word" && e.value == "&word;"
+    assert e.start == (s.find("&word;") ?? 0) && e.end == e.start + 6
+    for bad in ["&;", "&3;", "&a b;", "&amp", "&#0;", "&#xD800;", "&a&ok;"] {
+        assert fault_of("<r>$bad</r>", opts).fault == Fault.Reference
+    }
+    assert fault_of("<r a='&word;'/>", opts).fault == Fault.Reference
+    assert fault_of("<r xmlns='&word;'/>", opts).fault == Fault.Reference
+}
+
+test "fragment mode keeps sibling scopes independent and requires matching ends" {
+    let opts = Options { fragment: true, lexical_references: true }
+    let s = "<a xmlns='urn:a'/>text&sky;<![CDATA[!]]><b/>"
+    let r = Reader.from_str(s, opts)?
+    assert item(mut r)?.name.uri == "urn:a"
+    assert item(mut r)?.value == "text"
+    assert item(mut r)?.kind == Kind.GeneralRef
+    assert item(mut r)?.value == "!"
+    assert item(mut r)?.name.uri.is_empty()
+    assert r.next()? is .Eof
+    let w = Writer.new(opts)
+    w.empty("a", [Field { name: "xmlns", value: "urn:a" }])?
+    w.text("text")?
+    w.reference("&sky;")?
+    w.cdata("!")?
+    w.empty("b")?
+    assert Writer.finish(move w)? == "<a xmlns=\"urn:a\"/>text&sky;<![CDATA[!]]><b/>"
+    assert fault_of(s, opts).fault == Fault.InvalidEvent
+    for bad in ["<a></b>", "<a>", "<a xmlns:p='u'/><p:b/>", "<?xml version='1.0'?>", "<!DOCTYPE r>"] {
+        let f = Reader.from_str(bad, Options { fragment: true, allow_doctype: true })?
+        let failed = false
+        loop {
+            let step = f.next() catch {
+                Error { .. } => {
+                    failed = true
+                    Step.Eof
+                }
+            }
+            if step is .Eof { break }
+        }
+        assert failed
+    }
+}
+
+test "XML line ends normalize only source literals and replay stays byte exact" {
+    let lines = "a\r\nb\rc\r\u{85}d\u{85}e\u{2028}f"
+    let ten = "a\nb\nc\n\u{85}d\u{85}e\u{2028}f"
+    let eleven = "a\nb\nc\nd\ne\nf"
+    let s = "<x a='$lines&#13;'>$lines&#xD;&#x85;<![CDATA[$lines]]></x>"
+    let opts = Options { split_references: false }
+    let r = Reader.from_str(s, opts)?
+    let root = item(mut r)?
+    assert root.attributes[0].normalized(.Xml11) == "$eleven\r"
+    let text = item(mut r)?
+    assert text.normalized(.Xml10) == "$ten\r\u{85}"
+    assert text.normalized(.Xml11) == "$eleven\r\u{85}"
+    assert text.raw == "$lines&#xD;&#x85;" && text.end - text.start == text.raw.len()
+    let cd = item(mut r)?
+    assert cd.normalized(.Xml10) == ten && cd.normalized(.Xml11) == eleven
+    assert cd.value == lines
+    let d = deserialize(s, opts)?
+    for cut in 0..=s.len() { assert replay_split(s, cut, d, opts)? }
+}
+
+test "raw replay ignores edits to decoded values and preserves interleaved children" {
+    let s = "<r><k a='1'>one</k><m/><k a='2'>two</k></r>"
+    let doc = deserialize(s)?
+    let kids = doc.children(doc.root())?
+    assert kids.len() == 3 && doc.text(kids[0])? == "one" && doc.text(kids[2])? == "two"
+    let w = Writer.new()
+    for i in 0..doc.len() {
+        let .Some(e) = doc.event(i) else { assert false; return }
+        let edited = e.clone()
+        if edited.kind == Kind.Text { edited.value = "changed" }
+        w.write(edited)?
+    }
+    assert Writer.finish(move w)? == s
+}

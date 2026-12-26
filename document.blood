@@ -42,7 +42,7 @@ pub fn Document.text(d: Document, index: u64) -> str fails { Error } {
     let i = index + 1
     while i < end {
         let k = d.events[i].kind
-        if k == Kind.Text || k == Kind.Reference || k == Kind.Cdata {
+        if k == Kind.Text || k == Kind.Reference || k == Kind.GeneralRef || k == Kind.Cdata {
             result.push(d.events[i].value)
         }
         i += 1
@@ -64,6 +64,7 @@ pub fn Document.inner_xml(d: Document, index: u64) -> str fails { Error } {
 /// Build an index without recursion. Count attributes and resolved URI bytes
 /// too: a small declaration can be referenced by many subsequent names.
 pub fn deserialize(s: str, opts: Options = Options {}) -> Document fails { Error } {
+    if opts.fragment { fail Error { at: 0, fault: .InvalidEvent } }
     let reader = Reader.from_str(s, opts)?
     let d = Document { opts }
     let stack: Vec<u64> = []

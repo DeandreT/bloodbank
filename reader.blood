@@ -6,6 +6,7 @@ pub struct Reader {
     priv stack: Vec<Frame> = []
     priv seen: bool = false
     priv bom: bool = false
+    priv doctype_seen: bool = false
     priv failed: bool = false
     priv close_empty: bool = false
     priv text: str = ""
@@ -75,18 +76,23 @@ priv fn next_text(mut r: Reader) -> Option<Event> fails { Error } {
         r.cursor = 3
         return .Some(Event { kind: .Bom, start, end: 3, raw: r.text[0..3].clone() })
     }
-    if r.stack.is_empty() {
+    if r.stack.is_empty() && !r.opts.fragment {
         let other = skip_space(r.text, i)
         if other != r.text.len() { fail Error { at: r.base + other, fault: .OutsideRoot } }
     }
-    if r.opts.split_references && r.text.byte(i) == '&' {
-        let j = reference_end(r.text, i, r.base)?
+    let split = r.opts.split_references || r.opts.lexical_references
+    if split && r.text.byte(i) == '&' {
+        let j = reference_end(r.text, i, r.base, r.opts.lexical_references, r.opts.name_bytes)?
         let raw = r.text[i..j].clone()
         let value = xml.decode(raw)
         r.cursor = j
+        if value == raw {
+            let name = Name { qualified: raw[1..raw.len() - 1].clone() }
+            return .Some(Event { kind: .GeneralRef, start, end: r.base + j, name, raw, value })
+        }
         return .Some(Event { kind: .Reference, start, end: r.base + j, raw, value })
     }
-    let stop = if r.opts.split_references { r.text.find_from("&", i) ?? r.text.len() } else { r.text.len() }
+    let stop = if split { r.text.find_from("&", i) ?? r.text.len() } else { r.text.len() }
     r.cursor = stop
     let lo = if r.opts.trim_start { skip_space(r.text, i) } else { i }
     let hi = stop
@@ -106,7 +112,7 @@ priv fn markup(mut r: Reader, t: xml.Token, start: u64) -> Event fails { Error }
     let e = Event { kind: .Start, start, end, raw }
     match t.kind {
         .StartTag | .EmptyTag => {
-            if r.stack.is_empty() && r.seen { fail Error { at: start, fault: .ExtraRoot } }
+            if r.stack.is_empty() && r.seen && !r.opts.fragment { fail Error { at: start, fault: .ExtraRoot } }
             r.seen = true
             open_tag(mut r.stack, mut e, t, buf, r.opts)?
             if t.kind is .EmptyTag {
@@ -129,7 +135,7 @@ priv fn markup(mut r: Reader, t: xml.Token, start: u64) -> Event fails { Error }
             let target = std.text.from_utf8_lossy(t.qualified(buf))
             e.value = std.text.from_utf8_lossy(t.content(buf))
             if std.text.eq_ignore_ascii_case(target, "xml") {
-                if target != "xml" || (start != 0 && !(r.bom && start == 3)) {
+                if r.opts.fragment || target != "xml" || (start != 0 && !(r.bom && start == 3)) {
                     fail Error { at: start, fault: .Declaration }
                 }
                 e.kind = .Declaration
@@ -145,11 +151,17 @@ priv fn markup(mut r: Reader, t: xml.Token, start: u64) -> Event fails { Error }
             e.value = std.text.from_utf8_lossy(t.content(buf))
         }
         .Cdata => {
-            if r.stack.is_empty() { fail Error { at: start, fault: .OutsideRoot } }
+            if r.stack.is_empty() && !r.opts.fragment { fail Error { at: start, fault: .OutsideRoot } }
             e.kind = .Cdata
             e.value = std.text.from_utf8_lossy(t.content(buf))
         }
-        .Declaration => fail Error { at: start, fault: .Doctype }
+        .Declaration => {
+            if !r.opts.allow_doctype || r.opts.fragment || r.seen || r.doctype_seen {
+                fail Error { at: start, fault: .Doctype }
+            }
+            read_doctype(mut e, r.opts)?
+            r.doctype_seen = true
+        }
         .Text => fail Error { at: start, fault: .InvalidEvent }
     }
     e
@@ -173,7 +185,7 @@ priv fn pull(mut r: Reader) -> Step fails { Error } {
             .NeedMore => return .NeedMore
             .Eof => {
                 if !r.stack.is_empty() { fail Error { at, fault: .Unclosed } }
-                if !r.seen { fail Error { at, fault: .MissingRoot } }
+                if !r.seen && !r.opts.fragment { fail Error { at, fault: .MissingRoot } }
                 return .Eof
             }
             .Token { token } => {

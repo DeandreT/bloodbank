@@ -102,7 +102,7 @@ pub fn Writer.end(mut w: Writer, name: str) fails { Error } {
 
 pub fn Writer.text(mut w: Writer, s: str) fails { Error } {
     if s.len() > w.opts.token_bytes { fail Error { at: w.written, fault: .Limit } }
-    if w.reader.depth() == 0 && skip_space(s, 0) != s.len() {
+    if !w.opts.fragment && w.reader.depth() == 0 && skip_space(s, 0) != s.len() {
         fail Error { at: w.written, fault: .OutsideRoot }
     }
     let encoded = escape(s) catch {
@@ -114,8 +114,8 @@ pub fn Writer.text(mut w: Writer, s: str) fails { Error } {
 /// Write a single reference, including both delimiters.
 pub fn Writer.reference(mut w: Writer, raw: str) fails { Error } {
     if raw.len() > w.opts.token_bytes { fail Error { at: w.written, fault: .Limit } }
-    if w.reader.depth() == 0 { fail Error { at: w.written, fault: .OutsideRoot } }
-    if !raw.starts_with("&") || reference_end(raw, 0, w.written)? != raw.len() {
+    if !w.opts.fragment && w.reader.depth() == 0 { fail Error { at: w.written, fault: .OutsideRoot } }
+    if !raw.starts_with("&") || reference_end(raw, 0, w.written, w.opts.lexical_references, w.opts.name_bytes)? != raw.len() {
         fail Error { at: w.written, fault: .Reference }
     }
     emit(mut w, raw)?

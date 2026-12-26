@@ -52,6 +52,55 @@ can compact the scanner buffer safely.
   line endings are preserved. `trim_start` and `trim_end` independently trim
   XML spaces from each text event, which can change mixed content.
 
+## Inspect an inert document type
+
+```blood
+namespace example
+
+pub fn inspect() -> str fails { ligature.Error } {
+    let opts = ligature.Options { allow_doctype: true, lexical_references: true }
+    let s = "<!DOCTYPE r [<!ENTITY sky 'blue'>]><r>&sky;</r>"
+    let doc = ligature.deserialize(s, opts)?
+    let .Some(first) = doc.event(0) else {
+        fail ligature.Error { at: 0, fault: .InvalidEvent }
+    }
+    return first.raw
+}
+```
+
+`allow_doctype` permits one `Doctype` before the root. The example returns
+`<!DOCTYPE r [<!ENTITY sky 'blue'>]>`. The event stores the declared root
+spelling in `name.qualified` and the text from that name through the byte
+before the closing `>` in `value`. The scanner carries quoted literals,
+comments, processing instructions and bracket depth across pushes. The
+entire declaration must fit the token and unread-buffer limits. Ligature
+checks the envelope and subset boundaries. It does not validate a DTD,
+compare its declared name to the root, open external identifiers, or
+interpret parameter entities or replacement text.
+
+`lexical_references` is independent. It forces split reference events in
+text and preserves an unknown XML name as `GeneralRef`. For `&sky;`,
+`name.qualified` is `sky`, and `raw`, `value` and `doc.text(doc.root())`
+retain `&sky;`. Numeric references must still be legal. Attribute values
+and namespace bindings always use strict resolution. Pass the same options
+to `Writer.new` to replay events. `serialize` uses the document's options.
+
+`Options { fragment: true }` lets a `Reader` or `Writer` process empty input,
+top-level text, CDATA and sibling elements such as `<a/><b/>`. Each element
+must balance and namespace scopes close normally. XML declarations and
+document types are forbidden in fragments. `deserialize` and `decode`
+require a document and reject this option.
+
+### Line endings
+
+Choose `event.normalized(.Xml10)` for CRLF and CR to LF, or
+`event.normalized(.Xml11)` to also map CR followed by NEL, standalone NEL
+and U+2028 to LF. Use the declaration's version or the version required by
+your application. Text and `attribute.normalized(version)` normalize literal
+line endings before reference decoding, so `&#13;` stays a carriage return.
+CDATA, comments and instruction bodies keep entity spellings literal.
+These accessors leave source offsets, `raw` and `value` untouched.
+
 ## Generate XML
 
 ```blood
@@ -107,8 +156,8 @@ The reader checks a single root, literal start/end pairing, comment syntax,
 namespace bindings and duplicate expanded attribute names. XML declarations
 accept `1.0` and `1.1` with optional UTF-8 encoding and `standalone` in that
 order. Both use the scanner's XML 1.0 character repertoire. XML 1.1 restricted
-controls and line-ending normalization are outside this profile. DTDs and
-unknown references fail. No external entity is loaded.
+control references are outside this profile. Document types and unknown
+references fail by default. No external entity is loaded.
 
 `Error` carries a `fault` and zero-based byte offset `at`. A mismatched end
 points to its `<`, an invalid reference to `&`, and an unclosed element to
