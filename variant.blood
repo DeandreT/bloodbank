@@ -68,7 +68,12 @@ pub fn as_tuple(v: Variant, expected: str, arity: u64) -> Vec<RawValue> fails { 
 
 pub fn as_pair<A: std.Json, B: std.Json>(v: Variant, expected: str) -> (A, B) fails { Error } {
     let items = as_tuple(v, expected, 2)?
-    let first = decode<A>(items[0].text)?
-    let second = decode<B>(items[1].text)?
+    // Anchor both errors to the original array, including any whitespace.
+    let src: [u8] = v.payload.text
+    let start = std.json.skip_ws(src, 1)
+    let comma = std.json.skip_ws(src, start + items[0].text.len())
+    let next = std.json.skip_ws(src, comma + 1)
+    let first = decode<A>(items[0].text) catch { e => fail at_start(advance(Position {}, src[0..start]), e) }
+    let second = decode<B>(items[1].text) catch { e => fail at_start(advance(Position {}, src[0..next]), e) }
     (move first, move second)
 }

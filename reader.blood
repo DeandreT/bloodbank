@@ -20,6 +20,7 @@ pub struct Reader {
     priv eof: bool = false,
     priv pos: Position = Position {},
     priv start: Position = Position {},
+    priv frames: u64 = 0,
     priv stopped: bool = false,
 }
 
@@ -72,6 +73,7 @@ pub fn Reader.next_raw<S: Source>(mut r: Reader, mut source: S) -> Option<RawVal
                 r.cursor += consumed
                 let frame = r.framer.value(chunk, span)
                 let value = RawValue.new(frame) catch { e => fail at_start(r.start, e) }
+                r.frames += 1
                 r.stopped = false
                 return .Some(move value)
             },
@@ -88,4 +90,71 @@ pub fn read_next<T: std.Json, S: Source>(mut r: Reader, mut source: S) -> Option
         fail at_start(r.start, e)
     } }
     .Some(move item)
+}
+
+/// A unit tag is a JSON string. A payload tag has exactly one member,
+/// even when that member contains an explicit null.
+pub enum Tagged {
+    Unit(str),
+    Payload(Variant),
+}
+
+@derive(std.Show)
+pub struct TaggedError {
+    pub index: u64,
+    pub path: str,
+    pub detail: Error,
+}
+
+priv fn classify_tag(frame: RawValue) -> Tagged fails { Error } {
+    if frame.text.starts_with("\"") {
+        return .Unit(decode<str>(frame.text)?)
+    }
+    .Payload(variant(frame.text)?)
+}
+
+// The frame has already been checked as a single-member object. Lex its
+// original key so that escapes and indentation count toward the location.
+priv fn payload_start(start: Position, bytes: [u8]) -> Position {
+    let at: u64 = 0
+    for _ in 0..3 { let _ = std.json.lex(bytes, mut at) }
+    let first = std.json.skip_ws(bytes, at)
+    advance(start, bytes[0..first])
+}
+
+/// Pull one external tag and call convert once. Return .None on EOF or
+/// after failure. Callback errors are relative to the payload or unit string.
+pub fn read_tagged<T, S: Source>(
+    mut r: Reader, mut source: S, convert: Tagged -> Result<T, Error>,
+) -> Option<T> fails { ReadError, TaggedError } {
+    let index = r.frames
+    let next = r.next_raw(mut source) catch {
+        Error { kind, offset, line, column, message, field } => {
+            let detail = Error { kind, offset, line, column, message, field }
+            fail TaggedError { index, path: "", detail: move detail }
+        },
+        _ => ?,
+    }
+    let .Some(frame) = next else { return .None }
+    r.stopped = true
+    let tag = classify_tag(frame) catch { e => {
+        fail TaggedError { index, path: "", detail: at_start(r.start, e) }
+    } }
+    let result = convert(tag)
+    match move result {
+        .Ok(item) => {
+            r.stopped = false
+            .Some(move item)
+        },
+        .Err(e) => {
+            let path = ""
+            let start = r.start
+            if tag is .Payload(v) {
+                path.push("/")
+                path.push(v.name.replace("~", "~0").replace("/", "~1"))
+                start = payload_start(r.start, frame.text)
+            }
+            fail TaggedError { index, path: move path, detail: at_start(start, e) }
+        },
+    }
 }

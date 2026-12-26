@@ -77,7 +77,8 @@ pub fn location(bytes: [u8]) -> (u64, str) fails { citrate.Error } {
 takes a slice of checked values. `as_tuple` returns checked items.
 These helpers require exactly one member. Typed decoders see the original
 payload, so alias collisions and repeated known fields remain detectable.
-Payload errors use positions relative to that payload or tuple item.
+Payload errors use positions relative to that payload. `as_pair` includes
+the array prefix and any whitespace preceding the failed item.
 Use the declared variant name to distinguish an array-valued newtype
 from a tuple. Unit variants can use ordinary JSON strings.
 
@@ -211,6 +212,50 @@ input, excluding unread bytes. `ReadError.consumed` includes whitespace
 and any partial frame before a failed read. `next_raw(mut source)` permits
 the configured depth; `read_next` additionally applies typed limits.
 EOF and calls following a failure yield `.None`.
+
+### Read a sequence of externally tagged values
+
+`read_tagged` pulls one frame and calls a converter for either a JSON
+string (`.Unit`) or a single-member object (`.Payload`). For example,
+`"Pause" {"Level":3}` yields two different commands:
+
+```blood
+@derive(Copy)
+pub enum Control { Pause, Level(u64) }
+
+pub fn control(tag: citrate.Tagged) -> Control fails { citrate.Error } {
+    match tag {
+        .Unit(name) => {
+            if name == "Pause" { return .Pause }
+            fail citrate.Error {
+                kind: .Data, offset: 0, line: 1, column: 1,
+                message: "unexpected control name",
+            }
+        },
+        .Payload(v) => .Level(citrate.as_newtype<u64>(v, "Level")?),
+    }
+}
+
+pub fn next_control<S: citrate.Source>(mut reader: citrate.Reader, mut source: S)
+    -> Option<Control> fails { citrate.ReadError, citrate.TaggedError } {
+    citrate.read_tagged<Control, S>(mut reader, mut source) { tag => try control(tag) }?
+}
+```
+
+`v.payload` retains the original checked JSON, including repeated keys
+and interior whitespace. `{"Pause":null}` is a payload object. The
+converter returns an owned result; clone the payload to keep it. No list
+of earlier frames is retained. Use one `Reader` throughout the sequence.
+
+`TaggedError.index` counts complete preceding frames from zero, including
+any read with `next_raw` or `read_next`. `path` is an escaped JSON Pointer
+to the payload, or the empty root pointer for a unit or envelope failure.
+`detail` carries stream-wide byte offset, line and byte column. Return
+converter errors relative to the payload or unit string. A bad tuple
+arity points at the opening bracket. Source failures use `ReadError`.
+Any failure exhausts the reader, including when it has read ahead.
+The configured framing budget and the standard 128-level typed limit
+both apply to externally tagged objects.
 
 `format_to` first validates a complete byte slice, then writes tokens
 and indentation incrementally. It preserves key order, repeats and

@@ -261,3 +261,111 @@ test "reader raw depth budget and typed limits are separate" {
     assert item.is_some()
     if item is .Some(value) { assert value.get() == text }
 }
+
+@derive(Copy, std.Eq)
+priv enum Command {
+    Stop,
+    Set(u64),
+    Move(u64, u64),
+}
+
+priv fn command(tag: Tagged) -> Command fails { Error } {
+    match tag {
+        .Unit(name) => {
+            if name != "Stop" { fail shape_error("unknown command") }
+            .Stop
+        },
+        .Payload(v) => {
+            if v.name == "Set" { return .Set(as_newtype<u64>(v, "Set")?) }
+            let (x, y) = as_pair<u64, u64>(v, "Move")?
+            .Move(x, y)
+        },
+    }
+}
+
+priv fn next_command(mut reader: Reader, mut source: Chunks) -> Option<Command> fails { ReadError, TaggedError } {
+    read_tagged<Command, Chunks>(mut reader, mut source) { tag => try command(tag) }?
+}
+
+priv fn rejected_command(mut reader: Reader, mut source: Chunks) -> TaggedError fails { ReadError, NotFound } {
+    let _ = next_command(mut reader, mut source) catch {
+        TaggedError { index, path, detail } => return TaggedError { index, path, detail },
+        _ => ?,
+    }
+    fail NotFound {}
+}
+
+test "mixed tags stop at the fourth frame for single bytes and one read" {
+    let widths: Vec<u64> = [1, 4096]
+    for width in widths {
+        let text = "\"Stop\" {\"Set\":3} {\"Move\":[1,2]} {\"Move\":[1]}"
+        let source = Chunks { data: text.clone(), width }
+        let reader = Reader.new(16, 4)
+        let first = next_command(mut reader, mut source)?
+        assert first == .Some(.Stop)
+        assert reader.offset() == 6
+        if width == 1 { assert source.at == 6 } else { assert source.at == text.len() }
+        assert next_command(mut reader, mut source)? == .Some(.Set(3))
+        assert next_command(mut reader, mut source)? == .Some(.Move(1, 2))
+        let failure = rejected_command(mut reader, mut source)?
+        assert failure.index == 3 && failure.path == "/Move"
+        assert failure.detail.kind == .Data
+        assert failure.detail.offset == text.len() - 4
+        assert failure.detail.line == 1 && failure.detail.column == text.len() - 3
+        assert reader.offset() == text.len()
+        source.broken = true
+        assert next_command(mut reader, mut source)?.is_none()
+        assert reader.offset() == text.len()
+    }
+}
+
+test "tagged callbacks retain exact payloads and distinguish unit and null" {
+    let inner = "{ \"z\":1.200e+3, \"z\":\"\\u0062\" }"
+    let source = Chunks { data: "{\"Box\":$inner}\"Box\"{\"Box\":null}", width: 1 }
+    let reader = Reader.new(64, 8)
+    let stored = read_tagged<Tagged, Chunks>(mut reader, mut source) { tag => .Ok(tag.clone()) }?
+    let unit = read_tagged<Tagged, Chunks>(mut reader, mut source) { tag => .Ok(tag.clone()) }?
+    let payload = read_tagged<Tagged, Chunks>(mut reader, mut source) { tag => .Ok(tag.clone()) }?
+    let .Some(.Unit(name)) = unit else { fail NotFound {} }
+    assert name == "Box"
+    let .Some(.Payload(v)) = payload else { fail NotFound {} }
+    assert v.name == "Box" && v.payload.get() == "null"
+    let .Some(.Payload(original)) = stored else { fail NotFound {} }
+    assert original.payload.get() == inner
+    assert reader.next_raw(mut source)?.is_none()
+}
+
+test "tagged data errors locate escaped names and multiline pair elements" {
+    let source = Chunks { data: " \n{\"a~\\/b\":\n  []} \"Stop\"", width: 64 }
+    let reader = Reader.new(64, 8)
+    let error = rejected_command(mut reader, mut source)?
+    assert error.index == 0 && error.path == "/a~0~1b"
+    assert error.detail.line == 3 && error.detail.column == 3
+    assert next_command(mut reader, mut source)?.is_none()
+    let split = Chunks { data: "\"Stop\"\n {\"Move\":[1,\n  false]}", width: 1 }
+    let other = Reader.new(64, 8)
+    assert next_command(mut other, mut split)? == .Some(.Stop)
+    let wrong = rejected_command(mut other, mut split)?
+    assert wrong.index == 1 && wrong.path == "/Move"
+    assert wrong.detail.kind == .Data
+    assert wrong.detail.line == 3 && wrong.detail.column == 3
+}
+
+test "envelope and framing failures carry a root path and never dispatch" {
+    let invalid: Vec<str> = ["{}", "[]", "null", "{\"Set\":1,\"Set\":2}"]
+    for text in invalid {
+        let source = Chunks { data: text.clone(), width: 1 }
+        let reader = Reader.new(64, 8)
+        let failure = rejected_command(mut reader, mut source)?
+        assert failure.path.is_empty() && failure.detail.kind == .Data
+        assert failure.index == 0
+        assert next_command(mut reader, mut source)?.is_none()
+    }
+    let source = Chunks { data: "\"Stop\"\n{\"Set\":1234}", width: 1 }
+    let reader = Reader.new(8, 4)
+    assert next_command(mut reader, mut source)? == .Some(.Stop)
+    let limited = rejected_command(mut reader, mut source)?
+    assert limited.detail.kind == .Limit && limited.detail.offset == 15
+    assert limited.index == 1 && limited.path.is_empty()
+    assert next_command(mut reader, mut source)?.is_none()
+}
