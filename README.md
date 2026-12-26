@@ -33,8 +33,10 @@ separate operation:
 
 - `None` means only the published name remains.
 - `Some(error)` means publication succeeded and source removal failed.
-  The owner still tracks the source. Close it to retry cleanup. Do not
-  retry publication. A process exit between operations can leave both names.
+  `path()` still names the source. Both `persist` and `persist_new` now
+  reject a second publication with `Invalid`. Close retries only the source
+  removal, even with `cleanup: false`. `keep` transfers responsibility for
+  that name to the caller. A process exit between operations can leave both names.
 
 ## Scope a workspace
 
@@ -62,6 +64,33 @@ must be a single component without NUL, slash, backslash or colon.
 `file_mode` and `dir_mode` default to decimal 384 and 448 (0600 and 0700
 before the process mask). Host ACLs and filesystem rules still apply.
 
+Set `cleanup: false` to retain unpublished named files and directories when
+their owners close. The file descriptor still closes. Save `path()` before
+closing if you need the name afterward. `anonymous_in` and `File.into_fd`
+always attempt to unlink a temporary name.
+
+```blood
+pub fn journal(parent: str) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let options = styptic.Options { prefix: "events-", append: true }
+    let file = options.named_in(parent)?
+    {
+        errdefer { let _ = styptic.File.close_quiet(move file) }
+        file.write_all("started\n")?
+        file.write_all("finished\n")?
+    }
+    let (path, fd) = styptic.File.keep(move file)
+    std.sys.Fs.close(move fd)?
+    path
+}
+```
+
+`append: true` directs `File.write_all` to `File.append_all`. Each call
+opens and checks a separate append-mode descriptor, writes at EOF and
+closes it. The primary descriptor keeps its offset. This requires a stable,
+writable name. Raw handles from `reopen`, `keep`, `into_fd` and `into_parts`
+retain normal read/write behavior. Anonymous creation rejects `append: true`.
+
 `Directory.close` removes descendants, including links without following
 them. `Directory.keep` returns the path and transfers cleanup to the caller.
 `File.keep` returns the path and an owned descriptor. `File.into_parts`
@@ -88,8 +117,7 @@ pub fn stage(parent: str, mut cleanup: Option<std.sys.IoError>)
 }
 ```
 
-Cleanup checks file
-identity, but another process can change a path between operations.
+Cleanup checks file identity, but another process can change a path between operations.
 Use a provider with stable file IDs. Avoid directories subject to outside
 cleanup while working by name. A trap or abrupt termination skips deferred
 cleanup. Anonymous creation briefly has a name; once unlinked, its storage
@@ -118,3 +146,27 @@ change. The first write or `set_len` beyond the limit rolls to an anonymous
 file. `roll()` forces this transition. A failed roll preserves memory and
 cursor position. `read` appends to the output buffer, `seek` uses an
 absolute byte offset, and truncation leaves the cursor unchanged.
+
+`seek_relative(delta)` and `seek_end(delta)` accept signed byte offsets.
+A position before zero or above `std.sys.MAX_FILE_LEN` fails with `Invalid`
+and leaves the cursor unchanged. `append_all` writes at EOF regardless of
+the cursor, restoring the prior position if the write fails.
+
+`Spool.into_storage` consumes the spool without copying its contents.
+`Memory` owns the bytes and `Disk` transfers an anonymous descriptor that
+the caller must close. Both carry the logical position. Disk I/O uses
+positional operations, so pass `position` explicitly to `read_at` or `write_at`.
+
+```blood
+pub fn length(move spool: styptic.Spool) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let storage = styptic.Spool.into_storage(move spool)
+    match move storage {
+        .Memory { bytes, .. } => bytes.len(),
+        .Disk { fd, .. } => {
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.size(fd)?
+        },
+    }
+}
+```

@@ -29,6 +29,10 @@ test "two exclusive names honor affixes inside a private host directory" {
             assert name.starts_with(root.join("frame-")?)
             assert name.ends_with(".bin")
             assert name.len() == root.join("frame-.bin")?.len() + 14
+            if !(std.os.target() is .Windows) {
+                let st = std.sys.Fs.stat(name)?
+                assert (st.mode & 63) == 0
+            }
         }
         a.write_all("packet")?
         let dest = root.join("saved")?
@@ -269,5 +273,54 @@ test "path cleanup reports substitution and accepts an already removed name" {
                 assert std.sys.Fs.read_text("/lab/replaced")? == "new"
             }
         }
+    }
+}
+
+test "named append follows existing content and refuses a replaced path" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let o = Options { prefix: "log", random_chars: 0, append: true }
+        let f = o.named_in("/lab")?
+        defer { let _ = File.close_quiet(move f) }
+        let other = f.reopen()?
+        defer std.sys.Fs.close_quiet(move other)
+        std.sys.Fs.write_all(other, "start")?
+        f.write_all("-one")?
+        let _ = std.sys.Fs.write_at(other, 0, "S")?
+        f.write_all("-two")?
+        assert std.sys.Fs.read_text(f.path())? == "Start-one-two"
+        f.persist("/lab/ready")?
+        f.append_all("!")?
+        assert std.sys.Fs.read_text("/lab/ready")? == "Start-one-two!"
+        std.sys.Fs.remove("/lab/ready")?
+        std.sys.write_text("/lab/ready", "unrelated")?
+        let refused = try f.write_all("x")
+        assert refused is .Err(std.sys.IoError { kind: .Denied, .. })
+        assert std.sys.Fs.read_text("/lab/ready")? == "unrelated"
+    }
+}
+
+test "a private environment root and cleanup policy apply to named resources only" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/private")?
+        std.sys.Env.TestControl.set("TMPDIR", "/private")
+        std.sys.Env.TestControl.set("TEMP", "/private")
+        let opts = Options { prefix: "retained", random_chars: 0, cleanup: false }
+        let d = opts.directory()?
+        let root = d.path()
+        Directory.close(move d)?
+        assert root == "/private/retained"
+        {
+            let f = opts.named_in(root)?
+            defer { let _ = File.close_quiet(move f) }
+            f.write_all("keep")?
+        }
+        assert std.sys.Fs.read_text("/private/retained/retained")? == "keep"
+        let scratch = Options { prefix: "brief", random_chars: 0, cleanup: false }
+        let fd = scratch.anonymous()?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert !std.sys.Fs.exists("/private/brief")?
+        assert std.sys.Fs.list("/private")?.len() == 1
+        std.sys.Fs.remove_tree(root)?
     }
 }

@@ -75,3 +75,87 @@ test "quiet close reports success for memory and disk storage" {
         assert std.sys.Fs.list("/work")?.is_empty()
     }
 }
+
+priv fn extracted(payload: str) -> Storage
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let s = Spool.new_in("/work", 4)
+    errdefer { let _ = Spool.close_quiet(move s) }
+    s.write_all(payload)?
+    s.seek_end(-2)?
+    Spool.into_storage(move s)
+}
+
+test "consuming the spool at its limit yields memory and the logical position" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/work")?
+        let data = extracted("abcd")?
+        match move data {
+            .Memory { bytes, position } => {
+                assert bytes.to_str()? == "abcd"
+                assert position == 2
+            },
+            .Disk { fd, .. } => {
+                std.sys.Fs.close(move fd)?
+                assert false
+            },
+        }
+    }
+}
+
+test "consuming one byte beyond the limit transfers the live anonymous file" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/work")?
+        let data = extracted("abcde")?
+        match move data {
+            .Memory { .. } => { assert false },
+            .Disk { fd, position } => {
+                defer std.sys.Fs.close_quiet(move fd)
+                assert position == 3
+                assert std.sys.Fs.read_exact_at(fd, 0, 5)? == std.bytes.of_str("abcde")
+                assert std.sys.Fs.read_exact_at(fd, position, 2)? == std.bytes.of_str("de")
+                assert std.sys.Fs.list("/work")?.is_empty()
+            },
+        }
+    }
+}
+
+test "relative seek bounds and append work on either side of rollover" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/work")?
+        for limit in [0u64, 4u64, 16u64] {
+            let s = Spool.new_in("/work", limit)
+            defer { let _ = Spool.close_quiet(move s) }
+            s.write_all("abcd")?
+            s.seek_relative(-3)?
+            assert s.position() == 1
+            assert (try s.seek_relative(-2)).is_err()
+            assert (try s.seek_relative(std.i64.MIN)).is_err()
+            assert (try s.seek_relative(std.i64.MAX)).is_err()
+            assert (try s.seek_end(-5)).is_err()
+            assert s.position() == 1
+            s.append_all("e")?
+            assert s.position() == 5
+            s.seek_end(-5)?
+            s.seek_relative(1)?
+            let out = std.bytes.Bytes.new()
+            assert s.read(9, mut out)? == 4
+            assert out.to_str()? == "bcde"
+            s.seek(std.sys.MAX_FILE_LEN)?
+            assert (try s.seek_relative(1)).is_err()
+            assert s.position() == std.sys.MAX_FILE_LEN
+        }
+    }
+}
+
+test "failed append restores a cursor away from EOF" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let s = Spool.new_in("/absent", 3)
+        defer { let _ = Spool.close_quiet(move s) }
+        s.write_all("abc")?
+        s.seek(1)?
+        assert (try s.append_all("d")).is_err()
+        assert s.position() == 1
+        assert s.len()? == 3
+        assert !s.rolled()
+    }
+}

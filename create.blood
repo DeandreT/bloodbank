@@ -7,6 +7,10 @@ pub struct Options {
     pub random_chars: u64 = 6,
     pub file_mode: u32 = 384,
     pub dir_mode: u32 = 448,
+    /// Append each named File.write_all call at the current end of the file.
+    pub append: bool = false,
+    /// Remove unpublished names and directory trees on close.
+    pub cleanup: bool = true,
 }
 
 priv fn root_of(parent: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -57,7 +61,7 @@ pub fn Options.directory_in(o: Options, parent: str) -> Directory
             std.sys.IoError { kind: .Exists, .. } => false,
             e => fail e,
         }
-        if made { return own_directory(name)? }
+        if made { return own_directory(name, o.cleanup)? }
     }
     fail std.sys.io(.Exists, root)
 }
@@ -70,7 +74,7 @@ pub fn Options.named_in(o: Options, parent: str) -> File
         let path = std.path.OsPath.from_str(name)
         let opened = try std.sys.Fs.open_mode_os(path, .ReadWriteCreateNew, o.file_mode)
         match move opened {
-            .Ok(fd) => return own_file(name, move fd)?,
+            .Ok(fd) => return own_file(name, move fd, o)?,
             .Err(e) => if !(e.kind is .Exists) { fail e },
         }
     }
@@ -80,6 +84,7 @@ pub fn Options.named_in(o: Options, parent: str) -> File
 /// Remove the directory entry before returning the open descriptor.
 pub fn Options.anonymous_in(o: Options, parent: str) -> std.os.Fd
     needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if o.append { fail std.sys.io(.Invalid, parent) }
     let file = o.named_in(parent)?
     File.into_fd(move file)?
 }
