@@ -117,6 +117,15 @@ For bytes, `reader` adapts a chunk stream to bounded reads. `write_all` keeps it
 
 See the sibling `*_tests.blood` files for controlled delays, interrupted flushes, partial byte transfers and task providers.
 
+## Verification
+
+Run the stream, future, I/O and sink fixtures natively. Run the scoped task fixtures on VM fibers for deterministic scheduling.
+
+```sh
+blood test future_tests.blood io_tests.blood sink_tests.blood stream_tests.blood --engine native
+blood test --engine vm tasks_tests.blood
+```
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

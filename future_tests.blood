@@ -1,5 +1,6 @@
 namespace graft
 
+// Each delay owns its remaining pending polls.
 priv struct Delay {
     priv wait: u64,
     priv value: u64,
@@ -20,6 +21,7 @@ priv fn delayed(value: u64, wait: u64) -> Future<Delay, u64> {
     lazy(Delay { value, wait })
 }
 
+@derive(Copy)
 priv struct Later {}
 
 impl Continuation<u64, Delay, u64> for Later {
@@ -28,6 +30,7 @@ impl Continuation<u64, Delay, u64> for Later {
     }
 }
 
+// The admission cursor must advance once per job.
 priv struct Schedule { priv index: u64 }
 
 impl Source<Future<Delay, u64>> for Schedule {

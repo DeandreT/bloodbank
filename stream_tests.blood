@@ -1,5 +1,6 @@
 namespace graft
 
+@derive(Copy)
 priv struct Double {}
 
 impl Transform<u64, u64> for Double {
@@ -8,6 +9,7 @@ impl Transform<u64, u64> for Double {
 
 priv fn even(x: u64) -> bool { x % 2 == 0 }
 
+@derive(Copy)
 priv struct Increment {}
 
 impl TryTransform<u64, u64> for Increment {
@@ -17,6 +19,7 @@ impl TryTransform<u64, u64> for Increment {
     }
 }
 
+// One cursor owns the alternation between pending and ready.
 priv struct Intermittent { priv i: u64 = 0 }
 
 impl Source<u64> for Intermittent {
@@ -111,18 +114,21 @@ test "filter and collection both yield after bounded work" {
     assert out.len() == 65
 }
 
+@derive(Copy)
 priv struct Prefix {}
 
 impl Transform<str, str> for Prefix {
     fn apply(mut op: Self, move value: str) -> str { "fruit: $value" }
 }
 
+@derive(Copy)
 priv struct Annotate {}
 
 impl TryTransform<str, str> for Annotate {
     fn try_apply(mut op: Self, move value: str) -> str fails { Error } { "[$value]" }
 }
 
+// Moving this source must preserve its progress past the initial pending poll.
 priv struct TextSource { priv position: u64 }
 
 impl Source<str> for TextSource {

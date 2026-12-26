@@ -9,7 +9,7 @@ pub enum Error {
     Rejected { code: u64 },
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum Poll<T> {
     Pending,
     Item { value: T },
@@ -21,6 +21,7 @@ pub trait Source<T> {
     fn pull(mut s: Self) -> Poll<T> from {} fails { Error };
 }
 
+/// Moving the cursor transfers its position, remaining demand and end state together.
 pub struct Stream<S, T> {
     priv source: S,
     priv ended: bool = false,

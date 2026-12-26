@@ -121,7 +121,7 @@ pub fn Future.then<S: Source<T>, T, C: Continuation<T, R, U>, R: Source<U>, U>(
     next.first()
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum Winner<T> { Left { value: T }, Right { value: T } }
 
 /// Prefer the left on ties. Both handles stay with the caller.
