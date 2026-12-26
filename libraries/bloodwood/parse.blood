@@ -1,0 +1,389 @@
+namespace bloodwood
+
+@derive(Eq, Show)
+pub struct Options {
+    pub allow_dtd: bool = false
+    pub max_bytes: u64 = 33_554_432
+    pub max_nodes: u64 = 500_000
+    pub max_depth: u64 = 512
+    pub max_attributes: u64 = 512
+    pub max_entities: u64 = 256
+    pub max_references: u64 = 100_000
+    pub max_expansion_bytes: u64 = 4_194_304
+    pub max_namespace_bytes: u64 = 16_777_216
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    Syntax
+    Declaration
+    DtdDenied
+    UnsupportedDtd
+    BadReference
+    BadName
+    BadNamespace
+    DuplicateAttribute
+    UnexpectedText
+    MissingRoot
+    MultipleRoots
+    MismatchedClose
+    Unclosed
+    Limit
+}
+
+@derive(Copy, Eq, Show)
+pub struct Error {
+    pub fault: Fault
+    pub span: Span
+    pub position: Position
+}
+
+priv fn problem(s: str, fault: Fault, start: u64, end: u64) -> Error {
+    Error { fault, span: Span { start, end }, position: locate(s, start) }
+}
+
+priv struct Builder {
+    priv options: Options
+    priv xml_uri: str
+    priv nodes: Vec<Node> = []
+    priv current: u64 = 0
+    priv depth: u64 = 0
+    priv element: u64 = 0
+    priv doctype: str = ""
+    priv entities: Map<str, Replacement>
+    priv catalog: Vec<EntityText>
+    priv references: u64 = 0
+    priv expanded: u64 = 0
+    priv uri_bytes: u64 = 0
+}
+
+pub fn parse(source: str) -> Document fails { Error } {
+    parse_with(source, Options {})?
+}
+
+pub fn parse_with(source: str, options: Options) -> Document fails { Error } {
+    parse_with_entities(source, options, [])?
+}
+
+/// Resolve only exact SYSTEM identifiers in the supplied text catalog.
+pub fn parse_with_entities(source: str, options: Options, catalog: Vec<EntityText>) -> Document fails { Error } {
+    let size = source.len()
+    if size > options.max_bytes || options.max_nodes == 0 {
+        fail problem(source, .Limit, 0, size)
+    }
+    check_catalog(source, options, catalog)?
+    let b = Builder {
+        options: options.clone()
+        xml_uri: XML_URI.clone()
+        entities: Map.new()
+        catalog: catalog.clone()
+    }
+    b.nodes.push(new_node(0, .Root, Span { start: 0, end: size }))
+    scan(mut b, source, Span { start: 0, end: size }, 0)?
+    if b.element == 0 { fail problem(source, .MissingRoot, size, size) }
+    let count = b.nodes.len()
+    finish_node(mut b.nodes[0], size, count)
+    let element = b.element
+    document(source, move b.nodes, element, move b.xml_uri)
+}
+
+priv fn step(mut scanner: xml.Scanner, s: str, base: u64) -> xml.Step fails { Error } {
+    try {
+        scanner.next()?
+    } catch {
+        xml.Error.Malformed { at, .. } => fail syntax_error(s, base + at),
+        xml.Error.Truncated { at } => fail problem(s, .Unclosed, base + at, base + at),
+        xml.Error.TooLarge { at, .. } => fail problem(s, .Limit, base + at, base + at),
+        xml.Error.TooManyAttributes { at, .. } => fail problem(s, .Limit, base + at, base + at),
+        xml.Error.WrongState { at } => fail problem(s, .Syntax, base + at, base + at),
+    }
+}
+
+priv fn syntax_error(s: str, offset: u64) -> Error {
+    let start = s.floor_char_boundary(offset)
+    let end = start
+    if start < s.len() { end += std.text.decode_char(s, start).len }
+    problem(s, .Syntax, start, end)
+}
+
+// Each entity is scanned as an independently balanced fragment. Source spans
+// inside replacement markup refer to its declaration in the original input.
+priv fn scan(mut b: Builder, s: str, fragment: Span, nesting: u64) fails { Error } {
+    let base = fragment.start
+    let floor = b.current
+    let scanner = xml.Scanner.with_options(xml.Options {
+        max_token_bytes: b.options.max_bytes
+        max_attributes: b.options.max_attributes
+        reject_duplicate_attrs: false
+    })
+    scanner.push(s[base..fragment.end])
+    scanner.finish()
+    loop {
+        let t = match step(mut scanner, s, base)? {
+            .Token { token } => token,
+            .Eof => break,
+            .NeedMore => fail problem(s, .Unclosed, base + scanner.offset(), fragment.end),
+        }
+        let start = base + t.start
+        let end = base + t.end
+        let span = Span { start, end }
+        let name = s[base + t.name_start..base + t.name_end]
+        let body = Span { start: base + t.body_start, end: base + t.body_end }
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                if b.current == 0 {
+                    if b.element != 0 { fail problem(s, .MultipleRoots, start, end) }
+                    if !b.doctype.is_empty() && name != b.doctype {
+                        fail problem(s, .Declaration, start, end)
+                    }
+                    b.element = b.nodes.len()
+                }
+                if b.depth >= b.options.max_depth { fail problem(s, .Limit, start, end) }
+                let id = append(mut b, s, .Element, span, "")?
+                open_tag(mut b, s, base, t, id)?
+                if t.kind is .StartTag {
+                    b.current = id
+                    b.depth += 1
+                }
+            },
+            .EndTag => {
+                let id = b.current
+                if id == floor || !matches_close(b.nodes[id].name, name) {
+                    fail problem(s, .MismatchedClose, start, end)
+                }
+                let count = b.nodes.len()
+                finish_node(mut b.nodes[id], end, count)
+                b.current = b.nodes[id].parent ?? 0
+                b.depth -= 1
+            },
+            .Text => {
+                if b.current == 0 {
+                    let at: u64 = if start == 0 && has_bom(s) { 3 } else { start }
+                    let bad = skip_space(s, at, end)
+                    if bad < end { fail problem(s, .UnexpectedText, bad, end) }
+                } else {
+                    let _ = expand(mut b, s, body, false, nesting)?
+                }
+            },
+            .Cdata => {
+                if b.current == 0 { fail problem(s, .UnexpectedText, start, end) }
+                let raw = s[body.start..body.end].clone()
+                add_text(mut b, s, span, normalize(raw, false))?
+            },
+            .Comment => {
+                let raw = s[body.start..body.end].clone()
+                let _ = append(mut b, s, .Comment, span, normalize(raw, false))?
+            },
+            .Pi => {
+                if std.text.eq_ignore_ascii_case(name, "xml") {
+                    if name != "xml" || !(start == 0 || (start == 3 && has_bom(s))) || !valid_declaration(s, body) {
+                        fail problem(s, .Declaration, start, end)
+                    }
+                } else {
+                    if name.contains(":") { fail problem(s, .BadName, start, end) }
+                    let data = skip_space(s, body.start, body.end)
+                    let raw = s[data..body.end].clone()
+                    let id = append(mut b, s, .Pi, span, normalize(raw, false))?
+                    b.nodes[id].name.local = name.clone()
+                    b.nodes[id].has_pi_data = body.start < body.end
+                }
+            },
+            .Declaration => {
+                if name != "DOCTYPE" || b.element != 0 || !b.doctype.is_empty() {
+                    fail problem(s, .Declaration, start, end)
+                }
+                if !b.options.allow_dtd { fail problem(s, .DtdDenied, start, end) }
+                b.doctype = read_subset(s, base + t.name_end, end - 1, b.options.max_entities, b.catalog, mut b.entities)?
+            },
+        }
+    }
+    if b.current != floor { fail problem(s, .Unclosed, b.nodes[b.current].span.start, fragment.end) }
+}
+
+priv fn matches_close(name: Name, closing: str) -> bool {
+    if name.prefix.is_empty() { return closing == name.local }
+    let size = name.prefix.len()
+    closing.len() == size + 1 + name.local.len() && closing.starts_with(name.prefix)
+        && closing.byte(size) == ':' && closing.ends_with(name.local)
+}
+
+priv fn append(mut b: Builder, s: str, kind: Kind, span: Span, move value: str) -> u64 fails { Error } {
+    let id = b.nodes.len()
+    if id >= b.options.max_nodes { fail problem(s, .Limit, span.start, span.end) }
+    let parent = b.current
+    let n = new_node(id, kind, span)
+    n.value = move value
+    n.parent = .Some(parent)
+    n.previous = b.nodes[parent].last
+    if n.previous is .Some(prev) {
+        b.nodes[prev].next = .Some(id)
+    } else {
+        b.nodes[parent].first = .Some(id)
+    }
+    b.nodes[parent].last = .Some(id)
+    b.nodes.push(move n)
+    id
+}
+
+priv fn add_text(mut b: Builder, s: str, span: Span, value: str) fails { Error } {
+    if value.is_empty() { return }
+    if b.nodes[b.current].last is .Some(i) && b.nodes[i].kind is .Text {
+        b.nodes[i].value.push(value)
+        if span.start < b.nodes[i].span.start { b.nodes[i].span.start = span.start }
+        if span.end > b.nodes[i].span.end { b.nodes[i].span.end = span.end }
+        return
+    }
+    let _ = append(mut b, s, .Text, span, value.clone())?
+}
+
+priv fn open_tag(mut b: Builder, s: str, base: u64, t: xml.Token, id: u64) fails { Error } {
+    let chunk = s[base..s.len()]
+    let it = t.attrs(chunk)
+    let plain: Vec<xml.Attribute> = []
+    let count: u64 = 0
+    while it.next(chunk) is .Some(a) {
+        count += 1
+        let start = base + a.name_start
+        let end = base + a.name_end
+        let key = s[start..end]
+        if key != "xmlns" && !key.starts_with("xmlns:") {
+            plain.push(a)
+            continue
+        }
+        check_name(s, start, base + a.local_start, end)?
+        let prefix = if key == "xmlns" { "" } else { s[base + a.local_start..end].clone() }
+        let value = Span { start: base + a.value_start, end: base + a.value_end }
+        let uri = expand(mut b, s, value, true, 0)?
+        if prefix == "xmlns" || uri == XMLNS_URI || (prefix == "xml") != (uri == XML_URI) || (!prefix.is_empty() && uri.is_empty()) {
+            fail problem(s, .BadNamespace, start, value.end)
+        }
+        for binding in b.nodes[id].declarations {
+            if binding.prefix == prefix { fail problem(s, .DuplicateAttribute, start, end) }
+        }
+        b.nodes[id].declarations.push(Binding { prefix: move prefix, uri: move uri })
+    }
+    if count != t.attr_count { fail problem(s, .Syntax, base + t.start, base + t.end) }
+    let tag = expanded_name(mut b, s, id, base + t.name_start, base + t.local_start, base + t.name_end, false)?
+    b.nodes[id].name = move tag
+    for a in plain {
+        let start = base + a.name_start
+        let end = base + a.name_end
+        let name = expanded_name(mut b, s, id, start, base + a.local_start, end, true)?
+        if b.nodes[id].attribute_node(name.uri, name.local).is_some() {
+            fail problem(s, .DuplicateAttribute, start, end)
+        }
+        let value_span = Span { start: base + a.value_start, end: base + a.value_end }
+        let value = expand(mut b, s, value_span, true, 0)?
+        b.nodes[id].attributes.push(Attribute {
+            name: move name
+            value: move value
+            span: Span { start, end: value_span.end + 1 }
+            name_span: Span { start, end }
+            value_span
+        })
+    }
+}
+
+// The scanner checks XML Name. Namespaces additionally require two NCNames
+// around a single colon, so a continuation character cannot start the local part.
+priv fn check_name(s: str, start: u64, local: u64, end: u64) fails { Error } {
+    if local == start { return }
+    if local <= start + 1 || local == end || s[start..local - 1].contains(":") {
+        fail problem(s, .BadName, start, end)
+    }
+    let c = s.byte(local)
+    if c == '.' || c == '-' || (c >= '0' && c <= '9') { fail problem(s, .BadName, start, end) }
+    if c >= 128 {
+        for cp in s[local..end].chars() {
+            if cp == 0xB7 || (cp >= 0x300 && cp <= 0x36F) || (cp >= 0x203F && cp <= 0x2040) {
+                fail problem(s, .BadName, start, end)
+            }
+            break
+        }
+    }
+}
+
+priv fn expanded_name(mut b: Builder, s: str, id: u64, start: u64, local: u64, end: u64, attr: bool) -> Name fails { Error } {
+    check_name(s, start, local, end)?
+    let prefix = if local == start { "" } else { s[start..local - 1].clone() }
+    let uri = ""
+    if !attr || !prefix.is_empty() {
+        if resolve(b.nodes, id, prefix, b.xml_uri) is .Some(found) {
+            if found.len() > b.options.max_namespace_bytes - b.uri_bytes {
+                fail problem(s, .Limit, start, end)
+            }
+            b.uri_bytes += found.len()
+            uri = found.to_owned()
+        } else if !prefix.is_empty() {
+            fail problem(s, .BadNamespace, start, end)
+        }
+    }
+    Name { prefix: move prefix, local: s[local..end].clone(), uri: move uri }
+}
+
+priv fn normalize(raw: str, attr: bool) -> str {
+    let text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    if attr { text.replace("\t", " ").replace("\n", " ") } else { text }
+}
+
+// Attribute expansion returns a string. Content expansion emits text and
+// balanced fragments directly, so adjacent literal and decoded runs coalesce.
+priv fn expand(mut b: Builder, s: str, fragment: Span, attr: bool, nesting: u64) -> str fails { Error } {
+    let at = fragment.start
+    let end = fragment.end
+    let result = ""
+    while at < end {
+        let start = at
+        while at < end && s.byte(at) != '&' { at += 1 }
+        if start < at {
+            let raw = s[start..at].clone()
+            if attr && raw.contains("<") { fail problem(s, .BadReference, start, at) }
+            let text = normalize(raw, attr)
+            if attr { result.push(text) }
+            else { add_text(mut b, s, Span { start, end: at }, text)? }
+        }
+        if at == end { break }
+        let amp = at
+        at += 1
+        while at < end && s.byte(at) != ';' { at += 1 }
+        if at == end || at == amp + 1 { fail problem(s, .BadReference, amp, at) }
+        let key = s[amp + 1..at]
+        at += 1
+        if b.references >= b.options.max_references { fail problem(s, .Limit, amp, at) }
+        b.references += 1
+        let raw = s[amp..at].clone()
+        let decoded = xml.decode(raw)
+        if decoded != raw {
+            if key.contains("&") { fail problem(s, .BadReference, amp, at) }
+            if attr { result.push(decoded) }
+            else { add_text(mut b, s, Span { start: amp, end: at }, decoded)? }
+            continue
+        }
+        let .Some(entry) = b.entities.lookup(key) else { fail problem(s, .BadReference, amp, at) }
+        if entry is .Literal { index } {
+            if attr { fail problem(s, .BadReference, amp, at) }
+            let bytes = b.catalog[index].text.len()
+            if nesting >= 16 || bytes > b.options.max_expansion_bytes - b.expanded {
+                fail problem(s, .Limit, amp, at)
+            }
+            b.expanded += bytes
+            let raw_text = b.catalog[index].text.clone()
+            let text = normalize(raw_text, false)
+            add_text(mut b, s, Span { start: amp, end: at }, text)?
+            continue
+        }
+        let .Internal { replacement } = entry else { fail problem(s, .BadReference, amp, at) }
+        let size = replacement.end - replacement.start
+        if nesting >= 16 || size > b.options.max_expansion_bytes - b.expanded {
+            fail problem(s, .Limit, amp, at)
+        }
+        b.expanded += size
+        if attr {
+            let text = expand(mut b, s, replacement, true, nesting + 1)?
+            result.push(text)
+        } else {
+            scan(mut b, s, replacement, nesting + 1)?
+        }
+    }
+    result
+}

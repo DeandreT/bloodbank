@@ -1,0 +1,322 @@
+namespace bloodwood
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Position {
+    pub row: u64
+    pub column: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Root
+    Element
+    Text
+    Comment
+    Pi
+}
+
+pub struct Name {
+    pub prefix: str
+    pub local: str
+    pub uri: str
+}
+
+pub struct Attribute {
+    pub name: Name
+    pub value: str
+    pub span: Span
+    pub name_span: Span
+    pub value_span: Span
+}
+
+pub struct Binding {
+    pub prefix: str
+    pub uri: str
+}
+
+/// Nodes are lent by a document. All links are indices in that document.
+pub struct Node {
+    pub id: u64
+    pub kind: Kind
+    pub span: Span
+    pub parent: Option<u64> = .None
+    pub previous: Option<u64> = .None
+    pub next: Option<u64> = .None
+    pub first: Option<u64> = .None
+    pub last: Option<u64> = .None
+    pub name: Name = Name { prefix: "", local: "", uri: "" }
+    pub value: str = ""
+    pub attributes: Vec<Attribute> = []
+    pub declarations: Vec<Binding> = []
+    priv past: u64 = 0
+    priv has_pi_data: bool = false
+}
+
+pub struct Document {
+    priv source: str
+    priv nodes: Vec<Node>
+    priv element: u64
+    priv xml_uri: str
+}
+
+priv fn document(source: str, move nodes: Vec<Node>, element: u64, move xml_uri: str) -> Document {
+    Document { source: source.clone(), nodes: move nodes, element, xml_uri: move xml_uri }
+}
+
+priv fn new_node(id: u64, kind: Kind, span: Span) -> Node {
+    Node { id, kind, span, past: id + 1 }
+}
+
+priv fn finish_node(mut node: Node, end: u64, past: u64) {
+    node.span.end = end
+    node.past = past
+}
+
+pub fn Document.input(d: Document) -> view str from { d } { d.source }
+pub fn Document.len(d: Document) -> u64 { d.nodes.len() }
+pub fn Document.root(d: Document) -> view Node from { d } { d.nodes[0] }
+pub fn Document.root_element(d: Document) -> view Node from { d } { d.nodes[d.element] }
+pub fn Document.node(d: Document, id: u64) -> Option<view Node> from { d } { d.nodes.get_view(id) }
+
+pub fn Document.position(d: Document, offset: u64) -> Position {
+    locate(d.source, offset)
+}
+
+/// Raw source coordinates: only LF starts a new row.
+pub fn Document.raw_position(d: Document, offset: u64) -> Position {
+    raw_position(d.source, offset)
+}
+
+/// Also usable on malformed input at an error's byte offset.
+pub fn raw_position(source: str, offset: u64) -> Position {
+    coordinates(source, offset, false)
+}
+
+priv fn locate(s: str, offset: u64) -> Position {
+    coordinates(s, offset, true)
+}
+
+priv fn coordinates(s: str, offset: u64, xml_lines: bool) -> Position {
+    let stop = if offset > s.len() { s.len() } else { s.floor_char_boundary(offset) }
+    let row: u64 = 1
+    let column: u64 = 1
+    let cr = false
+    for c in s[0..stop].chars() {
+        if (xml_lines && c == 13) || c == 10 {
+            if c != 10 || !cr { row += 1 }
+            column = 1
+        } else {
+            column += 1
+        }
+        cr = xml_lines && c == 13
+    }
+    Position { row, column }
+}
+
+pub fn Node.named(n: Node, uri: str, local: str) -> bool {
+    n.kind is .Element && n.name.uri == uri && n.name.local == local
+}
+
+/// Match an element's local name in any namespace, including no namespace.
+pub fn Node.named_local(n: Node, local: str) -> bool {
+    n.kind is .Element && n.name.local == local
+}
+
+/// A separator with no remaining data denotes an explicitly empty payload.
+pub fn Node.pi_data(n: Node) -> Option<view str> from { n } {
+    if n.has_pi_data { .Some(n.value) } else { .None }
+}
+
+pub fn Node.attribute_node(n: Node, uri: str, local: str) -> Option<view Attribute> from { n } {
+    for a in n.attributes {
+        if a.name.uri == uri && a.name.local == local { return .Some(a) }
+    }
+    .None
+}
+
+pub fn Node.attribute(n: Node, uri: str, local: str) -> Option<view str> from { n } {
+    let .Some(a) = n.attribute_node(uri, local) else { return .None }
+    .Some(a.value)
+}
+
+/// Direct text only: an element contributes its first child if that child is text.
+pub fn Document.text(d: Document, id: u64) -> Option<view str> from { d } {
+    let .Some(n) = d.node(id) else { return .None }
+    if n.kind is .Text || n.kind is .Comment { return .Some(n.value) }
+    if n.kind is .Element && n.first is .Some(child) {
+        if d.nodes[child].kind is .Text { return .Some(d.nodes[child].value) }
+    }
+    .None
+}
+
+pub fn Document.tail(d: Document, id: u64) -> Option<view str> from { d } {
+    let .Some(n) = d.node(id) else { return .None }
+    let .Some(next) = n.next else { return .None }
+    if d.nodes[next].kind is .Text { .Some(d.nodes[next].value) } else { .None }
+}
+
+pub fn Document.element_tail(d: Document, id: u64) -> Option<view str> from { d } {
+    let .Some(n) = d.node(id) else { return .None }
+    if n.kind is .Element { d.tail(id) } else { .None }
+}
+
+pub fn Document.children(d: Document, id: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let .Some(n) = d.node(id) else { return ids }
+    let cursor = n.first
+    while cursor is .Some(i) {
+        ids.push(i)
+        cursor = d.nodes[i].next
+    }
+    ids
+}
+
+/// Inclusive, in preorder. The interval ends before the next sibling.
+pub fn Document.descendants(d: Document, id: u64) -> [Node] from { d } {
+    let .Some(n) = d.node(id) else { return d.nodes.view_of()[0..0] }
+    d.nodes.view_of()[id..n.past]
+}
+
+pub fn Document.ancestors(d: Document, id: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let cursor = id
+    while cursor < d.len() {
+        ids.push(cursor)
+        let .Some(parent) = d.nodes[cursor].parent else { break }
+        cursor = parent
+    }
+    ids
+}
+
+pub fn Document.elements(d: Document, id: u64, uri: str, local: str) -> Vec<u64> {
+    [n.id for n in d.descendants(id) if n.named(uri, local)]
+}
+
+/// Match by local name in preorder, including the starting element.
+pub fn Document.elements_local(d: Document, id: u64, local: str) -> Vec<u64> {
+    [n.id for n in d.descendants(id) if n.named_local(local)]
+}
+
+pub fn Document.text_content(d: Document, id: u64) -> str {
+    let result = ""
+    for n in d.descendants(id) {
+        if n.kind is .Text { result.push(n.value) }
+    }
+    result
+}
+
+pub fn Document.next_element(d: Document, id: u64) -> Option<u64> {
+    let .Some(n) = d.node(id) else { return .None }
+    let cursor = n.next
+    while cursor is .Some(i) {
+        if d.nodes[i].kind is .Element { return .Some(i) }
+        cursor = d.nodes[i].next
+    }
+    .None
+}
+
+pub fn Document.previous_element(d: Document, id: u64) -> Option<u64> {
+    let .Some(n) = d.node(id) else { return .None }
+    let cursor = n.previous
+    while cursor is .Some(i) {
+        if d.nodes[i].kind is .Element { return .Some(i) }
+        cursor = d.nodes[i].previous
+    }
+    .None
+}
+
+pub fn Document.parent_element(d: Document, id: u64) -> Option<u64> {
+    let .Some(n) = d.node(id) else { return .None }
+    if n.parent is .Some(i) && i != 0 { return .Some(i) }
+    .None
+}
+
+pub fn Document.first_element_child(d: Document, id: u64) -> Option<u64> {
+    let .Some(n) = d.node(id) else { return .None }
+    let .Some(i) = n.first else { return .None }
+    if d.nodes[i].kind is .Element { .Some(i) } else { d.next_element(i) }
+}
+
+pub fn Document.last_element_child(d: Document, id: u64) -> Option<u64> {
+    let .Some(n) = d.node(id) else { return .None }
+    let .Some(i) = n.last else { return .None }
+    if d.nodes[i].kind is .Element { .Some(i) } else { d.previous_element(i) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Axis {
+    NextSibling
+    PreviousSibling
+    FirstChild
+    LastChild
+}
+
+/// Follow one link repeatedly, including the starting node.
+pub fn Document.walk(d: Document, id: u64, axis: Axis) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let i = id
+    while i < d.len() {
+        ids.push(i)
+        let link = match axis {
+            .NextSibling => d.nodes[i].next,
+            .PreviousSibling => d.nodes[i].previous,
+            .FirstChild => d.nodes[i].first,
+            .LastChild => d.nodes[i].last,
+        }
+        let .Some(target) = link else { break }
+        i = target
+    }
+    ids
+}
+
+pub const XML_URI: str = "http://www.w3.org/XML/1998/namespace"
+priv const XMLNS_URI: str = "http://www.w3.org/2000/xmlns/"
+
+priv fn resolve(nodes: Vec<Node>, id: u64, prefix: str, xml_uri: str) -> Option<view str> from { nodes, xml_uri } {
+    if id >= nodes.len() { return .None }
+    if prefix == "xml" { return .Some(xml_uri[0..xml_uri.len()]) }
+    let cursor = id
+    while cursor != 0 {
+        for binding in nodes[cursor].declarations {
+            if binding.prefix == prefix {
+                if binding.uri.is_empty() { return .None }
+                return .Some(binding.uri)
+            }
+        }
+        cursor = nodes[cursor].parent ?? 0
+    }
+    .None
+}
+
+pub fn Document.namespace_uri(d: Document, id: u64, prefix: str) -> Option<view str> from { d } {
+    resolve(d.nodes, id, prefix, d.xml_uri)
+}
+
+/// Nearest binding wins. An empty default declaration hides earlier defaults.
+pub fn Document.namespaces(d: Document, id: u64) -> Vec<Binding> {
+    let bindings: Vec<Binding> = []
+    let seen: Set<str> = Set.new()
+    for i in d.ancestors(id) {
+        for b in d.nodes[i].declarations {
+            if seen.insert(b.prefix.clone()) && !b.uri.is_empty() {
+                bindings.push(b.clone())
+            }
+        }
+    }
+    bindings
+}
+
+pub fn Document.prefix(d: Document, id: u64, uri: str) -> Option<str> {
+    if id >= d.len() { return .None }
+    if uri == XML_URI { return .Some("xml") }
+    for b in d.namespaces(id) {
+        if b.uri == uri && !b.prefix.is_empty() { return .Some(b.prefix.clone()) }
+    }
+    .None
+}
