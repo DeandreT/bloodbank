@@ -55,6 +55,35 @@ when the destination matters. Opaque origins serialize as `"null"` and always
 return false from `same_origin`. `make_relative` returns a reference only when
 resolving it from the base reproduces the target; it may return `.None`.
 
+## Diagnose input and edits
+
+```blood
+let parsed = porta.parse_detailed("https://lab.example/a%zz")?
+assert parsed.warnings.len() == 1
+let page = parsed.url.join_detailed("report?section=%2B")?
+assert page.warnings.is_empty()
+let u = page.url.clone()
+let notices = u.set_detailed(.Path, "/archive/%")?
+assert notices.len() == 1
+assert (try u.set_detailed(.Port, "70000")).is_err()
+assert u.path() == "/archive/%"
+```
+
+`parse_detailed` and `join_detailed` return the canonical URL plus ordered
+`InvalidPercent` warnings for the supplied text. Offsets count UTF-8 bytes
+from zero. `warnings(text)` also works independently. It scans the original
+input before normalization. A malformed escape in a special host can still
+make the whole URL invalid.
+
+`ParseError` distinguishes a missing base, an opaque base, and invalid ports
+or hosts in explicit `//` authorities. Port offsets identify a bad digit or
+overflow; host offsets identify the start of the host. This classification
+uses the authority spelling after a parse failure. Unusual slash forms and
+other unclassified failures use `Malformed` with the parser's offset.
+`set_detailed` accepts `.Host`, `.Port`, `.Path`, `.Query` and `.Fragment`.
+It returns warnings for the new component and leaves the URL unchanged on
+failure. A port is decimal `0` through `65535`; an empty string clears it.
+
 ## Inspect and save
 
 ```blood
@@ -89,6 +118,23 @@ assert std.json.decode<porta.Url>(text)? == u
   slice grammar. Use its `text` for exact round trips: individual slices can
   lose an empty port delimiter or supply `/` for a missing path. It rejects raw
   spaces and accepts some authorities that a special scheme would reject.
+
+### Typed fields
+
+```blood
+let u = porta.parse("https://catalog.example/")?
+u.push_segment("a/b")?
+u.set_pairs(porta.parse_form("k=+&k=%2B"))?
+let field = u.to_field(.Binary)
+assert porta.from_field(field)? == u
+assert u.as_str() == "https://catalog.example/a%2Fb?k=+&k=%2B"
+```
+
+`to_field(.Readable)` returns `Field.Text` with the canonical string.
+`to_field(.Binary)` returns `Field.Utf8` with exactly its UTF-8 bytes.
+The enclosing codec supplies any field tags and lengths. `from_field`
+validates absolute URLs and canonicalizes either representation. Derived
+`std.Json` records can use a `porta.Url` field directly.
 
 ## Build paths and forms
 
@@ -131,14 +177,20 @@ assert file.to_file_path()? == "/data/field notes/day-1.txt"
 `from_windows_path` and `to_windows_path` handle drive-absolute and UNC text.
 Conversions are lexical: URL parsing normalizes dot segments and drive syntax.
 Paths exclude query and fragment. POSIX output rejects remote authorities.
-Output rejects encoded separators, NULs and malformed UTF-8. Device paths,
-non-UTF-8 filenames and filesystem access checks are outside this API.
+`from_file_bytes` and `to_file_bytes` preserve non-UTF-8 POSIX filenames.
+For example, a single byte `0xFF` becomes `%FF`, while the three literal
+characters `%FF` become `%25FF`. Both POSIX decoders reject malformed
+escapes, encoded slashes and NUL bytes. Only `to_file_path` also requires
+UTF-8. Device paths and filesystem access checks are outside this API.
 
-`unicode_host` uses the standard library's domain decoder. Non-ASCII special
-hosts use nontransitional UTS #46 mapping and NFC. Blood 0.0.23 omits Bidi and
-ContextJ/O checks and can accept unchecked ASCII `xn--` labels during parsing.
-Display decoding can fail. Parsing supplies no recoverable syntax-warning
-callback. Form and segment operations return owned collections.
+Special hosts use nontransitional UTS #46 mapping and NFC. Owned parsing,
+resolution and edits validate `xn--` labels with the standard domain decoder,
+without strict DNS length or hyphen checks. `unicode_host` uses stricter
+display defaults and can fail. Blood 0.0.23 omits Bidi and ContextJ/O checks.
+Porta rejects both joiner characters U+200C and U+200D in decoded labels,
+including contexts where they could be valid. The borrowed syntax view
+does not enforce this policy. Form and segment operations return owned
+collections.
 
 Run the local suite with `blood test`. DNS examples in the tests use an
 in-memory resolver.

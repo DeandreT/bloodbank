@@ -24,12 +24,32 @@ pub enum Error {
     ReversedRange,
 }
 
+/// Validate ASCII A-labels too, including ones produced from percent-encoded input.
+priv fn validated(move value: std.url.Url) -> Url fails { std.Malformed } {
+    let u = Url { value: move value }
+    if u.is_special() && u.value.host.contains("xn--") {
+        let options = std.url.IdnaOptions {
+            verify_dns_length: false,
+            use_std3_ascii_rules: false,
+            check_hyphens: false,
+        }
+        let decoded = std.url.domain_to_unicode_with(u.value.host, options)?
+        // No contextual validation is available. Reject either joiner, even in A-label form.
+        for scalar in decoded.chars() {
+            if scalar == 0x200C || scalar == 0x200D {
+                fail std.Malformed { at: u.position(.BeforeHost) }
+            }
+        }
+    }
+    u
+}
+
 pub fn parse(input: str) -> Url fails { std.Malformed } {
-    Url { value: std.url.parse(input)? }
+    validated(std.url.parse(input)?)?
 }
 
 pub fn parse_bytes(input: [u8]) -> Url fails { std.Malformed } {
-    Url { value: std.url.parse_bytes(input)? }
+    validated(std.url.parse_bytes(input)?)?
 }
 
 /// Inspect original spelling under the stricter RFC 3986 slice grammar.
@@ -38,7 +58,7 @@ pub fn parse_view(input: str) -> std.url.View from { input } fails { std.Malform
 }
 
 pub fn Url.join(u: Url, reference: str) -> Url fails { std.Malformed } {
-    Url { value: u.value.resolve(reference)? }
+    validated(u.value.resolve(reference)?)?
 }
 
 /// Export encoded fields including the canonical text and absent/empty distinctions.

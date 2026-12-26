@@ -45,11 +45,28 @@ pub fn Url.make_relative(base: Url, target: Url) -> Option<str> {
     .None
 }
 
-/// Convert an absolute UTF-8 POSIX path. Literal escapes stay literal.
+/// Convert an absolute POSIX path. Escape raw bytes before interpreting URL syntax.
+pub fn from_file_bytes(path: [u8]) -> Url fails { Error } {
+    if path.len() == 0 || path[0] != '/' { fail .InvalidFilePath }
+    let out = std.bytes.Bytes.new()
+    out.push_str("file://")
+    for i in 0..path.len() {
+        let b = path[i]
+        if b == 0 { fail .InvalidFilePath }
+        if b <= 32 || b >= 127 || b == '%' || b == '\\' || b == '?' || b == '#' || b == '|' {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper(b.to_u64() / 16))
+            out.push_byte(std.enc.hex_digit_upper(b.to_u64() % 16))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let .Ok(u) = try parse_bytes(out.view_of()) else { fail .InvalidFilePath }
+    u
+}
+
 pub fn from_file_path(path: str) -> Url fails { Error } {
-    if !path.starts_with("/") || std.bytes.find_byte_opt(path, 0).is_some() { fail .InvalidFilePath }
-    let escaped = protect(path, "%\\?#|")
-    checked("file://$escaped")?
+    from_file_bytes(path)?
 }
 
 pub fn from_directory_path(path: str) -> Url fails { Error } {
@@ -58,20 +75,27 @@ pub fn from_directory_path(path: str) -> Url fails { Error } {
     from_file_path("$path/")?
 }
 
-/// Refuse remote authorities, invalid UTF-8, NULs and escaped directory separators.
-pub fn Url.to_file_path(u: Url) -> str fails { Error } {
+/// Decode one component at a time so an escaped slash cannot change the hierarchy.
+pub fn Url.to_file_bytes(u: Url) -> Vec<u8> fails { Error } {
     if u.scheme() != "file" || !u.host_str().is_empty() || !u.path().starts_with("/") {
         fail .InvalidFilePath
     }
-    let out = ""
+    let out = std.bytes.Bytes.new()
     let segments = path_fields(u)
     for i in 1..segments.len() {
-        let .Ok(segment) = try decode(segments[i]) else { fail .InvalidFilePath }
-        if segment.contains("/") || std.bytes.find_byte_opt(segment, 0).is_some() { fail .InvalidFilePath }
-        out.push("/")
-        out.push(segment)
+        let .Ok(segment) = try std.enc.percent_decode_bytes(segments[i]) else { fail .InvalidFilePath }
+        if std.bytes.find_byte_opt(segment, '/').is_some() || std.bytes.find_byte_opt(segment, 0).is_some() {
+            fail .InvalidFilePath
+        }
+        out.push_byte('/')
+        out.push_bytes(segment)
     }
-    out
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Url.to_file_path(u: Url) -> str fails { Error } {
+    let bytes = u.to_file_bytes()?
+    std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail .InvalidFilePath }
 }
 
 /// Accept drive-absolute and UNC paths, converting separators before URL parsing.
