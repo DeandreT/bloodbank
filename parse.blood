@@ -62,13 +62,27 @@ priv fn check_group(m: Matches, scope: cli.CmdId, g: Group) fails { cli.Usage } 
 }
 
 priv fn check_scope(c: Command, m: Matches, scope: cli.CmdId) fails { cli.Usage } {
+    if branch(c, scope) is .Some(b) && b.policy is .Required && m.child(scope).is_none() {
+        let supplied = if m.external is .Some(ext) { ext.parent == scope } else { false }
+        if !supplied { fail diagnostic(m.raw.spec, .MissingSubcommand { cmd: scope }) }
+    }
     let missing: Vec<cli.ArgId> = []
     for f in c.fields {
-        if f.scope != scope { continue }
+        if f.scope != scope || m.suppressed.contains(f.key) { continue }
         let a = f.arg
+        let required = a.required
+        for rule in a.required_if {
+            if condition_met(m, scope, rule) { required = true }
+        }
         if m.present(scope, a.id) {
+            if a.range is .Some(bounds) && a.positional {
+                let n = m.occurrences(scope, a.id)
+                if n > 0 && (n < bounds.min.to_u64() || n > bounds.max.to_u64()) {
+                    fail cli.invalid(m.raw, scope, a.id, "$n", "${bounds.min}..=${bounds.max} operands", "")
+                }
+            }
             relations(m, scope, a.id, a.conflicts, a.dependencies)?
-        } else if a.required && a.fallback.is_none() {
+        } else if required && a.fallback.is_none() && (a.defaults.is_empty() || m.source(scope, a.id).is_none()) {
             let waived = false
             for other in a.conflicts {
                 if m.present(scope, other) { waived = true }
@@ -82,6 +96,38 @@ priv fn check_scope(c: Command, m: Matches, scope: cli.CmdId) fails { cli.Usage 
     if !missing.is_empty() {
         fail diagnostic(m.raw.spec, .MissingRequired { cmd: scope, args: missing })
     }
+}
+
+/// Resolve symmetric overrides before decoding: discarded environment values
+/// and invalid domain values must never reach the selected field's validator.
+priv fn suppressed(c: Command, raw: cli.Matches, env: Vec<cli.EnvVal>) -> Vec<cli.ArgId> fails { cli.Usage } {
+    let out: Vec<cli.ArgId> = []
+    for f in c.fields {
+        for id in f.arg.overrides {
+            let .Some(other) = c.spec.find_arg(f.scope, id) else {
+                fail cli.refuse("unknown override '$id'")
+            }
+            if other == f.key { fail cli.refuse("use last_wins for '$id'") }
+            let loser: Option<cli.ArgId> = .None
+            for h in raw.hits {
+                if h.arg == f.key { loser = .Some(other) }
+                if h.arg == other { loser = .Some(f.key) }
+            }
+            if loser.is_none() {
+                for field in c.fields {
+                    if field.key != f.key && field.key != other { continue }
+                    if field.arg.env.is_empty() { continue }
+                    for pair in env {
+                        if pair.name == field.arg.env {
+                            loser = if field.key == f.key { .Some(other) } else { .Some(f.key) }
+                        }
+                    }
+                }
+            }
+            if loser is .Some(key) { out.push(key) }
+        }
+    }
+    out
 }
 
 priv fn information(c: Command, raw: cli.Matches) fails { cli.Usage } {
@@ -107,7 +153,10 @@ priv fn information(c: Command, raw: cli.Matches) fails { cli.Usage } {
 
 /// Parse tokens after the executable name, with an explicit environment snapshot.
 pub fn Command.parse_with(c: Command, args: Vec<str>, env: Vec<cli.EnvVal>) -> Matches fails { cli.Usage } {
-    let raw = try { cli.matches(c.spec.clone(), args)? } catch {
+    let prepared = if c.scan { prepare(c, args)? } else { Prepared {} }
+    let raw = try {
+        if c.scan { cli.matches(c.spec.clone(), prepared.args)? } else { cli.matches(c.spec.clone(), args)? }
+    } catch {
         u => {
             if u.kind is .Help { .. } {
                 for item in c.groups {
@@ -123,11 +172,17 @@ pub fn Command.parse_with(c: Command, args: Vec<str>, env: Vec<cli.EnvVal>) -> M
         },
     }
     information(c, raw)?
-    let m = Matches { raw }
+    let ignored = suppressed(c, raw, env)?
+    let m = Matches {
+        raw, suppressed: ignored, positions: prepared.positions, external: prepared.external,
+    }
     let scope = cli.ROOT_CMD
     loop {
         for f in c.fields {
-            if f.scope == scope { collect(mut m, f, env)? }
+            if f.scope == scope { collect(mut m, f, env, prepared.batches)? }
+        }
+        for f in c.fields {
+            if f.scope == scope { defaults(mut m, f)? }
         }
         check_scope(c, m, scope)?
         let child = cli.chosen(m.raw, scope)
@@ -160,6 +215,18 @@ pub fn Command.parse_env(c: Command, args: Vec<str>) -> Matches needs { std.sys.
 /// Decode an annotated record or subcommand enum from UTF-8 arguments.
 pub fn parse<T: cli.Command>(args: Vec<str>) -> T fails { cli.Usage } {
     cli.parse<T>(args)?
+}
+
+/// Decode with the active Env provider, retaining the native match record.
+pub struct Parsed<T> {
+    pub value: T,
+    pub matches: cli.Matches,
+}
+
+pub fn parse_env<T: cli.Command>() -> Parsed<T> needs { std.sys.Env } fails { cli.Usage } {
+    let matches = cli.match_env_bytes(cli.describe<T>(""))?
+    let value = cli.Command.decode<T>(matches, cli.ROOT_CMD)?
+    Parsed { value, matches }
 }
 
 /// Use OsPath or RawOperand fields to retain arbitrary POSIX operand bytes.

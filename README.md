@@ -44,6 +44,66 @@ children requires one unless you call `optional_sub(parent)`; the returned
 handle can hold fields for the unnamed action. `m.child(parent)` yields the
 selected named child, if any.
 
+### Control scope and selection
+
+The default field scope is `.Global`. An option with `scope: .Local` must
+appear in its declaring command, before entering a child. Read a global value
+with its declaring handle even when it appeared after the child name.
+
+```blood
+namespace app
+
+pub fn sketch(words: Vec<str>) -> hilum.Matches fails { cli.Usage } {
+    let c = hilum.Command.new(cli.Header { name: "sketch" })
+    c.arg(cli.ROOT_CMD, hilum.Arg { id: "paper", scope: .Local })
+    c.arg(cli.ROOT_CMD, hilum.Arg { id: "trace", action: .SetTrue, scope: .Global })
+    let draw = c.sub(cli.ROOT_CMD, "draw", [], "Draw the selected layers")
+    c.children(cli.ROOT_CMD, .Optional, true, false)
+    c.arg(draw, hilum.Arg {
+        id: "layers", range: .Some(hilum.CountRange { max: 3 }), parser: .NonEmpty,
+    })
+    c.arg(draw, hilum.Arg { id: "mode", parser: .Choices { names: ["view", "export"] } })
+    let writing = hilum.When { id: "mode", equals: .Some("export") }
+    c.arg(draw, hilum.Arg { id: "path", required_if: [writing.clone()] })
+    c.arg(draw, hilum.Arg {
+        id: "format", fallback: .Some("screen"),
+        defaults: [hilum.DefaultRule { condition: writing, value: "sheet" }],
+    })
+    c.parse(words)?
+}
+
+test "a short command name and a global switch" {
+    let m = sketch(["--paper=A4", "dr", "--layers", "sky", "lake", "--trace"])?
+    assert m.present(cli.ROOT_CMD, "trace")
+}
+```
+
+`children(parent, policy, infer, external)` sets a parent's policy once.
+Choose `.Required` or `.Optional`. With inference enabled, a unique prefix
+of a canonical name selects that child. Exact names and aliases win. With
+external commands enabled, the first unknown child word and all following
+tokens become `m.external` (`parent`, `name`, `tail`). This includes `--`
+in the tail. Reserve the child slot for names when using this mode; avoid
+mixing it with parent operands. Hilum never executes an external command.
+
+`range` takes inclusive word counts from 1 to 255. It consumes up to the
+maximum per occurrence, before delimiter splitting. Further words follow
+normal operand rules. A missing optional field is allowed. Use `required`
+to demand an occurrence. For a named range leave `arity` at 1 and omit
+`default_missing`. Use `.Append` for several batches. For a final positional,
+the range applies to its total word count. `allow_hyphens` lets a named
+range take negative values. A long option or `--` ends that range.
+
+`required_if` matches any listed condition. `defaults` uses the first match
+before `fallback`. Conditions inspect explicit and environment values after
+normalization, independent of declaration order. Omit `equals` to check
+presence. Defaults never activate a condition. For two alternatives, set
+`overrides: ["other"]` on either field: the last command-line occurrence
+wins in either order, even over a malformed environment value. Between two
+environment values the later declaration wins. Use `last_wins` to allow
+repeating one scalar. `source` and `values` describe winners; `indices` and
+`occurrences` describe original input, including overridden arguments.
+
 ### Arguments and matches
 
 | Declaration | Behavior |
@@ -67,12 +127,19 @@ required field.
 
 `parser` checks each resolved piece: `.Text`, `.NonEmpty`, `.Boolean`,
 `.Signed {}`, `.Unsigned {}` or `.Choices { names: ["warm", "cool"],
-ignore_case: true }`. Numeric bounds are inclusive. Case folding covers ASCII
-and returns the declared spelling. `m.read<T>(scope, id)` uses `cli.Value`,
+ignore_case: true }`. Numeric bounds are inclusive. `ignore_case` covers ASCII.
+`.UnicodeChoices { names: ["Évora"] }` uses Unicode simple lowercase with no
+normalization. Both return the declared spelling. `m.read<T>(scope, id)` uses `cli.Value`,
 including `Option<T>`, `Vec<T>` and value enums. `values` returns normalized
 strings; `source` distinguishes `.CommandLine`, `.Environment`, `.Default`
 and absence. `occurrences` counts original hits and `indices` gives their
 one-based argument positions before delimiter expansion.
+
+For eager domain checks use `.Custom { validate: check }`. Supply a pure
+function taking one `str` and returning `Option<cli.ValueError>`. For example,
+`priv fn check(s: str) -> Option<cli.ValueError> { hilum.validate<u16>(s) }`
+checks each piece before `parse` returns. The same adapter works with your
+own scalar `cli.Value` implementation. Read the typed result with `m.read`.
 
 ## Derive a record
 
@@ -98,7 +165,10 @@ test "one argument may contain spaces" {
 ```
 
 An annotated enum describes subcommands. The generic functions use the
-attributes on the type itself. For POSIX filenames use a `cli.RawOperand`
+attributes on the type itself. `hilum.parse_env<Label>()?` needs `std.sys.Env`
+and reads the provider's arguments and annotated environment variables.
+It returns `value` and the native `matches`; `cli.count_hits` distinguishes
+explicit input from a fallback. For POSIX filenames use a `cli.RawOperand`
 or `std.path.OsPath` field and `hilum.parse_bytes<T>(words.view_of())` on
 a `Vec<std.bytes.Bytes>`. Text fields require UTF-8.
 
@@ -111,9 +181,16 @@ match `err` for `.InvalidValue`, `.Conflict`, `.Duplicate`, `.MissingRequired`,
 rendered response and `u.usage` describes the command.
 
 Render directly with `c.usage(scope)` or `c.help(scope, .Long)`. `.Short`
-condenses the page and `.All` includes hidden rows. `c.complete(.Bash)`,
+condenses the page and `.All` includes hidden rows. `c.wrap(60)` sets the
+help width in terminal cells; zero disables wrapping. `hilum.render(u, true)`
+adds ANSI emphasis to the usage heading and first error line after wrapping.
+Pass `false` for plain output. Scripts and version messages stay unchanged.
+`c.complete(.Bash)`,
 `.Zsh` and `.Fish` generate shell scripts from trusted command metadata.
 Pass already-tokenized arguments to the parser; the shell handles quoting.
+Use a choice list for candidates containing spaces or apostrophes. Native
+help and completion use the underlying command declarations: they can list
+parent options marked local and do not express conditional rules or ranges.
 
 Run `blood test` in this directory. The fixtures use synthetic argument
 vectors and explicit environment entries.

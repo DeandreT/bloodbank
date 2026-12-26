@@ -13,6 +13,9 @@ priv struct Entry {
 pub struct Matches {
     priv raw: cli.Matches,
     priv entries: Vec<Entry> = [],
+    priv positions: Vec<u64> = [],
+    priv suppressed: Vec<cli.ArgId> = [],
+    pub external: Option<External> = .None,
 }
 
 /// Immediate child, or none when the command ran its own action.
@@ -46,7 +49,22 @@ pub fn Matches.occurrences(m: Matches, scope: cli.CmdId, id: str) -> u64 {
 }
 
 pub fn Matches.indices(m: Matches, scope: cli.CmdId, id: str) -> Vec<u64> {
-    cli.hit_arg_nos(m.raw, scope, id)
+    let indices = cli.hit_arg_nos(m.raw, scope, id)
+    for i in 0..indices.len() {
+        let n = indices[i]
+        if n > 0 && n <= m.positions.len() { indices[i] = m.positions[n - 1] }
+    }
+    indices
+}
+
+/// Adapt a scalar cli.Value reader to a noncapturing eager validator.
+pub fn validate<T: cli.Value>(text: str) -> Option<cli.ValueError> {
+    try {
+        let _ = T.read([text.clone()])?
+        Option.None
+    } catch {
+        err => .Some(err),
+    }
 }
 
 priv fn decode<T: cli.Value>(m: cli.Matches, scope: cli.CmdId, id: str, move words: Vec<str>) -> T fails { cli.Usage } {
@@ -94,6 +112,18 @@ priv fn normalize(m: cli.Matches, f: Field, text: str) -> str fails { cli.Usage 
             }
             fail cli.invalid(m, scope, id, text, std.text.join(names, ", "), "")
         },
+        .UnicodeChoices { names } => {
+            let folded = std.text.lower(text)
+            for name in names {
+                if std.text.lower(name) == folded { return name.clone() }
+            }
+            fail cli.invalid(m, scope, id, text, std.text.join(names, ", "), "")
+        },
+        .Custom { validate } => {
+            if validate(text) is .Some(e) {
+                fail cli.invalid(m, scope, id, e.text, e.expected, e.detail)
+            }
+        },
     }
     text.clone()
 }
@@ -118,7 +148,7 @@ priv fn resolved(m: cli.Matches, f: Field, source: Source, move words: Vec<str>)
     }
     let out: Vec<str> = []
     let width = a.arity.to_u64()
-    let start = if a.last_wins && words.len() > width { words.len() - width } else { 0 }
+    let start = if a.last_wins && a.range.is_none() && width > 0 && words.len() > width { words.len() - width } else { 0 }
     for i in start..words.len() {
         if a.delimiter.is_empty() {
             out.push(normalize(m, f, words[i])?)
@@ -131,31 +161,59 @@ priv fn resolved(m: cli.Matches, f: Field, source: Source, move words: Vec<str>)
     out
 }
 
-priv fn collect(mut m: Matches, f: Field, env: Vec<cli.EnvVal>) fails { cli.Usage } {
-    let a = f.arg
-    let count = cli.count_hits(m.raw, f.scope, a.id)
-    if count > 1 && !a.last_wins && !(a.action is .Count || a.action is .Append) {
-        fail diagnostic(m.raw.spec, .Duplicate { cmd: f.scope, arg: f.key, flag: a.id.clone() })
-    }
-    let source = Source.Default
-    let words: Vec<str> = []
-    if count > 0 {
-        source = Source.CommandLine
-        words = cli.texts(m.raw, f.scope, a.id)
-    } else {
-        if !a.env.is_empty() {
-            for pair in env {
-                if pair.name == a.env {
-                    source = Source.Environment
-                    words.push(pair.value.clone())
-                    break
-                }
-            }
-        }
-        if a.fallback is .Some(v) && words.is_empty() { words.push(v.clone()) }
-    }
+priv fn condition_met(m: Matches, scope: cli.CmdId, condition: When) -> bool {
+    if !m.present(scope, condition.id) { return false }
+    if condition.equals is .Some(value) { return m.values(scope, condition.id).contains(value) }
+    true
+}
+
+priv fn store(mut m: Matches, f: Field, source: Source, move words: Vec<str>) fails { cli.Usage } {
     let values = resolved(m.raw, f, source, move words)?
     if !values.is_empty() {
-        m.entries.push(Entry { scope: f.scope, id: a.id.clone(), source, values })
+        m.entries.push(Entry { scope: f.scope, id: f.arg.id.clone(), source, values })
+    }
+}
+
+priv fn defaults(mut m: Matches, f: Field) fails { cli.Usage } {
+    if m.present(f.scope, f.arg.id) || m.suppressed.contains(f.key) { return }
+    for rule in f.arg.defaults {
+        if condition_met(m, f.scope, rule.condition) {
+            store(mut m, f, .Default, [rule.value.clone()])?
+            return
+        }
+    }
+    let words: Vec<str> = []
+    if f.arg.fallback is .Some(v) { words.push(v.clone()) }
+    store(mut m, f, .Default, move words)?
+}
+
+priv fn collect(mut m: Matches, f: Field, env: Vec<cli.EnvVal>, batches: Vec<Batch>) fails { cli.Usage } {
+    let a = f.arg
+    if m.suppressed.contains(f.key) { return }
+    let count = cli.count_hits(m.raw, f.scope, a.id)
+    if count > 1 && !a.last_wins && !(a.action is .Count || a.action is .Append)
+        && !(a.positional && a.range.is_some()) {
+        fail diagnostic(m.raw.spec, .Duplicate { cmd: f.scope, arg: f.key, flag: a.id.clone() })
+    }
+    if count > 0 {
+        let words = cli.texts(m.raw, f.scope, a.id)
+        if a.range.is_some() && !a.positional {
+            words.clear()
+            for batch in batches {
+                if batch.key != f.key { continue }
+                if a.last_wins { words.clear() }
+                for word in batch.words { words.push(word.clone()) }
+            }
+        }
+        store(mut m, f, .CommandLine, move words)?
+        return
+    }
+    if !a.env.is_empty() {
+        for pair in env {
+            if pair.name == a.env {
+                store(mut m, f, .Environment, [pair.value.clone()])?
+                return
+            }
+        }
     }
 }

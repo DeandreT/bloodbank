@@ -21,6 +21,31 @@ pub enum Parser {
     Unsigned { low: u64 = 0, high: u64 = std.u64.MAX },
     Signed { low: i64 = std.i64.MIN, high: i64 = std.i64.MAX },
     Choices { names: Vec<str>, ignore_case: bool = false },
+    UnicodeChoices { names: Vec<str> },
+    Custom { validate: fn(str) -> Option<cli.ValueError> },
+}
+
+@derive(Copy, std.Eq)
+pub enum Scope { Global, Local }
+
+@derive(Copy, std.Eq)
+pub enum Children { Required, Optional }
+
+@derive(Copy)
+pub struct CountRange {
+    pub min: u8 = 1,
+    pub max: u8,
+}
+
+/// Match an explicitly supplied sibling by presence or canonical value.
+pub struct When {
+    pub id: str,
+    pub equals: Option<str> = .None,
+}
+
+pub struct DefaultRule {
+    pub condition: When,
+    pub value: str,
 }
 
 /// Spellings omit the dashes. Without a long spelling the field name supplies it.
@@ -33,6 +58,11 @@ pub struct Arg {
     pub action: Action = .Set,
     pub parser: Parser = .Text,
     pub arity: u8 = 1,
+    pub range: Option<CountRange> = .None,
+    pub scope: Scope = .Global,
+    pub required_if: Vec<When> = [],
+    pub defaults: Vec<DefaultRule> = [],
+    pub overrides: Vec<str> = [],
     pub delimiter: str = "",
     pub fallback: Option<str> = .None,
     pub env: str = "",
@@ -74,6 +104,22 @@ pub struct Command {
     priv spec: cli.Spec,
     priv fields: Vec<Field> = [],
     priv groups: Vec<Selection> = [],
+    priv policies: Vec<Branch> = [],
+    priv names: Vec<ChildName> = [],
+    priv scan: bool = false,
+}
+
+priv struct ChildName {
+    priv parent: cli.CmdId,
+    priv name: str,
+}
+
+@derive(Copy)
+priv struct Branch {
+    priv parent: cli.CmdId,
+    priv policy: Children,
+    priv infer: bool,
+    priv external: bool,
 }
 
 pub fn Command.new(header: cli.Header) -> Command {
@@ -85,7 +131,20 @@ pub fn Command.new(header: cli.Header) -> Command {
 
 /// The returned handle belongs to this command tree.
 pub fn Command.sub(mut c: Command, parent: cli.CmdId, move name: str, move aliases: Vec<str>, move about: str) -> cli.CmdId {
+    c.names.push(ChildName { parent, name: name.clone() })
     cli.sub_aliased(mut c.spec, parent, move name, move aliases, move about)
+}
+
+/// Set the child policy once per parent. Exact names and aliases win over prefixes.
+pub fn Command.children(mut c: Command, parent: cli.CmdId, policy: Children, infer: bool, external: bool) {
+    if policy is .Optional || external { let _ = cli.default_sub(mut c.spec, parent, "") }
+    c.policies.push(Branch { parent, policy, infer, external })
+    c.scan = true
+}
+
+/// Help width in display cells. Zero disables wrapping.
+pub fn Command.wrap(mut c: Command, width: u64) {
+    c.spec.wrap = width
 }
 
 /// Permit a parent to run without a named child.
@@ -103,8 +162,9 @@ priv fn takes_text(a: Arg) -> bool {
 
 priv fn kind(a: Arg) -> cli.Kind {
     if !takes_text(a) { return .Flag }
-    if a.action is .Append { return .Many }
-    if a.required && a.env.is_empty() && a.fallback.is_none() && a.conflicts.is_empty() {
+    if a.action is .Append || (a.positional && a.range.is_some()) { return .Many }
+    if a.required && a.env.is_empty() && a.fallback.is_none() && a.conflicts.is_empty()
+        && a.defaults.is_empty() && a.overrides.is_empty() {
         return .One
     }
     .Maybe
@@ -129,8 +189,9 @@ priv fn role(a: Arg) -> cli.ArgRole {
 
 /// Declare fields in positional order, with a repeating positional last.
 pub fn Command.arg(mut c: Command, scope: cli.CmdId, move a: Arg) {
+    if a.scope is .Local || a.range.is_some() { c.scan = true }
     let choices: Vec<str> = match a.parser {
-        .Choices { names, .. } => names.clone(),
+        .Choices { names, .. } | .UnicodeChoices { names } => names.clone(),
         _ => [],
     }
     let info = a.action is .Help || a.action is .HelpLong || a.action is .Version
@@ -174,4 +235,16 @@ priv fn group_notes(c: Command, scope: cli.CmdId) -> str {
 
 pub fn Command.complete(c: Command, shell: cli.Shell) -> str {
     cli.complete(c.spec, shell)
+}
+
+/// Apply terminal emphasis after wrapping. Completion scripts remain byte-for-byte intact.
+pub fn render(u: cli.Usage, color: bool) -> str {
+    if !color || u.kind is .Completion { .. } || u.kind is .Version { return u.message.clone() }
+    let esc = std.text.from_scalar(27)
+    let page = u.message.replace("Usage:", "${esc}[1;36mUsage:${esc}[0m")
+    if u.kind is .Error { .. } && !page.is_empty() {
+        let end = page.find("\n") ?? page.len()
+        return "${esc}[1;31m${page[0..end]}${esc}[0m${page[end..page.len()]}"
+    }
+    page
 }
