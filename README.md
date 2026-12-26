@@ -184,8 +184,8 @@ Serialize polls and cancellation through the task's single owner.
 
 Install `Subscriber.Log` under your configured `std.Log` provider. Give each
 worker a fresh `Context.Local` and share the subscriber across workers.
-`LogAdapter.new(256)` accepts up to 256 live spans; close the adapter after
-the workers and their spans finish.
+`LogAdapter.new(256)` accepts up to 256 live or retained spans. Close the
+adapter after the workers and their spans finish.
 
 ```blood
 pub fn print_batch() -> venogram.LogCounts needs { std.Log } {
@@ -211,7 +211,15 @@ fields. It retains span metadata and updates across filter changes. On an
 event it copies the resolved parent chain under a mutex, releases the mutex,
 opens temporary log scopes from root to leaf, emits once with an explicit
 context, and ends the scopes in reverse order. Yielded tasks leave no log
-scopes on the scheduler. Keep ancestors alive until their children finish.
+scopes on the scheduler.
+
+A child can outlive its parent. Close the parent after opening the children:
+their events still include its original ID, metadata and final field values.
+A closed ID cannot directly parent a new event or span. The adapter releases
+the retained frame when its last child is reclaimed, walking back through
+closed ancestors. `counts().live` counts open spans, and `counts().retained`
+counts closed ancestors still occupying capacity. Both count toward the
+32-frame limit along a single delivery path.
 
 Use a dedicated destination without unrelated ambient spans. `std.Log` uses
 an absent context for a root, and some providers attach their own ambient
@@ -228,8 +236,9 @@ source and identity fields use `venogram.module`, `venogram.file`,
 `venogram.line`, `venogram.id` and `venogram.parent`. User keys beginning
 with `venogram.` gain a `venogram.user.` prefix.
 
-`LogCounts` reports capacity refusals (`refused`), events with unavailable
-ancestors (`missing`), paths over 32 spans (`too_deep`) and events dropped
+`LogCounts` reports span refusals for capacity or invalid parent IDs (`refused`),
+events with unavailable ancestors (`missing`), paths over 32 spans
+(`too_deep`) and events dropped
 when an enabled destination refuses a scope (`rejected`). A filtered ancestor
 is skipped and counted in `filtered_parents`; enabled descendants still
 reach the nearest visible parent. Causal links have no log equivalent and

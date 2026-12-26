@@ -16,15 +16,23 @@ pub struct LogCounts {
     pub filtered_parents: u64 = 0,
     pub emitted: u64 = 0,
     pub links_omitted: u64 = 0,
+    /// Closed ancestors that still occupy a slot for an attached child.
+    pub retained: u64 = 0,
+}
+
+priv struct LogFrame {
+    priv record: Record,
+    priv children: u64 = 0,
+    priv closed: bool = false,
 }
 
 priv struct LogState {
     priv capacity: u64,
-    priv spans: Map<Id, Record>,
+    priv spans: Map<Id, LogFrame>,
     priv counts: LogCounts = LogCounts {},
 }
 
-/// Shared registry of live spans. Each worker supplies its own Context.Local.
+/// Shared registry of live spans and their ancestors. Each worker supplies its own Context.Local.
 pub struct LogAdapter {
     priv state: std.sync.Shared<std.sync.Mutex<LogState>>,
 }
@@ -43,6 +51,36 @@ pub fn LogAdapter.close(move adapter: LogAdapter) {
     std.sync.Shared.release_mutex<LogState>(move state)
 }
 
+priv fn is_live(state: LogState, id: Id) -> bool {
+    let .Some(frame) = state.spans.get_view(id) else { return false }
+    !frame.closed
+}
+
+/// Each stored child holds one edge until its own frame is reclaimed.
+/// Walk upward iteratively so cleanup does not depend on the delivery depth limit.
+priv fn close_frame(mut state: LogState, id: Id) {
+    let .Some(frame) = state.spans.remove(id) else { return }
+    state.counts.live -= 1
+    state.counts.closed += 1
+    if frame.children != 0 {
+        frame.closed = true
+        state.spans.insert(id, move frame)
+        state.counts.retained += 1
+        return
+    }
+    let cursor = frame.record.parent
+    while cursor is .Some(parent) {
+        let .Some(ancestor) = state.spans.remove(parent) else { return }
+        ancestor.children -= 1
+        if !ancestor.closed || ancestor.children != 0 {
+            state.spans.insert(parent, move ancestor)
+            return
+        }
+        state.counts.retained -= 1
+        cursor = ancestor.record.parent
+    }
+}
+
 priv fn observe_span(mut state: LogState, record: Record) {
     let .Some(id) = record.id else { return }
     if record.action == .Open {
@@ -50,12 +88,19 @@ priv fn observe_span(mut state: LogState, record: Record) {
             state.counts.refused += 1
             return
         }
-        state.spans.insert(id, record.clone())
+        if record.parent is .Some(parent) {
+            if !is_live(state, parent) {
+                state.counts.refused += 1
+                return
+            }
+            let _ = state.spans.modify(parent) { frame => frame.children += 1 }
+        }
+        state.spans.insert(id, LogFrame { record: record.clone() })
         state.counts.live += 1
         state.counts.opened += 1
         return
     }
-    if !state.spans.contains(id) { return }
+    if !is_live(state, id) { return }
     match record.action {
         .Enter => { state.counts.entered += 1 },
         .Exit => { state.counts.exited += 1 },
@@ -63,18 +108,14 @@ priv fn observe_span(mut state: LogState, record: Record) {
         .Update => {
             let .Some(frame) = state.spans.remove(id) else { return }
             for change in record.fields {
-                for f in mut frame.fields {
+                for f in mut frame.record.fields {
                     if f.key == change.key { f.value = change.value.clone() }
                 }
             }
             state.spans.insert(id, move frame)
             state.counts.updated += 1
         },
-        .Close => {
-            let _ = state.spans.remove(id)
-            state.counts.live -= 1
-            state.counts.closed += 1
-        },
+        .Close => close_frame(mut state, id),
         .Open | .Event => {},
     }
 }
@@ -92,8 +133,13 @@ priv fn snapshot_path(mut state: LogState, parent: Option<Id>) -> Option<Vec<Rec
             state.counts.missing += 1
             return .None
         }
-        cursor = frame.parent
-        path.push(move frame)
+        if path.is_empty() && frame.closed {
+            state.counts.missing += 1
+            return .None
+        }
+        cursor = frame.record.parent
+        let LogFrame { record, children: _, closed: _ } = move frame
+        path.push(move record)
     }
     .Some(move path)
 }
