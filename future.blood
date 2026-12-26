@@ -10,12 +10,12 @@ pub fn Stream.first<S, T>(move input: Stream<S, T>) -> Future<S, T> {
     Future { input }
 }
 
-pub fn lazy<S, T: std.Clone + std.Storable>(move state: S, step: fn(mut S) -> Result<Poll<T>, Error>)
+pub fn lazy<S, T: Payload>(move state: S, step: fn(mut S) -> Result<Poll<T>, Error>)
     -> Future<Steps<S, T>, T> {
     unfold(move state, step).first()
 }
 
-pub fn ready<T: std.Clone + std.Storable>(move x: T) -> Future<Items<T>, T> {
+pub fn ready<T: Payload>(move x: T) -> Future<Items<T>, T> {
     let values: Vec<T> = []
     values.push(move x)
     items(move values).first()
@@ -50,12 +50,12 @@ pub fn Future.into_stream<S: Source<T>, T>(move f: Future<S, T>) -> Stream<Futur
     stream(move f)
 }
 
-pub fn Future.map<S: Source<T>, T, U: std.Clone + std.Storable>(move f: Future<S, T>, apply: fn(T) -> U)
+pub fn Future.map<S: Source<T>, T, U: Payload>(move f: Future<S, T>, apply: fn(T) -> U)
     -> Future<Mapped<Future<S, T>, T, U>, U> {
     f.into_stream().map(apply).first()
 }
 
-pub fn Future.try_map<S: Source<T>, T, U: std.Clone + std.Storable>(move f: Future<S, T>, apply: fn(T) -> Result<U, Error>)
+pub fn Future.try_map<S: Source<T>, T, U: Payload>(move f: Future<S, T>, apply: fn(T) -> Result<U, Error>)
     -> Future<Checked<Future<S, T>, T, U>, U> {
     f.into_stream().try_map(apply).first()
 }
@@ -178,7 +178,7 @@ priv fn advance<S: Source<T>, T>(mut slot: Slot<S, T>) {
 }
 
 /// Batch inputs run from the tail so removing a winner moves at most limit - 1 slots.
-priv fn poll_slots<S: Source<T>, T: std.Clone + std.Storable>(mut slots: Vec<Slot<S, T>>,
+priv fn poll_slots<S: Source<T>, T: Payload>(mut slots: Vec<Slot<S, T>>,
     limit: u64, order: Order, reverse: bool) -> Poll<T> from {} fails { Error } {
     let n = std.num.min(slots.len(), limit)
     if n == 0 { return .End }
@@ -186,7 +186,7 @@ priv fn poll_slots<S: Source<T>, T: std.Clone + std.Storable>(mut slots: Vec<Slo
         let index = if reverse { slots.len() - 1 - i } else { i }
         advance(mut slots[index])
         if (order is .Completion || i == 0) && slots[index].result.is_some() {
-            let completed = slots[index].result.clone()
+            let completed = Payload.owned(slots[index].result)
             let _ = slots.remove(index) catch { NotFound {} => fail .MissingValue }
             match move completed {
                 .Some(result) => return .Item(result?),
@@ -198,7 +198,7 @@ priv fn poll_slots<S: Source<T>, T: std.Clone + std.Storable>(mut slots: Vec<Slo
 }
 
 /// At most one poll per active job, in admission order.
-pub fn Window.poll<S: Source<T>, T: std.Clone + std.Storable>(mut w: Window<S, T>) -> Poll<T> from {} fails { Error } {
+pub fn Window.poll<S: Source<T>, T: Payload>(mut w: Window<S, T>) -> Poll<T> from {} fails { Error } {
     poll_slots(mut w.slots, w.limit, w.order, false)?
 }
 
@@ -209,13 +209,13 @@ pub struct Batch<S, T> {
     priv order: Order,
 }
 
-impl<S: Source<T>, T: std.Clone + std.Storable> Source<T> for Batch<S, T> {
+impl<S: Source<T>, T: Payload> Source<T> for Batch<S, T> {
     fn pull(mut s: Self) -> Poll<T> fails { Error } {
         poll_slots(mut s.slots, s.limit, s.order, true)?
     }
 }
 
-pub fn buffered_jobs<S: Source<T>, T: std.Clone + std.Storable>(
+pub fn buffered_jobs<S: Source<T>, T: Payload>(
     move jobs: Vec<Future<S, T>>, limit: u64, order: Order
 ) -> Stream<Batch<S, T>, T> fails { Error } {
     if limit == 0 { fail .InvalidLimit }
@@ -230,7 +230,7 @@ pub struct Buffered<A, S, T> {
     priv active: Window<S, T>,
 }
 
-impl<A: Source<Future<S, T>>, S: Source<T>, T: std.Clone + std.Storable> Source<T> for Buffered<A, S, T> {
+impl<A: Source<Future<S, T>>, S: Source<T>, T: Payload> Source<T> for Buffered<A, S, T> {
     fn pull(mut s: Self) -> Poll<T> fails { Error } {
         while s.active.has_room() {
             let step = s.input.poll()?
@@ -245,7 +245,7 @@ impl<A: Source<Future<S, T>>, S: Source<T>, T: std.Clone + std.Storable> Source<
     }
 }
 
-pub fn buffered<A: Source<Future<S, T>>, S: Source<T>, T: std.Clone + std.Storable>(
+pub fn buffered<A: Source<Future<S, T>>, S: Source<T>, T: Payload>(
     move input: Stream<A, Future<S, T>>, limit: u64, order: Order
 ) -> Stream<Buffered<A, S, T>, T> fails { Error } {
     let active: Window<S, T> = Window.new(limit, order)?

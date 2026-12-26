@@ -24,7 +24,19 @@ This finite input yields `[24, 27]`. `collect` appends to the caller's vector. `
 
 For external inputs, arrange notification before checking readiness and yield to the event loop on pending. Avoid spinning on an idle source. Reschedule promptly when an adapter yields for its work budget, including after 64 consecutive filter misses. Implement `graft.Source<T>` for custom state or pass `unfold` a state and a noncapturing step function. The trait declares `from {}` on `pull`; implementations inherit that promise.
 
-`items`, `ready`, `lazy`, `unfold`, `map`, `try_map` and buffered polling require `std.Clone + std.Storable` output values. Strings and owned vectors qualify. The adapters clone result data at the boundary where it leaves borrowed state. Job state can hold a function pointer and never needs cloning. `then` takes a `Continuation<T, R, U>` whose `start` method consumes the input and builds an independent `Future<R, U>`. A pending child remains in place until it produces a value or fails.
+`items`, `ready`, `lazy`, `unfold`, `map`, `try_map` and buffered polling require `graft.Payload` outputs. Its `owned` method returns a value that can outlive the input. Graft supplies implementations for numeric values, booleans, unit, strings, pairs, vectors, options, results and `graft.Error`. Strings and vectors may allocate when an item leaves borrowed state. For a record, implement `Payload` on the record itself:
+
+```blood
+namespace orchard
+
+pub struct Label { pub text: str }
+
+impl graft.Payload for Label {
+    fn owned(value: Label) -> Label { Label { text: value.text.clone() } }
+}
+```
+
+Job state can hold a function pointer and never needs cloning. `then` takes a `Continuation<T, R, U>` whose `start` method consumes the input and builds an independent `Future<R, U>`. A pending child remains in place until it produces a value or fails.
 
 ## Drive several futures
 

@@ -108,6 +108,12 @@ priv fn emit_text(mut position: u64) -> Result<Poll<str>, Error> {
     .Ok(.Item("a ripe pineapple picked today"))
 }
 
+priv struct Label { priv text: str }
+
+impl Payload for Label {
+    fn owned(value: Label) -> Label { Label { text: value.text.clone() } }
+}
+
 test "owned values survive pull and chained collection" {
     let a = items<str>(["lime", "mint"]).chain(items<str>(["lemon"]))
     let out: Vec<str> = []
@@ -120,4 +126,10 @@ test "owned values survive pull and chained collection" {
     assert printed.is_empty()
     assert labels.collect(mut printed)?
     assert printed == ["[fruit: a ripe pineapple picked today]", "[fruit: a ripe pineapple picked today]"]
+    let records = items<Label>([Label { text: "first independent orchard label" }, Label { text: "second" }])
+    let saved: Vec<Label> = []
+    assert records.collect(mut saved)?
+    assert records.poll()? is .End
+    assert saved[0].text == "first independent orchard label"
+    assert saved[1].text == "second"
 }
