@@ -14,21 +14,51 @@ the package root:
 blood test host_tests.blood storage_tests.blood windowless_tests.blood --engine native
 ```
 
-The distinct native integration selection below needs a working desktop UI
+The separate native integration selection needs a working desktop UI
 backend even for offscreen windows. Check the [platform limits](#platform-boundaries)
-before running it or the [desktop counter](examples/counter.blood):
+before running it:
 
 ```sh
 blood test native_integration_tests.blood --engine native
-blood run carmine.counter.main
 ```
+
+## Run the desktop counter
+
+The [counter](examples/counter.blood) is a separate executable package.
+Its [manifest](examples/package.blood) resolves `carmine` by workspace
+member name. To run it against this checkout on a supported desktop, start
+in the repository root. These commands create a temporary workspace with
+the library and counter as siblings. The workspace owns the toolchain pin,
+so the library copy omits that one line. The original manifest and lock
+stay in place.
+
+```sh
+(
+set -e
+work=$(mktemp -d)
+mkdir "$work/carmine" "$work/counter"
+cp child.blood desktop.blood host.blood storage.blood web.blood windowless.blood "$work/carmine/"
+sed '/^[[:space:]]*toolchain:/d' package.blood > "$work/carmine/package.blood"
+cp examples/package.blood examples/counter.blood "$work/counter/"
+echo 'Workspace { toolchain: "0.0.23", members: ["carmine", "counter"] }' > "$work/workspace.blood"
+cd "$work"
+blood pkg lock
+blood run carmine.counter.main
+)
+```
+
+The counter keeps its snapshot in memory. To use the file-backed variant
+below, grant `.Fs` in the executable's `caps` and provide `std.sys.Fs`
+alongside `ui.WindowHost`.
 
 ## Lifecycle
 
 Implement `carmine.App<M>` on the application model `S`. The host owns
 the model and frame. `update` can mutate both; copy any borrowed message
 data you need to keep. `draw` reads the model and builds the view.
-Wrap widget actions in `Event.Message` and keep draw repeatable: the toolkit
+Wrap widget actions in `Event.Message`. `Event<M>` copies when `M` implements
+`std.Copy`; messages with owned strings retain their ownership semantics.
+Keep draw repeatable: the toolkit
 can declare the view again for layout without delivering a new message.
 
 `start` checks the renderer and viewport, applies saved standard-window

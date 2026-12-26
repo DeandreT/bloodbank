@@ -29,6 +29,7 @@ pub struct Options {
 }
 
 /// Hooks receive ordered logical input. A close can be canceled during its update.
+@derive(Copy)
 pub enum Event<M> {
     Message(M)
     Window(ui.WindowInfo)
