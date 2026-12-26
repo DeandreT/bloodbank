@@ -1,0 +1,251 @@
+namespace hematocrit
+
+priv struct Drip {
+    priv wire: Vec<u8>,
+    priv at: u64 = 0,
+    priv pause: u64 = std.u64.MAX,
+}
+
+impl Source for Drip {
+    fn read_some(mut s: Drip, mut dst: [u8]) -> u64 fails { std.sys.IoError } {
+        if s.at == s.pause {
+            s.pause = std.u64.MAX
+            fail std.sys.IoError { kind: .WouldBlock, path: "source" }
+        }
+        if s.at == s.wire.len() || dst.len() == 0 { return 0 }
+        dst[0] = s.wire[s.at]
+        s.at += 1
+        1
+    }
+}
+
+priv struct SlowSink {
+    priv wire: Vec<u8> = [],
+    priv pause: u64 = std.u64.MAX,
+    priv pause_flush: bool = false,
+    priv zero: bool = false,
+}
+
+impl Sink for SlowSink {
+    fn write_some(mut s: SlowSink, src: [u8]) -> u64 fails { std.sys.IoError } {
+        if s.zero {
+            s.zero = false
+            return 0
+        }
+        if s.wire.len() == s.pause {
+            s.pause = std.u64.MAX
+            fail std.sys.IoError { kind: .WouldBlock, path: "sink" }
+        }
+        s.wire.push(src[0])
+        1
+    }
+
+    fn flush_sink(mut s: SlowSink) fails { std.sys.IoError } {
+        if s.pause_flush {
+            s.pause_flush = false
+            fail std.sys.IoError { kind: .WouldBlock, path: "flush" }
+        }
+    }
+}
+
+priv fn two_members() -> Vec<u8> fails { Error } {
+    let wire = encode(.Gzip, b"lake", 0)?
+    let e = Encoder.gzip(BEST, Header { filename: [98], check: true })?
+    let _ = e.push(b"house", .Finish, mut wire)?
+    wire.push(207)
+    wire
+}
+
+test "buffered readers leave the next member and sentinel in place" {
+    let wire = two_members()?
+    let r = Reader.new(Decoder.new(.Gzip, Limits {}), ByteSource.new(move wire))
+    let out: Vec<u8> = []
+    assert r.read(0, mut out)? == 0
+    assert r.fill()?.len() == 4
+    let peek = r.fill()?
+    assert peek[0] == 108
+    r.consume(1)?
+    assert r.read(10, mut out)? == 3
+    assert r.read(1, mut out)? == 0
+    assert out == std.bytes.of_str("ake")
+    let next = r.into_buffered()
+    assert next.available()[0] == 31
+    let second = Reader.buffered(Decoder.new(.Gzip, Limits {}), move next, std.u64.MAX)
+    out.clear()
+    while second.read(1, mut out)? != 0 {}
+    assert out == std.bytes.of_str("house")
+    let tail = second.into_buffered()
+    let (_, suffix) = tail.into_parts()
+    assert suffix.len() == 1 && suffix[0] == 207
+}
+
+test "multi reader honors logical EOF and preserves read ahead" {
+    let wire = two_members()?
+    let extent = wire.len() - 1
+    let input = Buffered.new(ByteSource.new(move wire))
+    let r = Reader.buffered(Decoder.multi_gzip(Limits {}), move input, extent)
+    let out: Vec<u8> = []
+    while r.read(1, mut out)? != 0 {}
+    assert out == std.bytes.of_str("lakehouse")
+    let tail = r.into_buffered()
+    assert tail.fill()?.len() == 1
+    assert tail.available()[0] == 207
+    tail.consume(1)?
+    assert tail.fill()?.len() == 0
+}
+
+test "one byte source resumes after partial header and reports late damage" {
+    let wire = two_members()?
+    let end = wire.len() - 1
+    wire.truncate(end)
+    wire[end - 8] = wire[end - 8] ^ 1
+    let r = Reader.new(Decoder.multi_gzip(Limits {}), Drip { wire, pause: 4 })
+    let out: Vec<u8> = []
+    let paused = try {
+        let _ = r.read(1, mut out)?
+        false
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => true,
+        _ => ?,
+    }
+    assert paused && out.is_empty()
+    let damaged = try {
+        while r.read(1, mut out)? != 0 {}
+        false
+    } catch {
+        Error.ChecksumMismatch => true,
+        _ => ?,
+    }
+    assert damaged && out == std.bytes.of_str("lakehouse")
+}
+
+test "pull compression and push decoding handle one byte transfers and a suffix" {
+    let text = std.bytes.of_str("under the arch")
+    let r = Reader.new(Encoder.new(.Zlib, FAST)?, Drip { wire: text.clone() })
+    let wire: Vec<u8> = []
+    while r.read(1, mut wire)? != 0 {}
+    let end = wire.len()
+    wire.push(99)
+    let w = WriteStream.new(Decoder.new(.Zlib, Limits {}), SlowSink {})
+    let at: u64 = 0
+    while at < end {
+        let hi = if at + 1 == end { wire.len() } else { at + 1 }
+        let step = w.write(wire.view_of()[at..hi])?
+        assert step.consumed == 1
+        at += step.consumed
+        if at == end { assert step.status == .StreamEnd }
+    }
+    assert wire[at] == 99
+    w.finish()?
+    let sink = w.into_inner()
+    assert sink.wire == text
+}
+
+test "retrying short writes and interrupted finish never replays accepted bytes" {
+    let w = WriteStream.new(Encoder.new(.Gzip, FAST)?, SlowSink { pause: 3, pause_flush: true })
+    assert w.write(b"north")?.consumed == 5
+    let interrupted = try {
+        let _ = w.write(b"star")?
+        false
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => true,
+        _ => ?,
+    }
+    assert interrupted
+    assert w.write(b"star")?.consumed == 4
+    let paused = try {
+        w.finish()?
+        false
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => true,
+        _ => ?,
+    }
+    assert paused
+    w.finish()?
+    w.finish()?
+    let sink = w.into_inner()
+    assert decode(.Gzip, sink.wire, Limits {})? == std.bytes.of_str("northstar")
+}
+
+test "zero progress and interruption inside the final trailer are retryable" {
+    let w = WriteStream.new(Encoder.new(.Gzip, 0)?, SlowSink { zero: true, pause: 22 })
+    let _ = w.write(b"reef")?
+    let zero = try {
+        w.finish()?
+        false
+    } catch {
+        Error.WriteZero => true,
+        _ => ?,
+    }
+    assert zero
+    let blocked = try {
+        w.finish()?
+        false
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => true,
+        _ => ?,
+    }
+    assert blocked
+    w.finish()?
+    let sink = w.into_inner()
+    assert sink.wire.len() == 27
+    assert std.compress.gzip.decompress(sink.wire, 4)? == std.bytes.of_str("reef")
+}
+
+test "decoder writer checks the trailer at finish after delivering earlier bytes" {
+    let wire = encode(.Gzip, b"glow", DEFAULT_LEVEL)?
+    let sink: Vec<u8> = []
+    let w = WriteStream.new(Decoder.new(.Gzip, Limits {}), move sink)
+    let step = w.write(wire.view_of()[0..wire.len() - 1])?
+    assert step.status == .NeedInput
+    let short = try {
+        w.finish()?
+        false
+    } catch {
+        Error.Truncated => true,
+        _ => ?,
+    }
+    assert short
+    assert w.into_inner() == std.bytes.of_str("glow")
+}
+
+test "pull dictionary negotiation keeps the remaining buffered payload" {
+    let e = Encoder.with_dictionary(.Zlib, FAST, b"ten")?
+    let wire: Vec<u8> = []
+    let _ = e.push(b"ten", .Finish, mut wire)?
+    wire.push(98)
+    let r = Reader.new(Decoder.new(.Zlib, Limits {}), ByteSource.new(move wire))
+    let out: Vec<u8> = []
+    let required = try {
+        let _ = r.read(1, mut out)?
+        false
+    } catch {
+        Error.DictionaryRequired => true,
+        _ => ?,
+    }
+    assert required && r.needed_dictionary() == .Some(std.compress.deflate.adler32(b"ten"))
+    r.set_dictionary(b"ten")?
+    while r.read(1, mut out)? != 0 {}
+    assert out == std.bytes.of_str("ten")
+    let tail = r.into_buffered()
+    assert tail.available()[0] == 98
+}
+
+test "an interrupted sync delivers exactly one checkpoint before more writes" {
+    let w = WriteStream.new(Encoder.new(.Raw, 0)?, SlowSink { pause: 4 })
+    assert w.write(b"red")?.consumed == 3
+    let blocked = try {
+        w.flush(.Sync)?
+        false
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => true,
+        _ => ?,
+    }
+    assert blocked
+    w.flush(.Sync)?
+    assert w.write(b"ink")?.consumed == 3
+    w.finish()?
+    let sink = w.into_inner()
+    assert sink.wire.len() == 21
+    assert std.compress.deflate.inflate_raw(sink.wire, 6)? == std.bytes.of_str("redink")
+}

@@ -1,0 +1,293 @@
+namespace hematocrit
+
+pub const MAX_STREAM_HEADER: u64 = 262_144
+
+/// The encoder stages at most one 32 KiB block between calls.
+pub struct Encoder {
+    priv format: Format,
+    priv level: u8,
+    priv header: Vec<u8>,
+    priv header_at: u64 = 0,
+    priv ready: Vec<u8> = [],
+    priv sent: u64 = 0,
+    priv after: Status = .NeedInput,
+    priv tail_bits: u64 = 0,
+    priv history: Vec<u8> = [],
+    priv pending: Vec<u8> = [],
+    priv sum: u32,
+    priv received: u64 = 0,
+    priv produced: u64 = 0,
+    priv closed: bool = false,
+}
+
+pub fn Encoder.new(format: Format, level: u8) -> Encoder fails { Error } {
+    Encoder.with_dictionary(format, level, b"")?
+}
+
+pub fn Encoder.with_dictionary(format: Format, level: u8, dict: [u8]) -> Encoder fails { Error } {
+    let header = header_bytes(format, level, Header {}, dict)?
+    let history: Vec<u8> = []
+    let n = std.num.min(dict.len(), 32768)
+    history.push_bytes(dict[dict.len() - n..dict.len()])
+    Encoder { format, level, header, history, sum: initial(format) }
+}
+
+pub fn Encoder.gzip(level: u8, metadata: Header) -> Encoder fails { Error } {
+    let header = header_bytes(.Gzip, level, metadata, b"")?
+    Encoder { format: .Gzip, level, header, sum: 0 }
+}
+
+pub fn Encoder.total_in(e: Encoder) -> u64 { e.received }
+pub fn Encoder.total_out(e: Encoder) -> u64 { e.produced }
+
+/// Reset to a fresh stream with the current format and level. Custom
+/// metadata, dictionaries, pending bytes and counters are discarded.
+pub fn Encoder.reset(mut e: Encoder) fails { Error } {
+    let fresh = Encoder.new(e.format, e.level)?
+    e = move fresh
+}
+
+pub fn Encoder.pending_output(e: Encoder) -> u64 {
+    e.header.len() - e.header_at + (e.ready.len() - e.sent)
+}
+
+pub fn Encoder.set_level(mut e: Encoder, level: u8) fails { Error } {
+    if e.closed { fail .Closed }
+    if level > 9 { fail .InvalidLevel }
+    e.level = level
+}
+
+// Complete streams use the standard encoder. For sync points and preset
+// history, write fixed codes with a bounded hash-chain match search.
+@derive(Copy)
+priv struct Writer { priv acc: u64 = 0, priv count: u64 = 0 }
+
+priv fn put(mut w: Writer, mut out: Vec<u8>, value: u64, width: u64) {
+    w.acc |= value << w.count
+    w.count += width
+    while w.count >= 8 {
+        out.push((w.acc & 255).to_u8())
+        w.acc = w.acc >> 8
+        w.count -= 8
+    }
+}
+
+priv fn code(mut w: Writer, mut out: Vec<u8>, s: u64) {
+    let n: u64 = if s < 144 { 8 } else if s < 256 { 9 } else if s < 280 { 7 } else { 8 }
+    let v = if s < 144 { 48 + s } else if s < 256 { 256 + s } else if s < 280 { s - 256 } else { s - 88 }
+    put(mut w, mut out, std.compress.deflate.reverse_bits(v.to_u32(), n).to_u64(), n)
+}
+
+priv fn match_code(mut w: Writer, mut out: Vec<u8>, length: u64, distance: u64) {
+    let i: u64 = 28
+    while std.compress.deflate.LENGTH_BASE[i].to_u64() > length { i -= 1 }
+    code(mut w, mut out, i + 257)
+    put(mut w, mut out, length - std.compress.deflate.LENGTH_BASE[i].to_u64(),
+        std.compress.deflate.LENGTH_EXTRA[i].to_u64())
+    let j: u64 = 29
+    while std.compress.deflate.DIST_BASE[j].to_u64() > distance { j -= 1 }
+    put(mut w, mut out, std.compress.deflate.reverse_bits(j.to_u32(), 5).to_u64(), 5)
+    put(mut w, mut out, distance - std.compress.deflate.DIST_BASE[j].to_u64(),
+        std.compress.deflate.DIST_EXTRA[j].to_u64())
+}
+
+priv fn fixed_block(src: [u8], start: u64, level: u8, last: bool, partial: bool, mut out: Vec<u8>) -> u64 {
+    let w = Writer {}
+    put(mut w, mut out, if last { 3 } else { 2 }, 3)
+    let heads: Vec<u64> = Vec.filled(8192, 0)
+    let links: Vec<u64> = Vec.filled(src.len(), 0)
+    let next = start
+    for pos in 0..src.len() {
+        if pos + 3 <= src.len() {
+            let key = (src[pos].to_u64() * 251 + src[pos + 1].to_u64() * 31 + src[pos + 2].to_u64()) % 8192
+            links[pos] = heads[key]
+            heads[key] = pos + 1
+        }
+        if pos < next { continue }
+        let candidate = links[pos]
+        let best: u64 = 2
+        let distance: u64 = 0
+        let limit = std.num.min(258, src.len() - pos)
+        let depth = level.to_u64() * level.to_u64()
+        for _ in 0..depth {
+            if candidate == 0 || pos + 1 - candidate > 32768 { break }
+            let prev = candidate - 1
+            let n: u64 = 0
+            while n < limit && src[prev + n] == src[pos + n] { n += 1 }
+            if n > best {
+                best = n
+                distance = pos - prev
+                if best == limit { break }
+            }
+            candidate = links[prev]
+        }
+        if distance == 0 {
+            code(mut w, mut out, src[pos].to_u64())
+        } else {
+            match_code(mut w, mut out, best, distance)
+            next = pos + best
+        }
+    }
+    code(mut w, mut out, 256)
+    if partial {
+        // An empty fixed block makes the preceding EOB visible. Its
+        // remaining low-order bits (if any) are all zero.
+        put(mut w, mut out, 2, 3)
+        code(mut w, mut out, 256)
+        return w.count
+    }
+    // A non-final empty stored block aligns the next block to a byte.
+    if !last { put(mut w, mut out, 0, 3) }
+    if w.count > 0 { out.push(w.acc.to_u8()) }
+    if !last {
+        out.push_u16_le(0)
+        out.push_u16_le(65535)
+    }
+    0
+}
+
+priv fn stored(src: [u8], last: bool, mut out: Vec<u8>) {
+    out.push(if last { 1 } else { 0 })
+    out.push_u16_le(src.len().to_u16())
+    out.push_u16_le((65535 - src.len()).to_u16())
+    out.push_bytes(src)
+}
+
+priv fn block(mut e: Encoder, last: bool, partial: bool, mut out: Vec<u8>) {
+    if e.tail_bits > 0 {
+        // Complete the fixed EOB and start an empty stored block in
+        // the same byte, then resume at a byte boundary.
+        if e.tail_bits > 5 { out.push(0) }
+        stored(b"", false, mut out)
+        e.tail_bits = 0
+    }
+    let start = e.history.len()
+    let n = e.pending.len()
+    if last && (start == 0 || n == 0) {
+        std.compress.deflate.deflate_level_into(e.pending, e.level, mut out)
+    } else {
+        e.history.push_bytes(e.pending)
+        let base = out.len()
+        if e.level > 0 && n > 0 {
+            e.tail_bits = fixed_block(e.history, start, e.level, last, partial, mut out)
+        }
+        if out.len() == base || out.len() - base > n + 10 {
+            out.truncate(base)
+            if n > 0 { stored(e.pending, last, mut out) }
+            if partial {
+                out.push(2)
+                e.tail_bits = 2
+            } else if !last {
+                stored(b"", false, mut out)
+            }
+        }
+        if !last && e.history.len() > 32768 {
+            let end = e.history.len()
+            e.history = e.history.slice(end - 32768, end)
+        }
+    }
+    e.pending.clear()
+}
+
+priv fn generate(mut e: Encoder, input: [u8], flush: Flush, mut out: Vec<u8>) -> Status fails { Error } {
+    if e.closed { fail .Closed }
+    e.sum = checksum(e.format, e.sum, input)
+    e.received += input.len()
+    let at: u64 = 0
+    if flush == .Finish && e.pending.is_empty() && e.history.is_empty() && e.tail_bits == 0 {
+        std.compress.deflate.deflate_level_into(input, e.level, mut out)
+    } else {
+        while at < input.len() {
+            if e.pending.len() == 32768 { block(mut e, false, false, mut out) }
+            let n = std.num.min(32768 - e.pending.len(), input.len() - at)
+            e.pending.push_bytes(input[at..at + n])
+            at += n
+        }
+        if flush != .None { block(mut e, flush == .Finish, flush == .Partial, mut out) }
+    }
+    if flush == .Full { e.history.clear() }
+    if flush == .Finish {
+        if e.format == .Gzip {
+            out.push_u32_le(e.sum)
+            out.push_u32_le((e.received & 0xffff_ffff).to_u32())
+        } else if e.format == .Zlib {
+            out.push_u32_be(e.sum)
+        }
+        e.closed = true
+    }
+    if e.closed { .StreamEnd } else if flush == .None { .NeedInput } else { .Flushed }
+}
+
+priv fn drain_bytes(bytes: [u8], mut pos: u64, budget: u64, mut out: Vec<u8>) -> u64 {
+    let n = std.num.min(budget, bytes.len() - pos)
+    out.push_bytes(bytes[pos..pos + n])
+    pos += n
+    n
+}
+
+/// Process at most a block per call. Repeat the same flush with the
+/// unconsumed suffix while NeedOutput is returned, including an empty suffix.
+pub fn Encoder.push_bounded(mut e: Encoder, input: [u8], flush: Flush, budget: u64, mut out: Vec<u8>) -> Step fails { Error } {
+    if e.closed && e.ready.is_empty() { fail .Closed }
+    let step = Step { consumed: 0, written: 0, status: .NeedOutput }
+    if budget == 0 { return step }
+    if e.header.len() > MAX_STREAM_HEADER { fail .HeaderLimit }
+    if e.header_at < e.header.len() {
+        step.written = drain_bytes(e.header, mut e.header_at, budget, mut out)
+        e.produced += step.written
+        if step.written == budget { return step }
+    }
+    if e.ready.is_empty() {
+        let n = std.num.min(input.len(), 32768 - e.pending.len())
+        let more = n < input.len()
+        let mode: Flush = if more { .Sync } else { flush }
+        let bytes = std.mem.take(mut e.ready)
+        let status = generate(mut e, input[0..n], mode, mut bytes)?
+        e.ready = move bytes
+        e.after = if more { .NeedOutput } else { status }
+        step.consumed = n
+    }
+    let n = drain_bytes(e.ready, mut e.sent, budget - step.written, mut out)
+    e.produced += n
+    step.written += n
+    if e.sent == e.ready.len() {
+        e.ready.clear()
+        e.sent = 0
+        step.status = e.after
+    }
+    step
+}
+
+/// Appends bytes; Finish seals the stream, Full forgets prior match history.
+pub fn Encoder.push(mut e: Encoder, input: [u8], flush: Flush, mut out: Vec<u8>) -> Step fails { Error } {
+    if !e.ready.is_empty() {
+        let base = out.len()
+        let used: u64 = 0
+        loop {
+            let step = e.push_bounded(input[used..input.len()], flush, std.u64.MAX, mut out)?
+            used += step.consumed
+            if step.status != .NeedOutput {
+                return Step { consumed: used, written: out.len() - base, status: step.status }
+            }
+        }
+    }
+    if e.closed { fail .Closed }
+    let base = out.len()
+    out.push_bytes(e.header.view_of()[e.header_at..e.header.len()])
+    e.header_at = e.header.len()
+    let status = generate(mut e, input, flush, mut out)?
+    let written = out.len() - base
+    e.produced += written
+    Step { consumed: input.len(), written, status }
+}
+
+pub fn Encoder.finish(mut e: Encoder, mut out: Vec<u8>) -> Step fails { Error } {
+    e.push(b"", .Finish, mut out)?
+}
+
+pub fn encode(format: Format, input: [u8], level: u8) -> Vec<u8> fails { Error } {
+    let e = Encoder.new(format, level)?
+    let out: Vec<u8> = []
+    let _ = e.push(input, .Finish, mut out)?
+    out
+}

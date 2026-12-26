@@ -1,0 +1,107 @@
+namespace hematocrit
+
+/// A write accepts input only after older output has reached the sink.
+/// The caller can therefore retry the same input on any sink failure.
+pub struct WriteStream<C: Transform, S: Sink> {
+    priv codec: C,
+    priv sink: S,
+    priv buf: Vec<u8> = [],
+    priv sent: u64 = 0,
+    priv state: Status = .NeedInput,
+    priv checkpoint: Flush = .None,
+    priv generated: bool = false,
+    priv finished: bool = false,
+}
+
+pub fn WriteStream.new<C: Transform, S: Sink>(move codec: C, move sink: S) -> WriteStream<C, S> {
+    WriteStream<C, S> { codec, sink }
+}
+
+pub fn WriteStream.needed_dictionary<C: Transform, S: Sink>(w: WriteStream<C, S>) -> Option<u32> {
+    Transform.requested_id(w.codec)
+}
+
+pub fn WriteStream.set_dictionary<C: Transform, S: Sink>(mut w: WriteStream<C, S>, bytes: [u8]) fails { Error } {
+    Transform.supply(mut w.codec, bytes)?
+    w.state = .NeedInput
+}
+
+priv fn send_pending<C: Transform, S: Sink>(mut w: WriteStream<C, S>) fails { Error, std.sys.IoError } {
+    while w.sent < w.buf.len() {
+        let n = Sink.write_some(mut w.sink, w.buf.view_of()[w.sent..w.buf.len()])?
+        if n == 0 { fail .WriteZero }
+        if n > w.buf.len() - w.sent { fail .InvalidProgress }
+        w.sent += n
+    }
+    w.buf.clear()
+    w.sent = 0
+}
+
+priv fn stage<C: Transform, S: Sink>(mut w: WriteStream<C, S>, input: [u8], mode: Flush) -> Step fails { Error } {
+    errdefer { w.buf.clear() }
+    let step = Transform.step(mut w.codec, input, mode, BUFFER_SIZE, mut w.buf)?
+    if step.consumed > input.len() || step.written != w.buf.len() { fail .InvalidProgress }
+    if step.status == .NeedOutput && !step.progressed() { fail .InvalidProgress }
+    w.state = step.status
+    step
+}
+
+/// `written` counts transformed bytes staged by this call. Advance the
+/// caller's input only by `consumed`, including when it is zero.
+pub fn WriteStream.write<C: Transform, S: Sink>(mut w: WriteStream<C, S>, input: [u8]) -> Step fails { Error, std.sys.IoError } {
+    if w.finished || w.checkpoint != .None || w.state == .StreamEnd { fail .Closed }
+    send_pending(mut w)?
+    stage(mut w, input, .None)?
+}
+
+// Separate generation, delivery and the sink's own flush. No phase that
+// succeeded is repeated after the next phase reports an I/O failure.
+priv fn checkpoint<C: Transform, S: Sink>(mut w: WriteStream<C, S>, mode: Flush) fails { Error, std.sys.IoError } {
+    if w.finished {
+        if mode == .Finish { return }
+        fail .Closed
+    }
+    if w.state == .NeedDictionary { fail .DictionaryRequired }
+    if w.checkpoint != .None && w.checkpoint != mode { fail .Closed }
+    w.checkpoint = mode
+    send_pending(mut w)?
+    while !w.generated {
+        if w.state == .StreamEnd {
+            w.generated = true
+            break
+        }
+        // Complete a pending write before issuing a new flush request.
+        let action: Flush = if w.state == .NeedOutput && mode != .Finish { .None } else { mode }
+        let step = stage(mut w, b"", action)?
+        if step.status == .NeedDictionary { fail .DictionaryRequired }
+        if mode == .Finish && step.status != .StreamEnd && !step.progressed() { fail .InvalidProgress }
+        if step.status == .StreamEnd || step.status == .Flushed ||
+            (action == mode && mode != .Finish && step.status != .NeedOutput) {
+            w.generated = true
+        }
+        send_pending(mut w)?
+    }
+    Sink.flush_sink(mut w.sink)?
+    w.finished = mode == .Finish
+    w.checkpoint = .None
+    w.generated = false
+}
+
+/// Retry with the same mode after a sink failure.
+pub fn WriteStream.flush<C: Transform, S: Sink>(mut w: WriteStream<C, S>, mode: Flush) fails { Error, std.sys.IoError } {
+    if mode == .None || mode == .Finish { fail .InvalidProgress }
+    checkpoint(mut w, mode)?
+}
+
+/// Complete and validate the codec, deliver every byte and flush the sink.
+/// This operation borrows the stream so a failed sink stays recoverable.
+pub fn WriteStream.finish<C: Transform, S: Sink>(mut w: WriteStream<C, S>) fails { Error, std.sys.IoError } {
+    checkpoint(mut w, .Finish)?
+}
+
+/// Extract the underlying sink. Call finish first for checked delivery.
+/// Early extraction deliberately abandons pending data.
+pub fn WriteStream.into_inner<C: Transform, S: Sink>(move w: WriteStream<C, S>) -> S {
+    let WriteStream { sink, .. } = move w
+    sink
+}

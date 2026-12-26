@@ -1,0 +1,175 @@
+namespace hematocrit
+
+priv fn refused(format: Format, wire: [u8], limits: Limits) -> Option<Error> {
+    let result = try decode(format, wire, limits)
+    result.err()
+}
+
+test "fixed and stored blocks with independent wrapper checksums" {
+    let hello = std.bytes.of_str("hello")
+    let fixed_wire: Vec<u8> = [203, 72, 205, 201, 201, 7, 0]
+    let stored_wire: Vec<u8> = [1, 5, 0, 250, 255, 104, 101, 108, 108, 111]
+    let z: Vec<u8> = [120, 156, 203, 72, 205, 201, 201, 7, 0, 6, 44, 2, 21]
+    let g: Vec<u8> = [
+        31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 203, 72, 205, 201, 201, 7, 0,
+        134, 166, 16, 54, 5, 0, 0, 0,
+    ]
+    assert decode(.Raw, fixed_wire, Limits {})? == hello
+    assert decode(.Raw, stored_wire, Limits {})? == hello
+    assert decode(.Zlib, z, Limits {})? == hello
+    assert decode(.Gzip, g, Limits {})? == hello
+}
+
+test "binary payloads and empty streams across all levels and formats" {
+    let data: Vec<u8> = [0, 1, 0, 255, 127, 128, 0, 9, 0]
+    let formats: Vec<Format> = [.Raw, .Zlib, .Gzip]
+    for format in formats {
+        for n in 0u64..10 {
+            let wire = encode(format, data, n.to_u8())?
+            assert decode(format, wire, Limits { output: data.len() })? == data
+            assert refused(format, wire, Limits { output: 8 }) == .Some(.OutputLimit)
+            let empty = encode(format, b"", n.to_u8())?
+            assert decode(format, empty, Limits { output: 0 })?.is_empty()
+        }
+    }
+    let bad = try Encoder.new(.Gzip, 10)
+    assert bad.err() == .Some(.InvalidLevel)
+}
+
+test "prefix keeps trailing bytes for the enclosing protocol" {
+    let formats: Vec<Format> = [.Raw, .Zlib, .Gzip]
+    for f in formats {
+        let wire = encode(f, b"note", FAST)?
+        let end = wire.len()
+        wire.push_str("next")
+        let result = decode_prefix(f, wire, Limits {})?
+        assert result.consumed == end
+        assert result.bytes == std.bytes.of_str("note")
+        assert refused(f, wire, Limits {}) == .Some(.TrailingBytes)
+    }
+}
+
+test "all proper prefixes fail at EOF" {
+    let formats: Vec<Format> = [.Raw, .Zlib, .Gzip]
+    for f in formats {
+        let wire = encode(f, b"clay clay clay", DEFAULT_LEVEL)?
+        for cut in 0..wire.len() {
+            assert refused(f, wire.view_of()[0..cut], Limits {}) == .Some(.Truncated)
+        }
+    }
+}
+
+test "gzip optional metadata and header checksum" {
+    let h = Header {
+        filename: [233, 46, 120], comment: [65, 66], extra: [0, 1, 0],
+        os: 3, mtime: 123456, text: true, check: true,
+    }
+    let e = Encoder.gzip(BEST, h)?
+    let wire: Vec<u8> = []
+    let _ = e.push(b"body", .Finish, mut wire)?
+    let d = Decoder.new(.Gzip, Limits {})
+    let out: Vec<u8> = []
+    for i in 0..wire.len() {
+        let _ = d.push(wire.view_of()[i..i + 1], mut out)?
+    }
+    assert d.finish()? == .StreamEnd
+    assert d.header().filename == h.filename
+    assert d.header().extra == h.extra
+    assert d.header().comment == h.comment
+    assert d.header().mtime == h.mtime
+    assert d.header().os == 3
+    assert d.header().text && d.header().check
+    assert out == std.bytes.of_str("body")
+    assert refused(.Gzip, wire, Limits { header: 15 }) == .Some(.HeaderLimit)
+    wire[4] = 0
+    assert refused(.Gzip, wire, Limits {}) == .Some(.ChecksumMismatch)
+    let bad = try Encoder.gzip(1, Header { filename: [1, 0, 2] })
+    assert bad.err() == .Some(.InvalidHeader)
+}
+
+test "checksum and length errors survive split trailers" {
+    let wire = encode(.Gzip, b"drift", FAST)?
+    let at = wire.len() - 8
+    let d = Decoder.new(.Gzip, Limits {})
+    let plain: Vec<u8> = []
+    assert d.push(wire.view_of()[0..at], mut plain)?.status == .NeedInput
+    assert plain == std.bytes.of_str("drift")
+    wire[at] = wire[at] ^ 1
+    let result = try d.push(wire.view_of()[at..wire.len()], mut plain)
+    assert result.err() == .Some(.ChecksumMismatch)
+    let closed = try d.finish()
+    assert closed.err() == .Some(.Closed)
+    wire[at] = wire[at] ^ 1
+    wire[at + 4] = 0
+    assert refused(.Gzip, wire, Limits {}) == .Some(.SizeMismatch)
+    let z = encode(.Zlib, b"drift", BEST)?
+    let tail = z.len() - 1
+    z[tail] = z[tail] ^ 1
+    assert refused(.Zlib, z, Limits {}) == .Some(.ChecksumMismatch)
+}
+
+test "multi member gzip aggregates limits and checks every trailer" {
+    let a = encode(.Gzip, b"ice", FAST)?
+    let b = encode(.Gzip, b"berg", DEFAULT_LEVEL)?
+    let wire = a.clone()
+    wire.push_bytes(b)
+    assert decode_prefix(.Gzip, wire, Limits {})?.consumed == a.len()
+    assert decode_members(wire, Limits { output: 7 })? == std.bytes.of_str("iceberg")
+    let cap = try decode_members(wire, Limits { output: 6 })
+    assert cap.err() == .Some(.OutputLimit)
+    let members = try decode_members(wire, Limits { members: 1 })
+    assert members.err() == .Some(.MemberLimit)
+    let d = Decoder.multi_gzip(Limits {})
+    let out: Vec<u8> = []
+    assert d.push(a, mut out)?.status == .MemberEnd
+    assert d.push(b, mut out)?.status == .MemberEnd
+    assert d.member_count() == 2
+    assert d.finish()? == .StreamEnd
+    wire.push(42)
+    let trailing = try decode_members(wire, Limits {})
+    assert trailing.err() == .Some(.Truncated)
+    let last = wire.len() - 1
+    wire.truncate(last)
+    wire[last - 8] = wire[last - 8] ^ 128
+    let corrupt = try decode_members(wire, Limits {})
+    assert corrupt.err() == .Some(.ChecksumMismatch)
+}
+
+test "preset dictionary contains a referenced three byte history" {
+    // A fixed block with length 3, distance 3, no literals.
+    let wire: Vec<u8> = [120, 32, 2, 77, 1, 39, 3, 34, 0, 2, 77, 1, 39]
+    assert dictionary_id(wire)? == .Some(0x024d0127)
+    assert refused(.Zlib, wire, Limits {}) == .Some(.DictionaryRequired)
+    assert refused(.Raw, wire.view_of()[6..9], Limits {}) == .Some(.InvalidBlock)
+    let wrong = Decoder.new(.Zlib, Limits {})
+    wrong.set_dictionary(b"abd")?
+    let out: Vec<u8> = []
+    let mismatch = try wrong.push(wire, mut out)
+    assert mismatch.err() == .Some(.DictionaryMismatch)
+    let d = Decoder.new(.Zlib, Limits { output: 3 })
+    d.set_dictionary(b"abc")?
+    let _ = d.push(wire, mut out)?
+    assert d.finish()? == .StreamEnd
+    assert out == std.bytes.of_str("abc")
+    let e = Encoder.with_dictionary(.Zlib, FAST, b"abc")?
+    let actual: Vec<u8> = []
+    let _ = e.push(b"abc", .Finish, mut actual)?
+    assert actual == wire
+}
+
+test "hostile block declarations and headers fail before output" {
+    let reserved: Vec<u8> = [7]
+    let stored_bad: Vec<u8> = [1, 0, 0, 0, 0]
+    let too_many: Vec<u8> = [253, 255, 255]
+    let oversized: Vec<u8> = [1, 255, 255, 0, 0]
+    let two: Vec<u8> = [0, 0, 0, 255, 255, 3, 0]
+    let z: Vec<u8> = [120, 2]
+    let g: Vec<u8> = [31, 139, 8, 32, 0, 0, 0, 0, 0, 0]
+    assert refused(.Raw, reserved, Limits {}) == .Some(.InvalidBlock)
+    assert refused(.Raw, stored_bad, Limits {}) == .Some(.InvalidBlock)
+    assert refused(.Raw, too_many, Limits {}) == .Some(.InvalidBlock)
+    assert refused(.Raw, oversized, Limits { output: 2 }) == .Some(.OutputLimit)
+    assert refused(.Raw, two, Limits { blocks: 1 }) == .Some(.BlockLimit)
+    assert refused(.Zlib, z, Limits {}) == .Some(.InvalidHeader)
+    assert refused(.Gzip, g, Limits {}) == .Some(.InvalidHeader)
+}
