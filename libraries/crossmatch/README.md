@@ -74,6 +74,40 @@ pub fn pair<T, H: crossmatch.Digest<T>>(move h: H, a: [u8], b: [u8]) -> T {
 }
 ```
 
+## Choose a stream at runtime
+
+`Algorithm.parse` accepts the exact names `SHA-256`, `SHA-384`, `SHA-512`
+and their dotted decimal OIDs. Other identifiers fail with `Unsupported`.
+`algorithm()` identifies the active stream; `output_size()` gives its byte
+width. This example hashes a record assembled by a generic producer:
+
+```blood
+priv fn write_record<W: crossmatch.ByteWriter>(mut w: W) {
+    let _ = crossmatch.ByteWriter.write(mut w, "sector/")
+    crossmatch.ByteWriter.flush(mut w)
+    let _ = crossmatch.ByteWriter.write(mut w, "17")
+}
+
+test "record with a selected digest" {
+    let sink = crossmatch.DigestSink.open("2.16.840.1.101.3.4.2.2")?
+    write_record(mut sink)
+    let s = crossmatch.DigestSink.into_stream(move sink)
+    let out = [0u8; 48]
+    s.finalize_into(mut out)?
+    assert std.enc.hex_str(out) == std.enc.hex_str(crossmatch.Sha384.digest("sector/17"))
+}
+```
+
+Each `write` absorbs the whole slice and returns its byte count, including
+zero for empty input. `flush` is a no-op. Extraction transfers the live stream,
+so you can continue with `update`, branch with `clone()` or discard the
+message with `reset()`. To start directly, call `Algorithm.parse(id)?.stream()`.
+
+Both output methods require an exact slice length. `finalize_into_reset`
+preserves the input and destination on `OutputSize` and starts an empty
+message on success. `finalize_into` consumes the stream even on a width
+error. Neither method writes outside the supplied slice.
+
 ## Limits
 
 The backend determines acceleration and message length limits. Keep each

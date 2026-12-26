@@ -1,0 +1,93 @@
+namespace crossmatch
+
+/// A running digest chosen by algorithm. Clone to branch at a shared prefix.
+pub enum Stream {
+    Sha256(Sha256),
+    Sha384(Sha384),
+    Sha512(Sha512),
+}
+
+pub fn Algorithm.stream(a: Algorithm) -> Stream {
+    match a {
+        .Sha256 => .Sha256(Sha256.new())
+        .Sha384 => .Sha384(Sha384.new())
+        .Sha512 => .Sha512(Sha512.new())
+    }
+}
+
+pub fn Stream.algorithm(s: Stream) -> Algorithm {
+    match s {
+        .Sha256(_) => .Sha256
+        .Sha384(_) => .Sha384
+        .Sha512(_) => .Sha512
+    }
+}
+
+pub fn Stream.update(mut s: Stream, data: [u8]) {
+    let current = move s
+    match move current {
+        .Sha256(h) => { s = .Sha256(h.chain_update(data)) }
+        .Sha384(h) => { s = .Sha384(h.chain_update(data)) }
+        .Sha512(h) => { s = .Sha512(h.chain_update(data)) }
+    }
+}
+
+pub fn Stream.reset(mut s: Stream) {
+    s = s.algorithm().stream()
+}
+
+priv fn check_width(a: Algorithm, actual: u64) fails { OutputSize } {
+    let expected = a.output_size()
+    if actual != expected { fail OutputSize { expected, actual } }
+}
+
+/// Consumes the stream even if the destination has the wrong width.
+pub fn Stream.finalize_into(move s: Stream, mut out: [u8]) fails { OutputSize } {
+    check_width(s.algorithm(), out.len)?
+    let _ = match move s {
+        .Sha256(h) => std.slice.copy_bytes(mut out, h.finalize())
+        .Sha384(h) => std.slice.copy_bytes(mut out, h.finalize())
+        .Sha512(h) => std.slice.copy_bytes(mut out, h.finalize())
+    }
+}
+
+/// An incorrect width leaves the message and destination intact for retry.
+pub fn Stream.finalize_into_reset(mut s: Stream, mut out: [u8]) fails { OutputSize } {
+    let a = s.algorithm()
+    check_width(a, out.len)?
+    let current = std.mem.replace(mut s, a.stream())
+    current.finalize_into(mut out)?
+}
+
+/// A producer can emit arbitrary fragments without owning its destination.
+pub trait ByteWriter {
+    fn write(mut writer: Self, data: [u8]) -> u64
+    fn flush(mut writer: Self)
+}
+
+pub struct DigestSink { priv stream: Stream }
+
+pub fn DigestSink.new(a: Algorithm) -> DigestSink {
+    DigestSink { stream: a.stream() }
+}
+
+pub fn DigestSink.open(id: str) -> DigestSink fails { Unsupported } {
+    DigestSink.new(Algorithm.parse(id)?)
+}
+
+pub fn DigestSink.write(mut sink: DigestSink, data: [u8]) -> u64 {
+    sink.stream.update(data)
+    data.len
+}
+
+/// Updates are synchronous. Flushing adds no bytes or message boundaries.
+pub fn DigestSink.flush(mut _sink: DigestSink) {}
+
+pub fn DigestSink.into_stream(move sink: DigestSink) -> Stream {
+    sink.stream
+}
+
+impl ByteWriter for DigestSink {
+    fn write(mut writer: Self, data: [u8]) -> u64 { DigestSink.write(mut writer, data) }
+    fn flush(mut writer: Self) { DigestSink.flush(mut writer) }
+}

@@ -1,0 +1,174 @@
+namespace crossmatch.provider
+
+/// The active variant owns exactly one provider context.
+pub linear enum Stream {
+    Sha224(Sha224),
+    Sha512T224(Sha512T224),
+    Sha512T256(Sha512T256),
+}
+
+pub fn Algorithm.stream(a: Algorithm) -> Stream needs { OpenSsl } fails { Error } {
+    match a {
+        .Sha224 => .Sha224(Sha224.new()?)
+        .Sha512T224 => .Sha512T224(Sha512T224.new()?)
+        .Sha512T256 => .Sha512T256(Sha512T256.new()?)
+    }
+}
+
+pub fn Stream.algorithm(s: Stream) -> Algorithm {
+    match s {
+        .Sha224(_) => .Sha224
+        .Sha512T224(_) => .Sha512T224
+        .Sha512T256(_) => .Sha512T256
+    }
+}
+
+pub fn Stream.try_clone(s: Stream) -> Stream needs { OpenSsl } fails { Error } {
+    match s {
+        .Sha224(h) => .Sha224(h.try_clone()?)
+        .Sha512T224(h) => .Sha512T224(h.try_clone()?)
+        .Sha512T256(h) => .Sha512T256(h.try_clone()?)
+    }
+}
+
+// Restore ownership before propagating a provider failure so close stays available.
+pub fn Stream.update(mut s: Stream, data: [u8]) needs { OpenSsl } fails { Error } {
+    let current = move s
+    match move current {
+        .Sha224(h) => {
+            let result = try h.update(data)
+            s = .Sha224(h)
+            if result is .Err(e) { fail e }
+        }
+        .Sha512T224(h) => {
+            let result = try h.update(data)
+            s = .Sha512T224(h)
+            if result is .Err(e) { fail e }
+        }
+        .Sha512T256(h) => {
+            let result = try h.update(data)
+            s = .Sha512T256(h)
+            if result is .Err(e) { fail e }
+        }
+    }
+}
+
+pub fn Stream.reset(mut s: Stream) needs { OpenSsl } fails { Error } {
+    let current = move s
+    match move current {
+        .Sha224(h) => {
+            let result = try h.reset()
+            s = .Sha224(h)
+            if result is .Err(e) { fail e }
+        }
+        .Sha512T224(h) => {
+            let result = try h.reset()
+            s = .Sha512T224(h)
+            if result is .Err(e) { fail e }
+        }
+        .Sha512T256(h) => {
+            let result = try h.reset()
+            s = .Sha512T256(h)
+            if result is .Err(e) { fail e }
+        }
+    }
+}
+
+pub fn Stream.close(move s: Stream) needs { OpenSsl } {
+    match move s {
+        .Sha224(h) => h.close()
+        .Sha512T224(h) => h.close()
+        .Sha512T256(h) => h.close()
+    }
+}
+
+/// Consumes and releases the stream on every exit. Publish only after success.
+pub fn Stream.finalize_into(move s: Stream, mut out: [u8]) needs { OpenSsl } fails { Error, OutputSize } {
+    let expected = s.algorithm().output_size()
+    if out.len != expected {
+        s.close()
+        fail OutputSize { expected, actual: out.len }
+    }
+    let _ = match move s {
+        .Sha224(h) => std.slice.copy_bytes(mut out, h.finalize()?)
+        .Sha512T224(h) => std.slice.copy_bytes(mut out, h.finalize()?)
+        .Sha512T256(h) => std.slice.copy_bytes(mut out, h.finalize()?)
+    }
+}
+
+/// A width failure preserves the original stream. On provider failure, reset or close.
+pub fn Stream.finalize_into_reset(mut s: Stream, mut out: [u8]) needs { OpenSsl } fails { Error, OutputSize } {
+    let expected = s.algorithm().output_size()
+    if out.len != expected { fail OutputSize { expected, actual: out.len } }
+    let current = move s
+    match move current {
+        .Sha224(h) => {
+            let result = try h.finalize_reset()
+            s = .Sha224(h)
+            let _ = std.slice.copy_bytes(mut out, result?)
+        }
+        .Sha512T224(h) => {
+            let result = try h.finalize_reset()
+            s = .Sha512T224(h)
+            let _ = std.slice.copy_bytes(mut out, result?)
+        }
+        .Sha512T256(h) => {
+            let result = try h.finalize_reset()
+            s = .Sha512T256(h)
+            let _ = std.slice.copy_bytes(mut out, result?)
+        }
+    }
+}
+
+/// A transparent stream owner. Both conversions must preserve the live context.
+pub trait ByteWriter {
+    fn into_stream(move writer: Self) -> Stream
+    fn from_stream(move stream: Stream) -> Self
+    fn flush(mut writer: Self)
+}
+
+/// Restore the owner before returning an update failure so it can still close.
+pub fn write_bytes<W: ByteWriter + ?Discard>(mut writer: W, data: [u8]) -> u64 needs { OpenSsl } fails { Error } {
+    let owned = move writer
+    let stream = ByteWriter.into_stream(move owned)
+    let result = try stream.update(data)
+    let restored: W = ByteWriter.from_stream(move stream)
+    writer = restored
+    result?
+    data.len
+}
+
+pub linear struct DigestSink { priv stream: Stream }
+
+/// Acquire the method before a producer can submit any input.
+pub fn DigestSink.new(a: Algorithm) -> DigestSink needs { OpenSsl } fails { Error } {
+    DigestSink { stream: a.stream()? }
+}
+
+pub fn DigestSink.open(id: str) -> DigestSink needs { OpenSsl } fails { Unsupported, Error } {
+    DigestSink.new(Algorithm.parse(id)?)?
+}
+
+pub fn DigestSink.write(mut sink: DigestSink, data: [u8]) -> u64 needs { OpenSsl } fails { Error } {
+    sink.stream.update(data)?
+    data.len
+}
+
+/// Writes go directly to the provider. No pending bytes need to be flushed.
+pub fn DigestSink.flush(mut _sink: DigestSink) {}
+
+pub fn DigestSink.into_stream(move sink: DigestSink) -> Stream {
+    let DigestSink { stream } = move sink
+    stream
+}
+
+pub fn DigestSink.close(move sink: DigestSink) needs { OpenSsl } {
+    let stream = DigestSink.into_stream(move sink)
+    stream.close()
+}
+
+impl ByteWriter for DigestSink {
+    fn into_stream(move writer: Self) -> Stream { DigestSink.into_stream(move writer) }
+    fn from_stream(move stream: Stream) -> Self { DigestSink { stream } }
+    fn flush(mut writer: Self) { DigestSink.flush(mut writer) }
+}
