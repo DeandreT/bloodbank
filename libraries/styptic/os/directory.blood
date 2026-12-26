@@ -1,0 +1,71 @@
+namespace styptic
+
+/// A private POSIX directory and its subtree, addressed by exact name bytes.
+pub linear struct OsDirectory {
+    priv name: std.path.OsPath,
+    priv id: std.sys.FileId,
+    priv cleanup: bool,
+}
+
+pub fn Options.directory_with_os(o: Options, parent: std.path.OsPath,
+    prefix: std.path.OsPath, suffix: std.path.OsPath) -> OsDirectory
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    validate_parts(parent, prefix, suffix)?
+    for _ in 0..attempts(o) {
+        let name = candidate_os(o, parent, prefix, suffix)?
+        let made = try {
+            std.sys.Fs.create_dir_mode_os(name, o.dir_mode)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false,
+            e => fail e,
+        }
+        if made {
+            let id = directory_id(name)?
+            return OsDirectory { name: move name, id, cleanup: o.cleanup }
+        }
+    }
+    fail std.sys.io(.Exists, parent.display_safe())
+}
+
+priv fn directory_id(name: std.path.OsPath) -> std.sys.FileId
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    identity(std.sys.Fs.stat_os(name)?, .Dir, name.display_safe())?
+}
+
+pub fn OsDirectory.path(dir: OsDirectory) -> std.path.OsPath { dir.name.clone() }
+
+pub fn OsDirectory.keep(move dir: OsDirectory) -> std.path.OsPath {
+    let OsDirectory { name, .. } = dir
+    name
+}
+
+/// Reserve an unused text name on the same filesystem for recursive removal.
+pub fn OsDirectory.close(move dir: OsDirectory, slot: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let OsDirectory { name, id, cleanup } = dir
+    if !cleanup { return }
+    let target = std.path.OsPath.from_str(slot)
+    if target.is_empty() || target.has_nul() { fail std.sys.io(.Invalid, slot) }
+    let current = directory_id(name) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        e => fail e,
+    }
+    if current != id { fail std.sys.io(.Denied, name.display_safe()) }
+    // Only replace the empty directory we reserved. Never reuse an existing slot.
+    std.sys.Fs.create_dir_mode_os(target, 448)?
+    let reserved = directory_id(target)?
+    std.sys.Fs.rename_os(name, target) catch {
+        e => {
+            if directory_id(target)? == reserved { std.sys.Fs.remove_os(target)? }
+            fail e
+        },
+    }
+    if directory_id(target)? != id { fail std.sys.io(.Denied, slot) }
+    std.sys.Fs.remove_tree(slot)?
+}
+
+pub fn OsDirectory.close_quiet(move dir: OsDirectory, slot: str) -> Option<std.sys.IoError>
+    needs { std.sys.Fs } {
+    (try OsDirectory.close(move dir, slot)).err()
+}

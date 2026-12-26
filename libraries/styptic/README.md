@@ -38,6 +38,66 @@ separate operation:
   removal, even with `cleanup: false`. `keep` transfers responsibility for
   that name to the caller. A process exit between operations can leave both names.
 
+## POSIX names with arbitrary bytes
+
+`Options.named_in_os(parent)` accepts a `std.path.OsPath` and uses the
+configured text affixes. `named_with_os` takes explicit byte prefix and
+suffix paths in their place. Both return a linear `OsEntry` and an owned
+descriptor. Close each independently. The descriptor follows `file_mode`
+and `append`; `cleanup` controls removal of an unpublished name.
+
+```blood
+pub fn save_bytes(parent: std.path.OsPath, dest: std.path.OsPath)
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let options = styptic.Options {}
+    let suffix: Vec<u8> = [0xfe]
+    let (entry, fd) = options.named_with_os(parent,
+        std.path.OsPath.from_str("part-"), std.path.OsPath.from_bytes(suffix))?
+    defer std.sys.Fs.close_quiet(move fd)
+    defer { let _ = styptic.OsEntry.close_quiet(move entry) }
+    std.sys.Fs.write_all(fd, "record")?
+    entry.persist_os(dest)?
+}
+```
+
+The assembled leaf cannot be empty, `.` or `..`, or contain `/` or NUL.
+`entry.path()` returns the exact bytes as an owned path. Only diagnostic
+labels use display text. Arbitrary bytes require a POSIX filesystem that
+accepts those names.
+
+`persist_os` replaces by rename. Passing the exact current path publishes
+it in place. A different spelling that already names the same file, including
+a hard link, fails with `Exists`. The owner still tracks the original name
+for retry or cleanup. `OsEntry.keep` transfers that responsibility to you.
+
+Use private directories and keep the working directory, ancestors and both
+names stable during each operation. Identity checks and filesystem mutations
+are separate calls. Keep the descriptor open through publication or cleanup
+to prevent reuse of its file ID. If creation cannot establish an ID, it
+closes the descriptor and reports the path without removing an unverified name.
+
+For create-only publication, call `entry.persist_new_os(dest)?`. An
+exclusive hard link commits the destination. `Exists` leaves both files
+intact and allows retry. `None` means the original name is gone. With
+`Some(error)` the destination is live and close retries only source cleanup,
+even with `cleanup: false`. Keep the descriptor open until then.
+
+### Temporary directories with byte names
+
+`options.directory_with_os(parent, prefix, suffix)` accepts three `OsPath`
+values and uses `dir_mode`. `dir.path()` copies the exact path and
+`OsDirectory.keep(move dir)` transfers the whole tree to you.
+
+For recursive cleanup, use `OsDirectory.close(move dir, slot)?` with a
+fresh UTF-8 path outside the tree in a private directory on the same
+filesystem. Close reserves that path as an empty directory with mode 0700,
+moves the owned tree onto it, checks its identity and removes it recursively.
+An occupied slot fails without changing either name. Keep both paths and
+ancestors stable throughout. Close consumes the owner even on error: save
+`dir.path()` first and check the original and slot on failure. A failure
+after the move can leave a partial tree at the slot. With `cleanup: false`
+close leaves the tree in place. `close_quiet` returns any error as data.
+
 ## Scope a workspace
 
 ```blood

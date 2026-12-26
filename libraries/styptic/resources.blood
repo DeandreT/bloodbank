@@ -76,7 +76,12 @@ pub fn Directory.close_quiet(move d: Directory) -> Option<std.sys.IoError> needs
 priv fn append_writer(name: str, id: std.sys.FileId, mode: u32) -> std.os.Fd
     needs { std.sys.Fs } fails { std.sys.IoError } {
     verify(name, id)?
-    let writer = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .Append, mode)?
+    checked_append(std.path.OsPath.from_str(name), id, mode, name)?
+}
+
+priv fn checked_append(path: std.path.OsPath, id: std.sys.FileId, mode: u32, name: str) -> std.os.Fd
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let writer = std.sys.Fs.open_mode_os(path, .Append, mode)?
     errdefer std.sys.Fs.close_quiet(move writer)
     if identity(std.sys.Fs.stat_fd(writer)?, .File, name)? != id {
         fail std.sys.io(.Denied, name)

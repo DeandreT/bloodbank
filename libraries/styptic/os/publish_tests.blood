@@ -1,0 +1,153 @@
+namespace styptic
+
+test "exclusive byte publication preserves the occupied file and retries a vacant name" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Fixed } {
+        let fixture = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let root = std.path.OsPath.from_str(fixture.path())
+        if std.path.host_flavor() is .Posix {
+            let parent = root.join_path(raw_name([0xff]))
+            std.sys.Fs.create_dir_mode_os(parent, 448)?
+            let taken = parent.join_path(raw_name([0xfe]))
+            let dest = parent.join_path(raw_name([0xfd]))
+            let source = parent.join_path(raw_name([0xfc]))
+            let original: Vec<u8> = [8]
+            let payload: Vec<u8> = [7]
+            std.sys.Fs.write_os(taken, original)?
+            {
+                let opts = Options { random_chars: 0 }
+                let (entry, fd) = opts.named_with_os(parent, raw_name([0xfc]), std.path.OsPath.new())?
+                defer std.sys.Fs.close_quiet(move fd)
+                defer { let _ = OsEntry.close_quiet(move entry) }
+                std.sys.Fs.write_all(fd, payload)?
+                let invalid = try entry.persist_new_os(parent.join_path(raw_name([0xfd, 0, 1])))
+                assert invalid is .Err(std.sys.IoError { kind: .Invalid, .. })
+                assert !std.sys.Fs.exists_os(dest)?
+                let occupied = try entry.persist_new_os(taken)
+                assert occupied is .Err(std.sys.IoError { kind: .Exists, .. })
+                assert entry.path() == source
+                assert std.sys.Fs.read_os(source)? == payload
+                assert std.sys.Fs.read_os(taken)? == original
+                assert entry.persist_new_os(dest)? == .None
+                assert entry.path() == dest
+                assert !std.sys.Fs.exists_os(source)?
+                assert (try entry.persist_os(taken)).is_err()
+            }
+            assert std.sys.Fs.read_os(taken)? == original
+            assert std.sys.Fs.read_os(dest)? == payload
+            assert !std.sys.Fs.exists_os(source)?
+        }
+    }
+}
+
+test "a byte link commits before cleanup and close retries only the source" {
+    provide { std.sim.SimDisk, RestrictedDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        if std.path.host_flavor() is .Posix {
+            let parent = std.path.OsPath.from_str("/lab")
+            let source = parent.join_str("stage")
+            let dest = parent.join_path(raw_name([0xfd]))
+            let other = parent.join_str("other")
+            {
+                let opts = Options { prefix: "stage", random_chars: 0, cleanup: false }
+                let (entry, fd) = opts.named_in_os(parent)?
+                defer { let _ = OsEntry.close_quiet(move entry) }
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, "live")?
+                let debt = entry.persist_new_os(dest)?
+                assert debt is .Some(std.sys.IoError { kind: .Denied, .. })
+                assert entry.path() == source
+                assert (try entry.persist_new_os(other)).is_err()
+                assert (try entry.persist_os(other)).is_err()
+                assert std.sys.Fs.exists_os(source)?
+            }
+            assert !std.sys.Fs.exists_os(source)?
+            assert !std.sys.Fs.exists_os(other)?
+            assert std.sys.Fs.read_text_os(dest)? == "live"
+        }
+    }
+}
+
+priv fn nested_file(dir: std.path.OsPath) -> std.path.OsPath {
+    dir.join_path(raw_name([0xfa])).join_path(raw_name([0xfb]))
+}
+
+priv fn fill_directory(dir: std.path.OsPath, value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode_os(dir.join_path(raw_name([0xfa])), 448)?
+    std.sys.Fs.write_os(nested_file(dir), std.bytes.of_str(value))?
+}
+
+test "byte directories remove one nested tree and keep its sibling under the raw parent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let fixture = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let root = std.path.OsPath.from_str(fixture.path())
+        if std.path.host_flavor() is .Posix {
+            let parent = root.join_path(raw_name([0xff]))
+            std.sys.Fs.create_dir_mode_os(parent, 448)?
+            let slot = std.path.join_in(.Posix, fixture.path(), "cleanup")
+            let opts = Options {}
+            let prefix = std.path.OsPath.from_str("work-")
+            let suffix = raw_name([0x80])
+            let first = opts.directory_with_os(parent, prefix, suffix)?
+            let removed = first.path()
+            let kept = {
+                errdefer { let _ = OsDirectory.close_quiet(move first, slot) }
+                let second = opts.directory_with_os(parent, prefix, suffix)?
+                OsDirectory.keep(move second)
+            }
+            {
+                errdefer { let _ = OsDirectory.close_quiet(move first, slot) }
+                assert removed != kept
+                for name in [removed.clone(), kept.clone()] {
+                    let bytes = name.view_of()
+                    assert bytes.len == parent.len() + 13
+                    let start = parent.join_str("work-")
+                    assert std.bytes.eq(bytes[0..start.len()], start.view_of())
+                    assert bytes[bytes.len - 1] == 0x80
+                }
+                fill_directory(removed, "remove")?
+                fill_directory(kept, "keep")?
+            }
+            OsDirectory.close(move first, slot)?
+            assert !std.sys.Fs.exists_os(removed)?
+            assert !std.sys.Fs.exists(slot)?
+            assert std.sys.Fs.read_text_os(nested_file(kept))? == "keep"
+        }
+    }
+}
+
+priv fn try_directory(parent: std.path.OsPath, prefix: std.path.OsPath, suffix: std.path.OsPath)
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let opts = Options { random_chars: 0 }
+    let dir = opts.directory_with_os(parent, prefix, suffix)?
+    let _ = OsDirectory.keep(move dir)
+}
+
+test "byte directory creation refuses NUL and cleanup never takes an occupied slot" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let parent = std.path.OsPath.from_str("/lab")
+        let bad = raw_name([0x61, 0, 0xff])
+        let empty = std.path.OsPath.new()
+        let prefix = std.path.OsPath.from_str("a")
+        let a = try try_directory(raw_name([47, 108, 97, 98, 0, 1]), prefix, empty)
+        let b = try try_directory(parent, bad, empty)
+        let c = try try_directory(parent, prefix, bad)
+        assert a is .Err(std.sys.IoError { kind: .Invalid, .. })
+        assert b is .Err(std.sys.IoError { kind: .Invalid, .. })
+        assert c is .Err(std.sys.IoError { kind: .Invalid, .. })
+        assert std.sys.Fs.list("/lab")?.is_empty()
+        if std.path.host_flavor() is .Posix {
+            std.sys.Fs.make_dir_all("/lab/busy")?
+            std.sys.write_text("/lab/busy/other", "foreign")?
+            let opts = Options { random_chars: 0 }
+            let dir = opts.directory_with_os(parent, prefix, raw_name([0x80]))?
+            let path = dir.path()
+            let refused = OsDirectory.close_quiet(move dir, "/lab/busy")
+            assert refused is .Some(std.sys.IoError { kind: .Exists, .. })
+            assert std.sys.Fs.stat_os(path)?.kind is .Dir
+            assert std.sys.Fs.read_text("/lab/busy/other")? == "foreign"
+        }
+    }
+}
