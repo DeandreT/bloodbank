@@ -15,6 +15,13 @@ pub fn capture_trace() -> Backtrace needs { Trace } {
     Trace.capture()
 }
 
+/// Preserve the nearest trace across conversions. Capture only on a miss.
+pub fn trace_for<E: Error>(cause: E) -> Backtrace needs { Trace } {
+    let report = Error.report(cause)
+    if report.backtrace() is .Some(trace) { return trace }
+    capture_trace()
+}
+
 /// One visible failure. The tag identifies the type and, for an enum, the variant.
 @derive(Eq, Show)
 pub struct Frame {
@@ -88,7 +95,7 @@ pub fn Report.chain(r: Report, separator: str) -> str {
     uses: [
         pathotype.Report.new, pathotype.Report.context, pathotype.with_trace,
         pathotype.with_optional, pathotype.display, std.text.concat, std.text.show,
-        std.text.fmt_quoted,
+        std.text.fmt_quoted, std.text.fmt_hex_u64, std.text.fmt_hex_u64_upper,
     ],
 )
 pub trait Error {
@@ -108,6 +115,19 @@ pub fn display<E: Error>(x: E) -> str {
     r.current.message
 }
 
+/// Keep the original payload while computing its text on each interpolation.
+pub struct Formatted<T: Discard> {
+    pub value: T,
+    pub format: fn(T) -> str,
+}
+
+impl<T> Show for Formatted<T> {
+    fn show(x: Self, mut s: str) {
+        let render_value = x.format
+        s.push(render_value(x.value))
+    }
+}
+
 /// Append only the outer message to a Blood interpolation buffer.
 pub fn append_message<E: Error>(x: E, mut text: str) {
     text.push(display(x))
@@ -121,12 +141,12 @@ pub fn append_message<E: Error>(x: E, mut text: str) {
 )
 pub trait Display {}
 
-/// Generate a consuming constructor for the selected source.
+/// Generate a direct constructor and a typed choice of all marked sources.
 @deriver(
     pathotype.derive_convert,
     attr_owner: pathotype.Error,
-    outputs: ["fn {T}.from_source"],
-    uses: [pathotype.Trace, pathotype.capture_trace],
+    outputs: ["enum {T}.Cause", "fn {T}.from_source", "fn {T}.from_cause"],
+    uses: [pathotype.Trace, pathotype.Backtrace, pathotype.trace_for],
 )
 pub trait Convert {}
 

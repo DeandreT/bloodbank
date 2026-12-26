@@ -126,7 +126,7 @@ priv fn frame_body(
 
 priv fn check_selection(previous: str, tag: str) fails { std.meta.Refused } {
     if !previous.is_empty() {
-        fail refuse(tag, "from_source already selects $previous; use explicit constructors for other variants")
+        fail refuse(tag, "duplicate conversion: this source already selects $previous")
     }
 }
 
@@ -139,15 +139,12 @@ priv fn report_body(mut b: std.meta.Builder, s: std.meta.Schema) -> std.meta.Exp
     }
     if !attrs.is_empty() { fail refuse(info.name, "put error attributes on individual variants") }
     let arms: Vec<std.meta.MatchArm> = []
-    let selected = ""
     let variants = s.variants()
+    let selected: Vec<Selection> = []
     for v in variants {
         let tag = "${info.name}.${v.name}"
         let r = roles(s, tag, v.attrs, v.fields)?
-        if r.convert {
-            check_selection(selected, tag)?
-            selected = tag.clone()
-        }
+        register_conversion(s, mut selected, v.name, v.fields, r)?
         let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "p_", v.fields)
         let ops = std.meta.local_ops("p_", v.fields)
         let body = frame_body(mut b, s, tag, v.attrs, v.fields, ops, r)?

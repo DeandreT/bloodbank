@@ -61,12 +61,37 @@ Without a message the tag is the short type name, with `.Variant` for enums.
 | `{seat}` | Named field |
 | `{0}` | Field at zero-based declaration index, including a named field |
 | `{name:?}` or `{0:?}` | Quote and escape strings; use `Show` for other values |
+| `{code:04x}` or `{0:08X}` | Lowercase or uppercase `u64` hexadecimal with a minimum of 4 or 8 digits |
 | `{{` and `}}` | Literal braces |
 
 The deriver validates field references and braces before generating Blood
-expressions. Only interpolated fields need `Show`. A required source in a
-plain placeholder uses its error message. Use a custom `Show` on a field to
-format a domain value, or implement `Error` for computed messages:
+expressions. Hexadecimal widths range from 1 to 16; larger values retain all
+digits. A required source in a plain placeholder uses its error message.
+Other plain fields use `Show`. For a computed field, `Formatted<T>` keeps
+the original value and calls a pure, noncapturing `fn(T) -> str` on demand:
+
+```blood
+priv fn guest_count(names: Vec<str>) -> str {
+    "${names.len()} guests"
+}
+
+@derive(pathotype.Error)
+@pathotype.Error(message: "{code:04x}: {roster}")
+pub struct GroupFault {
+    pub code: u64,
+    pub roster: pathotype.Formatted<Vec<str>>,
+}
+
+test "compute the count without listing names" {
+    let fault = GroupFault {
+        code: 31,
+        roster: pathotype.Formatted<Vec<str>> { value: ["A", "B"], format: guest_count },
+    }
+    assert pathotype.display(fault) == "001f: 2 guests"
+}
+```
+
+Implement `Error` directly for computations involving multiple fields:
 
 ```blood
 pub struct Interval {
@@ -85,10 +110,8 @@ impl pathotype.Error for Interval {
 * A field named `source` or marked `@pathotype.Error(source)` supplies the
   cause. On a struct or variant, `source` selects its sole non-trace field.
   An `Option<E>` with `E: pathotype.Error` adds a frame only when present.
-* `convert` implies `source`. Derive `pathotype.Convert` to emit
-  `T.from_source(move cause)`. Select one conversion per type. Use ordinary
-  variant constructors for additional inputs or context fields. `?` propagates
-  a declared failure; use `catch` to change the type.
+* `convert` implies `source`. Mark one variant per distinct source type.
+  `?` propagates a declared failure; use `catch` to change the type.
 * `transparent` requires one non-optional source and no message. The report,
   tag, trace and chain pass through unchanged. This also works on a struct
   with a private field:
@@ -107,13 +130,54 @@ joins messages from the outside in. `Report.context(move r, tag, message)`
 adds a frame to an owned report. Reports contain display data; keep the
 original error for typed access. Avoid interpolating sensitive fields.
 
+## Multiple causes
+
+`pathotype.Convert` generates `T.Cause`, a typed enum with a named
+constructor for each marked variant. `T.from_cause` consumes that choice.
+Marking the same source type twice fails derivation and identifies both
+variants. Unmarked variants may reuse any type.
+
+```blood
+@derive(pathotype.Error)
+@pathotype.Error(message: "desk {name} closed")
+pub struct DeskClosed {
+    pub name: str,
+}
+
+@derive(pathotype.Error, pathotype.Convert)
+pub enum TicketFault {
+    @pathotype.Error(message: "seat unavailable", convert)
+    Seat(Occupied),
+    @pathotype.Error(transparent, convert)
+    Desk { source: DeskClosed },
+}
+
+test "choose a cause and recover its fields" {
+    let seat = TicketFault.Cause.Seat { cause: Occupied { seat: 12 } }
+    let first = TicketFault.from_cause(move seat)
+    assert pathotype.display(first) == "seat unavailable"
+    let second = TicketFault.from_cause(.Desk { cause: DeskClosed { name: "north" } })
+    assert pathotype.display(second) == "desk north closed"
+    let .Desk { source } = second else { fail NotFound {} }
+    assert source.name == "north"
+}
+```
+
+`T.from_source(move cause)` accepts the first marked source in declaration
+order. Use `from_cause` to make the selection independent of variant order.
+For a struct the generated choice is `T.Cause.Source { cause: ... }`.
+Reserve the names `Cause`, `from_cause` and `from_source` on deriving types.
+Use ordinary constructors for additional context fields.
+
 ## Traces
 
 A `pathotype.Backtrace` field stores application-defined sites, innermost
 first. You can also mark the field with `@pathotype.Error(trace)`. A generated
-conversion fills a required named trace via `needs { pathotype.Trace }`.
-A field with a default uses that default. The application supplies capture
-logic, including any access to platform facilities.
+conversion copies the nearest available trace into a required named trace
+field. If none exists it calls `pathotype.Trace.capture()` once. A field with
+a default uses that default. `from_cause` needs `pathotype.Trace` if any
+choice has a required trace; `from_source` needs it only for its own input.
+The application supplies capture logic, including access to platform facilities.
 
 ```blood
 @derive(pathotype.Error, pathotype.Convert)
@@ -167,7 +231,7 @@ can use `@derive(pathotype.Error)` directly with these display fields.
 ## Scope
 
 Use non-linear structs and enums. Template holes accept names and indices
-with optional `:?`; computations belong in Blood functions. `Display` and
+with optional `:?`, `:0Nx` or `:0NX`; computations belong in Blood functions. `Display` and
 `Convert` generate concrete declarations. For generic payloads, declare
 the required bounds and use `pathotype.display`. Reporting materializes
 the chain, so avoid unbounded recursively nested failures.

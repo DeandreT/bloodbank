@@ -34,6 +34,45 @@ test "conversion collisions identify both declarations" {
     assert diagnostic.contains("Read")
 }
 
+test "duplicate conversion rejects repeated named types across separate schema slots" {
+    let target = std.meta.Def { id: 0 }
+    let cause = std.meta.Def { id: 1 }
+    let first = string_field("source", [])
+    let second = string_field("reason", [])
+    second.ty = std.meta.Ty { id: 1 }
+    let variants: Vec<std.meta.Variant> = [
+        std.meta.Variant { name: "Read", fields: [first], attrs: [flag("convert")] },
+        std.meta.Variant { name: "Write", fields: [second], attrs: [flag("convert")] },
+    ]
+    let info = std.meta.DefInfo {
+        name: "Conflict", path: "example.Conflict", generic_path: "", type_args: [],
+        has_origin: false, shape: .Enum { linear: false, variants },
+    }
+    let inner = std.meta.DefInfo {
+        name: "Fault", path: "example.Fault", generic_path: "", type_args: [],
+        has_origin: false, shape: .Struct { linear: false, fields: [] },
+    }
+    let s = std.meta.Schema {
+        target, trait_def: target, defs: [info, inner],
+        types: [.Named { def: cause, args: [] }, .Named { def: cause, args: [] }],
+        implemented: [], uses: [],
+    }
+    let .Refuse { field, reason } = derive_convert(s) else { fail NotFound {} }
+    assert field == "Write"
+    assert reason.contains("duplicate conversion")
+    assert reason.contains("Read")
+}
+
+test "hexadecimal widths are bounded and validate names" {
+    assert rejection("{value:016x}").is_empty()
+    assert rejection("{0:01X}").is_empty()
+    assert rejection("{value:017x}").contains("between 1 and 16")
+    assert rejection("{value:00x}").contains("invalid hexadecimal width")
+    assert rejection("{value:0λx}").contains("invalid hexadecimal width")
+    assert rejection("{unknown:04x}").contains("unknown message field")
+    assert rejection("{value:04x:?}").contains("expected a field")
+}
+
 priv fn flag(key: str) -> std.meta.AttrArg {
     std.meta.AttrArg { key: key.clone(), value: .Bool { value: true } }
 }

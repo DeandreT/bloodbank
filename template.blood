@@ -3,6 +3,26 @@ namespace pathotype
 priv enum Part {
     Text(str),
     Field { index: u64, debug: bool },
+    Hex { index: u64, width: u64, upper: bool },
+}
+
+/// Accept only `:0Nx` and `:0NX`; cap the minimum width at a full u64.
+priv fn hex_part(key: str, colon: u64, names: Vec<str>, tag: str, begin: u64) -> Part fails { std.meta.Refused } {
+    let spec = key[colon + 1..key.len()]
+    let upper = spec.ends_with("X")
+    if colon == 0 || spec.len() < 3 || spec.len() > 4 || !spec.starts_with("0") || (!upper && !spec.ends_with("x")) {
+        fail refuse(tag, "expected a field name or index with `:?`, `:0Nx` or `:0NX` at byte $begin")
+    }
+    let width: u64 = 0
+    for i in 1..(spec.len() - 1) {
+        let digit = spec.byte(i)
+        if digit < '0' || digit > '9' || (i == 1 && digit == '0') {
+            fail refuse(tag, "invalid hexadecimal width at byte $begin")
+        }
+        width = width * 10 + (digit - '0').to_u64()
+    }
+    if width > 16 { fail refuse(tag, "hexadecimal width must be between 1 and 16") }
+    .Hex { index: lookup(names, key[0..colon], tag)?, width, upper }
 }
 
 priv fn lookup(names: Vec<str>, key: str, tag: str) -> u64 fails { std.meta.Refused } {
@@ -42,10 +62,14 @@ priv fn parts(text: str, names: Vec<str>, tag: str) -> Vec<Part> fails { std.met
         let debug = text[begin..i].ends_with(":?")
         let end = if debug { i - 2 } else { i }
         let key = text[begin..end].clone()
-        if key.is_empty() || key.contains(":") || key.contains("{") {
+        if !debug && key.contains(":") {
+            let colon = key.find(":") ?? key.len()
+            out.push(hex_part(key, colon, names, tag, begin)?)
+        } else if key.is_empty() || key.contains(":") || key.contains("{") {
             fail std.meta.Refused { field: tag.clone(), reason: "expected a field name or index and optional `:?` at byte $begin" }
+        } else {
+            out.push(.Field { index: lookup(names, key, tag)?, debug })
         }
-        out.push(.Field { index: lookup(names, key, tag)?, debug })
         i += 1
         start = i
     }
@@ -72,6 +96,15 @@ priv fn render(
     for token in tokens {
         let piece: std.meta.Expr = match token {
             .Text(literal) => quote { $literal },
+            .Hex { index, width, upper } => {
+                if !std.meta.is_u64(s, fields[index].ty) {
+                    fail refuse(fields[index].name, "zero-padded hexadecimal requires a u64 field")
+                }
+                let path = if upper { "std.text.fmt_hex_u64_upper" } else { "std.text.fmt_hex_u64" }
+                let hex = std.meta.declared_use(s, path)?
+                let value = std.meta.read_op(mut b, ops[index])
+                quote { $hex($value, $width) }
+            },
             .Field { index, debug } => {
                 let value = std.meta.read_op(mut b, ops[index])
                 if debug && std.meta.is_str(s, fields[index].ty) {
