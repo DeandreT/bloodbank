@@ -1,0 +1,160 @@
+namespace crossmatch
+
+/// Streaming interface for code that accepts a caller-selected digest.
+/// Each implementation fixes its output to a byte array of the appropriate width.
+pub trait Digest<Output> {
+    fn update(mut h: Self, data: [u8])
+    fn reset(mut h: Self)
+    fn finalize(move h: Self) -> Output
+    fn finalize_reset(mut h: Self) -> Output
+}
+
+/// SHA-256 state. Clone to continue from the same prefix independently.
+pub struct Sha256 { priv state: std.crypto.Sha256 }
+
+pub fn Sha256.new() -> Sha256 {
+    Sha256 { state: std.crypto.Sha256.new() }
+}
+
+pub fn Sha256.new_with_prefix(data: [u8]) -> Sha256 {
+    let h = Sha256.new()
+    h.update(data)
+    h
+}
+
+pub fn Sha256.output_size() -> u64 { 32 }
+
+pub fn Sha256.digest(data: [u8]) -> [u8; 32] { std.crypto.sha256(data) }
+
+pub fn Sha256.update(mut h: Sha256, data: [u8]) { h.state.update(data) }
+
+pub fn Sha256.chain_update(move h: Sha256, data: [u8]) -> Sha256 {
+    h.update(data)
+    h
+}
+
+pub fn Sha256.reset(mut h: Sha256) { h.state.reset() }
+
+pub fn Sha256.finalize(move h: Sha256) -> [u8; 32] { h.state.finish() }
+
+pub fn Sha256.finalize_into(move h: Sha256, mut out: [u8; 32]) {
+    h.state.finish_into_wipe(mut out)
+}
+
+pub fn Sha256.finalize_reset(mut h: Sha256) -> [u8; 32] {
+    let out = h.state.finish()
+    h.reset()
+    out
+}
+
+pub fn Sha256.finalize_into_reset(mut h: Sha256, mut out: [u8; 32]) {
+    h.state.finish_into_wipe(mut out)
+    h.reset()
+}
+
+impl Digest<[u8; 32]> for Sha256 {
+    fn update(mut h: Self, data: [u8]) { Sha256.update(mut h, data) }
+    fn reset(mut h: Self) { Sha256.reset(mut h) }
+    fn finalize(move h: Self) -> [u8; 32] { Sha256.finalize(move h) }
+    fn finalize_reset(mut h: Self) -> [u8; 32] { Sha256.finalize_reset(mut h) }
+}
+
+/// SHA-384 state with independent prefix snapshots via `clone()`.
+pub struct Sha384 { priv state: std.crypto.Sha384 }
+
+pub fn Sha384.new() -> Sha384 {
+    Sha384 { state: std.crypto.Sha384.new() }
+}
+
+pub fn Sha384.new_with_prefix(data: [u8]) -> Sha384 {
+    let h = Sha384.new()
+    h.update(data)
+    h
+}
+
+pub fn Sha384.output_size() -> u64 { 48 }
+
+pub fn Sha384.digest(data: [u8]) -> [u8; 48] { std.crypto.sha384(data) }
+
+pub fn Sha384.update(mut h: Sha384, data: [u8]) { h.state.update(data) }
+
+pub fn Sha384.chain_update(move h: Sha384, data: [u8]) -> Sha384 {
+    h.update(data)
+    h
+}
+
+pub fn Sha384.reset(mut h: Sha384) { h.state.reset() }
+
+pub fn Sha384.finalize(move h: Sha384) -> [u8; 48] { h.state.finish() }
+
+pub fn Sha384.finalize_into(move h: Sha384, mut out: [u8; 48]) {
+    h.state.finish_into_wipe(mut out)
+}
+
+pub fn Sha384.finalize_reset(mut h: Sha384) -> [u8; 48] {
+    let out = h.state.finish()
+    h.reset()
+    out
+}
+
+pub fn Sha384.finalize_into_reset(mut h: Sha384, mut out: [u8; 48]) {
+    h.state.finish_into_wipe(mut out)
+    h.reset()
+}
+
+impl Digest<[u8; 48]> for Sha384 {
+    fn update(mut h: Self, data: [u8]) { Sha384.update(mut h, data) }
+    fn reset(mut h: Self) { Sha384.reset(mut h) }
+    fn finalize(move h: Self) -> [u8; 48] { Sha384.finalize(move h) }
+    fn finalize_reset(mut h: Self) -> [u8; 48] { Sha384.finalize_reset(mut h) }
+}
+
+/// SHA-512 state. Finalizing consumes the state unless the operation resets it.
+pub struct Sha512 { priv state: std.crypto.Sha512 }
+
+pub fn Sha512.new() -> Sha512 {
+    Sha512 { state: std.crypto.Sha512.new() }
+}
+
+pub fn Sha512.new_with_prefix(data: [u8]) -> Sha512 {
+    let h = Sha512.new()
+    h.update(data)
+    h
+}
+
+pub fn Sha512.output_size() -> u64 { 64 }
+
+pub fn Sha512.digest(data: [u8]) -> [u8; 64] { std.crypto.sha512(data) }
+
+pub fn Sha512.update(mut h: Sha512, data: [u8]) { h.state.update(data) }
+
+pub fn Sha512.chain_update(move h: Sha512, data: [u8]) -> Sha512 {
+    h.update(data)
+    h
+}
+
+pub fn Sha512.reset(mut h: Sha512) { h.state.reset() }
+
+pub fn Sha512.finalize(move h: Sha512) -> [u8; 64] { h.state.finish() }
+
+pub fn Sha512.finalize_into(move h: Sha512, mut out: [u8; 64]) {
+    h.state.finish_into_wipe(mut out)
+}
+
+pub fn Sha512.finalize_reset(mut h: Sha512) -> [u8; 64] {
+    let out = h.state.finish()
+    h.reset()
+    out
+}
+
+pub fn Sha512.finalize_into_reset(mut h: Sha512, mut out: [u8; 64]) {
+    h.state.finish_into_wipe(mut out)
+    h.reset()
+}
+
+impl Digest<[u8; 64]> for Sha512 {
+    fn update(mut h: Self, data: [u8]) { Sha512.update(mut h, data) }
+    fn reset(mut h: Self) { Sha512.reset(mut h) }
+    fn finalize(move h: Self) -> [u8; 64] { Sha512.finalize(move h) }
+    fn finalize_reset(mut h: Self) -> [u8; 64] { Sha512.finalize_reset(mut h) }
+}

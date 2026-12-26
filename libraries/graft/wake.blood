@@ -1,0 +1,332 @@
+namespace graft
+
+/// Yield requests another turn. Idle waits for an external notification.
+@derive(Copy, Eq, Show)
+pub enum Turn<T> { Idle, Yield, Item { value: T }, End }
+
+/// A single-result job. The registration is live before the first check.
+pub trait Runnable<T> {
+    fn resume(mut job: Self, wake: Registration) -> Turn<T> from {} fails { Error };
+}
+
+impl<S: Source<T>, T> Runnable<T> for Future<S, T> {
+    fn resume(mut job: Self, wake: Registration) -> Turn<T> fails { Error } {
+        match job.poll()? {
+            .Pending => .Idle,
+            .Item(x) => .Item(x),
+            .End => .End,
+        }
+    }
+}
+
+/// Each active slot has at most one FIFO entry. During a poll, wakeups set
+/// notified instead of inserting an entry that might survive completion.
+@derive(Copy)
+priv struct WakeSlot {
+    priv generation: u64,
+    priv active: bool = true,
+    priv notified: bool = true,
+    priv polling: bool = false,
+    priv cancelled: bool = false,
+}
+
+// Only scheduling state crosses threads. The driver alone owns the receiver.
+priv linear struct Dispatch {
+    priv slots: Vec<WakeSlot>,
+    priv ready: std.VecDeque<u64>,
+    priv bell: std.sync.Sink<bool>,
+    priv closed: bool = false,
+}
+
+/// Share a registration with the producer. Each owning handle must be closed.
+pub linear struct Registration {
+    priv hub: std.sync.Shared<std.sync.Mutex<Dispatch>>,
+    priv index: u64,
+    priv generation: u64,
+}
+
+priv fn release_hub(move hub: std.sync.Shared<std.sync.Mutex<Dispatch>>) {
+    std.sync.Shared.release_mutex_with<Dispatch>(move hub, |move state| {
+        let Dispatch { bell, .. } = move state
+        std.sync.Sink.release(move bell)
+    })
+}
+
+pub fn Registration.close(move r: Registration) {
+    let Registration { hub, .. } = move r
+    release_hub(move hub)
+}
+
+priv fn registration_for(hub: std.sync.Shared<std.sync.Mutex<Dispatch>>, index: u64, generation: u64)
+    -> Registration from {} {
+    Registration { hub: std.sync.Shared.share<std.sync.Mutex<Dispatch>>(hub), index, generation }
+}
+
+pub fn Registration.share(r: Registration) -> Registration {
+    registration_for(r.hub, r.index, r.generation)
+}
+
+/// Borrow only the synchronized state and slot identity for a scoped worker.
+@derive(Copy)
+pub struct WakeRef {
+    priv hub: view std.sync.Shared<std.sync.Mutex<Dispatch>>,
+    priv index: u64,
+    priv generation: u64,
+}
+
+pub fn Registration.sender(r: Registration) -> WakeRef from { r } {
+    WakeRef { hub: r.hub, index: r.index, generation: r.generation }
+}
+
+priv fn enqueue(mut state: Dispatch, index: u64) {
+    let was_empty = state.ready.is_empty()
+    state.ready.push_back(index)
+    if was_empty { let _ = state.bell.try_send(true) }
+}
+
+priv fn notify(r: WakeRef, cancel: bool) -> bool {
+    let index = r.index
+    let generation = r.generation
+    std.sync.Shared.with_mutex(r.hub, |mut d: Dispatch| -> bool {
+        if d.closed { return false }
+        let slot = d.slots[index]
+        if !slot.active || slot.generation != generation || slot.cancelled { return false }
+        if cancel { d.slots[index].cancelled = true }
+        if slot.notified { return cancel }
+        d.slots[index].notified = true
+        if !slot.polling { enqueue(mut d, index) }
+        true
+    })
+}
+
+/// False for a duplicate, cancelled, retired or closed registration.
+pub fn WakeRef.wake(r: WakeRef) -> bool { notify(r, false) }
+
+/// A cancellation accepted before retirement wins over a simultaneous result.
+pub fn WakeRef.abort(r: WakeRef) -> bool { notify(r, true) }
+
+pub fn Registration.wake(r: Registration) -> bool { r.sender().wake() }
+
+pub fn Registration.abort(r: Registration) -> bool { r.sender().abort() }
+
+/// Queue state stays with the driver. Only scheduling metadata crosses threads.
+pub linear struct WakeQueue<J, T> {
+    priv hub: std.sync.Shared<std.sync.Mutex<Dispatch>>,
+    priv receiver: std.sync.Channel<bool>,
+    priv jobs: Vec<Vec<J>>,
+    priv free: Vec<u64>,
+    priv limit: u64,
+    priv generation: u64 = 0,
+    priv polls: u64 = 0,
+}
+
+pub fn WakeQueue.new<J: Runnable<T>, T>(limit: u64) -> WakeQueue<J, T> fails { Error } {
+    if limit == 0 { fail .InvalidLimit }
+    let receiver = std.sync.Channel.new<bool>(1)
+    let state = Dispatch { slots: [], ready: std.VecDeque.new<u64>(), bell: receiver.sink() }
+    let hub = std.sync.Shared.new_mutex<Dispatch>(move state)
+    WakeQueue { hub, receiver, jobs: [], free: [], limit }
+}
+
+pub fn WakeQueue.len<J, T>(q: WakeQueue<J, T>) -> u64 { q.jobs.len() - q.free.len() }
+
+pub fn WakeQueue.polls<J, T>(q: WakeQueue<J, T>) -> u64 { q.polls }
+
+pub fn WakeQueue.close<J, T>(move q: WakeQueue<J, T>) {
+    let WakeQueue { hub, receiver, .. } = move q
+    std.sync.Shared.with_mutex(hub, |mut d: Dispatch| {
+        d.closed = true
+        d.slots = []
+        d.ready = std.VecDeque.new<u64>()
+    })
+    std.sync.Channel.release(move receiver)
+    release_hub(move hub)
+}
+
+/// Refusal returns the untouched job. Never recycle a generation.
+pub fn WakeQueue.offer<J: Runnable<T>, T>(mut q: WakeQueue<J, T>, move job: J)
+    -> Result<Registration, J> {
+    if q.len() >= q.limit || q.generation == std.u64.MAX { return .Err(move job) }
+    let index = match q.free.try_pop() {
+        .Some(i) => i,
+        .None => {
+            let i = q.jobs.len()
+            let empty: Vec<J> = []
+            q.jobs.push(move empty)
+            i
+        },
+    }
+    q.jobs[index].push(move job)
+    q.generation += 1
+    let generation = q.generation
+    std.sync.Shared.with_mutex(q.hub, |mut d: Dispatch| {
+        let slot = WakeSlot { generation }
+        if index == d.slots.len() { d.slots.push(slot) } else { d.slots[index] = slot }
+        enqueue(mut d, index)
+    })
+    .Ok(registration_for(q.hub, index, generation))
+}
+
+@derive(Copy)
+priv struct Claim { priv index: u64, priv generation: u64, priv cancelled: bool }
+
+priv fn claim(hub: std.sync.Shared<std.sync.Mutex<Dispatch>>, receiver: std.sync.Channel<bool>) -> Option<Claim> {
+    std.sync.Shared.with_mutex(hub, |mut d: Dispatch| -> Option<Claim> {
+        let .Some(index) = d.ready.pop_front() else { return Option<Claim>.None }
+        if d.ready.is_empty() { let _ = receiver.try_recv() }
+        d.slots[index].polling = true
+        d.slots[index].notified = false
+        let slot = d.slots[index]
+        .Some(Claim { index, generation: slot.generation, cancelled: slot.cancelled })
+    })
+}
+
+@derive(Copy)
+priv struct Disposition { priv cancelled: bool, priv more: bool }
+
+priv fn finish_turn(hub: std.sync.Shared<std.sync.Mutex<Dispatch>>, index: u64, terminal: bool, again: bool) -> Disposition {
+    std.sync.Shared.with_mutex(hub, |mut d: Dispatch| {
+        let slot = d.slots[index]
+        d.slots[index].polling = false
+        if terminal || slot.cancelled {
+            d.slots[index].active = false
+        } else if again || slot.notified {
+            d.slots[index].notified = true
+            enqueue(mut d, index)
+        }
+        Disposition { cancelled: slot.cancelled, more: !d.ready.is_empty() }
+    })
+}
+
+/// Try one ready job. Never call user code under the scheduler lock.
+pub fn WakeQueue.poll<J: Runnable<T>, T>(mut q: WakeQueue<J, T>) -> Turn<T> from {} fails { Error } {
+    if q.len() == 0 { return .End }
+    let next = claim(q.hub, q.receiver)
+    let .Some(work) = next else { return .Idle }
+    run_claim(mut q, work, false)?
+}
+
+// Ordered delivery keeps the slot reserved until its outcome leaves the FIFO.
+priv fn run_claim<J: Runnable<T>, T>(mut q: WakeQueue<J, T>, work: Claim, ordered: bool)
+    -> Turn<T> from {} fails { Error } {
+    let index = work.index
+    let registration = registration_for(q.hub, index, work.generation)
+    defer Registration.close(move registration)
+    let attempt: Result<Turn<T>, Error> = if work.cancelled {
+        .Err(.Aborted)
+    } else {
+        q.polls += 1
+        try Runnable.resume(mut q.jobs[index][0], registration)
+    }
+    let again = if attempt is .Ok(v) { v is .Yield } else { false }
+    let terminal = if attempt is .Ok(v) { v is .Item | .End } else { true }
+    let status = finish_turn(q.hub, index, terminal, again)
+    if terminal || status.cancelled {
+        q.jobs[index].clear()
+        if !ordered { q.free.push(index) }
+    }
+    if status.cancelled { fail .Aborted }
+    match move attempt {
+        .Err(e) => fail e,
+        .Ok(step) => match move step {
+            .Item(x) => .Item(move x),
+            .End => fail .MissingValue,
+            .Idle | .Yield => if status.more { .Yield } else { .Idle },
+        },
+    }
+}
+
+/// Check ready state, park on a sticky channel edge, then check again.
+/// A timeout or scope cancellation returns Idle when there is still no work.
+pub fn WakeQueue.wait<J: Runnable<T>, T>(mut q: WakeQueue<J, T>, timeout_ns: u64)
+    -> Turn<T> from {} fails { Error } {
+    let step = q.poll()?
+    if !(step is .Idle) || timeout_ns == 0 { return step }
+    park_if_idle(q, timeout_ns)
+    q.poll()?
+}
+
+priv fn has_ready<J, T>(q: WakeQueue<J, T>) -> bool {
+    std.sync.Shared.with_mutex(q.hub, |mut d: Dispatch| !d.ready.is_empty())
+}
+
+priv fn park_if_idle<J, T>(q: WakeQueue<J, T>, timeout_ns: u64) {
+    if !has_ready(q) { let _ = q.receiver.recv_timeout(timeout_ns) }
+}
+
+/// Jobs run in wake order. Each admitted slot holds one credit until delivery.
+pub linear struct OrderedWake<J, T> {
+    priv driver: WakeQueue<J, T>,
+    priv input: std.VecDeque<u64>,
+    priv held: Vec<Option<Result<T, Error>>>,
+}
+
+pub fn OrderedWake.new<J: Runnable<T>, T: Payload>(limit: u64) -> OrderedWake<J, T> fails { Error } {
+    let driver = WakeQueue.new<J, T>(limit)?
+    OrderedWake { driver, input: std.VecDeque.new<u64>(), held: [] }
+}
+
+pub fn OrderedWake.close<J, T>(move q: OrderedWake<J, T>) {
+    let OrderedWake { driver, .. } = move q
+    WakeQueue.close(move driver)
+}
+
+pub fn OrderedWake.len<J, T>(q: OrderedWake<J, T>) -> u64 { q.driver.len() }
+
+pub fn OrderedWake.polls<J, T>(q: OrderedWake<J, T>) -> u64 { q.driver.polls() }
+
+pub fn OrderedWake.offer<J: Runnable<T>, T: Payload>(mut q: OrderedWake<J, T>, move job: J)
+    -> Result<Registration, J> {
+    let offered = q.driver.offer(move job)
+    match move offered {
+        .Err(original) => .Err(move original),
+        .Ok(r) => {
+            let index = r.index
+            if index == q.held.len() { q.held.push(.None) }
+            q.input.push_back(index)
+            .Ok(move r)
+        },
+    }
+}
+
+/// Only the oldest admission can release a credit, including on failure.
+pub fn OrderedWake.poll<J: Runnable<T>, T: Payload>(mut q: OrderedWake<J, T>)
+    -> Turn<T> from {} fails { Error } {
+    let head: u64 = match q.input.front() {
+        .None => return .End,
+        .Some(i) => i.to_owned(),
+    }
+    if q.held[head].is_none() {
+        let next = claim(q.driver.hub, q.driver.receiver)
+        let .Some(work) = next else { return .Idle }
+        let attempt = try run_claim(mut q.driver, work, true)
+        match move attempt {
+            .Err(e) => { q.held[work.index] = .Some(.Err(e)) },
+            .Ok(step) => match move step {
+                .Idle => return .Idle,
+                .Yield => return .Yield,
+                .Item(x) => { q.held[work.index] = .Some(.Ok(move x)) },
+                .End => { q.held[work.index] = .Some(.Err(.MissingValue)) },
+            },
+        }
+        if work.index != head {
+            return if has_ready(q.driver) { .Yield } else { .Idle }
+        }
+    }
+    let completed = Payload.owned(q.held[head])
+    q.held[head] = .None
+    let _ = q.input.pop_front()
+    q.driver.free.push(head)
+    match move completed {
+        .Some(result) => .Item(result?),
+        .None => fail .MissingValue,
+    }
+}
+
+pub fn OrderedWake.wait<J: Runnable<T>, T: Payload>(mut q: OrderedWake<J, T>, timeout_ns: u64)
+    -> Turn<T> from {} fails { Error } {
+    let step = q.poll()?
+    if !(step is .Idle) || timeout_ns == 0 { return step }
+    park_if_idle(q.driver, timeout_ns)
+    q.poll()?
+}

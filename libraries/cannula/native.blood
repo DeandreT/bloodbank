@@ -1,0 +1,172 @@
+namespace cannula
+
+/// The bridge has no process-mutating or arbitrary-pointer entry points.
+pub shareable extern service Native {
+    @target(os: "linux")
+    priv fn volume(fd: i32, mut out: StatVfs) -> i32 fails { std.os.Errno } = "cannula_volume";
+    @target(os: "linux")
+    priv fn volume_counts(fd: i32, mut out: StatVfs, mut unit: u64, mut total: u64, mut available: u64) -> i32 fails { std.os.Errno } = "cannula_volume_counts";
+    @target(os: "linux")
+    priv fn poll_slice(mut items: [std.os.PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno } = "cannula_poll";
+    @target(os: "linux")
+    priv fn pipe_pair(flags: i32, mut reader: i32, mut writer: i32) -> i32 fails { std.os.Errno } = "cannula_pipe";
+    @target(os: "linux")
+    priv fn available(fd: i32, mut count: i32) -> i32 fails { std.os.Errno } = "cannula_available";
+    @target(os: "linux")
+    priv fn memory_file() -> i32 fails { std.os.Errno } = "cannula_memory_file";
+    @target(os: "linux")
+    priv fn stat(fd: i32, mut out: Stat) -> i32 fails { std.os.Errno } = "cannula_stat";
+    @target(os: "linux")
+    priv fn sample(mut out: Stat) = "cannula_sample";
+    @target(os: "linux")
+    priv fn limit(resource: i32, mut out: Rlimit) -> i32 fails { std.os.Errno } = "cannula_limit";
+    @target(os: "linux")
+    priv fn clock(id: i32, mut out: Timespec) -> i32 fails { std.os.Errno } = "cannula_clock";
+    @target(os: "linux")
+    priv fn pending(mut out: SigSet) -> i32 fails { std.os.Errno } = "cannula_pending";
+    @target(os: "linux")
+    priv fn disposition(signum: i32, mut flags: i32) -> i32 fails { std.os.Errno } = "cannula_disposition";
+    @target(os: "linux")
+    priv fn pid() -> i32 = "cannula_pid";
+    @target(os: "linux")
+    priv fn ppid() -> i32 = "cannula_ppid";
+    @target(os: "linux")
+    priv fn pgrp() -> i32 = "cannula_pgrp";
+    @target(os: "linux")
+    priv fn uid() -> u32 = "cannula_uid";
+    @target(os: "linux")
+    priv fn euid() -> u32 = "cannula_euid";
+    @target(os: "linux")
+    priv fn gid() -> u32 = "cannula_gid";
+    @target(os: "linux")
+    priv fn egid() -> u32 = "cannula_egid";
+}
+
+priv fn require_linux() fails { std.os.Errno } {
+    if !std.os.linux() { fail std.os.Errno { code: ENOSYS } }
+}
+
+/// Read the standard fields without consuming or repositioning the descriptor.
+pub fn fstatvfs(fd: std.os.BorrowedFd) -> StatVfs needs { Native } fails { std.os.Errno } {
+    require_linux()?
+    let out = StatVfs {}
+    Native.volume(fd.raw_fd(), mut out)?
+    out
+}
+
+priv fn volume_counts(fd: std.os.BorrowedFd, mut sample: StatVfs) -> (u64, u64, u64) needs { Native } fails { std.os.Errno } {
+    require_linux()?
+    let unit: u64 = 0
+    let total: u64 = 0
+    let available: u64 = 0
+    Native.volume_counts(fd.raw_fd(), mut sample, mut unit, mut total, mut available)?
+    (unit, total, available)
+}
+
+/// One poll call on exactly this slice, including duplicate and ignored entries.
+pub fn poll_slice(mut items: [std.os.PollFd], timeout_ms: i32) -> i32 needs { Native } fails { std.os.Errno } {
+    require_linux()?
+    Native.poll_slice(mut items, timeout_ms)?
+}
+
+/// Validate a caller-selected range before borrowing it, even for huge counts.
+pub fn poll_range(mut items: Vec<std.os.PollFd>, start: u64, count: u64, timeout_ms: i32) -> i32 needs { Native } fails { std.os.Errno } {
+    if start > items.len() || count > items.len() - start {
+        fail std.os.Errno { code: EINVAL }
+    }
+    let selected = items.slice_mut(start, start + count)
+    poll_slice(mut selected, timeout_ms)?
+}
+
+/// Returns the read end first. Both descriptors belong to the caller.
+pub fn pipe2(flags: i32) -> (std.os.Fd, std.os.Fd) needs { Native } fails { std.os.Errno } {
+    require_linux()?
+    let reader: i32 = -1
+    let writer: i32 = -1
+    Native.pipe_pair(flags, mut reader, mut writer)?
+    (std.os.from_raw(reader), std.os.from_raw(writer))
+}
+
+/// Number of bytes ready at the instant of the query.
+pub fn available(fd: std.os.Fd) -> i32 needs { Native } fails { std.os.Errno } {
+    require_linux()?
+    let count: i32 = 0
+    Native.available(fd.borrow().raw_fd(), mut count)?
+    count
+}
+
+/// A new empty anonymous file, closed across exec.
+pub fn memory_file() -> std.os.Fd needs { Native } fails { std.os.Errno } {
+    require_linux()?
+    std.os.from_raw(Native.memory_file()?)
+}
+
+pub fn fstat(fd: std.os.Fd) -> Stat needs { Native } fails { std.os.Errno } {
+    require_linux()?
+    let s = empty_stat()
+    Native.stat(fd.borrow().raw_fd(), mut s)?
+    s
+}
+
+priv fn sample_stat() -> Stat needs { Native } {
+    let s = empty_stat()
+    Native.sample(mut s)
+    s
+}
+
+pub fn getrlimit(resource: i32) -> Rlimit needs { Native } fails { std.os.Errno } {
+    require_linux()?
+    let r = Rlimit {}
+    Native.limit(resource, mut r)?
+    r
+}
+
+pub fn clock_gettime(id: i32) -> Timespec needs { Native } fails { std.os.Errno } {
+    require_linux()?
+    let t = Timespec {}
+    Native.clock(id, mut t)?
+    t
+}
+
+/// Snapshot for the calling thread. Does not change its mask or consume signals.
+pub fn sigpending() -> SigSet needs { Native } fails { std.os.Errno } {
+    require_linux()?
+    let s = SigSet.empty()
+    Native.pending(mut s)?
+    s
+}
+
+@derive(Copy)
+pub enum Disposition { Default, Ignored, Handled }
+
+/// Query a disposition without exposing the handler address.
+pub fn signal_action(signum: i32) -> (Disposition, i32) needs { Native } fails { std.os.Errno } {
+    require_linux()?
+    let flags: i32 = 0
+    let kind: Disposition = match Native.disposition(signum, mut flags)? {
+        0 => .Default,
+        1 => .Ignored,
+        _ => .Handled,
+    }
+    (kind, flags)
+}
+
+@derive(Copy)
+pub struct Identity {
+    pub pid: i32
+    pub ppid: i32
+    pub pgrp: i32
+    pub uid: u32
+    pub euid: u32
+    pub gid: u32
+    pub egid: u32
+}
+
+/// Sequential queries; a parent may exit between calls.
+pub fn identity() -> Identity needs { Native } fails { std.os.Errno } {
+    require_linux()?
+    Identity {
+        pid: Native.pid(), ppid: Native.ppid(), pgrp: Native.pgrp(),
+        uid: Native.uid(), euid: Native.euid(), gid: Native.gid(), egid: Native.egid(),
+    }
+}

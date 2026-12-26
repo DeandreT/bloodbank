@@ -1,0 +1,105 @@
+namespace styptic
+
+/// Reusable naming policy. Modes are octal 0600 and 0700 before the process mask.
+pub struct Options {
+    pub prefix: str = ".tmp",
+    pub suffix: str = "",
+    pub random_chars: u64 = 6,
+    pub file_mode: u32 = 384,
+    pub dir_mode: u32 = 448,
+    /// Give a named file a write-only append descriptor, including after transfer.
+    pub append: bool = false,
+    /// Remove unpublished names and directory trees on close.
+    pub cleanup: bool = true,
+}
+
+priv fn root_of(parent: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parent.is_empty() || std.text.find_byte_in(parent, 0, parent.len(), 0) < parent.len() {
+        fail std.sys.io(.Invalid, parent)
+    }
+    let root = std.sys.Fs.resolve(parent)?
+    if !(std.sys.Fs.stat(root)?.kind is .Dir) { fail std.sys.io(.NotDir, parent) }
+    root
+}
+
+priv fn candidate(o: Options, root: str) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    if o.random_chars > 255 { fail std.sys.io(.Invalid, root) }
+    let leaf = o.prefix.clone()
+    if o.random_chars > 0 {
+        let bytes = std.sys.Random.bytes(o.random_chars) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, root),
+        }
+        let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+        for b in bytes {
+            let i = b.to_u64() % 64
+            leaf.push(alphabet[i..i + 1])
+        }
+    }
+    leaf.push(o.suffix)
+    std.os.validate_single_leaf_bytes_in(true, leaf) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, leaf),
+    }
+    if (std.os.target() is .Windows) && (leaf.ends_with(" ") || leaf.ends_with(".")) {
+        fail std.sys.io(.Invalid, leaf)
+    }
+    std.path.join_in(std.path.host_flavor(), root, leaf)
+}
+
+priv fn attempts(o: Options) -> u64 {
+    if o.random_chars == 0 { 1 } else { 128 }
+}
+
+pub fn Options.directory_in(o: Options, parent: str) -> Directory
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let root = root_of(parent)?
+    for _ in 0..attempts(o) {
+        let name = candidate(o, root)?
+        let made = try {
+            std.sys.Fs.create_dir_mode(name, o.dir_mode)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false,
+            e => fail e,
+        }
+        if made { return own_directory(name, o.cleanup)? }
+    }
+    fail std.sys.io(.Exists, root)
+}
+
+pub fn Options.named_in(o: Options, parent: str) -> File
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let root = root_of(parent)?
+    for _ in 0..attempts(o) {
+        let name = candidate(o, root)?
+        let path = std.path.OsPath.from_str(name)
+        let opened = try std.sys.Fs.open_mode_os(path, .ReadWriteCreateNew, o.file_mode)
+        match move opened {
+            .Ok(fd) => return own_file(name, move fd, o)?,
+            .Err(e) => if !(e.kind is .Exists) { fail e },
+        }
+    }
+    fail std.sys.io(.Exists, root)
+}
+
+/// Remove the directory entry before returning the open descriptor.
+pub fn Options.anonymous_in(o: Options, parent: str) -> std.os.Fd
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if o.append { fail std.sys.io(.Invalid, parent) }
+    let file = o.named_in(parent)?
+    File.into_fd(move file)?
+}
+
+pub fn Options.directory(o: Options) -> Directory
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    o.directory_in(std.sys.temp_dir())?
+}
+
+pub fn Options.named(o: Options) -> File
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    o.named_in(std.sys.temp_dir())?
+}
+
+pub fn Options.anonymous(o: Options) -> std.os.Fd
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    o.anonymous_in(std.sys.temp_dir())?
+}

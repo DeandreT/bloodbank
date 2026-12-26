@@ -1,0 +1,67 @@
+namespace antigen
+
+priv const SLOTS: u64 = 16384
+
+/// One node and one reservation history shared by v1 and v6 callers.
+pub struct Sequence {
+    priv node: u64,
+    priv initial: u16,
+    priv peak: u64,
+    priv next_slot: u64,
+    priv earliest: Vec<u64>,
+}
+
+pub fn Sequence.new(node: u64, initial: u16 = 0) -> Sequence fails { Error } {
+    if node > 0xffffffffffff || initial > 0x3fff { fail .Sequence }
+    Sequence { node, initial, peak: 0, next_slot: 0, earliest: Vec.filled(2 * SLOTS, 0u64) }
+}
+
+/// Seed the sequence from the caller's entropy service.
+pub fn Sequence.random(node: u64) -> Sequence needs { std.sys.Random } fails { Error, std.os.Errno } {
+    if node > 0xffffffffffff { fail Error.Sequence }
+    let bytes = std.sys.Random.bytes(2)?
+    if bytes.len() != 2 { fail std.os.Errno { code: std.os.EIO } }
+    Sequence.new(node, std.bytes.load_u16_be(bytes, 0) & 0x3fff)?
+}
+
+/// Leaves hold the first safe tick per sequence: zero when unused, otherwise
+/// one past its last issued tick. Each parent holds its children's minimum.
+/// Index zero is unused. A new peak changes preference only, never history.
+priv fn reserve(mut q: Sequence, ticks: u64) -> Gregorian fails { Error } {
+    if ticks < q.earliest[1] { fail .Exhausted }
+    let slot = if ticks > q.peak { 0u64 } else { q.next_slot }
+    let index = SLOTS + slot
+    if ticks < q.earliest[index] {
+        index = 1
+        while index < SLOTS {
+            index = index * 2
+            if ticks < q.earliest[index] { index += 1 }
+        }
+    }
+    let offset = index - SLOTS
+    let sequence = (q.initial + offset.to_u16()) & 0x3fff
+    // Ticks are 60 bits, so even the final tick has a representable successor.
+    q.earliest[index] = ticks + 1
+    while index > 1 {
+        index = index / 2
+        let left = index * 2
+        let minimum = std.num.min(q.earliest[left], q.earliest[left + 1])
+        if minimum == q.earliest[index] { break }
+        q.earliest[index] = minimum
+    }
+    if ticks > q.peak { q.peak = ticks }
+    q.next_slot = (offset + 1) % SLOTS
+    Gregorian { ticks, sequence, node: q.node }
+}
+
+/// Validate and truncate the supplied instant before touching the cursor.
+pub fn Sequence.at(mut q: Sequence, instant: Timestamp) -> Gregorian fails { Error } {
+    let stamp = instant.gregorian(0, q.node)?
+    reserve(mut q, stamp.ticks)?
+}
+
+/// Read the clock once. A single stamp can feed both layouts for one event.
+pub fn Sequence.now(mut q: Sequence) -> Gregorian needs { std.sys.Clock } fails { Error } {
+    let stamp = Gregorian.now(0, q.node)
+    reserve(mut q, stamp.ticks)?
+}

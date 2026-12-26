@@ -1,0 +1,326 @@
+namespace styptic
+
+priv fn fixed(name: str) -> Options {
+    Options { prefix: name.clone(), random_chars: 0 }
+}
+
+priv fn make_then_close(o: Options, parent: str)
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let f = o.named_in(parent)?
+    File.close(move f)?
+}
+
+priv fn open_then_close(f: File) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = f.reopen()?
+    std.sys.Fs.close(move fd)?
+}
+
+test "two exclusive names honor affixes inside a private host directory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let root = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let o = Options { prefix: "frame-", suffix: ".bin", random_chars: 14 }
+        let a = o.named_in(root.path())?
+        defer { let _ = File.close_quiet(move a) }
+        let b = o.named_in(root.path())?
+        defer { let _ = File.close_quiet(move b) }
+        assert a.path() != b.path()
+        for name in [a.path(), b.path()] {
+            assert name.starts_with(root.join("frame-")?)
+            assert name.ends_with(".bin")
+            assert name.len() == root.join("frame-.bin")?.len() + 14
+            if !(std.os.target() is .Windows) {
+                let st = std.sys.Fs.stat(name)?
+                assert (st.mode & 63) == 0
+            }
+        }
+        a.write_all("packet")?
+        let dest = root.join("saved")?
+        a.persist(dest)?
+        assert std.sys.Fs.read_text(dest)? == "packet"
+        let leftover = try b.persist_new(dest)
+        assert leftover.is_err()
+        let fresh = root.join("fresh")?
+        b.write_all("second")?
+        assert b.persist_new(fresh)?.is_none()
+        assert std.sys.Fs.read_text(fresh)? == "second"
+    }
+}
+
+test "directory cleanup removes descendants and leaves symlink targets intact" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        std.sys.write_text("/lab/target", "kept")?
+        let name = "/lab/run"
+        {
+            let d = fixed("run").directory_in("/lab")?
+            defer { let _ = Directory.close_quiet(move d) }
+            assert d.path() == name
+            std.sys.Fs.make_dir_all("/lab/run/deep/inside")?
+            std.sys.write_text("/lab/run/deep/inside/data", "nested")?
+            std.sys.Fs.symlink("/lab/target", "/lab/run/ref")?
+        }
+        assert !std.sys.Fs.exists(name)?
+        assert std.sys.Fs.read_text("/lab/target")? == "kept"
+    }
+}
+
+test "keep transfers directory and file lifetime to caller" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let d = fixed("box").directory_in("/lab")?
+        let root = Directory.keep(move d)
+        let f = fixed("note").named_in(root)?
+        let (name, fd) = File.keep(move f)
+        {
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "violet")?
+        }
+        assert std.sys.Fs.read_text(name)? == "violet"
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "fixed name and repeated entropy collisions never truncate existing entries" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let o = Options {}
+        let a = o.named_in("/lab")?
+        defer { let _ = File.close_quiet(move a) }
+        a.write_all("original")?
+        let result = try make_then_close(o, "/lab")
+        assert result is .Err(std.sys.IoError { kind: .Exists, .. })
+        assert std.sys.Fs.read_text(a.path())? == "original"
+        std.sys.Fs.symlink("/lab/missing", "/lab/taken")?
+        assert (try make_then_close(fixed("taken"), "/lab")).is_err()
+        assert !std.sys.Fs.exists("/lab/missing")?
+    }
+}
+
+test "malformed leaves cannot escape and missing parents stay absent" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        for bad in ["", ".", "..", "/a", "a/b", "..\\escape", "D:here", "x\x00y"] {
+            let result = try make_then_close(fixed(bad), "/lab")
+            assert result is .Err(std.sys.IoError { kind: .Invalid, .. })
+        }
+        let o = Options { suffix: "/nested" }
+        assert (try make_then_close(o, "/lab")).is_err()
+        assert (try make_then_close(fixed("x"), "/lab/missing")).is_err()
+        assert std.sys.Fs.list("/lab")?.is_empty()
+    }
+}
+
+test "failed no-clobber publication leaves both files usable for retry" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        std.sys.write_text("/lab/dest", "prior")?
+        {
+            let f = fixed("stage").named_in("/lab")?
+            defer { let _ = File.close_quiet(move f) }
+            f.write_all("one")?
+            let collision = try f.persist_new("/lab/dest")
+            assert collision is .Err(std.sys.IoError { kind: .Exists, .. })
+            assert std.sys.Fs.read_text("/lab/dest")? == "prior"
+            assert std.sys.Fs.exists("/lab/stage")?
+            f.write_all("two")?
+            assert f.persist_new("/lab/final")?.is_none()
+            assert !std.sys.Fs.exists("/lab/stage")?
+            assert f.path() == "/lab/final"
+            assert (try f.persist("/lab/dest")).is_err()
+        }
+        assert std.sys.Fs.read_text("/lab/final")? == "onetwo"
+    }
+}
+
+test "replace retains the open inode and old readers see their original bytes" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        std.sys.write_text("/lab/result", "old")?
+        let old = std.sys.Fs.open("/lab/result", .Read)?
+        defer std.sys.Fs.close_quiet(move old)
+        {
+            let f = fixed("draft").named_in("/lab")?
+            defer { let _ = File.close_quiet(move f) }
+            f.write_all("new")?
+            assert (try f.persist("/lab/absent/file")).is_err()
+            f.persist("/lab/result")?
+            f.write_all("!")?
+        }
+        assert std.sys.Fs.read_exact_at(old, 0, 3)? == std.bytes.of_str("old")
+        assert std.sys.Fs.read_text("/lab/result")? == "new!"
+        assert !std.sys.Fs.exists("/lab/draft")?
+    }
+}
+
+test "independent offsets survive unlink and a replaced name is rejected" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let cleanup: Option<std.sys.IoError> = .None
+        {
+            let f = fixed("a").named_in("/lab")?
+            defer { cleanup = File.close_quiet(move f) }
+            f.write_all("abc")?
+            let second = f.reopen()?
+            defer std.sys.Fs.close_quiet(move second)
+            std.sys.Fs.write_all(second, "Z")?
+            f.write_all("d")?
+            std.sys.Fs.remove(f.path())?
+            std.sys.write_text("/lab/a", "replacement")?
+            assert (try open_then_close(f)).is_err()
+            assert (try f.persist("/lab/other")).is_err()
+            assert f.read_exact_at(0, 4)? == std.bytes.of_str("Zbcd")
+        }
+        assert cleanup is .Some(std.sys.IoError { kind: .Denied, .. })
+        assert std.sys.Fs.read_text("/lab/a")? == "replacement"
+    }
+}
+
+test "split ownership permits publishing after descriptor close" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let f = fixed("draft").named_in("/lab")?
+        let (p, fd) = File.into_parts(move f)
+        defer { let _ = Path.close_quiet(move p) }
+        {
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "ready")?
+        }
+        p.persist("/lab/release")?
+        assert std.sys.Fs.read_text(p.path())? == "ready"
+    }
+}
+
+test "anonymous descriptor has no visible entry" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let fd = fixed("short").anonymous_in("/lab")?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert std.sys.Fs.list("/lab")?.is_empty()
+        std.sys.Fs.write_all(fd, "abc")?
+        assert std.sys.Fs.read_exact_at(fd, 1, 2)? == std.bytes.of_str("bc")
+    }
+}
+
+priv fn interrupted() needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let f = fixed("unfinished").named_in("/lab")?
+    defer { let _ = File.close_quiet(move f) }
+    f.write_all("partial")?
+    fail std.sys.io(.Denied, "/lab")
+}
+
+test "cleanup runs on propagated errors and rejects a substituted directory" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        assert (try interrupted()).is_err()
+        assert std.sys.Fs.list("/lab")?.is_empty()
+        let d = fixed("current").directory_in("/lab")?
+        std.sys.Fs.rename("/lab/current", "/lab/original") catch {
+            e => {
+                let _ = Directory.close_quiet(move d)
+                fail e
+            },
+        }
+        {
+            errdefer { let _ = Directory.close_quiet(move d) }
+            std.sys.Fs.make_dir_all("/lab/current")?
+            std.sys.write_text("/lab/current/note", "foreign")?
+        }
+        let result = try Directory.close(move d)
+        assert result is .Err(std.sys.IoError { kind: .Denied, .. })
+        assert std.sys.Fs.read_text("/lab/current/note")? == "foreign"
+    }
+}
+
+priv fn interrupted_after_swap(mut cleanup: Option<std.sys.IoError>)
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let d = fixed("job").directory_in("/lab")?
+    defer { cleanup = Directory.close_quiet(move d) }
+    std.sys.Fs.rename("/lab/job", "/lab/moved")?
+    std.sys.Fs.symlink("/lab/moved", "/lab/job")?
+    fail std.sys.io(.UnexpectedEof, "/lab/input")
+}
+
+test "deferred cleanup reports a replaced directory without masking the primary failure" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let cleanup: Option<std.sys.IoError> = .None
+        let primary = try interrupted_after_swap(mut cleanup)
+        assert primary is .Err(std.sys.IoError { kind: .UnexpectedEof, .. })
+        assert cleanup == .Some(std.sys.io(.Denied, "/lab/job"))
+        assert std.sys.Fs.read_link("/lab/job")? == "/lab/moved"
+        assert std.sys.Fs.exists("/lab/moved")?
+    }
+}
+
+test "path cleanup reports substitution and accepts an already removed name" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        for name in ["missing", "replaced"] {
+            let f = fixed(name).named_in("/lab")?
+            let (p, fd) = File.into_parts(move f)
+            let cleanup: Option<std.sys.IoError> = .None
+            {
+                defer { cleanup = Path.close_quiet(move p) }
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.remove(p.path())?
+                if name == "replaced" { std.sys.write_text(p.path(), "new")? }
+            }
+            if name == "missing" {
+                assert cleanup.is_none()
+            } else {
+                assert cleanup == .Some(std.sys.io(.Denied, "/lab/replaced"))
+                assert std.sys.Fs.read_text("/lab/replaced")? == "new"
+            }
+        }
+    }
+}
+
+test "named append follows existing content and refuses a replaced path" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let o = Options { prefix: "log", random_chars: 0, append: true }
+        let f = o.named_in("/lab")?
+        defer { let _ = File.close_quiet(move f) }
+        let other = f.reopen()?
+        defer std.sys.Fs.close_quiet(move other)
+        std.sys.Fs.write_all(other, "start")?
+        f.write_all("-one")?
+        let _ = std.sys.Fs.write_at(other, 0, "S")?
+        f.write_all("-two")?
+        assert std.sys.Fs.read_text(f.path())? == "Start-one-two"
+        f.persist("/lab/ready")?
+        f.append_all("!")?
+        assert std.sys.Fs.read_text("/lab/ready")? == "Start-one-two!"
+        std.sys.Fs.remove("/lab/ready")?
+        std.sys.write_text("/lab/ready", "unrelated")?
+        let refused = try f.write_all("x")
+        assert refused is .Err(std.sys.IoError { kind: .Denied, .. })
+        assert std.sys.Fs.read_text("/lab/ready")? == "unrelated"
+    }
+}
+
+test "a private environment root and cleanup policy apply to named resources only" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/private")?
+        std.sys.Env.TestControl.set("TMPDIR", "/private")
+        std.sys.Env.TestControl.set("TEMP", "/private")
+        let opts = Options { prefix: "retained", random_chars: 0, cleanup: false }
+        let d = opts.directory()?
+        let root = d.path()
+        Directory.close(move d)?
+        assert root == "/private/retained"
+        {
+            let f = opts.named_in(root)?
+            defer { let _ = File.close_quiet(move f) }
+            f.write_all("keep")?
+        }
+        assert std.sys.Fs.read_text("/private/retained/retained")? == "keep"
+        let scratch = Options { prefix: "brief", random_chars: 0, cleanup: false }
+        let fd = scratch.anonymous()?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert !std.sys.Fs.exists("/private/brief")?
+        assert std.sys.Fs.list("/private")?.len() == 1
+        std.sys.Fs.remove_tree(root)?
+    }
+}

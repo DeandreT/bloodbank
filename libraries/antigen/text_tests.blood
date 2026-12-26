@@ -1,0 +1,45 @@
+namespace antigen
+
+test "all wrappers round trip both hex cases" (seed: u64) {
+    let x = Id.from_slice(std.rand.stream_bytes(seed, 16))?
+    let forms: [Format; 4] = [.Simple, .Hyphenated, .Braced, .Urn]
+    for form in forms {
+        assert parse(x.format(form))? == x
+        assert parse_ascii(x.format(form, .Upper))? == x
+    }
+    let urn = DNS.format(.Urn, .Upper)
+    assert urn.len() == 45
+    assert std.enc.hex_str(urn[0..9]) == "75726e3a757569643a"
+    assert urn[9..45] == "6BA7B810-9DAD-11D1-80B4-00C04FD430C8"
+    assert DNS.format(.Braced) == "{6ba7b810-9dad-11d1-80b4-00c04fd430c8}"
+    assert std.text.show(x) == x.text()
+}
+
+test "reject punctuation substitutions and malformed byte sequences" {
+    let bad: Vec<str> = [
+        "", " 6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        "6ba7b810-9dad-11d1-80b4-00c04fd430c8\n",
+        "6ba7b810-9dad-11d1-80b4-00c04fd430cg",
+        "6ba7b8109dad11d180b400c04fd430é",
+        "{6ba7b8109dad11d180b400c04fd430c8}",
+        "[6ba7b810-9dad-11d1-80b4-00c04fd430c8]",
+        "urn:xxxx:6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        "6ba7b81-09dad-11d1-80b4-00c04fd430c8",
+    ]
+    for s in bad { assert (try parse(s)).is_err() }
+    let canonical = DNS.text()
+    for i in 0..36 {
+        let raw = std.bytes.of_str(canonical)
+        raw[i] = 255
+        assert (try parse_ascii(raw)).is_err()
+    }
+}
+
+test "JSON emits one canonical string and rejects invalid tokens" {
+    assert std.json.encode(DNS) == "\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\""
+    assert std.json.decode<Id>(std.json.encode(DNS.format(.Simple)))? == DNS
+    assert std.json.decode<Id>(std.json.encode(DNS.format(.Braced)))? == DNS
+    assert (try std.json.decode<Id>("null")).is_err()
+    assert (try std.json.decode<Id>("\"bad\"")).is_err()
+    assert (try std.json.decode<Id>("[]")).is_err()
+}

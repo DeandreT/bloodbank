@@ -1,0 +1,15 @@
+Package {
+    name: "streamlab"
+    caps: []
+    test_deps: [Dep { name: "tunica.native", allow_ffi: true, caps: [] }]
+    ffi: Ffi {
+        symbols: [
+            "tn_lab_new", "tn_lab_free", "tn_lab_der", "tn_lab_peer", "tn_lab_step"
+        ]
+        linux: Link {
+            c_sources: ["lab.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["ssl", "crypto"]
+        }
+    }
+}

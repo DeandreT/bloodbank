@@ -1,0 +1,93 @@
+namespace afferent
+
+pub fn reject(status: u16) -> http.Answered {
+    http.Answered { answer: http.Response.empty(status) }
+}
+
+pub fn Context.param(ctx: Context, key: str) -> str fails { http.Answered } {
+    let .Some(value) = ctx.params.lookup(key) else { fail reject(400) }
+    value
+}
+
+pub fn Context.number(ctx: Context, key: str) -> u64 fails { http.Answered } {
+    let raw = ctx.param(key)?
+    std.num.parse_u64(raw) catch { _ => fail reject(400) }
+}
+
+pub fn Context.extension(ctx: Context, key: str) -> str fails { http.Answered } {
+    let .Some(value) = ctx.extensions.lookup(key) else { fail reject(500) }
+    value
+}
+
+pub fn header(req: http.Request, key: str) -> str fails { http.Answered } {
+    let .Some(value) = req.header(key) else { fail reject(400) }
+    value
+}
+
+pub fn text(req: http.Request) -> str fails { http.Answered } {
+    std.text.from_utf8_slice(req.body_bytes()) catch { _ => fail reject(400) }
+}
+
+priv fn media(req: http.Request) -> str fails { http.Answered } {
+    let .Some(raw) = req.header("content-type") else { fail reject(415) }
+    let fields = raw.split(";")
+    std.text.ascii_lower_str(fields[0].trim())
+}
+
+priv fn json_media(kind: str) -> bool {
+    if kind == "application/json" { return true }
+    if !kind.starts_with("application/") || !kind.ends_with("+json") || kind.len() <= 17 { return false }
+    for i in 12..kind.len() {
+        if !http.is_tchar(kind.byte(i)) { return false }
+    }
+    true
+}
+
+/// Reparse only on failure to distinguish malformed syntax from a mismatched schema.
+pub fn json<T: std.Json>(req: http.Request) -> T fails { http.Answered } {
+    if !json_media(media(req)?) { fail reject(415) }
+    let raw = text(req)?
+    std.json.decode<T>(raw) catch {
+        std.json.Bad { .. } => {
+            let _ = std.json.Doc.parse(raw) catch { _ => fail reject(400) }
+            fail reject(422)
+        },
+    }
+}
+
+pub fn query<Q: http.Query>(req: http.Request) -> Q fails { http.Answered } {
+    let raw = std.text.from_utf8_slice(req.query()) catch { _ => fail reject(400) }
+    http.parse_query<Q>(raw) catch { _ => fail reject(400) }
+}
+
+pub fn form<Q: http.Query>(req: http.Request) -> Q fails { http.Answered } {
+    if req.method() is .Get || req.method() is .Head { return query<Q>(req)? }
+    if media(req)? != "application/x-www-form-urlencoded" { fail reject(415) }
+    let raw = text(req)?
+    http.parse_query<Q>(raw) catch { _ => fail reject(422) }
+}
+
+/// A rejected chunk leaves previously collected bytes intact.
+pub struct Collector {
+    priv limit: u64,
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub fn Collector.new(limit: u64) -> Collector { Collector { limit } }
+
+pub fn Collector.append(mut body: Collector, chunk: [u8]) fails { http.Answered } {
+    if chunk.len() > body.limit - body.bytes.len() { fail reject(413) }
+    body.bytes.push_bytes(chunk)
+}
+
+pub fn Collector.finish(move body: Collector) -> Vec<u8> {
+    let Collector { bytes, .. } = move body
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+pub fn redirect(location: str, status: u16 = 303) -> http.Response fails { http.Answered } {
+    if location.is_empty() || (status != 303 && status != 307 && status != 308) { fail reject(500) }
+    let response = http.Response.empty(status).with_header("Location", location)
+    if response.header("Location").is_none() { fail reject(500) }
+    response
+}

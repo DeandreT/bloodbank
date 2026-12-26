@@ -1,0 +1,371 @@
+namespace citrate;
+
+@derive(std.Json)
+priv struct CheckedPacket {
+    pub payload: RawValue,
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Meter {
+    @std.Json(alias: "reading")
+    pub count: u64,
+}
+
+priv enum Signal {
+    Count(u64),
+    Point(u64, str),
+}
+
+priv fn signal(bytes: [u8]) -> Signal fails { Error } {
+    let v = variant(bytes)?
+    if v.name == "Count" { return .Count(as_newtype<u64>(v, "Count")?) }
+    let (n, label) = as_pair<u64, str>(v, "Point")?
+    .Point(n, move label)
+}
+
+priv fn window(width: u64, budget: u64) -> Window {
+    Window { out: std.bytes.Bytes.new(), width, budget }
+}
+
+test "checked fields preserve interior bytes and repeat order through envelopes" {
+    let source = "{ \"k\" : [1.200E-3, \"\\u0062\"], \"k\": {\"a\":1,\"a\":2} }"
+    let value = RawValue.new(" \n$source\t")?
+    assert value.get() == source
+    assert encode(value) == source
+    let compact = "{\"payload\":$source}"
+    let packet = decode<CheckedPacket>(compact)?
+    assert encode(packet) == compact
+    assert raw_field("payload", value, .Compact) == compact
+    let expected = "{\n  \"payload\": $source\n}"
+    let sink = window(2, 4096)
+    assert write_raw_field(mut sink, "payload", source, .Pretty)? == expected.len()
+    assert sink.out.to_str()? == expected
+    let bare = window(1, 4096)
+    assert write_raw(mut bare, source)? == source.len()
+    assert bare.out.to_str()? == source
+}
+
+priv fn refused_raw(mut sink: Window, src: [u8]) -> bool fails { WriteError } {
+    let _ = write_raw(mut sink, src) catch {
+        Error { .. } => return refused_field(mut sink, src)?,
+        _ => ?,
+    }
+    false
+}
+
+priv fn refused_field(mut sink: Window, src: [u8]) -> bool fails { WriteError } {
+    let _ = write_raw_field(mut sink, "a", src, .Pretty) catch {
+        Error { .. } => return true,
+        _ => ?,
+    }
+    false
+}
+
+test "invalid explicit raw cannot emit a prefix or a null placeholder" {
+    let sink = window(8, 1024)
+    let bad: Vec<str> = ["1 2", "", "[0,]", "\"\\uD800\"", "false,\"x\":true"]
+    for text in bad {
+        let result = try RawValue.new(text)
+        assert result.is_err()
+        assert refused_raw(mut sink, text)?
+    }
+    let malformed: Vec<u8> = [34, 237, 160, 128, 34]
+    assert refused_raw(mut sink, malformed)?
+    assert sink.out.is_empty()
+    assert encode(RawValue.new("null")?) == "null"
+}
+
+test "newtype and heterogeneous pair use distinct external shapes" {
+    let one = newtype("Count", 8u64)?
+    let pair = pair_variant("Point", 8u64, "east")?
+    assert one.render(.Compact) == "{\"Count\":8}"
+    assert pair.render(.Compact) == "{\"Point\":[8,\"east\"]}"
+    let bytes = std.bytes.of_str(pair.render(.Pretty))
+    let count = signal(one.render(.Compact))?
+    let point = signal(bytes)?
+    match count {
+        .Count(n) => { assert n == 8 },
+        .Point(_, _) => { assert false },
+    }
+    match point {
+        .Count(_) => { assert false },
+        .Point(n, label) => { assert n == 8 && label == "east" },
+    }
+    let decoded = variant(bytes)?
+    let (n, direction) = as_pair<u64, str>(decoded, "Point")?
+    assert n == 8 && direction == "east"
+    assert as_newtype<u64>(variant(one.render(.Compact))?, "Count")? == 8
+    let wrong_name = try as_newtype<u64>(one, "Point")
+    assert wrong_name.is_err()
+    let wrong = try as_pair<u64, str>(one, "Count")
+    assert wrong.is_err()
+    let invalid: Vec<str> = ["{\"Point\":[8]}", "{\"Point\":[8,9]}", "{\"Point\":{\"0\":8,\"1\":\"east\"}}", "{\"Point\":[8,\"east\",0]}"]
+    for text in invalid {
+        let item = variant(text)?
+        let result = try as_pair<u64, str>(item, "Point")
+        assert result.is_err()
+    }
+    let repeated = try variant("{\"Count\":8,\"Count\":9}")
+    assert repeated.is_err()
+}
+
+test "strict aliases see original member occurrences on string and byte paths" {
+    let text = "{\"reading\":3}"
+    assert decode<Meter>(text)?.count == 3
+    assert decode_bytes<Meter>(std.bytes.of_str(text))?.count == 3
+    let wrapped = variant("{\"Meter\":{\"reading\":3}}")?
+    assert as_newtype<Meter>(wrapped, "Meter")?.count == 3
+    let invalid: Vec<str> = ["{\"count\":2,\"reading\":3}", "{\"reading\":1,\"reading\":1}", "{\"count\":1,\"extra\":0}"]
+    for input in invalid {
+        let a = try decode<Meter>(input)
+        let b = try decode_bytes<Meter>(std.bytes.of_str(input))
+        let item = variant("{\"Meter\":$input}")?
+        let c = try as_newtype<Meter>(item, "Meter")
+        assert a.is_err() && b.is_err() && c.is_err()
+    }
+}
+
+test "initial conversion and edited maps honor recursive and custom order" {
+    let initial = parse("{\"z\":{\"z\":1,\"a\":2},\"a\":3}")?
+    let sorted = to_value_with(initial, .Sorted)?
+    assert encode(sorted) == "{\"a\":3,\"z\":{\"a\":2,\"z\":1}}"
+    let fields = as_map(to_value_with(initial, .Insertion)?)?
+    fields.insert("b", parse("1234567890123456789012345")?)
+    let inserted = object_with(fields, .Insertion)?
+    assert encode(inserted) == "{\"z\":{\"z\":1,\"a\":2},\"a\":3,\"b\":1234567890123456789012345}"
+    let expected = "{\"a\":3,\"b\":1234567890123456789012345,\"z\":{\"a\":2,\"z\":1}}"
+    assert encode_ordered(inserted, .Sorted, .Compact)? == expected
+    assert encode(object_with(fields, .Sorted)?) == expected
+    let keys: Vec<str> = ["b", "z", "a"]
+    assert encode(object_by_keys(fields, keys)?) == "{\"b\":1234567890123456789012345,\"z\":{\"z\":1,\"a\":2},\"a\":3}"
+    let bad: Vec<str> = ["z", "b", "b"]
+    let result = try object_by_keys(fields, bad)
+    assert result.is_err()
+}
+
+test "incremental formatting keeps duplicate lexemes and requested indentation" {
+    let sink = window(1, 1024)
+    let text = " {\"x\":[1.00e+1,{}],\"x\":\"a,b\"} "
+    let expected = "{\n\t\"x\": [\n\t\t1.00e+1,\n\t\t{}\n\t],\n\t\"x\": \"a,b\"\n}"
+    assert format_to(mut sink, text, Format { indent: "\t" })? == expected.len()
+    assert sink.out.to_str()? == expected
+}
+
+priv fn format_failure(mut sink: Window, options: Format) -> u64 fails { Error } {
+    let _ = format_to(mut sink, "[123,456]", options) catch {
+        WriteError { written, .. } => return written,
+        _ => ?,
+    }
+    std.u64.MAX
+}
+
+test "formatter and destination report the same exact accepted prefix" {
+    let limited = window(2, 100)
+    let short = window(2, 6)
+    let stalled = window(0, 100)
+    let invalid = window(3, 100)
+    assert format_failure(mut limited, Format { max_output: 6 })? == 6
+    assert format_failure(mut short, Format {})? == 6
+    assert format_failure(mut stalled, Format {})? == 0
+    assert format_failure(mut invalid, Format { indent: "!" })? == 0
+    assert limited.out.to_str()? == "[\n  12"
+    assert short.out.to_str()? == "[\n  12"
+    assert stalled.out.is_empty() && invalid.out.is_empty()
+}
+
+priv struct Chunks {
+    priv data: str,
+    priv width: u64,
+    priv at: u64 = 0,
+    priv broken: bool = false,
+}
+
+impl Source for Chunks {
+    fn read(mut source: Chunks, mut dst: [u8]) -> u64 fails { ReadError } {
+        if source.broken && source.at == source.data.len() {
+            fail ReadError { message: "disconnected" }
+        }
+        let n = std.num.min(std.num.min(source.width, dst.len), source.data.len() - source.at)
+        for i in 0..n { dst[i] = source.data.byte(source.at + i) }
+        source.at += n
+        n
+    }
+}
+
+test "short reads split unicode and leave scalar delimiters for the next item" {
+    let source = Chunks { data: "12\"⛵\"{\"reading\":4} 5", width: 1 }
+    let reader = Reader.new(64, 16)
+    assert read_next<u64, Chunks>(mut reader, mut source)? == .Some(12)
+    assert reader.offset() == 2
+    assert read_next<str, Chunks>(mut reader, mut source)? == .Some("⛵")
+    let item = read_next<Meter, Chunks>(mut reader, mut source)?
+    assert item.is_some()
+    if item is .Some(meter) { assert meter.count == 4 }
+    assert read_next<u64, Chunks>(mut reader, mut source)? == .Some(5)
+    assert reader.next_raw(mut source)?.is_none()
+    assert reader.offset() == source.data.len()
+}
+
+priv fn failure_offset(mut reader: Reader, mut source: Chunks) -> u64 fails { Error } {
+    let _ = reader.next_raw(mut source) catch {
+        ReadError { consumed, .. } => return consumed,
+        _ => ?,
+    }
+    std.u64.MAX
+}
+
+test "read failure between values reports consumed whitespace and no replay" {
+    let source = Chunks { data: "{}[] \n", width: 6, broken: true }
+    let reader = Reader.new(16, 4)
+    assert reader.next_raw(mut source)?.is_some()
+    assert reader.offset() == 2 && source.at == 6
+    assert reader.next_raw(mut source)?.is_some()
+    assert reader.offset() == 4
+    assert failure_offset(mut reader, mut source)? == 6
+    assert reader.offset() == 6
+    assert reader.next_raw(mut source)?.is_none()
+}
+
+priv fn read_rejected(mut reader: Reader, mut source: Chunks) -> bool fails { ReadError } {
+    let _ = read_next<Meter, Chunks>(mut reader, mut source) catch {
+        Error { kind, line, .. } => return kind == .Data && line == 2,
+        _ => ?,
+    }
+    false
+}
+
+test "typed reader never collapses alias duplicates and stops on data errors" {
+    let source = Chunks { data: "[]\n{\"count\":1,\"reading\":2}{}", width: 3 }
+    let reader = Reader.new(64, 16)
+    assert reader.next_raw(mut source)?.is_some()
+    assert read_rejected(mut reader, mut source)?
+    assert reader.next_raw(mut source)?.is_none()
+}
+
+test "reader raw depth budget and typed limits are separate" {
+    let text = ""
+    for _ in 0..129 { text.push("[") }
+    text.push("0")
+    for _ in 0..129 { text.push("]") }
+    let doc = document(text, 129)?
+    assert doc.root().is_array()
+    let typed = try decode<std.json.Value>(text)
+    assert typed.is_err()
+    let stream = Stream.new(300)
+    let limited = try stream.feed(text, true)
+    assert limited.is_err()
+    let reader = Reader.new(300, 129)
+    let source = Chunks { data: text.clone(), width: 4 }
+    let item = reader.next_raw(mut source)?
+    assert item.is_some()
+    if item is .Some(value) { assert value.get() == text }
+}
+
+@derive(Copy, std.Eq)
+priv enum Command {
+    Stop,
+    Set(u64),
+    Move(u64, u64),
+}
+
+priv fn command(tag: Tagged) -> Command fails { Error } {
+    match tag {
+        .Unit(name) => {
+            if name != "Stop" { fail shape_error("unknown command") }
+            .Stop
+        },
+        .Payload(v) => {
+            if v.name == "Set" { return .Set(as_newtype<u64>(v, "Set")?) }
+            let (x, y) = as_pair<u64, u64>(v, "Move")?
+            .Move(x, y)
+        },
+    }
+}
+
+priv fn next_command(mut reader: Reader, mut source: Chunks) -> Option<Command> fails { ReadError, TaggedError } {
+    read_tagged<Command, Chunks>(mut reader, mut source) { tag => try command(tag) }?
+}
+
+priv fn rejected_command(mut reader: Reader, mut source: Chunks) -> TaggedError fails { ReadError, NotFound } {
+    let _ = next_command(mut reader, mut source) catch {
+        TaggedError { index, path, detail } => return TaggedError { index, path, detail },
+        _ => ?,
+    }
+    fail NotFound {}
+}
+
+test "mixed tags stop at the fourth frame for single bytes and one read" {
+    let widths: Vec<u64> = [1, 4096]
+    for width in widths {
+        let text = "\"Stop\" {\"Set\":3} {\"Move\":[1,2]} {\"Move\":[1]}"
+        let source = Chunks { data: text.clone(), width }
+        let reader = Reader.new(16, 4)
+        let first = next_command(mut reader, mut source)?
+        assert first == .Some(.Stop)
+        assert reader.offset() == 6
+        if width == 1 { assert source.at == 6 } else { assert source.at == text.len() }
+        assert next_command(mut reader, mut source)? == .Some(.Set(3))
+        assert next_command(mut reader, mut source)? == .Some(.Move(1, 2))
+        let failure = rejected_command(mut reader, mut source)?
+        assert failure.index == 3 && failure.path == "/Move"
+        assert failure.detail.kind == .Data
+        assert failure.detail.offset == text.len() - 4
+        assert failure.detail.line == 1 && failure.detail.column == text.len() - 3
+        assert reader.offset() == text.len()
+        source.broken = true
+        assert next_command(mut reader, mut source)?.is_none()
+        assert reader.offset() == text.len()
+    }
+}
+
+test "tagged callbacks retain exact payloads and distinguish unit and null" {
+    let inner = "{ \"z\":1.200e+3, \"z\":\"\\u0062\" }"
+    let source = Chunks { data: "{\"Box\":$inner}\"Box\"{\"Box\":null}", width: 1 }
+    let reader = Reader.new(64, 8)
+    let stored = read_tagged<Tagged, Chunks>(mut reader, mut source) { tag => .Ok(tag.clone()) }?
+    let unit = read_tagged<Tagged, Chunks>(mut reader, mut source) { tag => .Ok(tag.clone()) }?
+    let payload = read_tagged<Tagged, Chunks>(mut reader, mut source) { tag => .Ok(tag.clone()) }?
+    let .Some(.Unit(name)) = unit else { fail NotFound {} }
+    assert name == "Box"
+    let .Some(.Payload(v)) = payload else { fail NotFound {} }
+    assert v.name == "Box" && v.payload.get() == "null"
+    let .Some(.Payload(original)) = stored else { fail NotFound {} }
+    assert original.payload.get() == inner
+    assert reader.next_raw(mut source)?.is_none()
+}
+
+test "tagged data errors locate escaped names and multiline pair elements" {
+    let source = Chunks { data: " \n{\"a~\\/b\":\n  []} \"Stop\"", width: 64 }
+    let reader = Reader.new(64, 8)
+    let error = rejected_command(mut reader, mut source)?
+    assert error.index == 0 && error.path == "/a~0~1b"
+    assert error.detail.line == 3 && error.detail.column == 3
+    assert next_command(mut reader, mut source)?.is_none()
+    let split = Chunks { data: "\"Stop\"\n {\"Move\":[1,\n  false]}", width: 1 }
+    let other = Reader.new(64, 8)
+    assert next_command(mut other, mut split)? == .Some(.Stop)
+    let wrong = rejected_command(mut other, mut split)?
+    assert wrong.index == 1 && wrong.path == "/Move"
+    assert wrong.detail.kind == .Data
+    assert wrong.detail.line == 3 && wrong.detail.column == 3
+}
+
+test "envelope and framing failures carry a root path and never dispatch" {
+    let invalid: Vec<str> = ["{}", "[]", "null", "{\"Set\":1,\"Set\":2}"]
+    for text in invalid {
+        let source = Chunks { data: text.clone(), width: 1 }
+        let reader = Reader.new(64, 8)
+        let failure = rejected_command(mut reader, mut source)?
+        assert failure.path.is_empty() && failure.detail.kind == .Data
+        assert failure.index == 0
+        assert next_command(mut reader, mut source)?.is_none()
+    }
+    let source = Chunks { data: "\"Stop\"\n{\"Set\":1234}", width: 1 }
+    let reader = Reader.new(8, 4)
+    assert next_command(mut reader, mut source)? == .Some(.Stop)
+    let limited = rejected_command(mut reader, mut source)?
+    assert limited.detail.kind == .Limit && limited.detail.offset == 15
+    assert limited.index == 1 && limited.path.is_empty()
+    assert next_command(mut reader, mut source)?.is_none()
+}

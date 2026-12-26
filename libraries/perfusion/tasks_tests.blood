@@ -1,0 +1,62 @@
+namespace perfusion
+
+priv fn square(x: u64) -> u64 { x * x }
+
+test "root cancellation is confined to the scope that requested it" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let cancelled = run { group =>
+            group.cancel()
+            group.is_cancelled()
+        }
+        assert cancelled
+        let fresh = run { group => !group.is_cancelled() }
+        assert fresh
+    }
+}
+
+priv struct SquareJob { priv value: u64, priv label: str }
+
+impl Blocking<(u64, u64, str)> for SquareJob {
+    fn execute(move job: Self) -> (u64, u64, str) {
+        let SquareJob { value, label } = move job
+        (std.perf.thread_id(), square(value), move label)
+    }
+}
+
+test "blocking job joins a dedicated thread and propagates denied launches" {
+    provide { std.sys.Threads.Live } {
+        let caller = std.perf.thread_id()
+        let job = SquareJob { value: 12, label: "a result owned by the caller" }
+        let (worker, value, label) = blocking<SquareJob, (u64, u64, str)>(move job)?
+        assert worker != caller
+        assert value == 144
+        assert label == "a result owned by the caller"
+    }
+    provide { std.sys.Threads.Denied } {
+        let job = SquareJob { value: 12, label: "denied" }
+        let denied = try blocking<SquareJob, (u64, u64, str)>(move job)
+        assert denied is .Err(std.sys.IoError { kind: .Denied, .. })
+    }
+}
+
+@timeout(ms: 5000)
+test "workers serialize mutations and pass a reusable barrier" {
+    provide { std.tasks.PoolTasks } {
+        let count = std.sync.Mutex.new<u64>(0)
+        let gate = std.sync.Barrier.new(1)
+        assert gate.wait()
+        assert gate.wait()
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..8 {
+                let task = fork {
+                    for _ in 0..50 { count.with { mut n => n += 1 } }
+                }
+                tasks.push_linear(move task)
+            }
+            let results = join_all(move tasks)
+            assert results.len() == 8
+        }
+        assert std.sync.Mutex.into_inner(move count) == 400
+    }
+}

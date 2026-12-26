@@ -1,0 +1,133 @@
+namespace porta
+
+/// Offsets are zero-based byte positions in the supplied string.
+@derive(Eq, Show, Copy)
+pub enum ParseError {
+    MissingBase,
+    InvalidPort { at: u64 },
+    InvalidHost { at: u64 },
+    OpaqueBase,
+    Malformed { at: u64 },
+    Edit(Error),
+}
+
+@derive(Eq, Show, Copy)
+pub enum Warning {
+    InvalidPercent { at: u64 },
+}
+
+pub struct Parsed {
+    pub url: Url,
+    pub warnings: Vec<Warning>,
+}
+
+/// Collect every malformed percent escape in input order, including overlapping ones.
+pub fn warnings(input: str) -> Vec<Warning> {
+    let found: Vec<Warning> = []
+    for i in 0..input.len() {
+        if input.byte(i) != '%' { continue }
+        if input.len() - i < 3 || std.enc.hex_nibble(input.byte(i + 1)).is_none()
+            || std.enc.hex_nibble(input.byte(i + 2)).is_none() {
+            found.push(.InvalidPercent { at: i })
+        }
+    }
+    found
+}
+
+priv fn decimal_port(input: str, start: u64, end: u64) -> Option<u16> fails { ParseError } {
+    if start == end { return .None }
+    let number: u64 = 0
+    for i in start..end {
+        let b = input.byte(i)
+        if b < '0' || b > '9' { fail .InvalidPort { at: i } }
+        number = number * 10 + (b - '0').to_u64()
+        if number > 65535 { fail .InvalidPort { at: i } }
+    }
+    .Some(number.to_u16())
+}
+
+priv fn scheme_end(input: str, start: u64) -> Option<u64> {
+    for i in start..input.len() {
+        let c = input.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { continue }
+        if i == start { return .None }
+        if c == ':' { return .Some(i + 1) }
+        if !(c >= '0' && c <= '9') && c != '+' && c != '-' && c != '.' { return .None }
+    }
+    .None
+}
+
+// Run only after the standard parser has rejected input. Never infer a port from
+// a password, a bracketed address, a path, or an opaque payload.
+priv fn explain(input: str, offset: u64, has_base: bool, opaque: bool) -> ParseError {
+    let start: u64 = 0
+    while start < input.len() && input.byte(start) <= 32 { start += 1 }
+    let scheme = scheme_end(input, start)
+    if scheme.is_none() {
+        if !has_base { return .MissingBase }
+        if opaque { return .OpaqueBase }
+    }
+    let first = scheme ?? start
+    if input.len() - first < 2 || input.byte(first) != '/' || input.byte(first + 1) != '/' {
+        return .Malformed { at: offset }
+    }
+    let host = first + 2
+    let end = host
+    while end < input.len() {
+        let c = input.byte(end)
+        if c == '/' || c == '\\' || c == '?' || c == '#' { break }
+        if c == '@' { host = end + 1 }
+        end += 1
+    }
+    let bracket = false
+    for i in host..end {
+        let c = input.byte(i)
+        if c == '[' { bracket = true }
+        if c == ']' { bracket = false }
+        if c == ':' && !bracket {
+            if (try decimal_port(input, i + 1, end)) is .Err(reason) { return reason }
+            break
+        }
+    }
+    .InvalidHost { at: host }
+}
+
+pub fn parse_detailed(input: str) -> Parsed fails { ParseError } {
+    let url = parse(input) catch {
+        std.Malformed { at } => fail explain(input, at, false, false),
+    }
+    Parsed { url: move url, warnings: warnings(input) }
+}
+
+pub fn Url.join_detailed(u: Url, reference: str) -> Parsed fails { ParseError } {
+    let url = u.join(reference) catch {
+        std.Malformed { at } => fail explain(reference, at, true, u.cannot_be_a_base()),
+    }
+    Parsed { url: move url, warnings: warnings(reference) }
+}
+
+@derive(Eq, Show, Copy)
+pub enum Component {
+    Host, Port, Path, Query, Fragment,
+}
+
+/// An empty port clears it. Query and fragment strings include no delimiter.
+/// Each setter validates before replacing the receiver.
+pub fn Url.set_detailed(mut u: Url, component: Component, input: str) -> Vec<Warning> fails { ParseError } {
+    match component {
+        .Host => {
+            u.set_host(.Some(input.clone())) catch {
+                Error.InvalidComponent | Error.MissingHost => fail .InvalidHost { at: 0 },
+                e => fail .Edit(e),
+            }
+        },
+        .Port => {
+            let port = decimal_port(input, 0, input.len())?
+            u.set_port(port) catch { e => fail .Edit(e) }
+        },
+        .Path => u.set_path(input) catch { e => fail .Edit(e) },
+        .Query => u.set_query(.Some(input.clone())) catch { e => fail .Edit(e) },
+        .Fragment => u.set_fragment(.Some(input.clone())) catch { e => fail .Edit(e) },
+    }
+    warnings(input)
+}

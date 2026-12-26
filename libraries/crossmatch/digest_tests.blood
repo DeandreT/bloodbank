@@ -1,0 +1,132 @@
+namespace crossmatch
+
+test "empty messages return the standard raw digest widths and values" {
+    let a: [u8; 32] = Sha256.digest("")
+    let b: [u8; 48] = Sha384.digest("")
+    let c: [u8; 64] = Sha512.digest("")
+    assert Sha256.output_size() == 32
+    assert Sha384.output_size() == 48
+    assert Sha512.output_size() == 64
+    assert std.enc.hex_str(a) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert std.enc.hex_str(b) == "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+    assert std.enc.hex_str(c) == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+}
+
+test "abc known answers for direct and chained input" {
+    let a = Sha256.new_with_prefix("a").chain_update("b").chain_update("c")
+    let b = Sha384.new_with_prefix("a").chain_update("b").chain_update("c")
+    let c = Sha512.new_with_prefix("a").chain_update("b").chain_update("c")
+    let x = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let y = "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+    let z = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    assert std.enc.hex_str(Sha256.digest("abc")) == x
+    assert std.enc.hex_str(Sha384.digest("abc")) == y
+    assert std.enc.hex_str(Sha512.digest("abc")) == z
+    assert std.enc.hex_str(a.finalize()) == x
+    assert std.enc.hex_str(b.finalize()) == y
+    assert std.enc.hex_str(c.finalize()) == z
+}
+
+priv fn split_digest<T, H: Digest<T>>(move h: H, data: [u8], cut: u64) -> T {
+    Digest.update(mut h, "")
+    Digest.update(mut h, data[0..cut])
+    Digest.update(mut h, "")
+    Digest.update(mut h, data[cut..data.len])
+    Digest.update(mut h, "")
+    Digest.finalize(move h)
+}
+
+priv fn restart<T, H: Digest<T>>(mut h: H, data: [u8]) -> T {
+    Digest.reset(mut h)
+    Digest.update(mut h, data)
+    Digest.finalize_reset(mut h)
+}
+
+test "generic restart handles the standard 56-byte and 112-byte messages" {
+    let short = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    let long = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    let a = Sha256.new_with_prefix("discard")
+    let b = Sha384.new_with_prefix("discard")
+    let c = Sha512.new_with_prefix("discard")
+    let x: [u8; 32] = restart(mut a, short)
+    let y: [u8; 48] = restart(mut b, long)
+    let z: [u8; 64] = restart(mut c, long)
+    assert std.enc.hex_str(x) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    assert std.enc.hex_str(y) == "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039"
+    assert std.enc.hex_str(z) == "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
+}
+
+test "binary chunks agree at padding and block boundaries including empty splits" {
+    let data: [u8; 385] = [0u8; 385]
+    for i in 0..385 {
+        data[i] = ((i * 173) % 256).to_u8()
+    }
+    for n in [0u64, 1, 55, 56, 57, 63, 64, 65, 111, 112, 113, 127, 128, 129, 255, 256, 385] {
+        let msg = data[0..n]
+        let a = std.enc.hex_str(Sha256.digest(msg))
+        let b = std.enc.hex_str(Sha384.digest(msg))
+        let c = std.enc.hex_str(Sha512.digest(msg))
+        for cut in [0u64, n / 3, n / 2, n] {
+            let x: [u8; 32] = split_digest(Sha256.new(), msg, cut)
+            let y: [u8; 48] = split_digest(Sha384.new(), msg, cut)
+            let z: [u8; 64] = split_digest(Sha512.new(), msg, cut)
+            assert std.enc.hex_str(x) == a
+            assert std.enc.hex_str(y) == b
+            assert std.enc.hex_str(z) == c
+        }
+    }
+}
+
+test "clones branch independently and reset forgets the prefix" {
+    let a = Sha256.new_with_prefix("rack/")
+    let b = Sha384.new_with_prefix("rack/")
+    let c = Sha512.new_with_prefix("rack/")
+    let x = a.clone().chain_update("blue")
+    let y = b.clone().chain_update("blue")
+    let z = c.clone().chain_update("blue")
+    a.update("red")
+    b.update("red")
+    c.update("red")
+    assert std.enc.hex_str(a.finalize_reset()) == std.enc.hex_str(Sha256.digest("rack/red"))
+    assert std.enc.hex_str(b.finalize_reset()) == std.enc.hex_str(Sha384.digest("rack/red"))
+    assert std.enc.hex_str(c.finalize_reset()) == std.enc.hex_str(Sha512.digest("rack/red"))
+    assert std.enc.hex_str(x.finalize()) == std.enc.hex_str(Sha256.digest("rack/blue"))
+    assert std.enc.hex_str(y.finalize()) == std.enc.hex_str(Sha384.digest("rack/blue"))
+    assert std.enc.hex_str(z.finalize()) == std.enc.hex_str(Sha512.digest("rack/blue"))
+    assert std.enc.hex_str(a.finalize()) == std.enc.hex_str(Sha256.digest(""))
+    assert std.enc.hex_str(b.finalize()) == std.enc.hex_str(Sha384.digest(""))
+    assert std.enc.hex_str(c.finalize()) == std.enc.hex_str(Sha512.digest(""))
+}
+
+test "reset discards input and each caller buffer is fully overwritten on reuse" {
+    let a = Sha256.new_with_prefix("discard")
+    let b = Sha384.new_with_prefix("discard")
+    let c = Sha512.new_with_prefix("discard")
+    a.reset()
+    b.reset()
+    c.reset()
+    let x: [u8; 32] = [255u8; 32]
+    let y: [u8; 48] = [255u8; 48]
+    let z: [u8; 64] = [255u8; 64]
+    let data: [u8; 259] = [128u8; 259]
+    for i in 0..259 {
+        a.update(data[i..i + 1])
+        b.update(data[i..i + 1])
+        c.update(data[i..i + 1])
+    }
+    a.finalize_into_reset(mut x)
+    b.finalize_into_reset(mut y)
+    c.finalize_into_reset(mut z)
+    assert std.enc.hex_str(x) == std.enc.hex_str(Sha256.digest(data))
+    assert std.enc.hex_str(y) == std.enc.hex_str(Sha384.digest(data))
+    assert std.enc.hex_str(z) == std.enc.hex_str(Sha512.digest(data))
+    a.update("fresh")
+    b.update("fresh")
+    c.update("fresh")
+    a.finalize_into(mut x)
+    b.finalize_into(mut y)
+    c.finalize_into(mut z)
+    assert std.enc.hex_str(x) == std.enc.hex_str(Sha256.digest("fresh"))
+    assert std.enc.hex_str(y) == std.enc.hex_str(Sha384.digest("fresh"))
+    assert std.enc.hex_str(z) == std.enc.hex_str(Sha512.digest("fresh"))
+}

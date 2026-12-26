@@ -1,0 +1,143 @@
+namespace porta
+
+/// Keep the leading empty field for absolute paths and the last one for directories.
+priv fn path_fields(u: Url) -> Vec<str> {
+    let path = u.path().to_owned()
+    path.split("/")
+}
+
+priv fn resolves_to(base: Url, reference: str, target: Url) -> bool {
+    let .Ok(candidate) = try base.join(reference) else { return false }
+    candidate == target
+}
+
+/// Return only references that resolve to the requested URL, including its suffix.
+pub fn Url.make_relative(base: Url, target: Url) -> Option<str> {
+    if base.cannot_be_a_base() || target.cannot_be_a_base() || base.scheme() != target.scheme()
+        || base.authority() != target.authority() || base.has_authority() != target.has_authority() {
+        return .None
+    }
+    let suffix = target.as_str()[target.position(.AfterPath)..target.as_str().len()].clone()
+    if base.path() == target.path() {
+        let fragment = target.as_str()[target.position(.AfterQuery)..target.as_str().len()].clone()
+        if resolves_to(base, fragment, target) { return .Some(move fragment) }
+        if resolves_to(base, suffix, target) { return .Some(move suffix) }
+    }
+    let source = path_fields(base)
+    let dest = path_fields(target)
+    let common: u64 = 0
+    while common + 1 < source.len() && common + 1 < dest.len() && source[common] == dest[common] {
+        common += 1
+    }
+    let relative = ""
+    for _ in common..(source.len() - 1) { relative.push("../") }
+    if relative.is_empty() && (dest[common].is_empty() || dest[common].contains(":")) {
+        relative.push("./")
+    }
+    for i in common..dest.len() {
+        if i > common { relative.push("/") }
+        relative.push(dest[i])
+    }
+    relative.push(suffix)
+    if resolves_to(base, relative, target) { return .Some(move relative) }
+    let absolute = "${target.path()}$suffix"
+    if resolves_to(base, absolute, target) { return .Some(move absolute) }
+    .None
+}
+
+/// Convert an absolute POSIX path. Escape raw bytes before interpreting URL syntax.
+pub fn from_file_bytes(path: [u8]) -> Url fails { Error } {
+    if path.len() == 0 || path[0] != '/' { fail .InvalidFilePath }
+    let out = std.bytes.Bytes.new()
+    out.push_str("file://")
+    for i in 0..path.len() {
+        let b = path[i]
+        if b == 0 { fail .InvalidFilePath }
+        if b <= 32 || b >= 127 || b == '%' || b == '\\' || b == '?' || b == '#' || b == '|' {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper(b.to_u64() / 16))
+            out.push_byte(std.enc.hex_digit_upper(b.to_u64() % 16))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let .Ok(u) = try parse_bytes(out.view_of()) else { fail .InvalidFilePath }
+    u
+}
+
+pub fn from_file_path(path: str) -> Url fails { Error } {
+    from_file_bytes(path)?
+}
+
+pub fn from_directory_path(path: str) -> Url fails { Error } {
+    if path.is_empty() { fail .InvalidFilePath }
+    if path.ends_with("/") { return from_file_path(path)? }
+    from_file_path("$path/")?
+}
+
+/// Decode one component at a time so an escaped slash cannot change the hierarchy.
+pub fn Url.to_file_bytes(u: Url) -> Vec<u8> fails { Error } {
+    if u.scheme() != "file" || !u.host_str().is_empty() || !u.path().starts_with("/") {
+        fail .InvalidFilePath
+    }
+    let out = std.bytes.Bytes.new()
+    let segments = path_fields(u)
+    for i in 1..segments.len() {
+        let .Ok(segment) = try std.enc.percent_decode_bytes(segments[i]) else { fail .InvalidFilePath }
+        if std.bytes.find_byte_opt(segment, '/').is_some() || std.bytes.find_byte_opt(segment, 0).is_some() {
+            fail .InvalidFilePath
+        }
+        out.push_byte('/')
+        out.push_bytes(segment)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Url.to_file_path(u: Url) -> str fails { Error } {
+    let bytes = u.to_file_bytes()?
+    std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail .InvalidFilePath }
+}
+
+/// Accept drive-absolute and UNC paths, converting separators before URL parsing.
+pub fn from_windows_path(path: str) -> Url fails { Error } {
+    if std.bytes.find_byte_opt(path, 0).is_some() { fail .InvalidFilePath }
+    let normalized = path.replace("\\", "/")
+    if normalized.starts_with("//") {
+        let fields = normalized.split("/")
+        if fields.len() < 4 || fields[2].is_empty() || fields[3].is_empty() { fail .InvalidFilePath }
+        validate_host(fields[2])?
+        let rest = protect(normalized[2 + fields[2].len()..normalized.len()], "%?#")
+        let unc = checked("file://${fields[2]}$rest")?
+        if unc.host_str().is_empty() { fail .InvalidFilePath }
+        return unc
+    }
+    if !drive_absolute(normalized) { fail .InvalidFilePath }
+    from_file_path("/$normalized")?
+}
+
+priv fn drive_absolute(path: str) -> bool {
+    if path.len() < 3 || path.byte(1) != ':' || path.byte(2) != '/' { return false }
+    let b = path.byte(0)
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+pub fn Url.to_windows_path(u: Url) -> str fails { Error } {
+    if u.scheme() != "file" { fail .InvalidFilePath }
+    let fields = path_fields(u)
+    let path = ""
+    for i in 1..fields.len() {
+        let .Ok(segment) = try decode(fields[i]) else { fail .InvalidFilePath }
+        if segment.contains("/") || segment.contains("\\") || std.bytes.find_byte_opt(segment, 0).is_some() {
+            fail .InvalidFilePath
+        }
+        if i > 1 { path.push("/") }
+        path.push(segment)
+    }
+    if u.host_str().is_empty() {
+        if !drive_absolute(path) { fail .InvalidFilePath }
+    } else {
+        if path.is_empty() || path.starts_with("/") { fail .InvalidFilePath }
+        path = "//${u.host_str()}/$path"
+    }
+    path.replace("/", "\\")
+}

@@ -1,0 +1,194 @@
+namespace hematocrit
+
+/// A short read is valid. Zero means EOF. Failure advances nothing.
+pub trait Source {
+    fn read_some(mut s: Self, mut dst: [u8]) -> u64 fails { std.sys.IoError }
+}
+
+/// A successful write acknowledges exactly the returned prefix. Failure
+/// acknowledges nothing. Make any partial progress a separate success.
+pub trait Sink {
+    fn write_some(mut s: Self, src: [u8]) -> u64 fails { std.sys.IoError }
+    fn flush_sink(mut s: Self) fails { std.sys.IoError }
+}
+
+impl Sink for Vec<u8> {
+    fn write_some(mut s: Vec<u8>, src: [u8]) -> u64 fails { std.sys.IoError } {
+        s.push_bytes(src)
+        src.len()
+    }
+
+    fn flush_sink(mut _s: Vec<u8>) fails { std.sys.IoError } {}
+}
+
+/// A seek-free source for existing owned bytes.
+pub struct ByteSource {
+    priv bytes: Vec<u8>,
+    priv pos: u64 = 0,
+}
+
+pub fn ByteSource.new(move bytes: Vec<u8>) -> ByteSource { ByteSource { bytes } }
+
+impl Source for ByteSource {
+    fn read_some(mut s: ByteSource, mut dst: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = std.num.min(dst.len(), s.bytes.len() - s.pos)
+        for i in 0..n { dst[i] = s.bytes[s.pos + i] }
+        s.pos += n
+        n
+    }
+}
+
+/// The shared adapter contract. A call with Finish and no more input
+/// either drains pending bytes, validates EOF, or reports a codec error.
+pub trait Transform {
+    fn step(mut c: Self, input: [u8], flush: Flush, budget: u64, mut out: Vec<u8>) -> Step fails { Error }
+    fn requested_id(c: Self) -> Option<u32>
+    fn supply(mut c: Self, bytes: [u8]) fails { Error }
+}
+
+impl Transform for Encoder {
+    fn step(mut c: Encoder, input: [u8], flush: Flush, budget: u64, mut out: Vec<u8>) -> Step fails { Error } {
+        c.push_bounded(input, flush, budget, mut out)?
+    }
+
+    fn requested_id(_c: Encoder) -> Option<u32> { .None }
+    fn supply(mut _c: Encoder, _bytes: [u8]) fails { Error } { fail .Closed }
+}
+
+impl Transform for Decoder {
+    fn step(mut c: Decoder, input: [u8], flush: Flush, budget: u64, mut out: Vec<u8>) -> Step fails { Error } {
+        let step = c.push_bounded(input, budget, mut out)?
+        if flush == .Finish && step.status != .NeedOutput && step.status != .NeedDictionary {
+            step.status = c.finish()?
+        }
+        step
+    }
+
+    fn requested_id(c: Decoder) -> Option<u32> { c.needed_dictionary() }
+    fn supply(mut c: Decoder, bytes: [u8]) fails { Error } { c.set_dictionary(bytes)? }
+}
+
+pub const BUFFER_SIZE: u64 = 8192
+
+/// Own the source and any read-ahead together. Hand this whole value to
+/// the next reader so an embedded stream cannot eat its successor.
+pub struct Buffered<S: Source> {
+    priv source: S,
+    priv buf: Vec<u8>,
+    priv at: u64 = 0,
+    priv end: u64 = 0,
+    priv eof: bool = false,
+}
+
+pub fn Buffered.new<S: Source>(move source: S) -> Buffered<S> {
+    Buffered<S> { source, buf: Vec.filled(BUFFER_SIZE, 0) }
+}
+
+pub fn Buffered.available<S: Source>(b: view Buffered<S>) -> [u8] from { b } {
+    b.buf.view_of()[b.at..b.end]
+}
+
+pub fn Buffered.fill<S: Source>(mut b: Buffered<S>) -> [u8] from { b } fails { Error, std.sys.IoError } {
+    if b.at == b.end && !b.eof {
+        let n = Source.read_some(mut b.source, mut b.buf.slice_mut(0, BUFFER_SIZE))?
+        if n > BUFFER_SIZE { fail .InvalidProgress }
+        b.at = 0
+        b.end = n
+        b.eof = n == 0
+    }
+    b.available()
+}
+
+pub fn Buffered.consume<S: Source>(mut b: Buffered<S>, n: u64) fails { Error } {
+    if n > b.end - b.at { fail .InvalidProgress }
+    b.at += n
+}
+
+/// Recover the producer together with the bytes it has already supplied
+/// but the reader has not consumed. Process these bytes first.
+pub fn Buffered.into_parts<S: Source>(move b: Buffered<S>) -> (S, Vec<u8>) {
+    let suffix = b.buf.slice(b.at, b.end)
+    let Buffered { source, .. } = move b
+    (source, suffix)
+}
+
+/// Pull either kind of transform. A finite extent gives the codec a
+/// logical EOF even when the source also holds a following record.
+pub struct Reader<C: Transform, S: Source> {
+    priv codec: C,
+    priv input: Buffered<S>,
+    priv left: u64 = std.u64.MAX,
+    priv output: Vec<u8> = [],
+    priv at: u64 = 0,
+    priv state: Status = .NeedInput,
+}
+
+pub fn Reader.new<C: Transform, S: Source>(move codec: C, move source: S) -> Reader<C, S> {
+    Reader.buffered(move codec, Buffered.new(move source), std.u64.MAX)
+}
+
+pub fn Reader.buffered<C: Transform, S: Source>(
+    move codec: C, move input: Buffered<S>, extent: u64,
+) -> Reader<C, S> {
+    Reader<C, S> { codec, input, left: extent }
+}
+
+pub fn Reader.needed_dictionary<C: Transform, S: Source>(r: Reader<C, S>) -> Option<u32> {
+    Transform.requested_id(r.codec)
+}
+
+pub fn Reader.set_dictionary<C: Transform, S: Source>(mut r: Reader<C, S>, bytes: [u8]) fails { Error } {
+    Transform.supply(mut r.codec, bytes)?
+    r.state = .NeedInput
+}
+
+priv fn refill<C: Transform, S: Source>(mut r: Reader<C, S>) fails { Error, std.sys.IoError } {
+    if r.at < r.output.len() { return }
+    r.output.clear()
+    r.at = 0
+    errdefer { r.output.clear() }
+    while r.output.is_empty() && r.state != .StreamEnd {
+        if r.state == .NeedDictionary { fail .DictionaryRequired }
+        if r.left != 0 && r.state != .NeedOutput {
+            let _ = r.input.fill()?
+        }
+        let count = std.num.min(r.input.end - r.input.at, r.left)
+        let eof = r.left == 0 || r.input.eof
+        let mode: Flush = if eof { .Finish } else { .None }
+        let step = Transform.step(mut r.codec, r.input.available()[0..count], mode, BUFFER_SIZE, mut r.output)?
+        if step.consumed > count { fail .InvalidProgress }
+        r.input.consume(step.consumed)?
+        r.left -= step.consumed
+        r.state = step.status
+        if !step.progressed() && r.state != .StreamEnd && r.state != .NeedDictionary {
+            if count > 0 || eof || r.state == .NeedOutput { fail .InvalidProgress }
+        }
+    }
+}
+
+/// Return the current decoded or encoded bytes without advancing them.
+pub fn Reader.fill<C: Transform, S: Source>(mut r: Reader<C, S>) -> [u8] from { r } fails { Error, std.sys.IoError } {
+    refill(mut r)?
+    r.output.view_of()[r.at..r.output.len()]
+}
+
+pub fn Reader.consume<C: Transform, S: Source>(mut r: Reader<C, S>, n: u64) fails { Error } {
+    if n > r.output.len() - r.at { fail .InvalidProgress }
+    r.at += n
+}
+
+/// Append up to budget bytes. With positive budget, zero means checked EOF.
+pub fn Reader.read<C: Transform, S: Source>(mut r: Reader<C, S>, budget: u64, mut out: Vec<u8>) -> u64 fails { Error, std.sys.IoError } {
+    if budget == 0 { return 0 }
+    refill(mut r)?
+    let n = std.num.min(budget, r.output.len() - r.at)
+    out.push_bytes(r.output.view_of()[r.at..r.at + n])
+    r.at += n
+    n
+}
+
+/// Does not drain or check EOF. Read through zero for integrity validation.
+pub fn Reader.into_buffered<C: Transform, S: Source>(move r: Reader<C, S>) -> Buffered<S> {
+    let Reader { input, .. } = move r
+    input
+}

@@ -1,0 +1,247 @@
+# Venogram
+
+Venogram records structured events and the lifetimes of related operations.
+It uses Blood 0.0.23 and the standard library. Application code chooses a
+`Subscriber` and gives each execution context its own `Context.Local`.
+
+## Record a batch
+
+```blood
+pub fn batch() -> Vec<venogram.Record> fails { venogram.Undeclared } {
+    let recorder = venogram.Recorder.new()
+    defer recorder.close()
+    provide { venogram.Context.Local, venogram.Subscriber.Recording(recorder) } {
+        let job = venogram.span(venogram.site(.Info, "oven", "batch"), [
+            venogram.field("batch.id", .Unsigned(31)),
+            venogram.field("passed", .Empty),
+        ])
+        defer job.close()
+        job.in_scope() {
+            venogram.event(venogram.site(.Debug, "oven", "reading"), [
+                venogram.message("stable"),
+                venogram.field("temperature", .Float(123.5)),
+            ])
+        }
+        job.record("passed", .Bool(true))?
+    }
+    recorder.drain()
+}
+```
+
+The records are `Open`, `Enter`, `Event`, `Exit`, `Update`, `Close`. The event's
+`parent` equals the opening record's `id`. Open and close include complete
+field snapshots; `record_all` checks every key before applying changes in order.
+An undeclared key fails the whole update. Use unique keys at creation;
+`Record.find` returns the first match. A missing key returns `.None`, while
+a declared placeholder returns `.Some(.Empty)`.
+
+`site` accepts a `std.log.Level`, target and name. Supply a `Metadata` literal
+to include `module_path`, `file` and `line`. Values preserve signed and
+unsigned integers, floats, booleans, text, byte arrays and error descriptions.
+Keep sensitive data out of the fields. The recorder is unbounded: `snapshot`
+copies its contents and `drain` transfers all accumulated records.
+
+## Select sites
+
+```blood
+let filter = venogram.Filter {
+    minimum: .Some(.Warn),
+    rules: [
+        venogram.Rule { target: "oven", minimum: .Some(.Info) },
+        venogram.Rule { target: "oven", kind: .Some(.Event), minimum: .Some(.Debug) },
+        venogram.Rule { target: "private", minimum: .None },
+    ],
+}
+provide {
+    venogram.Context.Local,
+    venogram.Subscriber.Recording(recorder),
+    venogram.Subscriber.Filtered(filter),
+} {
+    venogram.event_lazy(venogram.site(.Debug, "oven", "sample"), .Current) {
+        [venogram.field("reading", .Signed(-12))]
+    }
+}
+```
+
+Severity runs from Trace through Debug, Info, Warn and Error. The last matching
+exact target and optional kind sets the inclusive minimum. `event_lazy` builds
+fields only after the subscriber accepts a site. Use `Subscriber.enabled` to
+avoid expensive span arguments. An accepted span still completes after the
+switch turns off. A disabled span runs its body in the existing context and
+emits no records.
+
+For live changes, pass a `Switch` handle to `Subscriber.Switch`. The layer
+borrows it and reads its current setting for every new span or event. Call
+`share()` for another independently owned handle to the same setting. Close
+each owned handle once. The switch releases its mutex before calling the
+subscriber.
+
+```blood
+pub fn sample(active: venogram.Switch) -> Vec<venogram.Record> {
+    let recorder = venogram.Recorder.new()
+    defer recorder.close()
+    let writer = active.share()
+    defer writer.close()
+    provide {
+        venogram.Context.Local,
+        venogram.Subscriber.Recording(recorder),
+        venogram.Subscriber.Switch(active),
+    } {
+        let meta = venogram.site(.Info, "oven", "sample")
+        venogram.event(meta, [venogram.message("first")])
+        writer.set(false)
+        venogram.event(meta, [venogram.message("second")])
+    }
+    recorder.drain()
+}
+
+test "disable samples after the first reading" {
+    let active = venogram.Switch.new(true)
+    defer active.close()
+    let rows = sample(active)
+    assert rows.len() == 1
+    assert !active.is_enabled()
+}
+```
+
+## Context and polling
+
+Each `in_scope` restores its caller on return or propagated failure. Reserve
+`Context.replace` for context providers. To start an independent tree pass
+`.Root` as the last argument to `span` or `event`. To continue work elsewhere,
+capture `Context.current()` and pass `.Explicit(id)` in the receiving scope.
+`span.follows(id)` adds a causal edge without changing the tree.
+
+```blood
+let work = venogram.span(venogram.site(.Info, "queue", "page"), [
+    venogram.field("slot", .Unsigned(4)),
+])
+let task = venogram.instrument(move work, 0u64)
+let ready: Option<u64> = task.poll { page =>
+    page += 1
+    venogram.event(venogram.site(.Info, "queue", "read"), [])
+    if page == 2 { .Some(page) } else { .None }
+}
+if ready.is_none() {
+    let update = try task.record("slot", .Unsigned(19))
+    assert update.is_ok()
+}
+let pages_read = task.close()
+```
+
+One call to `poll` performs one step. After `.None`, schedule another step or
+cancel by calling `close`. After `.Some`, close the task to retrieve its state.
+The caller controls scheduling and must stop polling after completion. Every
+step leaves its span before yielding. Keep a span under the same subscriber
+from creation through close. Use a fresh local context in each concurrent task;
+the subscriber can be shared. IDs are local to the runtime.
+
+Between polls, `task.record(key, value)` and `task.record_all(fields)` update
+the same span without entering it. Both need only `Subscriber`. An undeclared
+key fails with `Undeclared` and leaves the whole batch unapplied. Successful
+updates appear as `Update` records and in the final `Close` snapshot.
+
+## Keep a task's lifecycle with its recorder
+
+`Recorder.bind` creates a `Bound<S>` with its own handle to the recorder.
+Use it when a different `Subscriber` may be installed before the next poll
+or cancellation. The opening, synchronous and polled entries, exits, updates
+and close go directly to the chosen recorder, including when the ambient
+subscriber is silent. A poll uses the caller's local context and restores it
+on return or failure.
+
+```blood
+let owner = venogram.Recorder.new()
+defer owner.close()
+provide { venogram.Context.Local, venogram.Subscriber.Recording(owner) } {
+    let task = owner.bind(venogram.site(.Info, "press", "run"), [
+        venogram.field("progress", .Empty),
+    ], 0u64)
+    provide { venogram.Subscriber.Silent } {
+        let pending: Option<u64> = task.poll { count =>
+            count += 1
+            .None
+        }
+        assert pending.is_none()
+        let changed = try task.record("progress", .Unsigned(1))
+        assert changed.is_ok()
+        let count = task.close()
+        assert count == 1
+    }
+}
+let lifecycle = owner.drain()
+```
+
+Binding selects a recorder explicitly. It does not capture arbitrary service
+layers or their filters. Filter before binding when needed. Events issued
+separately still use their own scoped `Subscriber`. Use `.Root` or an explicit
+parent when the ambient span belongs to a different destination. Each call to
+`Recorder.share()` creates another handle to the same buffer; close each
+handle once. `Bound.close()` releases the task's handle and returns its state.
+Serialize polls and cancellation through the task's single owner.
+
+## Send structured events to `std.Log`
+
+Install `Subscriber.Log` under your configured `std.Log` provider. Give each
+worker a fresh `Context.Local` and share the subscriber across workers.
+`LogAdapter.new(256)` accepts up to 256 live or retained spans. Close the
+adapter after the workers and their spans finish.
+
+```blood
+pub fn print_batch() -> venogram.LogCounts needs { std.Log } {
+    let adapter = venogram.LogAdapter.new(256)
+    defer adapter.close()
+    provide { venogram.Context.Local, venogram.Subscriber.Log(adapter) } {
+        let batch = venogram.span(venogram.site(.Info, "press", "batch"), [
+            venogram.field("run", .Unsigned(42)),
+        ])
+        defer batch.close()
+        batch.in_scope() {
+            venogram.event_lazy(venogram.site(.Debug, "press", "sheet"), .Current) {
+                [venogram.field("aligned", .Bool(true)), venogram.message("checked")]
+            }
+        }
+    }
+    adapter.counts()
+}
+```
+
+The adapter asks the destination about each event before evaluating lazy
+fields. It retains span metadata and updates across filter changes. On an
+event it copies the resolved parent chain under a mutex, releases the mutex,
+opens temporary log scopes from root to leaf, emits once with an explicit
+context, and ends the scopes in reverse order. Yielded tasks leave no log
+scopes on the scheduler.
+
+A child can outlive its parent. Close the parent after opening the children:
+their events still include its original ID, metadata and final field values.
+A closed ID cannot directly parent a new event or span. The adapter releases
+the retained frame when its last child is reclaimed, walking back through
+closed ancestors. `counts().live` counts open spans, and `counts().retained`
+counts closed ancestors still occupying capacity. Both count toward the
+32-frame limit along a single delivery path.
+
+Use a dedicated destination without unrelated ambient spans. `std.Log` uses
+an absent context for a root, and some providers attach their own ambient
+context in that case. Disable destination lifecycle formatting when counting
+operations: temporary scopes have per-delivery IDs and durations. Use
+`adapter.counts()` for actual opens, enters, updates, exits, closes and live
+spans. Do not route output back into the same subscriber.
+
+The log message is the event name. Target, level and span names use the
+corresponding log arguments. Text, signed and unsigned integers, floats and
+booleans keep their types. A `message` field stays a field. Errors become
+text, bytes become lowercase hex, and empty placeholders are omitted. Optional
+source and identity fields use `venogram.module`, `venogram.file`,
+`venogram.line`, `venogram.id` and `venogram.parent`. User keys beginning
+with `venogram.` gain a `venogram.user.` prefix.
+
+`LogCounts` reports span refusals for capacity or invalid parent IDs (`refused`),
+events with unavailable ancestors (`missing`), paths over 32 spans
+(`too_deep`) and events dropped
+when an enabled destination refuses a scope (`rejected`). A filtered ancestor
+is skipped and counted in `filtered_parents`; enabled descendants still
+reach the nearest visible parent. Causal links have no log equivalent and
+increment `links_omitted`. `emitted` counts calls to the destination, which
+may independently discard output. Capacity limits the span count; callers
+should bound individual field sizes.

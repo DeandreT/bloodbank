@@ -1,0 +1,90 @@
+namespace antigen
+
+/// A fixed-width field. The bytes belong to the value, in network order.
+@derive(Copy)
+pub struct Compact { pub data: [u8; 16] }
+
+pub fn Id.compact(x: Id) -> Compact { Compact { data: x.bytes() } }
+pub fn Compact.id(x: Compact) -> Id { Id.from_bytes(x.data) }
+
+pub fn Compact.from_slice(data: [u8]) -> Compact fails { Error } {
+    let id = Id.from_slice(data)?
+    id.compact()
+}
+
+/// Format writers supply the token operations. Only the writer knows the
+/// format's length prefix, field tags, quoting rules and record boundaries.
+pub trait FieldWriter {
+    fn human_readable(w: Self) -> bool;
+    fn string_field(mut w: Self, value: str);
+    fn byte_field(mut w: Self, value: [u8]);
+    fn fixed_field(mut w: Self, value: [u8; 16]);
+}
+
+pub fn Id.write_field<W: FieldWriter>(x: Id, mut w: W) {
+    if FieldWriter.human_readable(w) {
+        FieldWriter.string_field(mut w, x.text())
+    } else {
+        FieldWriter.byte_field(mut w, x.bytes())
+    }
+}
+
+pub fn Compact.write_field<W: FieldWriter>(x: Compact, mut w: W) {
+    FieldWriter.fixed_field(mut w, x.data)
+}
+
+/// Decode one payload after the reader has verified its token and framing.
+/// The selected representation is authoritative, even for ASCII byte fields.
+@derive(Copy, Eq, Show)
+pub enum Encoding { Readable, Binary, Fixed }
+
+pub fn Encoding.decode(mode: Encoding, data: [u8]) -> Id fails { Error } {
+    match mode {
+        .Readable => parse_ascii(data)?,
+        .Binary => Id.from_slice(data)?,
+        .Fixed => Compact.from_slice(data)?.id(),
+    }
+}
+
+/// Force a string token even in a binary record.
+@derive(Copy, Eq)
+pub struct Text {
+    pub id: Id,
+    pub form: Format,
+}
+
+pub fn Id.as_text(x: Id, form: Format) -> Text { Text { id: x, form } }
+
+pub fn Text.write_field<W: FieldWriter>(x: Text, mut w: W) {
+    FieldWriter.string_field(mut w, x.id.format(x.form))
+}
+
+impl std.Show for Text {
+    fn show(x: Self, mut s: str) { s.push(x.id.format(x.form)) }
+}
+
+impl std.Json for Text {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.id.format(x.form))
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Text fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let s = std.json.get_str(bytes, mut at)?
+        let id = parse(s) catch {
+            _err => fail std.json.Bad { at: start, field: .None, expected: "identifier", found: .Str },
+        }
+        let form: Format = match s.len() {
+            32 => .Simple,
+            38 => .Braced,
+            45 => .Urn,
+            _ => .Hyphenated,
+        }
+        Text { id, form }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Text fails { std.json.Bad } {
+        std.Json.from_json(bytes, mut at)?
+    }
+    fn absent() -> Text fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "identifier", found: .Missing }
+    }
+}

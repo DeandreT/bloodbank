@@ -1,0 +1,166 @@
+namespace pathotype
+
+/// A snapshot of application-defined call sites, innermost first.
+@derive(Eq, Show)
+pub struct Backtrace {
+    pub sites: Vec<str>,
+}
+
+/// The application decides which sites to record at a conversion boundary.
+pub service Trace {
+    fn capture() -> Backtrace
+}
+
+pub fn capture_trace() -> Backtrace needs { Trace } {
+    Trace.capture()
+}
+
+/// Preserve the nearest trace across conversions. Capture only on a miss.
+pub fn trace_for<E: Error>(cause: E) -> Backtrace needs { Trace } {
+    let report = Error.report(cause)
+    if report.backtrace() is .Some(trace) { return trace }
+    capture_trace()
+}
+
+/// One visible failure. The tag identifies the type and, for an enum, the variant.
+@derive(Eq, Show)
+pub struct Frame {
+    pub tag: str,
+    pub message: str,
+    pub trace: Option<Backtrace> = .None,
+}
+
+/// The current frame and its predecessors in root-first storage order.
+/// Use `at` to walk from the outside in.
+@derive(Eq)
+pub struct Report {
+    pub current: Frame,
+    priv causes: Vec<Frame> = [],
+}
+
+impl Show for Report {
+    fn show(x: Self, mut s: str) { s.push(x.current.message) }
+}
+
+pub fn Report.new(move tag: str, move message: str) -> Report {
+    Report { current: Frame { tag, message } }
+}
+
+/// Push a context, preserving every inner frame and its trace.
+pub fn Report.context(move r: Report, move tag: str, move message: str) -> Report {
+    let old = std.mem.replace(mut r.current, Frame { tag, message })
+    r.causes.push(move old)
+    r
+}
+
+pub fn Report.len(r: Report) -> u64 { r.causes.len() + 1 }
+
+/// Depth zero names this failure. Out-of-range depths have no frame.
+pub fn Report.at(r: Report, depth: u64) -> Option<view Frame> {
+    if depth == 0 { return .Some(r.current) }
+    if depth > r.causes.len() { return .None }
+    r.causes.get_view(r.causes.len() - depth)
+}
+
+pub fn Report.source(r: Report) -> Option<view Frame> { r.at(1) }
+
+pub fn Report.root(r: Report) -> view Frame {
+    if r.causes.is_empty() { return r.current }
+    r.causes[0]
+}
+
+/// Return the nearest available trace, including an inherited trace.
+pub fn Report.backtrace(r: Report) -> Option<Backtrace> {
+    if r.current.trace.is_some() { return r.current.trace.clone() }
+    for i in 0..r.causes.len() {
+        let frame = r.causes[r.causes.len() - 1 - i]
+        if frame.trace.is_some() { return frame.trace.clone() }
+    }
+    .None
+}
+
+pub fn Report.chain(r: Report, separator: str) -> str {
+    let text = r.current.message.clone()
+    for i in 0..r.causes.len() {
+        text.push(separator)
+        text.push(r.causes[r.causes.len() - 1 - i].message)
+    }
+    text
+}
+
+/// Build an owned diagnostic without consuming the typed failure.
+@deriver(
+    pathotype.derive_error,
+    attrs: pathotype.Attrs,
+    uses: [
+        pathotype.Report.new, pathotype.Report.context, pathotype.with_trace,
+        pathotype.with_optional, pathotype.display, std.text.concat, std.text.show,
+        std.text.fmt_quoted, std.text.fmt_hex_u64, std.text.fmt_hex_u64_upper,
+    ],
+)
+pub trait Error {
+    fn report(x: Self) -> Report from {}
+}
+
+pub struct Attrs {
+    pub message: str = "",
+    pub transparent: bool = false,
+    pub source: bool = false,
+    pub trace: bool = false,
+    pub convert: bool = false,
+}
+
+pub fn display<E: Error>(x: E) -> str {
+    let r = Error.report(x)
+    r.current.message
+}
+
+/// Keep the original payload while computing its text on each interpolation.
+@derive(Copy)
+pub struct Formatted<T: Discard> {
+    pub value: T,
+    pub format: fn(T) -> str,
+}
+
+impl<T> Show for Formatted<T> {
+    fn show(x: Self, mut s: str) {
+        let render_value = x.format
+        s.push(render_value(x.value))
+    }
+}
+
+/// Append only the outer message to a Blood interpolation buffer.
+pub fn append_message<E: Error>(x: E, mut text: str) {
+    text.push(display(x))
+}
+
+/// Opt into standard string interpolation for a concrete error type.
+@deriver(
+    pathotype.derive_display,
+    outputs: ["impl std.Show for {T}"],
+    uses: [std.Show, pathotype.append_message],
+)
+pub trait Display {}
+
+/// Generate a direct constructor and a typed choice of all marked sources.
+@deriver(
+    pathotype.derive_convert,
+    attr_owner: pathotype.Error,
+    outputs: ["enum {T}.Cause", "fn {T}.from_source", "fn {T}.from_cause"],
+    uses: [pathotype.Trace, pathotype.Backtrace, pathotype.trace_for],
+)
+pub trait Convert {}
+
+/// Attach a trace to this frame without modifying earlier frames.
+pub fn with_trace(move r: Report, trace: Backtrace) -> Report {
+    r.current.trace = .Some(trace.clone())
+    r
+}
+
+/// A missing optional cause ends the chain at the current frame.
+pub fn with_optional<E: Error>(cause: Option<E>, move tag: str, move message: str) -> Report {
+    if cause is .Some(x) {
+        return Report.context(Error.report(x), move tag, move message)
+    }
+    Report.new(move tag, move message)
+}

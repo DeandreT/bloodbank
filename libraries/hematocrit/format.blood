@@ -1,0 +1,152 @@
+namespace hematocrit
+
+@derive(Copy, Eq, Show)
+pub enum Format { Raw, Zlib, Gzip }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidLevel, InvalidHeader, HeaderLimit, DictionaryRequired, DictionaryMismatch,
+    InvalidBlock, Truncated, ChecksumMismatch, SizeMismatch, TrailingBytes,
+    OutputLimit, BlockLimit, MemberLimit, Closed, InvalidProgress, WriteZero,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Flush { None, Partial, Sync, Full, Finish }
+
+@derive(Copy, Eq, Show)
+pub enum Status { NeedInput, NeedOutput, NeedDictionary, Flushed, MemberEnd, StreamEnd }
+
+@derive(Copy, Eq, Show)
+pub struct Step {
+    pub consumed: u64,
+    pub written: u64,
+    pub status: Status,
+}
+
+pub fn Step.progressed(s: Step) -> bool { s.consumed != 0 || s.written != 0 }
+
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub output: u64 = 67_108_864,
+    pub blocks: u64 = 1_000_000,
+    pub members: u64 = 4096,
+    pub header: u64 = 262_144,
+}
+
+/// Gzip fields are bytes. A filename is untrusted metadata, never a destination path.
+pub struct Header {
+    pub mtime: u32 = 0,
+    pub os: u8 = 255,
+    pub extra: Vec<u8> = [],
+    pub filename: Vec<u8> = [],
+    pub comment: Vec<u8> = [],
+    pub text: bool = false,
+    pub check: bool = false,
+}
+
+pub const FAST: u8 = 1
+pub const DEFAULT_LEVEL: u8 = 6
+pub const BEST: u8 = 9
+
+priv fn checksum(format: Format, previous: u32, bytes: [u8]) -> u32 {
+    match format {
+        .Raw => 0,
+        .Zlib => std.compress.deflate.adler32_from(previous, bytes),
+        .Gzip => std.hash.crc32_from(previous, bytes),
+    }
+}
+
+priv fn initial(format: Format) -> u32 {
+    if format == .Zlib { 1 } else { 0 }
+}
+
+priv fn header_bytes(format: Format, level: u8, h: Header, dict: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    if level > 9 { fail .InvalidLevel }
+    if format == .Raw { return out }
+    if format == .Zlib {
+        let flags: u64 = if level < 2 { 0 } else if level < 6 { 64 } else if level == 6 { 128 } else { 192 }
+        if dict.len() > 0 { flags += 32 }
+        out.push(120)
+        out.push((flags + (31 - (30720 + flags) % 31) % 31).to_u8())
+        if dict.len() > 0 { out.push_u32_be(std.compress.deflate.adler32(dict)) }
+        return out
+    }
+    if dict.len() > 0 || h.filename.contains(0) || h.comment.contains(0) { fail .InvalidHeader }
+    if h.extra.len() > 65535 { fail .HeaderLimit }
+    let flags: u8 = 0
+    if h.text { flags += 1 }
+    if h.check { flags += 2 }
+    if !h.extra.is_empty() { flags += 4 }
+    if !h.filename.is_empty() { flags += 8 }
+    if !h.comment.is_empty() { flags += 16 }
+    out.push(31)
+    out.push(139)
+    out.push(8)
+    out.push(flags)
+    out.push_u32_le(h.mtime)
+    out.push(if level == 9 { 2 } else if level == 1 { 4 } else { 0 })
+    out.push(h.os)
+    if !h.extra.is_empty() {
+        out.push_u16_le(h.extra.len().to_u16())
+        out.push_bytes(h.extra)
+    }
+    if !h.filename.is_empty() {
+        out.push_bytes(h.filename)
+        out.push(0)
+    }
+    if !h.comment.is_empty() {
+        out.push_bytes(h.comment)
+        out.push(0)
+    }
+    if h.check {
+        let crc = std.hash.crc32_from(0, out)
+        out.push_u16_le((crc & 65535).to_u16())
+    }
+    out
+}
+
+/// Return the requested preset's Adler-32, if present.
+pub fn dictionary_id(input: [u8]) -> Option<u32> fails { Error } {
+    if input.len() < 2 { fail .Truncated }
+    if (input[0] & 15) != 8 || input[0] > 120 || std.bytes.load_u16_be(input, 0) % 31 != 0 {
+        fail .InvalidHeader
+    }
+    if (input[1] & 32) == 0 { return .None }
+    if input.len() < 6 { fail .Truncated }
+    .Some(std.bytes.load_u32_be(input, 2))
+}
+
+priv fn terminated(input: Vec<u8>, mut pos: u64) -> Vec<u8> fails { Error } {
+    let start = pos
+    while pos < input.len() && input[pos] != 0 { pos += 1 }
+    if pos == input.len() { fail .Truncated }
+    pos += 1
+    input.slice(start, pos - 1)
+}
+
+priv fn gzip_header(input: Vec<u8>) -> (Header, u64) fails { Error } {
+    if input.len() < 10 { fail .Truncated }
+    let flags = input[3]
+    if input[0] != 31 || input[1] != 139 || input[2] != 8 || flags >= 32 { fail .InvalidHeader }
+    let h = Header {
+        mtime: std.bytes.load_u32_le(input, 4), os: input[9],
+        text: (flags & 1) != 0, check: (flags & 2) != 0,
+    }
+    let pos: u64 = 10
+    if (flags & 4) != 0 {
+        if input.len() < 12 { fail .Truncated }
+        pos = 12 + std.bytes.load_u16_le(input, 10).to_u64()
+        if input.len() < pos { fail .Truncated }
+        h.extra = input.slice(12, pos)
+    }
+    if (flags & 8) != 0 { h.filename = terminated(input, mut pos)? }
+    if (flags & 16) != 0 { h.comment = terminated(input, mut pos)? }
+    if h.check {
+        if input.len() < pos + 2 { fail .Truncated }
+        let crc = std.hash.crc32_from(0, input.view_of()[0..pos])
+        if (crc & 65535) != std.bytes.load_u16_le(input, pos).to_u32() { fail .ChecksumMismatch }
+        pos += 2
+    }
+    (h, pos)
+}

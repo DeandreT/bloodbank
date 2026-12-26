@@ -1,0 +1,188 @@
+namespace efferent
+
+/// Diagnostics intentionally carry no header values, URLs or payloads.
+@derive(std.Eq, std.Show, Copy)
+pub enum Error {
+    Url,
+    Header,
+    Multipart,
+    TooLarge,
+    Redirect,
+    Timeout { phase: http.TimeoutPhase },
+    Cancelled,
+    Connect,
+    Tls { kind: http.TlsErrorKind },
+    Transport,
+    Decode,
+    Status { code: u16 },
+}
+
+pub struct Policy {
+    pub timeout: http.ClientTimeout = http.ClientTimeout.default(),
+    pub max_response_bytes: u64 = 16_777_216,
+    pub max_upload_bytes: u64 = 16_777_216,
+    pub redirects: u8 = 10,
+    pub cross_origin: bool = false,
+    pub retry: http.BackoffOptions = http.BackoffOptions { attempts: 1 },
+}
+
+pub struct Client {
+    priv policy: Policy,
+    priv origin: str,
+    priv defaults: http.ClientHeaders,
+}
+
+pub struct Request {
+    priv policy: Policy,
+    priv wire: http.ClientRequest,
+}
+
+pub fn Client.new(move policy: Policy = Policy {}) -> Client {
+    Client { policy, origin: "", defaults: http.ClientHeaders.new() }
+}
+
+priv fn canonical(url: std.url.Url) -> str fails { Error } {
+    if url.scheme != "https" || url.host.is_empty() || !url.userinfo.is_empty() || url.port == .Some(0) {
+        fail .Url
+    }
+    let text = url.origin()
+    text.push(url.path)
+    if url.query is .Some(query) {
+        text.push("?")
+        text.push(query)
+    }
+    text
+}
+
+priv fn parse_url(text: str) -> std.url.Url fails { Error } {
+    std.url.parse(text) catch { std.Malformed { .. } => fail .Url }
+}
+
+priv fn check_header(name: str) fails { Error } {
+    for reserved in ["Host", "Content-Length", "Transfer-Encoding", "Connection", "Upgrade",
+                     "Proxy-Authorization", "Proxy-Connection", "Trailer", "TE"] {
+        if std.text.eq_ignore_ascii_case(name, reserved) { fail .Header }
+    }
+}
+
+/// Default fields are bound to one HTTPS origin.
+pub fn Client.with_default(move c: Client, origin: str, name: str, value: str) -> Client fails { Error } {
+    let url = parse_url(origin)?
+    let _ = canonical(url)?
+    let scope = url.origin()
+    if !c.origin.is_empty() && c.origin != scope { fail .Url }
+    check_header(name)?
+    c.defaults.set(name, value) catch { err => fail .Header }
+    c.origin = move scope
+    c
+}
+
+pub fn Client.request(c: Client, method: http.Method, url: str) -> Request fails { Error } {
+    let parsed = parse_url(url)?
+    let wire = http.ClientRequest {
+        method,
+        url: canonical(parsed)?,
+        timeout: c.policy.timeout,
+        max_response_bytes: c.policy.max_response_bytes,
+    }
+    if c.origin == parsed.origin() { wire.headers = c.defaults.clone() }
+    Request { policy: c.policy.clone(), wire }
+}
+
+pub fn Client.get(c: Client, url: str) -> Request fails { Error } {
+    c.request(.Get, url)?
+}
+
+pub fn Client.post(c: Client, url: str) -> Request fails { Error } {
+    c.request(.Post, url)?
+}
+
+pub fn Request.with_timeout(move r: Request, timeout: http.ClientTimeout) -> Request {
+    r.wire.timeout = timeout
+    r
+}
+
+pub fn Request.with_header(move r: Request, name: str, value: str) -> Request fails { Error } {
+    check_header(name)?
+    r.wire.headers.set(name, value) catch { err => fail .Header }
+    r
+}
+
+pub fn Request.with_added_header(move r: Request, name: str, value: str) -> Request fails { Error } {
+    check_header(name)?
+    r.wire.headers.append(name, value) catch { err => fail .Header }
+    r
+}
+
+pub fn Request.with_bearer(move r: Request, token: str) -> Request fails { Error } {
+    let Request { wire, policy } = move r
+    let signed = wire.with_bearer(token) catch { err => fail .Header }
+    Request { policy, wire: move signed }
+}
+
+pub fn Request.with_basic(move r: Request, user: str, password: str) -> Request fails { Error } {
+    if user.contains(":") { fail .Header }
+    let plain = "$user:$password"
+    defer std.text.zeroize(mut plain)
+    let encoded = std.enc.base64_str(plain, .Standard)
+    defer std.text.zeroize(mut encoded)
+    r.with_header("Authorization", "Basic $encoded")?
+}
+
+pub fn Request.with_query(move r: Request, key: str, value: str) -> Request {
+    let out = ""
+    std.url.push_with_query(mut out, r.wire.url, key, value)
+    r.wire.url = move out
+    r
+}
+
+pub fn Request.with_segment(move r: Request, segment: str) -> Request fails { Error } {
+    if segment == "." || segment == ".." || segment.is_empty() { fail .Url }
+    let url = parse_url(r.wire.url)?
+    let out = url.origin()
+    out.push(url.path)
+    if !out.ends_with("/") { out.push("/") }
+    std.url.encode_component(mut out, segment)
+    if url.query is .Some(q) { out.push("?$q") }
+    r.wire.url = move out
+    r
+}
+
+pub fn Request.with_bytes(move r: Request, move bytes: Vec<u8>, media: str = "application/octet-stream") -> Request fails { Error } {
+    if bytes.len() > r.policy.max_upload_bytes { fail .TooLarge }
+    r.wire.headers.set("Content-Type", media) catch { err => fail .Header }
+    r.wire.body = .Bytes { data: move bytes }
+    r
+}
+
+pub fn Request.with_text(move r: Request, text: str) -> Request fails { Error } {
+    r.with_bytes(std.bytes.of_str(text), "text/plain; charset=utf-8")?
+}
+
+pub fn Request.with_json<T: std.Json>(move r: Request, value: T) -> Request fails { Error } {
+    r.with_bytes(std.bytes.of_str(std.json.encode(value)), "application/json")?
+}
+
+pub fn Request.with_form(move r: Request, fields: [std.url.Param]) -> Request fails { Error } {
+    let out = ""
+    for field in fields {
+        if !out.is_empty() { out.push("&") }
+        std.url.push_query(mut out, field.key, field.value)
+    }
+    r.with_bytes(std.bytes.of_str(out), "application/x-www-form-urlencoded")?
+}
+
+/// Consume a producer up to the configured limit. None ends the input.
+pub fn Request.with_stream(move r: Request, media: str, next: () -> Option<Vec<u8>>) -> Request fails { Error } {
+    let out: Vec<u8> = []
+    loop {
+        let .Some(chunk) = next() else { break }
+        append_limited(mut out, chunk, r.policy.max_upload_bytes)?
+    }
+    r.with_bytes(move out, media)?
+}
+
+priv fn append_limited(mut out: Vec<u8>, data: [u8], limit: u64) fails { Error } {
+    if out.len() > limit || data.len() > limit - out.len() { fail .TooLarge }
+    out.push_bytes(data)
+}

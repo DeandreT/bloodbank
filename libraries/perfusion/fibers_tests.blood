@@ -1,0 +1,171 @@
+namespace perfusion
+
+priv fn notified(n: NotifyWaiter) -> bool {
+    try {
+        n.wait()?
+        true
+    } catch {
+        std.sync.ChannelClosed {} => false,
+        std.tasks.Cancelled {} => false,
+    }
+}
+
+@timeout(ms: 3000)
+test "broadcast releases both parked waiters and a later waiter stays parked" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let n = Notify.new()
+        defer Notify.release(move n)
+        let waiter = n.waiter()
+        scope {
+            let first = fork { notified(waiter) }
+            let second = fork { notified(waiter) }
+            let parked = try std.tasks.sleep(std.time.Duration { ns: 1000 })
+            let count = n.notify_all()
+            let third = fork { notified(waiter) }
+            let again = try std.tasks.sleep(std.time.Duration { ns: 1000 })
+            n.close()
+            let a = std.tasks.Task.join_ok(move first)
+            let b = std.tasks.Task.join_ok(move second)
+            let c = std.tasks.Task.join_ok(move third)
+            assert parked.is_ok() && again.is_ok()
+            assert count == 2
+            assert a && b && !c
+        }
+    }
+}
+
+@timeout(ms: 3000)
+test "watch ignores stale wake hints until a newer publication arrives" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let feed = Topic.new<u64>(1, 1)?
+        defer Topic.release(move feed)
+        feed.publish(1)?
+        assert feed.snapshot(0)? is .Value { value: 1 }
+        let woke = std.sync.WaitFlag.new()
+        let reader = feed.reader(0)?
+        scope {
+            let task = fork {
+                let ready = try {
+                    reader.changed()?
+                } catch {
+                    std.tasks.Cancelled {} => false,
+                }
+                woke.notify_all()
+                ready
+            }
+            let early = woke.wait_timeout(1000)
+            let published = try {
+                feed.publish(2)?
+                true
+            } catch {
+                std.sync.ChannelClosed {} => false,
+                std.Overflow {} => false,
+            }
+            feed.close()
+            let ready = std.tasks.Task.join_ok(move task)
+            assert !early && published
+            assert ready
+            assert reader.snapshot() is .Value { value: 2 }
+            assert reader.snapshot() is .Closed
+        }
+    }
+}
+
+@timeout(ms: 3000)
+test "external shutdown interrupts a sleeping task and retains its cancellation result" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        scope {
+            let group = std.tasks.scope_token()
+            let bridge = fork { cancel_on(stop, group) }
+            let task = fork { std.tasks.sleep(std.time.Duration { ns: 100_000_000 })? }
+            stop.cancel()
+            std.tasks.Task.join_ok(move bridge)
+            let result = std.tasks.Task.join(move task)
+            assert result == .Err(std.tasks.Cancelled {})
+        }
+    }
+}
+
+@timeout(ms: 3000)
+test "third completion cancels two parked branches" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let a = std.sync.WaitFlag.new()
+        let b = std.sync.WaitFlag.new()
+        let c = std.sync.WaitFlag.new()
+        c.notify_all()
+        assert race_three(a, b, c)? == 2
+        assert c.is_set()
+        assert !a.is_set()
+        assert !b.is_set()
+    }
+}
+
+@timeout(ms: 3000)
+test "second send parks until capacity returns then closure drains" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let queue = bounded<u64>(1)?
+        defer std.sync.Channel.release(move queue)
+        let started = std.sync.WaitFlag.new()
+        let done = std.sync.WaitFlag.new()
+        assert queue.send(41).is_ok()
+        scope {
+            let sender = fork {
+                started.notify_all()
+                let accepted = queue.send(42).is_ok()
+                done.notify_all()
+                accepted
+            }
+            assert started.wait_timeout(1_000_000)
+            assert !done.wait_timeout(1000)
+            let first = queue.try_recv()
+            let accepted = std.tasks.Task.join_ok(move sender)
+            assert accepted
+            assert first == .Ok(41)
+        }
+        queue.close()
+        assert queue.recv()? == 42
+        assert queue.try_recv() == .Err(.Closed)
+    }
+}
+
+@timeout(ms: 3000)
+test "pending receive times out at its virtual deadline and stays usable" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let ch = bounded<u64>(1)?
+        defer std.sync.Channel.release(move ch)
+        let end = Deadline.after(2_000_000)?
+        let outcome = receive_until(ch, end) catch {
+            std.tasks.Timeout {} => 1,
+            std.tasks.Cancelled {} => 2,
+            std.sync.ChannelClosed {} => 3,
+        }
+        assert outcome == 1
+        assert std.sys.Clock.now() == end.ns
+        assert ch.try_send(5).is_ok()
+        assert receive_until(ch, end)? == 5
+    }
+}
+
+@timeout(ms: 3000)
+test "interval sleeps until the scheduled instant on virtual time" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let timer = Interval.new(2000)?
+        let first = timer.tick()?
+        let second = timer.tick()?
+        assert second.ns == first.ns + 2000
+        assert std.sys.Clock.now() == second.ns
+        let never = std.sync.WaitFlag.new()
+        let end = Deadline.after(1000)?
+        let timed = try {
+            wait_until(never, end)?
+            false
+        } catch {
+            std.tasks.Timeout {} => true,
+            std.tasks.Cancelled {} => false,
+        }
+        assert timed
+        assert std.sys.Clock.now() == end.ns
+    }
+}

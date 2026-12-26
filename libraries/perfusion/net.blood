@@ -1,0 +1,129 @@
+namespace perfusion
+
+pub fn listen(address: std.sys.SocketAddr) -> std.os.Fd from {}
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(address, std.sys.ListenOptions {})?
+}
+
+pub fn connect(address: std.sys.SocketAddr) -> std.os.Fd from {}
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(address, .None)?
+}
+
+/// One incoming connection, closed on success and failure. The listener is
+/// borrowed, so the caller can accept another client after a handler fails.
+pub fn serve_one<T>(listener: std.os.Fd, handle: std.os.Fd -> T from {})
+    -> T needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    handle(peer)
+}
+
+/// Bytes accepted before backpressure stay accounted for across retries.
+pub struct PendingWrite {
+    priv bytes: std.bytes.Bytes,
+    priv offset: u64,
+}
+
+pub fn PendingWrite.new(move bytes: std.bytes.Bytes) -> PendingWrite {
+    PendingWrite { bytes: move bytes, offset: 0 }
+}
+
+pub fn PendingWrite.remaining(p: PendingWrite) -> u64 { p.bytes.len() - p.offset }
+
+/// A single write. On WouldBlock, wait for writable readiness before retrying.
+pub fn PendingWrite.step(mut p: PendingWrite, stream: std.os.Fd) -> u64
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    if p.remaining() == 0 { return 0 }
+    let sent = std.sys.Net.send_from(stream, p.bytes, p.offset)?
+    if sent == 0 || sent > p.remaining() { fail std.sys.io(.Invalid, "socket write progress") }
+    p.offset += sent
+    sent
+}
+
+pub fn PendingWrite.finish(mut p: PendingWrite, stream: std.os.Fd)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    while p.remaining() != 0 {
+        let _ = p.step(stream)?
+    }
+}
+
+@derive(Copy, std.Eq)
+pub struct EarlyEof { pub received: u64 }
+
+/// Append up to `count` bytes, leaving a partial read in the caller's buffer.
+pub fn read_exact(stream: std.os.Fd, mut into: std.bytes.Bytes, count: u64)
+    needs { std.sys.Net } fails { std.sys.IoError, EarlyEof } {
+    let received: u64 = 0
+    while received < count {
+        let n = std.sys.Net.recv_upto(stream, mut into, count - received)?
+        if n == 0 { fail EarlyEof { received } }
+        received += n
+    }
+}
+
+/// A whole-frame deadline. A timeout can consume a prefix, so close the stream
+/// on failure if the framing protocol cannot recover synchronization.
+pub fn read_until(stream: std.os.Fd, count: u64, end: Deadline) -> Vec<u8>
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Net }
+    fails { std.sys.IoError, EarlyEof, std.tasks.Timeout, std.Overflow } {
+    let budget = end.timeout()?
+    with_timeout(budget) {
+        let frame = std.bytes.Bytes.new()
+        read_exact(stream, mut frame, count)?
+        std.bytes.Bytes.into_vec(move frame)
+    }
+}
+
+/// Transfer one direction on blocking streams with bounded intermediate
+/// storage. A clean EOF sends a FIN without disturbing the reverse stream.
+pub fn relay(source: std.os.Fd, destination: std.os.Fd) -> u64
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    let total: u64 = 0
+    loop {
+        chunk.clear()
+        let n = std.sys.Net.recv_upto(source, mut chunk, 16384)?
+        if n == 0 { break }
+        std.sys.Net.send(destination, chunk.view_of())?
+        total += n
+    }
+    std.sys.Net.shutdown_write(destination)?
+    total
+}
+
+pub fn duplex(a: std.os.Fd, b: std.os.Fd) -> (u64, u64)
+    needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    all { relay(a, b)?, relay(b, a)? }
+}
+
+pub struct Packet {
+    pub from_addr: std.sys.SocketAddr,
+    pub bytes: Vec<u8>,
+}
+
+/// An empty datagram is a complete packet.
+pub fn receive_packet(socket: std.os.Fd, max_bytes: u64) -> Packet
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.new()
+    let packet = std.sys.Net.recv_from(socket, mut buffer, max_bytes)?
+    Packet { from_addr: packet.addr, bytes: std.bytes.Bytes.into_vec(move buffer) }
+}
+
+/// Reply to the source of a received packet on the same socket.
+pub fn reply_to(socket: std.os.Fd, request: Packet, payload: [u8])
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let n = std.sys.Net.send_to(socket, request.from_addr, payload)?
+    if n != payload.len() { fail std.sys.io(.Invalid, "short datagram") }
+}
+
+pub fn local_request(path: str, payload: [u8], reply_bytes: u64) -> Vec<u8>
+    needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, EarlyEof } {
+    let socket = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.send(socket, payload)?
+    std.sys.Net.shutdown_write(socket)?
+    let answer = std.bytes.Bytes.new()
+    read_exact(socket, mut answer, reply_bytes)?
+    std.bytes.Bytes.into_vec(move answer)
+}

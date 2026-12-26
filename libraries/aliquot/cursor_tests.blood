@@ -1,0 +1,227 @@
+namespace aliquot
+
+test "network field and short read preserve the trailing octet" {
+    let out = Buffer.new()
+    out.put_u16(0x0102, .Big)?
+    out.put_u8(91)?
+    assert out.view_of()[0] == 1
+    assert out.view_of()[1] == 2
+    let c = out.cursor()
+    assert c.get_u16(.Big)? == 0x0102
+    assert c.remaining() == 1
+    let result = try c.get_u32(.Little)
+    assert result.is_err()
+    assert c.position() == 2
+    assert c.get_u8()? == 91
+    assert !c.has_remaining()
+    c.advance(0)?
+    assert (try c.advance(std.u64.MAX)).is_err()
+    assert c.peek(std.u64.MAX).is_none()
+    assert c.copy_to_frozen(0)?.is_empty()
+}
+
+test "all chain boundaries decode the same word" {
+    let raw: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    for cut in 0..=8 {
+        let c = Cursor.chain(raw[..cut], raw[cut..])
+        let mark = c.clone()
+        assert c.get_u64(.Big)? == 0x0102030405060708
+        assert mark.get_u64(.Little)? == 0x0807060504030201
+        assert c.chunk().len() == 0
+        assert c.second_chunk().len() == 0
+    }
+}
+
+test "nested limits cannot reexpose input or advance the original" {
+    let c = Cursor.chain("abc", "defg")
+    c.advance(1)?
+    let child = c.take(4).take(std.u64.MAX)
+    assert child.position() == 1
+    assert std.bytes.eq(child.chunk(), "bc")
+    assert std.bytes.eq(child.second_chunk(), "de")
+    assert (try child.copy_to_frozen(5)).is_err()
+    assert child.remaining() == 4
+    child.advance(2)?
+    assert child.position() == 3
+    assert std.bytes.eq(child.chunk(), "de")
+    assert child.second_chunk().len() == 0
+    assert c.remaining() == 6
+    let empty = c.take(0)
+    assert empty.chunk().len() == 0
+    assert empty.second_chunk().len() == 0
+    let saved = c.copy_to_frozen(3)?
+    assert std.bytes.eq(saved.view_of(), "bcd")
+    assert std.bytes.eq(c.chunk(), "efg")
+}
+
+test "exact copy rolls back and partial reads stop at EOF" {
+    let c = Cursor.chain("q", "rs")
+    let dst: [u8; 4] = [7; 4]
+    assert (try c.copy_to_slice(mut dst)).is_err()
+    assert c.position() == 0
+    for i in 0..4 { assert dst[i] == 7 }
+    assert c.read(mut dst) == 3
+    assert std.bytes.eq(dst[..3], "qrs")
+    assert dst[3] == 7
+    assert c.read(mut dst) == 0
+    let exact: [u8; 3] = [0; 3]
+    let next = Cursor.chain("", "uvw")
+    next.copy_to_slice(mut exact)?
+    assert std.bytes.eq(exact, "uvw")
+}
+
+test "draining a chain respects both read and write limits" {
+    let c = Cursor.chain("ax", "yz").take(3)
+    let out = Buffer.copy_from("/")
+    out.limit(2)
+    assert (try out.put(mut c)).is_err()
+    assert out.len() == 1
+    assert c.position() == 0
+    out.limit(3)
+    out.put(mut c)?
+    assert std.bytes.eq(out.view_of(), "/axy")
+    assert c.remaining() == 0
+    assert out.remaining_mut() == 0
+}
+
+priv fn sum_octets(mut input: Cursor) -> u64 {
+    let sum: u64 = 0
+    while true {
+        let .Some(item) = input.next() else { break }
+        sum += item.to_u64()
+    }
+    sum
+}
+
+test "iteration walks visible content and stays exhausted" {
+    let first = Frozen.copy_from("AB")
+    let second = Frozen.copy_from("CD")
+    let source = Cursor.chain(first.view_of(), second.view_of())
+    let window = source.take(3)
+    assert sum_octets(mut window) == 198
+    assert window.position() == 3
+    assert window.remaining() == 0
+    assert window.next().is_none()
+    assert window.next().is_none()
+    assert source.position() == 0
+    assert source.remaining() == 4
+    let limited = source.take(3)
+    assert (limited.next() ?? 0) == 'A'
+    assert (limited.next() ?? 0) == 'B'
+    assert (limited.next() ?? 0) == 'C'
+    assert limited.next().is_none()
+    assert limited.next().is_none()
+    let empty = Frozen.new()
+    let it = empty.cursor()
+    assert it.next().is_none()
+    assert it.next().is_none()
+}
+
+test "cursor snapshots outlive edits and nested windows keep absolute positions" {
+    let left = Buffer.copy_from("~ab")
+    let right = Buffer.copy_from("cde")
+    let source = Cursor.chain(left.view_of(), right.view_of())
+    left.clear()
+    right.clear()
+    source.advance(1)?
+    let window = source.take(4)
+    assert window.position() == 1
+    assert std.bytes.eq(window.chunk(), "ab")
+    assert std.bytes.eq(window.second_chunk(), "cd")
+    window.advance(3)?
+    let limited = window.take(std.u64.MAX)
+    assert limited.position() == 4
+    assert (limited.next() ?? 0) == 'd'
+    assert limited.position() == 5
+    assert limited.next().is_none()
+    assert limited.next().is_none()
+    assert window.position() == 4
+    assert source.position() == 1
+    let empty = window.take(0)
+    assert empty.position() == 4
+    assert empty.next().is_none()
+    assert empty.next().is_none()
+    let data = source.copy_to_frozen(5)?.into_vec()
+    let transferred = Cursor.from_vec(move data)
+    assert transferred.get_u8()? == 'a'
+    assert std.bytes.eq(transferred.chunk(), "bcde")
+}
+
+test "zero width, invalid width and signed extension" {
+    let out = Buffer.new()
+    out.put_uint(123, 0, .Big)?
+    out.put_int(-2, 3, .Little)?
+    out.put_uint(0x12345678, 3, .Big)?
+    assert (try out.put_uint(0, 9, .Big)).is_err()
+    assert out.len() == 6
+    let c = out.cursor()
+    assert (try c.get_int(std.u64.MAX, .Big)).is_err()
+    assert c.get_uint(0, .Little)? == 0
+    assert c.get_int(3, .Little)? == -2
+    assert c.get_uint(3, .Big)? == 0x345678
+    assert c.get_int(0, .Big)? == 0
+}
+
+test "variable widths preserve the low bits at every byte boundary" (seed: u64) {
+    let value = std.u64.MAX - seed
+    for width in 1..=8 {
+        let out = Buffer.new()
+        out.put_uint(value, width, .Big)?
+        out.put_int(-1, width, .Little)?
+        let c = out.cursor()
+        let mask = std.u64.MAX >> ((8 - width) * 8)
+        assert c.get_uint(width, .Big)? == (value & mask)
+        assert c.get_int(width, .Little)? == -1
+        assert c.remaining() == 0
+    }
+}
+
+test "signed extrema and unsigned high bits round trip" {
+    let out = Buffer.new()
+    out.put_i8(std.i8.MIN)?
+    out.put_i16(std.i16.MIN, .Little)?
+    out.put_i32(std.i32.MIN, .Big)?
+    out.put_i64(std.i64.MIN, .Native)?
+    out.put_u32(std.u32.MAX, .Native)?
+    out.put_u64(std.u64.MAX, .Big)?
+    let c = out.cursor()
+    assert c.get_i8()? == std.i8.MIN
+    assert c.get_i16(.Little)? == std.i16.MIN
+    assert c.get_i32(.Big)? == std.i32.MIN
+    assert c.get_i64(.Little)? == std.i64.MIN
+    assert c.get_u32(.Native)? == std.u32.MAX
+    assert c.get_u64(.Big)? == std.u64.MAX
+}
+
+test "floating encodings preserve negative zero and a quiet NaN payload" {
+    let out = Buffer.new()
+    out.put_f32(std.f32.from_bits(0x80000000), .Big)?
+    out.put_f64(std.f64.from_bits(0x7ff8000000000042), .Little)?
+    assert out.view_of()[0] == 128
+    assert out.view_of()[4] == 66
+    let c = out.cursor()
+    assert c.get_f32(.Big)?.to_bits() == 0x80000000
+    assert c.get_f64(.Little)?.to_bits() == 0x7ff8000000000042
+    assert (try c.get_f64(.Big)).is_err()
+}
+
+test "wide fields preflight both halves" {
+    let word = Word128 { high: 0x8112233445566778, low: 0x0123456789abcdef }
+    let out = Buffer.new()
+    out.limit(15)
+    assert (try out.put_word128(word, .Little)).is_err()
+    assert out.is_empty()
+    out.limit(32)
+    out.put_word128(word, .Little)?
+    out.put_word128(word, .Big)?
+    assert out.view_of()[0] == 0xef
+    assert out.view_of()[16] == 0x81
+    let c = out.cursor()
+    let short = c.take(15)
+    assert (try short.get_word128(.Little)).is_err()
+    assert short.remaining() == 15
+    let a = c.get_word128(.Little)?
+    let b = c.get_word128(.Big)?
+    assert a.high == word.high && a.low == word.low
+    assert b.high == word.high && b.low == word.low
+}

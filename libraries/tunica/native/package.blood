@@ -1,0 +1,17 @@
+Package {
+    name: "tunica.native"
+    toolchain: "0.0.23"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "tn_open", "tn_free", "tn_handshake", "tn_feed", "tn_drain", "tn_eof",
+            "tn_queue", "tn_flush", "tn_read", "tn_shutdown", "tn_version", "tn_protocol",
+            "tn_sni"
+        ]
+        linux: Link {
+            c_sources: ["stream.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["ssl", "crypto"]
+        }
+    }
+}

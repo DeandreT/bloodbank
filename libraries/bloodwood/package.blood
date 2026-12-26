@@ -1,0 +1,7 @@
+Package {
+    name: "bloodwood"
+    toolchain: "0.0.23"
+    src: "."
+    caps: []
+    deps: [Dep { name: "xml", source: .Blood }]
+}

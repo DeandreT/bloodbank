@@ -1,0 +1,9 @@
+{
+    "affine": [
+        "graft.Stream",
+        "graft.Delay",
+        "graft.Schedule",
+        "graft.Intermittent",
+        "graft.TextSource"
+    ]
+}

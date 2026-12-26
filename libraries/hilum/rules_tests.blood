@@ -1,0 +1,286 @@
+namespace hilum
+
+priv fn routes(scope: Scope, policy: Children) -> Command {
+    let c = Command.new(cli.Header { name: "route" })
+    c.arg(cli.ROOT_CMD, Arg { id: "trace", short: "t", action: .SetTrue, scope })
+    c.arg(cli.ROOT_CMD, Arg { id: "name", short: "n", scope })
+    let _ = c.sub(cli.ROOT_CMD, "walk", ["w"], "Visit a trail")
+    c.children(cli.ROOT_CMD, policy, ChildOptions {})
+    c
+}
+
+test "local options stop at the named child and skip words consumed as values" {
+    let c = routes(.Local, .Required)
+    let m = c.parse(["--name", "walk", "-t", "w"])?
+    assert m.present(cli.ROOT_CMD, "trace")
+    assert m.values(cli.ROOT_CMD, "name") == ["walk"]
+    assert stop(c, ["walk", "--trace"]).kind is .Error { err: .UnknownFlag { .. } }
+    assert stop(c, ["w", "-t"]).kind is .Error { err: .UnknownFlag { .. } }
+    assert stop(c, ["walk", "--name=oak"]).kind is .Error { err: .UnknownFlag { .. } }
+}
+
+test "global arguments work on either side and child selection is explicit" {
+    let c = routes(.Global, .Required)
+    assert c.parse(["-t", "walk"])?.present(cli.ROOT_CMD, "trace")
+    assert c.parse(["walk", "-t"])?.present(cli.ROOT_CMD, "trace")
+    assert stop(c, []).kind is .Error { err: .MissingSubcommand { .. } }
+    let optional = routes(.Global, .Optional)
+    assert optional.parse([])?.child(cli.ROOT_CMD).is_none()
+    assert optional.parse(["walk"])?.child(cli.ROOT_CMD).is_some()
+}
+
+test "ranged values preserve individual occurrences and original token positions" {
+    let c = Command.new(cli.Header { name: "line" })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "ink", short: "i", action: .Append, range: .Some(CountRange { max: 3 }),
+    })
+    c.arg(cli.ROOT_CMD, Arg { id: "hold", action: .SetTrue })
+    let m = c.parse(["-ired", "green", "blue", "--hold", "--ink=amber"])?
+    assert m.values(cli.ROOT_CMD, "ink") == ["red", "green", "blue", "amber"]
+    assert m.occurrences(cli.ROOT_CMD, "ink") == 2
+    assert m.indices(cli.ROOT_CMD, "hold") == [4]
+    assert stop(c, ["-i", "--hold"]).kind is .Error { err: .MissingValue { .. } }
+    assert stop(c, ["-i", "a", "b", "c", "d"]).kind is .Error { err: .UnexpectedArgument { .. } }
+}
+
+test "minimum word count applies to each occurrence and accepts negative numbers" {
+    let c = Command.new(cli.Header { name: "track" })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "step", range: .Some(CountRange { min: 2, max: 3 }), parser: .Signed {},
+        action: .Append, allow_hyphens: true,
+    })
+    let m = c.parse(["--step", "-3", "1", "--"])?
+    assert m.read<Vec<i64>>(cli.ROOT_CMD, "step")? == [-3, 1]
+    assert stop(c, ["--step=-3"]).kind is .Error { err: .MissingValue { need: 2, got: 1, .. } }
+}
+
+test "conditional defaults see canonical explicit values independent of declaration order" {
+    let c = Command.new(cli.Header { name: "sketch" })
+    let writing = When { id: "mode", equals: .Some("export") }
+    c.arg(cli.ROOT_CMD, Arg { id: "path", required_if: [writing.clone()] })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "format", fallback: .Some("screen"),
+        defaults: [DefaultRule { condition: writing.clone(), value: "paper" }],
+    })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "mode", env: "MODE", parser: .Choices { names: ["view", "export"], ignore_case: true },
+    })
+    assert stop(c, ["--mode=EXPORT"]).kind is .Error { err: .MissingRequired { .. } }
+    let m = c.parse_with(["--path", "log"], [cli.EnvVal { name: "MODE", value: "EXPORT" }])?
+    assert m.values(cli.ROOT_CMD, "format") == ["paper"]
+    assert m.source(cli.ROOT_CMD, "format") is .Some(.Default)
+    assert c.parse(["--mode=view"])?.values(cli.ROOT_CMD, "format") == ["screen"]
+    let custom = c.parse(["--path=x", "--mode=export", "--format=cloth"])?
+    assert custom.values(cli.ROOT_CMD, "format") == ["cloth"]
+}
+
+test "the final explicit option wins a symmetric override before domain validation" {
+    let c = Command.new(cli.Header { name: "trail" })
+    c.arg(cli.ROOT_CMD, Arg { id: "stride", parser: .Unsigned {}, env: "STEP", overrides: ["auto"] })
+    c.arg(cli.ROOT_CMD, Arg { id: "auto", action: .SetTrue })
+    let a = c.parse(["--stride=bad", "--auto"])?
+    assert !a.present(cli.ROOT_CMD, "stride")
+    assert a.present(cli.ROOT_CMD, "auto")
+    let b = c.parse(["--auto", "--stride=7"])?
+    assert !b.present(cli.ROOT_CMD, "auto")
+    assert b.read<u8>(cli.ROOT_CMD, "stride")? == 7
+    let e = c.parse_with(["--auto"], [cli.EnvVal { name: "STEP", value: "bad" }])?
+    assert e.source(cli.ROOT_CMD, "stride").is_none()
+    assert stop(c, ["--auto", "--stride=bad"]).kind is .Error { err: .InvalidValue { .. } }
+}
+
+test "Unicode simple lowercase is opt in and preserves the declared form" {
+    let c = Command.new(cli.Header { name: "label" })
+    c.arg(cli.ROOT_CMD, Arg { id: "city", parser: .UnicodeChoices { names: ["Évora"] } })
+    c.arg(cli.ROOT_CMD, Arg { id: "town", parser: .Choices { names: ["Évora"], ignore_case: true } })
+    assert c.parse(["--city=évora"])?.values(cli.ROOT_CMD, "city") == ["Évora"]
+    assert stop(c, ["--town=évora"]).kind is .Error { err: .InvalidValue { .. } }
+}
+
+test "unique prefixes resolve and an external child owns the untouched tail" {
+    let c = Command.new(cli.Header { name: "bench" })
+    let paint = c.sub(cli.ROOT_CMD, "paint", [], "Apply color")
+    let _ = c.sub(cli.ROOT_CMD, "pack", [], "Collect tools")
+    c.children(cli.ROOT_CMD, .Required, ChildOptions { infer: true, external: true })
+    assert c.parse(["pai"])?.child(cli.ROOT_CMD) == Option.Some(paint)
+    assert stop(c, ["pa"]).kind is .Error { err: .UnknownSubcommand { .. } }
+    assert stop(c, []).kind is .Error { err: .MissingSubcommand { .. } }
+    let m = c.parse(["polish", "-u", "--", "two words", "--help"])?
+    assert m.external.is_some()
+    if m.external is .Some(ext) {
+        assert ext.name == "polish"
+        assert ext.tail == ["-u", "--", "two words", "--help"]
+    }
+}
+
+test "display width changes long help and mistakes carry a suggested spelling" {
+    let c = Command.new(cli.Header { name: "fern", about: "A detailed account of plants in the north garden" })
+    c.arg(cli.ROOT_CMD, Arg { id: "distance" })
+    c.wrap(0)
+    assert c.help(cli.ROOT_CMD, .Long).contains("plants in the north garden")
+    c.wrap(18)
+    assert !c.help(cli.ROOT_CMD, .Long).contains("plants in the north garden")
+    let typo = stop(c, ["--distanc"])
+    assert typo.kind is .Error { err: .UnknownFlag { suggestion: .Some(_), .. } }
+    assert render(typo, false) == typo.message
+    assert render(typo, true).starts_with(std.text.from_scalar(27))
+    let help = stop(c, ["--help"])
+    assert render(help, true).contains("[1;36mUsage:")
+    let script = stop(c, ["--completions", "bash"])
+    assert render(script, true) == script.message
+}
+
+test "a bounded final positional counts words after the terminator" {
+    let c = Command.new(cli.Header { name: "bridge" })
+    c.arg(cli.ROOT_CMD, Arg { id: "stations", positional: true, range: .Some(CountRange { min: 2, max: 3 }) })
+    assert c.parse(["--", "-a", "-b"])?.values(cli.ROOT_CMD, "stations") == ["-a", "-b"]
+    assert stop(c, ["one"]).kind is .Error { err: .InvalidValue { .. } }
+    assert stop(c, ["one", "two", "three", "four"]).kind is .Error { err: .InvalidValue { .. } }
+}
+
+test "generated completion scripts quote spaces and apostrophes for each shell" {
+    let c = Command.new(cli.Header { name: "mixer" })
+    c.arg(cli.ROOT_CMD, Arg { id: "paint", parser: .Choices { names: ["sky blue", "bee's"] } })
+    let bash = c.complete(.Bash)
+    assert bash.contains("'sky blue'")
+    assert bash.contains("'bee'\\''s'")
+    let zsh = c.complete(.Zsh)
+    assert zsh.contains("sky\\ blue")
+    assert zsh.contains("bee\\'\\''s")
+    let fish = c.complete(.Fish)
+    assert fish.contains("sky\\\\ blue")
+    assert fish.contains("bee\\\\\\'s")
+}
+
+priv fn relay() -> Command {
+    let c = Command.new(cli.Header { name: "relay" })
+    c.arg(cli.ROOT_CMD, Arg { id: "tag", range: .Some(CountRange { max: 2 }) })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "tail", positional: true, action: .Append, trailing: true, allow_hyphens: true,
+    })
+    c
+}
+
+test "absorbing operands preserve option-shaped words with or without a terminator" {
+    let c = relay()
+    let tail: Vec<str> = ["run", "--tag", "a", "b"]
+    let direct = c.parse(tail)?
+    assert direct.values(cli.ROOT_CMD, "tail") == tail
+    assert direct.indices(cli.ROOT_CMD, "tail") == [1, 2, 3, 4]
+    assert direct.source(cli.ROOT_CMD, "tag").is_none()
+    let marked = c.parse(["--", "run", "--tag", "a", "b"])?
+    assert marked.values(cli.ROOT_CMD, "tail") == tail
+    assert marked.source(cli.ROOT_CMD, "tag").is_none()
+    let literal = c.parse(["run", "--", "--tag", "a", "b"])?
+    assert literal.values(cli.ROOT_CMD, "tail") == ["run", "--", "--tag", "a", "b"]
+    assert literal.occurrences(cli.ROOT_CMD, "tag") == 0
+}
+
+test "only the ranged occurrence before the first absorbing operand is decoded" {
+    let c = relay()
+    let m = c.parse(["--tag", "red", "blue", "run", "--tag", "a", "b", "--tag"])?
+    assert m.values(cli.ROOT_CMD, "tag") == ["red", "blue"]
+    assert m.values(cli.ROOT_CMD, "tail") == ["run", "--tag", "a", "b", "--tag"]
+    assert m.indices(cli.ROOT_CMD, "tail") == [4, 5, 6, 7, 8]
+    let negative = c.parse(["-7", "--tag", "a", "b"])?
+    assert negative.values(cli.ROOT_CMD, "tail") == ["-7", "--tag", "a", "b"]
+    assert negative.source(cli.ROOT_CMD, "tag").is_none()
+    assert stop(c, ["--tag"]).kind is .Error { err: .MissingValue { .. } }
+}
+
+test "a scalar operand and named child precede the absorbing slot" {
+    let c = Command.new(cli.Header { name: "runner" })
+    let run = c.sub(cli.ROOT_CMD, "run", [], "Run a tool")
+    c.arg(run, Arg { id: "target", positional: true, required: true })
+    c.arg(run, Arg { id: "tag", range: .Some(CountRange { max: 2 }) })
+    c.arg(run, Arg { id: "rest", positional: true, action: .Append, trailing: true })
+    let m = c.parse(["run", "board", "--tag", "a", "b", "tool", "--tag", "c", "d"])?
+    assert m.values(run, "target") == ["board"]
+    assert m.values(run, "tag") == ["a", "b"]
+    assert m.values(run, "rest") == ["tool", "--tag", "c", "d"]
+}
+
+priv fn destination(on_path: bool, path_first: bool) -> Command {
+    let c = Command.new(cli.Header { name: "sheet" })
+    let path = Arg {
+        id: "path", required: true, parser: .NonEmpty,
+        overrides: if on_path { ["auto"] } else { [] },
+    }
+    let auto = Arg {
+        id: "auto", action: .SetTrue,
+        overrides: if on_path { [] } else { ["path"] },
+    }
+    if path_first {
+        c.arg(cli.ROOT_CMD, move path)
+        c.arg(cli.ROOT_CMD, move auto)
+    } else {
+        c.arg(cli.ROOT_CMD, move auto)
+        c.arg(cli.ROOT_CMD, move path)
+    }
+    c
+}
+
+test "required override pairs are symmetric across rule declaration and argument order" {
+    let choices: Vec<bool> = [true, false]
+    for on_path in choices {
+        for path_first in choices {
+            let c = destination(on_path, path_first)
+            assert stop(c, []).kind is .Error { err: .MissingRequired { .. } }
+            assert c.parse(["--auto"])?.present(cli.ROOT_CMD, "auto")
+            assert c.parse(["--path=x"])?.values(cli.ROOT_CMD, "path") == ["x"]
+            let explicit = c.parse(["--auto", "--path=x"])?
+            assert explicit.values(cli.ROOT_CMD, "path") == ["x"]
+            assert !explicit.present(cli.ROOT_CMD, "auto")
+            let automatic = c.parse(["--path=", "--auto"])?
+            assert automatic.source(cli.ROOT_CMD, "path").is_none()
+            assert automatic.present(cli.ROOT_CMD, "auto")
+            assert stop(c, ["--auto", "--path="]).kind is .Error { err: .InvalidValue { .. } }
+        }
+    }
+}
+
+priv fn inventory(scope: Scope) -> Command {
+    let c = Command.new(cli.Header { name: "forest" })
+    c.arg(cli.ROOT_CMD, Arg { id: "trace", short: "t", action: .SetTrue, scope })
+    c.arg(cli.ROOT_CMD, Arg { id: "name", short: "n", scope })
+    let walk = c.sub(cli.ROOT_CMD, "walk", [], "Inspect the grove")
+    c.arg(walk, Arg { id: "quiet", short: "q", action: .SetTrue })
+    c.arg(walk, Arg {
+        id: "items", short: "i", range: .Some(CountRange { max: 2 }), allow_hyphens: true,
+    })
+    c
+}
+
+test "child ranges stop at inherited short flags clusters and attached values" {
+    let c = inventory(.Global)
+    let m = c.parse(["walk", "--items", "oak", "-t"])?
+    let walk = m.child(cli.ROOT_CMD) ?? cli.ROOT_CMD
+    assert m.values(walk, "items") == ["oak"]
+    assert m.present(cli.ROOT_CMD, "trace")
+    let cluster = c.parse(["walk", "-ioak", "-tq"])?
+    assert cluster.values(walk, "items") == ["oak"]
+    assert cluster.present(walk, "quiet")
+    assert cluster.present(cli.ROOT_CMD, "trace")
+    let attached = c.parse(["walk", "--items=oak", "-nfir"])?
+    assert attached.values(walk, "items") == ["oak"]
+    assert attached.values(cli.ROOT_CMD, "name") == ["fir"]
+    let mixed = c.parse(["walk", "-i", "oak", "-qtnfir"])?
+    assert mixed.values(cli.ROOT_CMD, "name") == ["fir"]
+    assert mixed.present(cli.ROOT_CMD, "trace")
+    assert mixed.present(walk, "quiet")
+    assert stop(c, ["walk", "--items", "-t"]).kind is .Error { err: .MissingValue { .. } }
+}
+
+test "reserved local shorts cannot hide in a child range or cluster" {
+    let c = inventory(.Local)
+    let bad: Vec<str> = ["-t", "-tq", "-qt", "-nfir", "-qnfir"]
+    for spelling in bad {
+        let u = stop(c, ["walk", "--items", "oak", spelling.clone()])
+        assert u.kind is .Error { err: .UnknownFlag { .. } }
+    }
+    let m = c.parse(["-t", "walk", "-i", "-3", "-5", "-q"])?
+    let walk = m.child(cli.ROOT_CMD) ?? cli.ROOT_CMD
+    assert m.values(walk, "items") == ["-3", "-5"]
+    assert m.present(cli.ROOT_CMD, "trace")
+    assert m.present(walk, "quiet")
+}

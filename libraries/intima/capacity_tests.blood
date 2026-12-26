@@ -1,0 +1,77 @@
+namespace intima
+
+test "capacity uses fragment units and keeps reserved space separate" {
+    let blocks = Counts { total: 30, free: 11, available: 7 }
+    let files = Counts { total: 80, free: 24, available: 12 }
+    let volume = normalize_capacity(4096, 512, blocks, files)?
+    assert volume.block_size == 4096
+    assert volume.unit == 512
+    assert volume.bytes.total == 15360
+    assert volume.bytes.free == 5632
+    assert volume.bytes.available == 3584
+    assert volume.files.total == 80
+    assert volume.files.free == 24
+    assert volume.files.available == 12
+    let fallback = normalize_capacity(4096, 0, blocks, files)?
+    assert fallback.unit == 4096
+    assert fallback.bytes.total == 122880
+    let code = try {
+        let _ = normalize_capacity(0, 0, blocks, files)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+        std.Overflow {} => -1,
+    }
+    assert code == std.os.EINVAL
+}
+
+test "capacity fails on byte overflow and accepts the largest exact count" {
+    let limit = Counts { total: std.u64.MAX, free: 1, available: 0 }
+    let exact = normalize_capacity(1, 1, limit, limit)?
+    assert exact.bytes.total == std.u64.MAX
+    let overflow = try {
+        let _ = normalize_capacity(1, 2, limit, limit)?
+        false
+    } catch {
+        std.Overflow {} => true,
+        std.os.Errno { .. } => false,
+    }
+    assert overflow
+}
+
+@target(os: "linux", os: "macos")
+test "capacity borrows directory and file on one private filesystem" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, Unix } {
+        let fixture = std.r#test.TempDir.with_prefix("intima-capacity")?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let root = directory(fixture.path(), .No)?
+        defer std.os.DirFd.close_quiet(move root)
+        let file = open_at(root, "small", Open { access: .Write, creation: .Exclusive })?
+        defer std.os.close_quiet(move file)
+        let dir_info = capacity(root.borrow())?
+        let file_info = capacity(file.borrow())?
+        assert dir_info.unit > 0
+        assert dir_info.block_size > 0
+        assert dir_info.unit == file_info.unit
+        assert dir_info.blocks.total == file_info.blocks.total
+        assert dir_info.bytes.total == file_info.bytes.total
+        assert dir_info.bytes.available / dir_info.unit == dir_info.blocks.available
+        assert file_info.bytes.free / file_info.unit == file_info.blocks.free
+        write_all(file.borrow(), "marker")?
+        assert metadata_at(root, "small", .No)?.len == 6
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "read only affinity reports ordered CPU indices or explicit unsupported" {
+    provide { Unix } {
+        if std.os.target() is .Linux {
+            let cpus = affinity()?
+            assert cpus.len() > 0
+            for i in 1..cpus.len() { assert cpus[i - 1] < cpus[i] }
+        } else {
+            let result = try affinity()
+            assert result is .Err(e) && e.code == std.os.ENOSYS
+        }
+    }
+}

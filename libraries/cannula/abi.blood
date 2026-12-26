@@ -1,0 +1,212 @@
+namespace cannula
+
+pub const EPERM: i32 = 1
+pub const ENOENT: i32 = 2
+pub const ESRCH: i32 = 3
+pub const EINTR: i32 = 4
+pub const EIO: i32 = 5
+pub const EBADF: i32 = 9
+pub const ECHILD: i32 = 10
+pub const EAGAIN: i32 = 11
+pub const EWOULDBLOCK: i32 = EAGAIN
+pub const ENOMEM: i32 = 12
+pub const EACCES: i32 = 13
+pub const EFAULT: i32 = 14
+pub const EBUSY: i32 = 16
+pub const EEXIST: i32 = 17
+pub const ENODEV: i32 = 19
+pub const ENOTDIR: i32 = 20
+pub const EISDIR: i32 = 21
+pub const EINVAL: i32 = 22
+pub const ENFILE: i32 = 23
+pub const EMFILE: i32 = 24
+pub const ENOTTY: i32 = 25
+pub const ENOSPC: i32 = 28
+pub const ESPIPE: i32 = 29
+pub const EPIPE: i32 = 32
+pub const ENOSYS: i32 = 38
+pub const ELOOP: i32 = 40
+pub const EOVERFLOW: i32 = 75
+pub const ECONNRESET: i32 = 104
+pub const ENOTCONN: i32 = 107
+pub const ETIMEDOUT: i32 = 110
+pub const ECONNREFUSED: i32 = 111
+pub const EINPROGRESS: i32 = 115
+
+pub const O_RDONLY: i32 = 0
+pub const O_WRONLY: i32 = 1
+pub const O_RDWR: i32 = 2
+pub const O_ACCMODE: i32 = 3
+pub const O_CREAT: i32 = 64
+pub const O_EXCL: i32 = 128
+pub const O_NOCTTY: i32 = 256
+pub const O_TRUNC: i32 = 512
+pub const O_APPEND: i32 = 1024
+pub const O_NONBLOCK: i32 = 2048
+pub const O_DSYNC: i32 = 4096
+pub const O_DIRECT: i32 = 16384
+pub const O_DIRECTORY: i32 = 65536
+pub const O_NOFOLLOW: i32 = 131072
+pub const O_CLOEXEC: i32 = 524288
+pub const O_SYNC: i32 = 1052672
+pub const O_PATH: i32 = 2097152
+pub const O_TMPFILE: i32 = 4259840
+pub const AT_FDCWD: i32 = -100
+pub const AT_SYMLINK_NOFOLLOW: i32 = 256
+pub const F_DUPFD: i32 = 0
+pub const F_GETFD: i32 = 1
+pub const F_SETFD: i32 = 2
+pub const F_GETFL: i32 = 3
+pub const F_SETFL: i32 = 4
+pub const F_DUPFD_CLOEXEC: i32 = 1030
+pub const FD_CLOEXEC: i32 = 1
+pub const FIONREAD: u64 = 0x541b
+pub const SEEK_SET: i32 = 0
+pub const SEEK_CUR: i32 = 1
+pub const SEEK_END: i32 = 2
+pub const S_IFMT: u32 = 0xf000
+pub const S_IFIFO: u32 = 0x1000
+pub const S_IFCHR: u32 = 0x2000
+pub const S_IFDIR: u32 = 0x4000
+pub const S_IFBLK: u32 = 0x6000
+pub const S_IFREG: u32 = 0x8000
+pub const S_IFLNK: u32 = 0xa000
+pub const S_IFSOCK: u32 = 0xc000
+
+pub const POLLIN: i16 = 1
+pub const POLLPRI: i16 = 2
+pub const POLLOUT: i16 = 4
+pub const POLLERR: i16 = 8
+pub const POLLHUP: i16 = 16
+pub const POLLNVAL: i16 = 32
+pub const POLLRDHUP: i16 = 8192
+
+pub const AF_UNIX: i32 = 1
+pub const AF_INET: i32 = 2
+pub const AF_INET6: i32 = 10
+pub const SOCK_STREAM: i32 = 1
+pub const SOCK_DGRAM: i32 = 2
+pub const SOCK_NONBLOCK: i32 = O_NONBLOCK
+pub const SOCK_CLOEXEC: i32 = O_CLOEXEC
+pub const SOL_SOCKET: i32 = 1
+pub const SO_REUSEADDR: i32 = 2
+pub const SO_TYPE: i32 = 3
+pub const SO_ERROR: i32 = 4
+pub const SHUT_RD: i32 = 0
+pub const SHUT_WR: i32 = 1
+pub const SHUT_RDWR: i32 = 2
+pub const MSG_NOSIGNAL: i32 = 0x4000
+
+pub const PROT_NONE: i32 = 0
+pub const PROT_READ: i32 = 1
+pub const PROT_WRITE: i32 = 2
+pub const PROT_EXEC: i32 = 4
+pub const MAP_SHARED: i32 = 1
+pub const MAP_PRIVATE: i32 = 2
+pub const MAP_ANONYMOUS: i32 = 32
+pub const CLOCK_REALTIME: i32 = 0
+pub const CLOCK_MONOTONIC: i32 = 1
+pub const CLOCK_PROCESS_CPUTIME_ID: i32 = 2
+pub const CLOCK_THREAD_CPUTIME_ID: i32 = 3
+pub const CLOCK_MONOTONIC_RAW: i32 = 4
+pub const CLOCK_BOOTTIME: i32 = 7
+
+pub const SIGHUP: i32 = 1
+pub const SIGINT: i32 = 2
+pub const SIGQUIT: i32 = 3
+pub const SIGABRT: i32 = 6
+pub const SIGKILL: i32 = 9
+pub const SIGUSR1: i32 = 10
+pub const SIGSEGV: i32 = 11
+pub const SIGUSR2: i32 = 12
+pub const SIGPIPE: i32 = 13
+pub const SIGALRM: i32 = 14
+pub const SIGTERM: i32 = 15
+pub const SIGCHLD: i32 = 17
+pub const SIGCONT: i32 = 18
+pub const SIGSTOP: i32 = 19
+pub const SIGTSTP: i32 = 20
+pub const SIGWINCH: i32 = 28
+pub const SIG_BLOCK: i32 = 0
+pub const SIG_UNBLOCK: i32 = 1
+pub const SIG_SETMASK: i32 = 2
+pub const SA_SIGINFO: i32 = 4
+pub const SA_RESTART: i32 = 0x10000000
+
+pub const RLIMIT_CPU: i32 = 0
+pub const RLIMIT_FSIZE: i32 = 1
+pub const RLIMIT_DATA: i32 = 2
+pub const RLIMIT_STACK: i32 = 3
+pub const RLIMIT_CORE: i32 = 4
+pub const RLIMIT_RSS: i32 = 5
+pub const RLIMIT_NPROC: i32 = 6
+pub const RLIMIT_NOFILE: i32 = 7
+pub const RLIMIT_MEMLOCK: i32 = 8
+pub const RLIMIT_AS: i32 = 9
+pub const RLIMIT_LOCKS: i32 = 10
+pub const RLIMIT_SIGPENDING: i32 = 11
+pub const RLIMIT_MSGQUEUE: i32 = 12
+pub const RLIMIT_NICE: i32 = 13
+pub const RLIMIT_RTPRIO: i32 = 14
+pub const RLIMIT_RTTIME: i32 = 15
+pub const RLIM_INFINITY: u64 = std.u64.MAX
+
+@repr(C) @derive(Copy)
+pub struct Timespec {
+    pub tv_sec: i64 = 0
+    pub tv_nsec: i64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Rlimit {
+    pub rlim_cur: u64 = 0
+    pub rlim_max: u64 = 0
+}
+
+@repr(C)
+pub struct Stat {
+    pub st_dev: u64 = 0
+    pub st_ino: u64 = 0
+    pub st_nlink: u64 = 0
+    pub st_mode: u32 = 0
+    pub st_uid: u32 = 0
+    pub st_gid: u32 = 0
+    priv pad: i32 = 0
+    pub st_rdev: u64 = 0
+    pub st_size: i64 = 0
+    pub st_blksize: i64 = 0
+    pub st_blocks: i64 = 0
+    pub st_atim: Timespec = Timespec {}
+    pub st_mtim: Timespec = Timespec {}
+    pub st_ctim: Timespec = Timespec {}
+    priv reserved: [i64; 3] = [0; 3]
+}
+
+pub fn Stat.file_type(s: Stat) -> u32 { s.st_mode & S_IFMT }
+
+priv fn empty_stat() -> Stat { Stat {} }
+
+@repr(C)
+pub struct SigSet {
+    priv words: [u64; 16] = [0; 16]
+}
+
+pub fn SigSet.empty() -> SigSet { SigSet {} }
+
+priv fn signal_bit(signum: i32) -> u64 fails { std.os.Errno } {
+    if signum < 1 || signum > 64 { fail std.os.Errno { code: EINVAL } }
+    1u64 << (signum - 1).to_u64()
+}
+
+pub fn SigSet.contains(s: SigSet, signum: i32) -> bool fails { std.os.Errno } {
+    (s.words[0] & signal_bit(signum)?) != 0
+}
+
+pub fn SigSet.add(mut s: SigSet, signum: i32) fails { std.os.Errno } {
+    s.words[0] = s.words[0] | signal_bit(signum)?
+}
+
+pub fn SigSet.remove(mut s: SigSet, signum: i32) fails { std.os.Errno } {
+    let bit = signal_bit(signum)?
+    s.words[0] = s.words[0] & (std.u64.MAX ^ bit)
+}

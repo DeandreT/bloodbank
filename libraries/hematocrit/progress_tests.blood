@@ -1,0 +1,108 @@
+namespace hematocrit
+
+test "zero and one byte encoder budgets preserve counters and a second stream" {
+    let formats: Vec<Format> = [.Raw, .Zlib, .Gzip]
+    let data: Vec<u8> = [0, 17, 4, 0, 255, 1]
+    for f in formats {
+        let e = Encoder.new(f, FAST)?
+        let wire: Vec<u8> = [42]
+        let at: u64 = 0
+        for _ in 0u64..96 {
+            let rest = data.view_of()[at..data.len()]
+            let zero = e.push_bounded(rest, .Finish, 0, mut wire)?
+            assert !zero.progressed() && zero.status == .NeedOutput
+            let step = e.push_bounded(rest, .Finish, 1, mut wire)?
+            assert step.written <= 1
+            at += step.consumed
+            assert e.total_in() == at
+            assert e.total_out() == wire.len() - 1
+            if step.status == .StreamEnd { break }
+            assert step.progressed() && step.status == .NeedOutput
+        }
+        assert at == data.len() && e.pending_output() == 0
+        let d = Decoder.new(f, Limits {})
+        let plain: Vec<u8> = []
+        assert d.push(wire.view_of()[1..wire.len()], mut plain)?.status == .StreamEnd
+        assert plain == data
+        e.reset()?
+        d.reset()
+        assert d.total_in() == 0 && d.total_out() == 0 && d.member_count() == 0
+        assert e.total_in() == 0 && e.total_out() == 0
+        wire.clear()
+        plain.clear()
+        let _ = e.push(b"oak", .Finish, mut wire)?
+        assert d.push(wire, mut plain)?.status == .StreamEnd
+        assert plain == std.bytes.of_str("oak")
+    }
+}
+
+test "large bounded input stops at a block and drains before taking more" {
+    let e = Encoder.new(.Zlib, 0)?
+    let data: Vec<u8> = Vec.filled(70000, 21)
+    let wire: Vec<u8> = []
+    let first = e.push_bounded(data, .Finish, 3, mut wire)?
+    assert first.consumed == 32768 && first.written == 3
+    assert first.status == .NeedOutput && e.pending_output() <= 32778
+    let second = e.push_bounded(data.view_of()[first.consumed..data.len()], .Finish, 1, mut wire)?
+    assert second.consumed == 0 && second.written == 1
+    let at = first.consumed
+    for _ in 0u64..400 {
+        let step = e.push_bounded(data.view_of()[at..data.len()], .Finish, 257, mut wire)?
+        assert step.written <= 257
+        at += step.consumed
+        if step.status == .StreamEnd { break }
+        assert step.status == .NeedOutput && step.progressed()
+    }
+    assert at == data.len()
+    assert std.compress.deflate.inflate_zlib(wire, std.compress.deflate.Options {})? == data
+}
+
+test "partial flush immediately exposes bytes then full flush permits restart" {
+    let levels: Vec<u8> = [0, 1, 6]
+    for level in levels {
+        let e = Encoder.new(.Raw, level)?
+        let d = Decoder.new(.Raw, Limits {})
+        let wire: Vec<u8> = []
+        let plain: Vec<u8> = []
+        // Three nine-bit literals leave seven bits of the empty block
+        // pending, so resuming spans two bytes before the stored length.
+        let text: Vec<u8> = [196, 197, 198]
+        assert e.push(text, .Partial, mut wire)?.status == .Flushed
+        assert d.push(wire, mut plain)?.status == .NeedInput
+        assert plain == text
+        let at = wire.len()
+        let _ = e.push(text, .Full, mut wire)?
+        let restart = wire.len()
+        let _ = d.push(wire.view_of()[at..restart], mut plain)?
+        let _ = e.push(b"after", .Finish, mut wire)?
+        assert d.push(wire.view_of()[restart..wire.len()], mut plain)?.status == .StreamEnd
+        assert std.compress.deflate.inflate_raw(wire, 32)? == plain
+        assert std.compress.deflate.inflate_raw(wire.view_of()[restart..wire.len()], 5)? == std.bytes.of_str("after")
+    }
+}
+
+test "split dictionary request accepts only six header bytes and allows correction" {
+    let e = Encoder.with_dictionary(.Zlib, FAST, b"needle")?
+    let wire: Vec<u8> = []
+    let _ = e.push(b"needle", .Finish, mut wire)?
+    let end = wire.len()
+    wire.push(255)
+    let d = Decoder.new(.Zlib, Limits {})
+    let data: Vec<u8> = []
+    for i in 0u64..5 {
+        let step = d.push_bounded(wire.view_of()[i..i + 1], 1, mut data)?
+        assert step.status == .NeedInput && step.consumed == 1
+    }
+    let request = d.push_bounded(wire.view_of()[5..wire.len()], 6, mut data)?
+    assert request.consumed == 1 && request.status == .NeedDictionary
+    assert d.total_in() == 6 && data.is_empty()
+    assert d.needed_dictionary() == dictionary_id(wire)?
+    let mismatch = try d.set_dictionary(b"pin")
+    assert mismatch.err() == .Some(.DictionaryMismatch)
+    let stalled = d.push_bounded(wire.view_of()[6..wire.len()], 6, mut data)?
+    assert !stalled.progressed() && stalled.status == .NeedDictionary
+    d.set_dictionary(b"needle")?
+    let done = d.push(wire.view_of()[6..wire.len()], mut data)?
+    assert done.status == .StreamEnd && done.consumed == end - 6
+    assert data == std.bytes.of_str("needle")
+}

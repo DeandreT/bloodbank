@@ -1,0 +1,197 @@
+namespace crossmatch.provider
+
+/// The application or test root must explicitly provide this native service.
+pub extern service OpenSsl {
+    priv fn start(kind: u32, mut status: [u8]) -> Option<std.ffi.MutPtr<u8>> = "crossmatch_open"
+    priv fn duplicate(ptr: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "crossmatch_copy"
+    priv fn update(ptr: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "crossmatch_update"
+    priv fn finish(ptr: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "crossmatch_finish"
+    priv fn reset(ptr: std.ffi.MutPtr<u8>) -> i32 = "crossmatch_reset"
+    priv fn close(ptr: std.ffi.MutPtr<u8>) = "crossmatch_close"
+}
+
+@derive(Copy)
+pub enum Error {
+    Unavailable,
+    Initialization,
+    CopyFailed,
+    UpdateFailed,
+    Finalization,
+    ResetFailed,
+}
+
+priv fn start(kind: u32) -> std.ffi.MutPtr<u8> needs { OpenSsl } fails { Error } {
+    let status: [u8; 1] = [0u8; 1]
+    let .Some(ptr) = OpenSsl.start(kind, mut status) else {
+        if status[0] == 1 { fail .Unavailable }
+        fail .Initialization
+    }
+    ptr
+}
+
+priv fn duplicate(ptr: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<u8> needs { OpenSsl } fails { Error } {
+    let .Some(other) = OpenSsl.duplicate(ptr) else { fail .CopyFailed }
+    other
+}
+
+priv fn absorb(ptr: std.ffi.MutPtr<u8>, data: [u8]) needs { OpenSsl } fails { Error } {
+    if OpenSsl.update(ptr, data) != 1 { fail .UpdateFailed }
+}
+
+priv fn restart(ptr: std.ffi.MutPtr<u8>) needs { OpenSsl } fails { Error } {
+    if OpenSsl.reset(ptr) != 1 { fail .ResetFailed }
+}
+
+priv fn finish(ptr: std.ffi.MutPtr<u8>, mut out: [u8]) needs { OpenSsl } fails { Error } {
+    if OpenSsl.finish(ptr, mut out) != 1 { fail .Finalization }
+}
+
+/// SHA-224. Release with close or consume with finalize.
+pub linear struct Sha224 { priv ptr: std.ffi.MutPtr<u8> }
+
+pub fn Sha224.output_size() -> u64 { 28 }
+
+pub fn Sha224.new() -> Sha224 needs { OpenSsl } fails { Error } {
+    Sha224 { ptr: start(1)? }
+}
+
+pub fn Sha224.digest(data: [u8]) -> [u8; 28] needs { OpenSsl } fails { Error } {
+    let h = Sha224.new()?
+    defer h.close()
+    h.update(data)?
+    h.snapshot()?
+}
+
+pub fn Sha224.try_clone(h: Sha224) -> Sha224 needs { OpenSsl } fails { Error } {
+    Sha224 { ptr: duplicate(h.ptr)? }
+}
+
+pub fn Sha224.update(mut h: Sha224, data: [u8]) needs { OpenSsl } fails { Error } {
+    absorb(h.ptr, data)?
+}
+
+pub fn Sha224.reset(mut h: Sha224) needs { OpenSsl } fails { Error } {
+    restart(h.ptr)?
+}
+
+priv fn Sha224.snapshot(mut h: Sha224) -> [u8; 28] needs { OpenSsl } fails { Error } {
+    let out: [u8; 28] = [0u8; 28]
+    finish(h.ptr, mut out)?
+    out
+}
+
+pub fn Sha224.finalize_reset(mut h: Sha224) -> [u8; 28] needs { OpenSsl } fails { Error } {
+    let out = h.snapshot()?
+    h.reset()?
+    out
+}
+
+pub fn Sha224.finalize(move h: Sha224) -> [u8; 28] needs { OpenSsl } fails { Error } {
+    defer h.close()
+    h.snapshot()?
+}
+
+pub fn Sha224.close(move h: Sha224) needs { OpenSsl } {
+    let Sha224 { ptr } = move h
+    OpenSsl.close(ptr)
+}
+
+/// SHA-512/224. The method and its partial block are copied by try_clone.
+pub linear struct Sha512T224 { priv ptr: std.ffi.MutPtr<u8> }
+
+pub fn Sha512T224.output_size() -> u64 { 28 }
+
+pub fn Sha512T224.new() -> Sha512T224 needs { OpenSsl } fails { Error } {
+    Sha512T224 { ptr: start(2)? }
+}
+
+pub fn Sha512T224.digest(data: [u8]) -> [u8; 28] needs { OpenSsl } fails { Error } {
+    let h = Sha512T224.new()?
+    defer h.close()
+    h.update(data)?
+    h.snapshot()?
+}
+
+pub fn Sha512T224.try_clone(h: Sha512T224) -> Sha512T224 needs { OpenSsl } fails { Error } {
+    Sha512T224 { ptr: duplicate(h.ptr)? }
+}
+
+pub fn Sha512T224.update(mut h: Sha512T224, data: [u8]) needs { OpenSsl } fails { Error } {
+    absorb(h.ptr, data)?
+}
+
+pub fn Sha512T224.reset(mut h: Sha512T224) needs { OpenSsl } fails { Error } {
+    restart(h.ptr)?
+}
+
+priv fn Sha512T224.snapshot(mut h: Sha512T224) -> [u8; 28] needs { OpenSsl } fails { Error } {
+    let out: [u8; 28] = [0u8; 28]
+    finish(h.ptr, mut out)?
+    out
+}
+
+pub fn Sha512T224.finalize_reset(mut h: Sha512T224) -> [u8; 28] needs { OpenSsl } fails { Error } {
+    let out = h.snapshot()?
+    h.reset()?
+    out
+}
+
+pub fn Sha512T224.finalize(move h: Sha512T224) -> [u8; 28] needs { OpenSsl } fails { Error } {
+    defer h.close()
+    h.snapshot()?
+}
+
+pub fn Sha512T224.close(move h: Sha512T224) needs { OpenSsl } {
+    let Sha512T224 { ptr } = move h
+    OpenSsl.close(ptr)
+}
+
+/// SHA-512/256. Each new stream owns a separate EVP context.
+pub linear struct Sha512T256 { priv ptr: std.ffi.MutPtr<u8> }
+
+pub fn Sha512T256.output_size() -> u64 { 32 }
+
+pub fn Sha512T256.new() -> Sha512T256 needs { OpenSsl } fails { Error } {
+    Sha512T256 { ptr: start(3)? }
+}
+
+pub fn Sha512T256.digest(data: [u8]) -> [u8; 32] needs { OpenSsl } fails { Error } {
+    let h = Sha512T256.new()?
+    defer h.close()
+    h.update(data)?
+    h.snapshot()?
+}
+
+pub fn Sha512T256.try_clone(h: Sha512T256) -> Sha512T256 needs { OpenSsl } fails { Error } {
+    Sha512T256 { ptr: duplicate(h.ptr)? }
+}
+
+pub fn Sha512T256.update(mut h: Sha512T256, data: [u8]) needs { OpenSsl } fails { Error } {
+    absorb(h.ptr, data)?
+}
+
+pub fn Sha512T256.reset(mut h: Sha512T256) needs { OpenSsl } fails { Error } {
+    restart(h.ptr)?
+}
+
+priv fn Sha512T256.snapshot(mut h: Sha512T256) -> [u8; 32] needs { OpenSsl } fails { Error } {
+    let out: [u8; 32] = [0u8; 32]
+    finish(h.ptr, mut out)?
+    out
+}
+
+pub fn Sha512T256.finalize_reset(mut h: Sha512T256) -> [u8; 32] needs { OpenSsl } fails { Error } {
+    let out = h.snapshot()?
+    h.reset()?
+    out
+}
+
+pub fn Sha512T256.finalize(move h: Sha512T256) -> [u8; 32] needs { OpenSsl } fails { Error } {
+    defer h.close()
+    h.snapshot()?
+}
+
+pub fn Sha512T256.close(move h: Sha512T256) needs { OpenSsl } {
+    let Sha512T256 { ptr } = move h
+    OpenSsl.close(ptr)
+}

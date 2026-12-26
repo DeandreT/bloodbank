@@ -1,0 +1,186 @@
+namespace ligature
+
+priv fn item(mut r: Reader) -> Event fails { Error } {
+    let step = r.next()?
+    match move step {
+        .Item { event } => event
+        .NeedMore | .Eof => fail Error { at: r.offset(), fault: .Incomplete }
+    }
+}
+
+priv fn fault_of(s: str, opts: Options = Options {}) -> Error {
+    let _ = deserialize(s, opts) catch { e => return e }
+    Error { at: std.u64.MAX, fault: .InvalidEvent }
+}
+
+test "empty events and synthetic ends retain names and offsets" {
+    let a = Reader.from_str("<pin/>")?
+    assert item(mut a)?.kind == Kind.Empty
+    assert a.next()? is .Eof
+    let b = Reader.from_str("<pin/>", Options { expand_empty: true })?
+    assert item(mut b)?.kind == Kind.Start
+    assert b.depth() == 1
+    let end = item(mut b)?
+    assert end.kind == Kind.End && end.name.qualified == "pin"
+    assert end.raw.is_empty() && end.start == 6 && end.end == 6
+    assert b.depth() == 0
+    assert b.next()? is .Eof
+}
+
+test "aliases resolve after all declarations and attributes ignore the default" {
+    let r = Reader.from_str("<a:x b:id='7' id=\"8\" xmlns='d' xmlns:a='u' xmlns:b='u'><y/></a:x>")?
+    let first = item(mut r)?
+    assert first.name.uri == "u" && first.name.local == "x"
+    let .Some(id) = first.attribute_ns("u", "id") else { assert false; return }
+    assert id.name.prefix == "b" && id.value == "7" && id.quote == '\''
+    assert id.start == 5 && id.value_start == 11 && id.end == 13
+    assert first.attribute_ns("", "id").is_some()
+    assert first.attribute_ns("d", "id").is_none()
+    assert item(mut r)?.name.uri == "d"
+    assert item(mut r)?.name.uri == "u"
+    assert r.next()? is .Eof
+}
+
+test "nested declarations shadow only their own scope" {
+    let r = Reader.from_str("<r xmlns='d' xmlns:p='v'><p:x xmlns:p='w'/><p:x/><x xmlns=''/><x/></r>")?
+    for uri in ["d", "w", "v", "", "d", "d"] { assert item(mut r)?.name.uri == uri }
+    assert r.next()? is .Eof
+}
+
+test "subtree skipping resumes across input and restores the parent scope" {
+    let r = Reader.new()
+    r.push("<r xmlns:p='a'><p:x xmlns:p='b'><p:x>")?
+    let _ = item(mut r)?
+    let parent = r.depth()
+    let _ = item(mut r)?
+    assert r.resolve("p")? == "b"
+    assert !r.skip_to_depth(parent)?
+    r.push("</p:x></p:x><p:z/></r>")?
+    r.finish()
+    assert r.skip_to_depth(parent)?
+    assert r.resolve("p")? == "a"
+    assert item(mut r)?.name.local == "z"
+    assert r.skip_to_depth(0)?
+    assert r.next()? is .Eof
+}
+
+test "namespace constraints reject illegal bindings and duplicate expanded names" {
+    for s in ["<x:y/>", "<x a:t='1'/>", "<x xmlns:p=''/>", "<x xmlns:xml='wrong'/>",
+        "<x xmlns:xmlns='u'/>", "<x xmlns='http://www.w3.org/XML/1998/namespace'/>",
+        "<x xmlns:q='http://www.w3.org/2000/xmlns/'/>", "<:x/>", "<a:3 xmlns:a='u'/>", "<a:b:c/>"] {
+        assert fault_of(s).fault == Fault.Namespace
+    }
+    assert fault_of("<x xmlns:p='u' xmlns:q='u' p:k='1' q:k='2'/>").fault == Fault.Duplicate
+    assert (try deserialize("<x a='1' a='2'/>")).is_err()
+    let d = deserialize("<x xml:lang='fr'/>")?
+    let .Some(x) = d.event(0) else { assert false; return }
+    assert x.attributes[0].name.uri == "http://www.w3.org/XML/1998/namespace"
+}
+
+test "every byte split yields the same owned events including BOM and Unicode" {
+    let s = "\u{feff}<?xml version='1.0'?><α t='a&amp;b'>雪&#x1f307;<!-- hi --><?sky blue?><![CDATA[<&]]><c/></α>\n"
+    let bytes = std.bytes.of_str(s)
+    let d = deserialize(s)?
+    for split in 0..=bytes.len() {
+        let r = Reader.new()
+        r.push(bytes.view_of()[0..split])?
+        let n: u64 = 0
+        while r.next()? is .Item { event } {
+            assert d.event(n) == .Some(event)
+            n += 1
+        }
+        r.push(bytes.view_of()[split..bytes.len()])?
+        r.finish()
+        while r.next()? is .Item { event } {
+            assert d.event(n) == .Some(event)
+            n += 1
+        }
+        assert n == d.len() && r.offset() == s.len()
+        assert r.next()? is .Eof
+    }
+}
+
+test "single byte chunks compact the buffer without shifting error offsets" {
+    let s = "<a><b>🎨&amp;</b></c>"
+    let bytes = std.bytes.of_str(s)
+    let r = Reader.new(Options { buffer_bytes: 12 })
+    for i in 0..bytes.len() {
+        r.push(bytes.view_of()[i..i + 1])?
+        if i + 1 == bytes.len() { break }
+        while r.next()? is .Item { .. } {}
+    }
+    r.finish()
+    let result = try r.next()
+    let .Err(e) = result else { assert false; return }
+    assert e.fault == Fault.MismatchedEnd && e.at == 19
+    assert (try r.next()).is_err()
+}
+
+test "malformed and incomplete UTF-8 never becomes replacement text" {
+    for bad in [0x80u8, 0xc0u8, 0xffu8] {
+        let r = Reader.new()
+        r.push("<a>")?
+        assert item(mut r)?.kind == Kind.Start
+        let chunk: Vec<u8> = [bad]
+        r.push(chunk)?
+        r.finish()
+        let .Err(e) = try r.next() else { assert false; return }
+        assert e.at == 3
+        assert e.fault == Fault.Syntax { reason: .InvalidUtf8 }
+    }
+    let r = Reader.new()
+    let partial: Vec<u8> = [0xe2, 0x82]
+    r.push(partial)?
+    assert r.next()? is .NeedMore
+    r.finish()
+    assert (try r.next()).is_err()
+}
+
+test "document grammar and terminal faults" {
+    assert fault_of("").fault == Fault.MissingRoot
+    assert fault_of(" <!--ok--> ").fault == Fault.MissingRoot
+    assert fault_of("<x/><y/>") == Error { at: 4, fault: .ExtraRoot }
+    assert fault_of(" \nwrong<x/>") == Error { at: 2, fault: .OutsideRoot }
+    assert fault_of("<x/>  &#32;").fault == Fault.OutsideRoot
+    assert fault_of("<![CDATA[]]><a/>").fault == Fault.OutsideRoot
+    assert fault_of("<x><y></x>") == Error { at: 6, fault: .MismatchedEnd }
+    assert fault_of("</x>").fault == Fault.MismatchedEnd
+    assert fault_of("<x>") == Error { at: 3, fault: .Unclosed }
+    assert fault_of("<x><!--") == Error { at: 3, fault: .Incomplete }
+    assert fault_of("<!DOCTYPE a SYSTEM 'urn:blocked'><a/>").fault == Fault.Doctype
+    assert fault_of("<!DOCTYPE a [<!ENTITY s 'word'>]><a>&s;</a>").fault == Fault.Doctype
+    for bad in ["<a><!--a--b--></a>", "<x a=word/>", "<x a='<'/>", "<a>]]></a>", "<a>\u{0}</a>"] {
+        assert (try deserialize(bad)).is_err()
+    }
+}
+
+test "declaration order versions and UTF-8 encoding policy" {
+    let r = Reader.from_str("<?xml version = '1.1' encoding='uTf-8' standalone='no'?><x/>")?
+    let event = item(mut r)?
+    assert event.kind == Kind.Declaration
+    let .Some(d) = event.declaration else { assert false; return }
+    assert d.version == "1.1" && d.standalone == .Some(false)
+    assert d.encoding == .Some("uTf-8")
+    assert fault_of("<?xml version='1.0' encoding='utf-16'?><x/>").fault == Fault.Encoding
+    for bad in [" <?xml version='1.0'?><x/>", "<?XML version='1.0'?><x/>", "<?xml?><x/>",
+        "<?xml version='2.0'?><x/>", "<?xml standalone='yes'?><x/>", "<x><?xml version='1.0'?></x>",
+        "<?xml version='1.0' standalone='no' encoding='UTF-8'?><x/>", "<?xml version='1.0'version='1.0'?><x/>"] {
+        assert fault_of(bad).fault == Fault.Declaration
+    }
+}
+
+test "configured limits reject excess and a full buffer permits retry" {
+    let r = Reader.new(Options { buffer_bytes: 4 })
+    assert (try r.push("<ab/>")).is_err()
+    r.push("<a/>")?
+    assert item(mut r)?.kind == Kind.Empty
+    r.finish()
+    assert r.next()? is .Eof
+    assert (try r.push("")).is_err()
+    assert fault_of("<ab/>", Options { name_bytes: 1 }).fault == Fault.Limit
+    assert fault_of("<a xmlns='xx'/>", Options { uri_bytes: 1 }).fault == Fault.Limit
+    assert fault_of("<a><b/></a>", Options { depth: 1 }).fault == Fault.Limit
+    assert fault_of("<x a='1' b='2'/>", Options { attributes: 1 }).fault == Fault.Limit
+    assert fault_of("<long/>", Options { token_bytes: 4 }).fault == Fault.Limit
+    assert deserialize("<x/>", Options { token_bytes: 4, depth: 1 })?.len() == 1
+}

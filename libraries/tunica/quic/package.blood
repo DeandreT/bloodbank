@@ -1,0 +1,16 @@
+Package {
+    name: "tunica.quic"
+    toolchain: "0.0.23"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "tq_create", "tq_destroy", "tq_input", "tq_expiry", "tq_tick",
+            "tq_status", "tq_open", "tq_write", "tq_event"
+        ]
+        linux: Link {
+            c_sources: ["transport.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["ngtcp2_crypto_ossl", "ngtcp2", "ssl", "crypto"]
+        }
+    }
+}

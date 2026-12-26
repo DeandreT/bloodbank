@@ -1,0 +1,107 @@
+namespace carmine
+
+@derive(Copy, Eq)
+pub enum WindowId { Parent, Child }
+
+/// Standard secondary window. The runner owns the actual window and scene.
+pub struct Child {
+    pub title: str = ""
+    pub window: ui.WindowInfo = ui.WindowInfo {}
+    priv active: bool = false
+    priv visible: bool = false
+    priv closing: bool = false
+}
+
+pub fn Child.new() -> Child { Child {} }
+
+/// Reuse a hidden window, preserving its current size. Return false for invalid geometry.
+pub fn Child.show(mut c: Child, title: str, width: f32, height: f32) -> bool {
+    if !valid_dimension(width) || !valid_dimension(height) { return false }
+    if !c.active { c.window = ui.WindowInfo { w: width, h: height } }
+    c.title = title.clone()
+    c.active = true
+    c.visible = true
+    c.closing = false
+    true
+}
+
+pub fn Child.is_open(c: Child) -> bool { c.active }
+pub fn Child.is_visible(c: Child) -> bool { c.visible }
+pub fn Child.hide(mut c: Child) { c.visible = false }
+priv fn begin_child_close(mut c: Child) { c.closing = true }
+pub fn Child.close_requested(c: Child) -> bool { c.closing }
+pub fn Child.cancel_close(mut c: Child) { c.closing = false }
+
+/// Omitting the child on the next shell pass releases its native resources.
+pub fn Child.dispose(mut c: Child) {
+    c.active = false
+    c.visible = false
+    c.closing = false
+    c.window = ui.WindowInfo {}
+}
+
+priv fn child_spec(f: Frame) -> ui.app.WindowSpec {
+    let spec = f.options.viewport
+    spec.kind = .Standard {
+        initial_size: ui.app.Size.new(f.child.window.w, f.child.window.h)
+        visible: f.child.is_visible()
+        close: .Ask
+    }
+    spec
+}
+
+/// Embed a parent and optional child with distinct scenes and a shared application model.
+/// Widget messages use the application's M. Use separate variants for window-specific actions.
+pub fn next_pair<S: App<M> + std.Storable, M: std.Clone + std.Storable>(
+    mut runner: ui.app.Runner<WindowId, Event<M>>, mut h: Host<S, M>,
+    draw_child: fn(S, Frame, mut ui.View<Event<M>>) -> (),
+) -> bool needs { ui.WindowHost } fails { Error } {
+    if h.frame.options.platform == .Web { fail .WrongPlatform }
+    if h.frame.is_closed() { return false }
+    let saves = h.frame.saves
+    if h.tick(ui.WindowHost.now_ns()) { runner.invalidate_all() }
+    if h.frame.is_closed() { return false }
+    if !runner.is_open(.Parent) || runner.is_open(.Child) != h.frame.child.is_open() || saves != h.frame.saves {
+        runner.wake_now()
+    }
+    let live = runner.next(
+        mut h,
+        { host, mut shell =>
+            shell.window_with(.Parent, host.frame.options.title, host.frame.options.viewport)
+            shell.on_close(.Close)
+            shell.on_change { info => Event<M>.Window(info) }
+            if host.frame.child.is_open() {
+                shell.window_with(.Child, host.frame.child.title, child_spec(host.frame))
+                shell.on_close(.ChildClose)
+                shell.on_change { info => Event<M>.ChildWindow(info) }
+            }
+            if host.frame.deadline() is .Some(at) {
+                shell.at("carmine", at, .Wake)
+            }
+        },
+        { id, host, mut v =>
+            match id {
+                .Parent => host.paint(mut v)
+                .Child => {
+                    if host.frame.child.is_open() && !host.frame.is_closed() {
+                        draw_child(host.state, host.frame, mut v)
+                    }
+                }
+            }
+        },
+        { mut host, move event, mut cmds =>
+            let _ = host.dispatch(ui.WindowHost.now_ns(), event)
+            if host.frame.is_closed() { cmds.quit() }
+        },
+    )
+    if runner.has_open_error(.Parent) {
+        h.finish()
+        fail .OpenWindow
+    }
+    if !live { h.finish() }
+    if runner.has_open_error(.Child) && !h.frame.is_closed() {
+        h.frame.child.dispose()
+        fail .OpenChild
+    }
+    live && !h.frame.is_closed()
+}

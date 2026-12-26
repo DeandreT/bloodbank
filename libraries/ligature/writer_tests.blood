@@ -1,0 +1,130 @@
+namespace ligature
+
+test "references split by spelling and resolve exactly once" {
+    let r = Reader.from_str("<x> A&amp;&lt;&#65;&#x1F307;&amp;lt; </x>")?
+    let _ = item(mut r)?
+    assert item(mut r)?.value == " A"
+    let amp = item(mut r)?
+    assert amp.kind == Kind.Reference && amp.start == 5 && amp.end == 10
+    assert amp.raw == "&amp;" && amp.value == "&"
+    assert r.offset() == 10
+    for expected in ["<", "A", "🌇", "&", "lt; "] {
+        assert item(mut r)?.value == expected
+    }
+    assert item(mut r)?.kind == Kind.End
+    assert r.next()? is .Eof
+    assert unescape("&amp;lt; &apos;&quot;&gt;")? == "&lt; '\">"
+}
+
+test "unresolved and illegal references fail at the ampersand" {
+    for code in ["&", "&;", "&bogus;", "&amp", "&&amp;", "&#;", "&#x;", "&#0;", "&#1;",
+        "&#xD800;", "&#xFFFF;", "&#x110000;", "&#99999999999999999999999999999999;"] {
+        assert (try unescape(code)).is_err()
+        assert fault_of("<x>雪$code</x>") == Error { at: 6, fault: .Reference }
+        assert fault_of("<x a='雪$code'/>") == Error { at: 9, fault: .Reference }
+    }
+}
+
+test "coalescing and trimming preserve precise selected spans" {
+    let r = Reader.from_str("<x>  A&amp;B \t<!--a-->  </x>",
+        Options { split_references: false, trim_start: true, trim_end: true })?
+    let _ = item(mut r)?
+    let t = item(mut r)?
+    assert t.start == 5 && t.end == 12 && t.raw == "A&amp;B"
+    assert t.kind == Kind.Text && t.value == "A&B"
+    assert item(mut r)?.kind == Kind.Comment
+    assert item(mut r)?.kind == Kind.End
+    assert r.next()? is .Eof
+}
+
+test "mixed content and repeated children retain their lexical structure" {
+    let s = " \n<!--top--><r a = 'x&amp;y'>a<k/>b<k>c<![CDATA[<d>]]></k>&lt;<?n ok?></r>\t"
+    let d = deserialize(s)?
+    assert serialize(d)? == s
+    let root = d.root()
+    assert root == 2
+    assert d.text(root)? == "abc<d><"
+    assert d.inner_xml(root)? == "a<k/>b<k>c<![CDATA[<d>]]></k>&lt;<?n ok?>"
+    let kids = d.children(root)?
+    assert kids.len() == 2
+    assert d.text(kids[0])?.is_empty()
+    assert d.inner_xml(kids[1])? == "c<![CDATA[<d>]]>"
+    assert (try d.children(0)).is_err()
+    assert (try d.text(d.len())).is_err()
+    let expanded = deserialize(s, Options { expand_empty: true })?
+    assert serialize(expanded)? == s
+    assert expanded.len() == d.len() + 1
+}
+
+test "writer escapes values and drains independently of validation" {
+    let value = "<rain & snow> '\" \t\r\n雪"
+    let w = Writer.new()
+    w.declaration(Declaration { version: "1.0", encoding: .Some("UTF-8"), standalone: .Some(true) })?
+    w.start("report", [Field { name: "caption", value: value.clone() }])?
+    let s = w.drain()
+    assert s.contains("&quot;") && s.contains("&apos;")
+    assert s.contains("&lt;rain &amp; snow&gt;")
+    w.text(value)?
+    w.reference("&#x21;")?
+    w.end("report")?
+    s.push(Writer.finish(move w)?)
+    let d = deserialize(s)?
+    assert d.text(d.root())? == "$value!"
+    let .Some(e) = d.event(d.root()) else { assert false; return }
+    assert e.attributes[0].value == value
+    assert serialize(d)? == s
+    assert unescape(escape(value)?)? == value
+    assert unescape(escape_attribute(value)?)? == value
+}
+
+test "writer safely splits CDATA terminators and supports instructions" {
+    let w = Writer.new()
+    w.instruction("display", "mode='night'")?
+    w.start("r")?
+    w.comment("a")?
+    w.cdata("]]>a]]>")?
+    w.empty("point")?
+    w.end("r")?
+    let s = Writer.finish(move w)?
+    assert s.starts_with("<?display mode='night'?><r><!--a-->")
+    let d = deserialize(s)?
+    assert d.text(d.root())? == "]]>a]]>"
+    assert d.children(d.root())?.len() == 1
+}
+
+test "explicit indentation and a leading signature survive replay" {
+    let w = Writer.new()
+    w.bom()?
+    w.start("r")?
+    w.indent(1)?
+    w.empty("x")?
+    w.indent(0)?
+    w.end("r")?
+    let s = Writer.finish(move w)?
+    assert s == "\u{feff}<r>\n  <x/>\n</r>"
+    assert serialize(deserialize(s)?)? == s
+}
+
+test "writer rejects structural injection and incomplete output" {
+    for name in ["", "a b='c'", "a/><b", "?x?", "!--ignored--", "a/"] {
+        let w = Writer.new()
+        assert (try w.start(name)).is_err()
+    }
+    let w = Writer.new()
+    assert (try w.instruction("x", "?> <y/>")).is_err()
+    assert (try w.comment("x--y")).is_err()
+    assert (try w.comment("tail-")).is_err()
+    assert (try w.text("outside")).is_err()
+    assert (try w.start("a", [Field { name: "x='1' y", value: "" }])).is_err()
+    w.start("a")?
+    assert (try w.text("\u{1}")).is_err()
+    assert (try w.reference("&amp;&lt;")).is_err()
+    assert (try w.end("b")).is_err()
+    assert (try Writer.finish(move w)).is_err()
+    let open = Writer.new()
+    open.start("a")?
+    assert (try Writer.finish(move open)).is_err()
+    let twice = Writer.new()
+    twice.empty("one")?
+    assert (try twice.empty("two")).is_err()
+}

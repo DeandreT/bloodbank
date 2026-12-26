@@ -1,0 +1,135 @@
+namespace graft
+
+priv fn indexed(i: u64) -> Result<u64, Error> { .Ok(i + 10) }
+
+priv fn reject_first(i: u64) -> Result<u64, Error> {
+    if i == 0 { return .Err(.Rejected(i)) }
+    .Ok(i)
+}
+
+priv fn reject_all(i: u64) -> Result<u64, Error> { .Err(.Rejected(i)) }
+
+priv struct Mailbox { priv messages: Vec<u64> }
+
+impl Runnable<u64> for Mailbox {
+    fn resume(mut job: Self, wake: Registration) -> Turn<u64> fails { Error } {
+        if job.messages.is_empty() {
+            job.messages.push(17)
+            return .Idle
+        }
+        .Item(job.messages[0])
+    }
+}
+
+priv fn wake_later(r: Registration, mut q: WakeQueue<Mailbox, u64>)
+    -> Turn<u64> needs { std.tasks.Tasks } fails { Error } {
+    let producer = r.sender()
+    scope {
+        let sender = fork { producer.wake() }
+        let result = try q.wait(100_000_000)
+        let sent = std.tasks.Task.join_ok(move sender)
+        if !sent { fail .Closed }
+        result?
+    }
+}
+
+test "a producer wakes the parked driver without another idle pull" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let q: WakeQueue<Mailbox, u64> = WakeQueue.new(1)?
+        defer WakeQueue.close(move q)
+        let offered = q.offer(Mailbox { messages: [] })
+        match move offered {
+            .Err(_) => { assert false },
+            .Ok(r) => {
+                defer Registration.close(move r)
+                assert q.poll()? is .Idle
+                assert wake_later(r, mut q)? == .Item(17)
+                assert q.polls() == 2
+                assert q.poll()? is .End
+            },
+        }
+    }
+}
+
+priv fn submit_mail(mut q: OrderedWake<Mailbox, u64>) -> Registration fails { Error } {
+    let offered = q.offer(Mailbox { messages: [] })
+    match move offered {
+        .Ok(r) => r,
+        .Err(_) => fail .Closed,
+    }
+}
+
+test "a scoped producer cancels the parked head and releases a held success" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let q: OrderedWake<Mailbox, u64> = OrderedWake.new(2)?
+        defer OrderedWake.close(move q)
+        let a = submit_mail(mut q)?
+        defer Registration.close(move a)
+        let b = submit_mail(mut q)?
+        defer Registration.close(move b)
+        assert q.poll()? is .Yield
+        assert q.poll()? is .Idle
+        assert b.wake()
+        assert q.poll()? is .Idle
+        assert q.len() == 2
+        let producer = a.sender()
+        scope {
+            let sender = fork { producer.abort() }
+            let outcome = try q.wait(100_000_000)
+            let sent = std.tasks.Task.join_ok(move sender)
+            assert sent
+            assert outcome == .Err(.Aborted)
+        }
+        assert q.len() == 1
+        assert !a.wake()
+        assert q.poll()? == .Item(17)
+        assert q.polls() == 3
+        assert q.poll()? is .End
+    }
+}
+
+test "scoped joins keep input order and support empty batches" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let pair = join<u64, bool>({ => 21 }, { => true })
+        assert pair.0 == 21
+        assert pair.1
+        let outcomes = join<Result<u64, Error>, Result<bool, Error>>(
+            { => reject_all(7) },
+            { => Result<bool, Error>.Err(.Closed) }
+        )
+        assert outcomes.0 == .Err(.Rejected(7))
+        assert outcomes.1 == .Err(.Closed)
+        assert try_join(5, 2, indexed)? == [10, 11, 12, 13, 14]
+        assert try_join(0, 1, indexed)?.is_empty()
+        let invalid = try try_join(1, 0, indexed)
+        assert invalid == .Err(.InvalidLimit)
+    }
+}
+
+test "task errors cancel a join but allow a later success in a race" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let rejected = try try_join(3, 1, reject_first)
+        assert rejected == .Err(.Rejected(0))
+        assert first_success(3, 1, reject_first)? == 1
+        let failed = try first_success(3, 2, reject_all)
+        assert failed == .Err(.Rejected(0))
+        let empty = try first_success(0, 1, indexed)
+        assert empty == .Err(.MissingValue)
+    }
+}
+
+test "a notification before wait remains observable after producer exit" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let signal = Signal.new()
+        assert !signal.wait(0)
+        scope {
+            let producer: std.tasks.Task<(), std.tasks.NoError> = fork {
+                signal.wake()
+                signal.wake()
+            }
+            std.tasks.Task.join_ok(move producer)
+        }
+        assert signal.is_ready()
+        assert signal.wait(0)
+    }
+}

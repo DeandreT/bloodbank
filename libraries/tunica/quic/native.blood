@@ -1,0 +1,71 @@
+namespace tunica.quic
+
+@derive(Copy)
+@repr(C)
+priv struct Output {
+    kind: u64 = 0
+    id: u64 = 0
+    offset: u64 = 0
+    size: u64 = 0
+}
+
+/// Native calls are synchronous. No borrowed input survives a call.
+pub extern service Native {
+    priv fn create(mode: u32, name: [u8], root: [u8], cert: [u8], key: [u8],
+        protocol: [u8], initial: [u8], now: u64, deadline: u64, datagrams: u32,
+        receive_window: u64, mut error: i32) -> Option<std.ffi.MutPtr<u8>> = "tq_create"
+    priv fn destroy(handle: std.ffi.MutPtr<u8>) = "tq_destroy"
+    priv fn input(handle: std.ffi.MutPtr<u8>, packet: [u8], now: u64) -> i32 = "tq_input"
+    priv fn expiry(handle: std.ffi.MutPtr<u8>) -> u64 = "tq_expiry"
+    priv fn tick(handle: std.ffi.MutPtr<u8>, now: u64) -> i32 = "tq_tick"
+    priv fn status(handle: std.ffi.MutPtr<u8>) -> i32 = "tq_status"
+    priv fn open(handle: std.ffi.MutPtr<u8>, uni: u32, mut id: i64) -> i32 = "tq_open"
+    priv fn write(handle: std.ffi.MutPtr<u8>, kind: u32, id: i64, data: [u8],
+        now: u64, mut packet: [u8], mut info: Output) -> i32 = "tq_write"
+    priv fn event(handle: std.ffi.MutPtr<u8>, mut bytes: [u8], mut info: Output) -> i32 = "tq_event"
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    Configuration
+    Credential
+    Peer
+    Protocol
+    Tls
+    Transport
+    Handshaking
+    Limit
+    Timeout
+    ClockReversed
+    Closed
+    Blocked
+    Stream
+    Unsupported
+    Provider
+    StorageExhausted
+    RetryRequired
+}
+
+priv fn failure(code: i32) -> Error {
+    if code == -1 { return .Configuration }
+    if code == -2 { return .Credential }
+    if code == -3 { return .Peer }
+    if code == -4 { return .Protocol }
+    if code == -5 { return .Tls }
+    if code == -6 { return .Transport }
+    if code == -7 { return .Handshaking }
+    if code == -8 { return .Limit }
+    if code == -9 { return .Timeout }
+    if code == -10 { return .ClockReversed }
+    if code == -11 { return .Closed }
+    if code == -12 { return .Blocked }
+    if code == -13 { return .Stream }
+    if code == -14 { return .Unsupported }
+    if code == -16 { return .StorageExhausted }
+    if code == -17 { return .RetryRequired }
+    .Provider
+}
+
+priv fn check(code: i32) fails { Error } {
+    if code < 0 { fail failure(code) }
+}

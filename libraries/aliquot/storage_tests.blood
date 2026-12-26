@@ -1,0 +1,141 @@
+namespace aliquot
+
+priv fn retained_label() -> Frozen fails { Error } {
+    let frame = Buffer.copy_from("~opala!")
+    let packet = frame.freeze()
+    packet.slice(1, 6)?
+}
+
+test "retained slice owns content after the frame leaves scope" {
+    let label = retained_label()?
+    assert std.bytes.eq(label.view_of(), "opala")
+    assert std.bytes.eq(label.view_range(1, 4)?, "pal")
+    assert (try label.slice(2, 1)).is_err()
+    assert (try label.slice(0, std.u64.MAX)).is_err()
+    assert label.slice(5, 5)?.is_empty()
+}
+
+test "frozen splits include both endpoints and respect consumed prefixes" {
+    for i in 0..=4 {
+        let f = Frozen.copy_from("_reed")
+        f.advance(1)?
+        let prefix = f.split_to(i)?
+        let src = b"reed"
+        assert std.bytes.eq(prefix.view_of(), src[..i])
+        assert std.bytes.eq(f.view_of(), src[i..])
+        let suffix = f.split_off(f.len())?
+        assert suffix.is_empty()
+        let all = f.split_off(0)?
+        assert f.is_empty()
+        assert std.bytes.eq(all.view_of(), src[i..])
+    }
+}
+
+test "thaw isolates mutations and never reveals a consumed prefix" {
+    let f = Frozen.copy_from("0birch")
+    f.advance(1)?
+    f.truncate(std.u64.MAX)
+    let snapshot = f.slice(0, f.len())?
+    let b = f.thaw()
+    let edit = b.slice_mut(0, 2)?
+    edit[0] = 'p'
+    edit[1] = 'e'
+    assert std.bytes.eq(snapshot.view_of(), "birch")
+    assert std.bytes.eq(b.view_of(), "perch")
+    b.truncate(3)
+    let result = b.freeze()
+    let data = result.into_vec()
+    assert std.bytes.eq(data, "per")
+}
+
+test "mutable split and reunion preserve order for every cut" {
+    for cut in 0..=4 {
+        let b = Buffer.copy_from("tide")
+        let front = b.split_to(cut)?
+        assert front.len() == cut
+        front.unsplit(mut b)?
+        assert b.is_empty()
+        assert std.bytes.eq(front.view_of(), "tide")
+        let rest = front.split_off(cut)?
+        front.unsplit(mut rest)?
+        let all = front.split()
+        assert front.is_empty()
+        assert std.bytes.eq(all.view_of(), "tide")
+    }
+}
+
+test "failed split, advance and reunion preserve both owners" {
+    let b = Buffer.copy_from("rs")
+    let tail = Buffer.copy_from("pq")
+    b.limit(1)
+    assert (try b.unsplit(mut tail)).is_err()
+    assert (try b.split_to(3)).is_err()
+    assert (try b.split_off(std.u64.MAX)).is_err()
+    assert (try b.advance(std.u64.MAX)).is_err()
+    assert (try b.extend_from_within(1, 3)).is_err()
+    assert std.bytes.eq(b.view_of(), "rs")
+    assert std.bytes.eq(tail.view_of(), "pq")
+    assert b.remaining_mut() == 1
+}
+
+test "reclaim consumed capacity and grow from a relative range" {
+    let b = Buffer.with_capacity(8)
+    b.put_slice("abcdefgh")?
+    let cap = b.capacity()
+    b.advance(5)?
+    assert !b.try_reclaim(std.u64.MAX)
+    assert b.try_reclaim(cap - 3)
+    assert b.capacity() == cap
+    b.extend_from_within(0, 3)?
+    assert std.bytes.eq(b.view_of(), "fghfgh")
+    b.resize(8, '!')?
+    assert std.bytes.eq(b.view_of(), "fghfgh!!")
+    b.resize(2, 0)?
+    assert std.bytes.eq(b.view_of(), "fg")
+    b.clear()
+    assert b.is_empty()
+    assert (try b.reserve(std.u64.MAX)).is_err()
+}
+
+test "split in spare capacity creates an empty initialized region" {
+    let b = Buffer.zeroed(2)
+    b.reserve(12)?
+    let cap = b.capacity()
+    let tail = b.split_off(6)?
+    assert tail.is_empty()
+    assert tail.capacity() >= cap - 6
+    assert b.len() == 2
+    assert b.view_of()[1] == 0
+}
+
+test "only initialized committed output reduces the budget" {
+    let b = Buffer.new()
+    b.limit(4)
+    let used = b.write_spare(4, { mut dst =>
+        dst[1] = 99
+        2
+    })?
+    assert used == 2
+    assert b.view_of()[0] == 0
+    assert b.view_of()[1] == 99
+    assert b.remaining_mut() == 2
+    let result = try b.write_spare(2, { mut dst => dst.len() + 1 })
+    assert result.is_err()
+    assert b.len() == 2
+    assert b.remaining_mut() == 2
+}
+
+test "chained writes preflight both destinations" {
+    let left = Buffer.new()
+    let right = Buffer.new()
+    left.limit(2)
+    right.limit(3)
+    assert (try put_chain(mut left, mut right, "silver")).is_err()
+    assert left.is_empty()
+    assert right.is_empty()
+    put_chain(mut left, mut right, "amber")?
+    assert std.bytes.eq(left.view_of(), "am")
+    assert std.bytes.eq(right.view_of(), "ber")
+    assert (try left.put_u8(1)).is_err()
+    right.put_bytes(0, 0)?
+}

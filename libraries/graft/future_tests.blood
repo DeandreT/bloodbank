@@ -1,0 +1,160 @@
+namespace graft
+
+// Each delay owns its remaining pending polls.
+priv struct Delay {
+    priv wait: u64,
+    priv value: u64,
+}
+
+impl Source<u64> for Delay {
+    fn pull(mut d: Self) -> Poll<u64> fails { Error } {
+        if d.wait > 0 {
+            d.wait -= 1
+            return .Pending
+        }
+        if d.value == 0 { fail .Rejected(0) }
+        .Item(d.value)
+    }
+}
+
+priv fn delayed(value: u64, wait: u64) -> Future<Delay, u64> {
+    lazy(Delay { value, wait })
+}
+
+@derive(Copy)
+priv struct Later {}
+
+impl Continuation<u64, Delay, u64> for Later {
+    fn start(c: Self, move value: u64) -> Future<Delay, u64> {
+        delayed(value + 1, 1)
+    }
+}
+
+// The admission cursor must advance once per job.
+priv struct Schedule { priv index: u64 }
+
+impl Source<Future<Delay, u64>> for Schedule {
+    fn pull(mut s: Self) -> Poll<Future<Delay, u64>> fails { Error } {
+        s.index += 1
+        if s.index == 1 { return .Pending }
+        if s.index == 2 { return .Item(delayed(1, 1)) }
+        if s.index == 3 { return .Item(delayed(2, 1)) }
+        if s.index == 4 { return .Item(delayed(3, 0)) }
+        .End
+    }
+}
+
+priv fn two_jobs(order: Order) -> Window<Delay, u64> fails { Error } {
+    let w: Window<Delay, u64> = Window.new(2, order)?
+    let _ = w.offer(delayed(10, 1))
+    let _ = w.offer(delayed(20, 0))
+    w
+}
+
+test "reverse completion retains input order and occupies both slots" {
+    let w = two_jobs(.Input)?
+    assert w.poll()? is .Pending
+    assert w.len() == 2
+    assert w.offer(delayed(30, 0)).is_some()
+    assert w.poll()? == .Item(10)
+    assert w.poll()? == .Item(20)
+    assert w.poll()? is .End
+    assert w.offer(delayed(40, 0)).is_none()
+    assert w.poll()? == .Item(40)
+}
+
+test "completion order releases the second job first" {
+    let w = two_jobs(.Completion)?
+    assert w.poll()? == .Item(20)
+    assert w.len() == 1
+    assert w.poll()? == .Item(10)
+    assert w.poll()? is .End
+}
+
+test "buffer bounds exclude an immediately ready third task" {
+    let jobs: Vec<Future<Delay, u64>> = [delayed(1, 1), delayed(2, 1), delayed(3, 0)]
+    let s = buffered_jobs(move jobs, 2, .Completion)?
+    assert s.poll()? is .Pending
+    assert s.poll()? == .Item(1)
+    assert s.poll()? == .Item(2)
+    assert s.poll()? == .Item(3)
+    assert s.poll()? is .End
+    let source: Stream<Schedule, Future<Delay, u64>> = stream(Schedule { index: 0 })
+    let live = buffered(move source, 2, .Completion)?
+    assert live.poll()? is .Pending
+    assert live.poll()? is .Pending
+    assert live.poll()? == .Item(1)
+    assert live.poll()? == .Item(2)
+    assert live.poll()? == .Item(3)
+    assert live.poll()? is .End
+}
+
+test "input order defers a completed failure without polling it twice" {
+    let jobs: Vec<Future<Delay, u64>> = [delayed(1, 1), delayed(0, 0), delayed(3, 0)]
+    let s = buffered_jobs(move jobs, 2, .Input)?
+    assert s.poll()? is .Pending
+    assert s.poll()? == .Item(1)
+    let bad = try s.poll()
+    assert bad == .Err(.Rejected(0))
+    assert s.poll()? == .Item(3)
+    assert s.poll()? is .End
+}
+
+test "select keeps the loser and reports end after both retire" {
+    let a = delayed(1, 1)
+    let b = ready(2u64)
+    assert select(mut a, mut b)? == .Item(.Right(2))
+    assert select(mut a, mut b)? == .Item(.Left(1))
+    assert select(mut a, mut b)? is .End
+}
+
+test "boxed future and serial then preserve pending state" {
+    let mapped = Future.map<Items<u64>, u64, Double, u64>(ready(4u64), Double {})
+    let chained = Future.then<Mapped<Future<Items<u64>, u64>, u64, Double, u64>, u64, Later, Delay, u64>(
+        move mapped, Later {}
+    )
+    let f = chained.boxed()
+    assert f.poll()? is .Pending
+    assert f.poll()? == .Item(9)
+    assert f.poll()? is .End
+    let s = Stream.then<Items<u64>, u64, Later, Delay, u64>(items<u64>([5, 7]), Later {})
+    assert s.poll()? is .Pending
+    assert s.poll()? == .Item(6)
+    assert s.poll()? is .Pending
+    assert s.poll()? == .Item(8)
+    assert s.poll()? is .End
+}
+
+test "aborting a pending future is observed once and survives handle sharing" {
+    let handle = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move handle)
+    let remote = handle.share()
+    defer std.tasks.CancelSource.close(move remote)
+    let f = delayed(1, 1)
+    assert f.poll_until(handle)? is .Pending
+    remote.cancel()
+    remote.cancel()
+    let failure = try f.poll_until(handle)
+    assert failure == .Err(.Aborted)
+    assert f.poll()? is .End
+    let s = items<u64>([5])
+    let aborted = try s.poll_until(handle)
+    assert aborted == .Err(.Aborted)
+    assert s.poll()? is .End
+}
+
+test "empty input fails once and zero capacity is refused" {
+    let f = items<u64>([]).first()
+    let bad = try f.poll()
+    assert bad == .Err(.MissingValue)
+    assert f.poll()? is .End
+    let invalid = try Window.new<Items<u64>, u64>(0, .Input)
+    assert invalid.err() == .Some(.InvalidLimit)
+}
+
+test "a failed future becomes an exhausted single item stream" {
+    let s = Future.try_map<Items<u64>, u64, Increment, u64>(ready(3u64), Increment {}).into_stream()
+    let outcome = try s.poll()
+    assert outcome == .Err(.Rejected(3))
+    assert s.poll()? is .End
+}

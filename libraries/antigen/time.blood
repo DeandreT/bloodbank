@@ -1,0 +1,87 @@
+namespace antigen
+
+/// Ticks count 100 ns intervals since 1582-10-15. The node occupies 48 bits.
+@derive(Copy, Eq, Show)
+pub struct Gregorian {
+    pub ticks: u64,
+    pub sequence: u16,
+    pub node: u64,
+}
+
+priv fn clock_tail(t: Gregorian) -> u64 fails { Error } {
+    if t.ticks > 0x0fffffffffffffff { fail .Timestamp }
+    if t.sequence > 0x3fff || t.node > 0xffffffffffff { fail .Sequence }
+    0x8000000000000000u64 | (t.sequence.to_u64() << 48) | t.node
+}
+
+pub fn v1(t: Gregorian) -> Id fails { Error } {
+    let lo = clock_tail(t)?
+    let first = (t.ticks & 0xffffffff) << 32
+    let middle = ((t.ticks >> 32) & 0xffff) << 16
+    Id { hi: first | middle | 0x1000 | (t.ticks >> 48), lo }
+}
+
+pub fn v6(t: Gregorian) -> Id fails { Error } {
+    let lo = clock_tail(t)?
+    let first = (t.ticks >> 12) << 16
+    Id { hi: first | 0x6000 | (t.ticks & 0xfff), lo }
+}
+
+pub fn Id.gregorian(x: Id) -> Option<Gregorian> {
+    let ticks: u64 = 0
+    if x.version_num() == 1 {
+        ticks = ((x.hi & 0xfff) << 48) | (((x.hi >> 16) & 0xffff) << 32) | (x.hi >> 32)
+    } else if x.version_num() == 6 {
+        ticks = ((x.hi >> 16) << 12) | (x.hi & 0xfff)
+    } else {
+        return .None
+    }
+    let sequence = ((x.lo >> 48) & 0x3fff).to_u16()
+    .Some(Gregorian { ticks, sequence, node: x.lo & 0xffffffffffff })
+}
+
+/// The caller controls the clock sequence for repeated or regressing reads.
+pub fn Gregorian.now(sequence: u16, node: u64) -> Gregorian needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let partial: i64 = if ns < 0 && ns % 100 != 0 { 1 } else { 0 }
+    let ticks = (122192928000000000 + ns / 100 - partial).to_u64()
+    Gregorian { ticks, sequence, node }
+}
+
+/// The fractional part is always nonnegative, including before 1970.
+@derive(Copy, Eq, Show)
+pub struct Timestamp {
+    pub seconds: i64,
+    pub nanos: u32,
+}
+
+pub fn Timestamp.millis(t: Timestamp) -> u64 fails { Error } {
+    if t.seconds < 0 || t.seconds > 281474976710 || t.nanos >= 1000000000 {
+        fail .Timestamp
+    }
+    let ms = t.seconds.to_u64() * 1000 + t.nanos.to_u64() / 1000000
+    if ms > 0xffffffffffff { fail .Timestamp }
+    ms
+}
+
+pub fn Timestamp.gregorian(t: Timestamp, sequence: u16, node: u64) -> Gregorian fails { Error } {
+    if t.seconds < -12219292800 || t.seconds > 103072857660 || t.nanos >= 1000000000 {
+        fail .Timestamp
+    }
+    let ticks = (t.seconds + 12219292800).to_u64() * 10000000 + t.nanos.to_u64() / 100
+    let stamp = Gregorian { ticks, sequence, node }
+    let _ = clock_tail(stamp)?
+    stamp
+}
+
+pub fn Id.timestamp(x: Id) -> Option<Timestamp> {
+    if x.unix_ms() is .Some(ms) {
+        return .Some(Timestamp { seconds: (ms / 1000).to_i64(), nanos: ((ms % 1000) * 1000000).to_u32() })
+    }
+    if x.gregorian() is .Some(t) {
+        let seconds = (t.ticks / 10000000).to_i64() - 12219292800
+        let nanos = ((t.ticks % 10000000) * 100).to_u32()
+        return .Some(Timestamp { seconds, nanos })
+    }
+    .None
+}

@@ -1,0 +1,138 @@
+namespace hilum
+
+@derive(Copy)
+priv struct Delta { priv steps: i64 }
+
+impl cli.Value for Delta {
+    fn kind() -> cli.Kind { .One }
+    fn choices() -> Vec<str> { [] }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let n = cli.Value.read<i64>(move texts)?
+        if n == 0 || n < -8 || n > 8 {
+            fail cli.ValueError { text: "$n", expected: "one to eight steps in either direction" }
+        }
+        Delta { steps: n }
+    }
+}
+
+priv fn valid_delta(text: str) -> Option<cli.ValueError> {
+    validate<Delta>(text)
+}
+
+@derive(Copy, cli.Value)
+priv enum Axis {
+    @cli.Value(case_insensitive: true)
+    North,
+    South,
+}
+
+@derive(Copy, cli.Command)
+priv enum Motion {
+    Shift {
+        @cli.Command(env: "SHIFT_DELTA", allow_hyphen_values: true)
+        delta: Delta,
+    },
+}
+
+@derive(Copy, cli.Command)
+priv struct Compass {
+    axis: Axis,
+    motion: Motion,
+}
+
+priv fn shift_args() -> Vec<str> { ["shift", "--axis", "NORTH", "--delta", "-3"] }
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    b
+}
+
+priv layer ShiftEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "SHIFT_DELTA" { .Some("broken") } else { .None }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "SHIFT_DELTA" { .Some(bytes_of("broken")) } else { .None }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        [std.sys.EnvEntryBytes { key: bytes_of("SHIFT_DELTA"), value: bytes_of("broken") }]
+    }
+    fn arg(i: u64) -> Option<str> { shift_args().get_cloned(i) }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> {
+        if shift_args().get_cloned(i) is .Some(word) { .Some(bytes_of(word)) } else { .None }
+    }
+    fn hostname() -> str fails { std.sys.IoError } { "garden" }
+}
+
+priv fn compass() -> Command {
+    let c = Command.new(cli.Header { name: "compass" })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "axis", scope: .Global, required: true,
+        parser: .Choices { names: ["north", "south"], ignore_case: true },
+    })
+    let child = c.sub(cli.ROOT_CMD, "shift", [], "Move one marker")
+    c.arg(child, Arg {
+        id: "delta", env: "SHIFT_DELTA", required: true, allow_hyphens: true,
+        parser: .Custom { validate: valid_delta },
+    })
+    c
+}
+
+test "derived and declared subcommands agree on inherited choice and explicit negative delta" {
+    provide { ShiftEnv } {
+        let parsed = parse_env<Compass>()?
+        assert parsed.value.axis is .North
+        let child = cli.chosen(parsed.matches, cli.ROOT_CMD)
+        assert cli.count_hits(parsed.matches, child, "delta") == 1
+        assert parsed.matches.env_vals[0].value == "broken"
+        let m = compass().parse_env(shift_args())?
+        let chosen = m.child(cli.ROOT_CMD) ?? cli.ROOT_CMD
+        assert m.source(chosen, "delta") is .Some(.CommandLine)
+        assert m.values(cli.ROOT_CMD, "axis") == ["north"]
+        let delta = m.read<Delta>(chosen, "delta")?
+        assert delta.steps == -3
+        match parsed.value.motion {
+            .Shift { delta: step } => { assert step.steps == delta.steps },
+        }
+    }
+}
+
+test "both declaration forms reject out of domain values at parse time" {
+    let args: Vec<str> = ["--axis", "north", "shift", "--delta", "0"]
+    assert stop(compass(), args).kind is .Error { err: .InvalidValue { .. } }
+    let rejected = try {
+        let _ = parse<Compass>(args)?
+        false
+    } catch {
+        u => u.kind is .Error { err: .InvalidValue { .. } },
+    }
+    assert rejected
+}
+
+test "custom parsing also validates the winning environment fallback" {
+    let c = compass()
+    let args: Vec<str> = ["shift", "--axis=south"]
+    let m = c.parse_with(args, [cli.EnvVal { name: "SHIFT_DELTA", value: "4" }])?
+    let child = m.child(cli.ROOT_CMD) ?? cli.ROOT_CMD
+    assert m.source(child, "delta") is .Some(.Environment)
+    assert m.read<Delta>(child, "delta")?.steps == 4
+    let rejected = try {
+        let _ = c.parse_with(args, [cli.EnvVal { name: "SHIFT_DELTA", value: "12" }])?
+        false
+    } catch {
+        u => u.kind is .Error { err: .InvalidValue { .. } },
+    }
+    assert rejected
+}
+
+@derive(cli.Command)
+priv struct Outfile { destination: std.path.OsPath }
+
+test "named path value preserves raw bytes on POSIX" {
+    let raw = bytes_of("ink")
+    raw.push_byte(255)
+    let args: Vec<std.bytes.Bytes> = [bytes_of("--destination"), raw]
+    let parsed = parse_bytes<Outfile>(args.view_of())?
+    assert parsed.destination.eq_bytes(args[1].view_of())
+}

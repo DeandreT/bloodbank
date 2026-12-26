@@ -1,0 +1,207 @@
+namespace intima
+
+/// Supply a fresh attempt on every call. Only restart operations safe after EINTR.
+pub fn retry<T>(attempt: () -> Result<T, std.os.Errno>) -> T fails { std.os.Errno } {
+    loop {
+        match move attempt() {
+            .Ok(value) => return value,
+            .Err(e) => {
+                if e.code != std.os.EINTR { fail e }
+            },
+        }
+    }
+}
+
+/// Consume the sole owner even when the kernel reports a delayed write error.
+pub fn close(move fd: std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.close(move fd)?
+}
+
+/// Atomically request a new close-on-exec descriptor above the standard streams.
+/// The two owners share a file offset and file status flags.
+pub fn duplicate(fd: std.os.BorrowedFd) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let raw: i32 = retry() {
+        if std.os.target() is .Linux | .MacOs {
+            let command: i32 = if std.os.linux() { 1030 } else { 67 }
+            try std.os.Libc.fcntl(fd.raw_fd(), command, 3)
+        } else {
+            .Err(std.os.Errno { code: std.os.ENOSYS })
+        }
+    }?
+    std.os.from_raw(raw)
+}
+
+/// Always close on structured exit. Preserve a body error ahead of a close error.
+pub fn with_fd<T>(move fd: std.os.Fd, body: std.os.BorrowedFd -> Result<T, std.os.Errno>) -> T
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let result = body(fd.borrow())
+    let released = try close(move fd)
+    match move result {
+        .Err(e) => fail e,
+        .Ok(value) => {
+            if released is .Err(e) { fail e }
+            value
+        },
+    }
+}
+
+pub fn read(fd: std.os.BorrowedFd, mut buf: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    fd.read(mut buf)?
+}
+
+/// One successful write, possibly short. Report would-block without spinning.
+pub fn write(fd: std.os.BorrowedFd, bytes: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let n: i64 = retry() { try std.os.Libc.write(fd.raw_fd(), bytes) }?
+    n.to_u64()
+}
+
+pub fn write_all(fd: std.os.BorrowedFd, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.write_raw_all(fd.raw_fd(), bytes)?
+}
+
+pub fn read_at(fd: std.os.BorrowedFd, mut buf: [u8], offset: u64) -> u64
+    needs { std.os.Libc } fails { std.os.Errno } {
+    fd.pread(mut buf, offset)?
+}
+
+pub fn write_at(fd: std.os.BorrowedFd, bytes: [u8], offset: u64) -> u64
+    needs { std.os.Libc } fails { std.os.Errno } {
+    fd.pwrite(bytes, offset)?
+}
+
+@derive(Copy)
+pub enum Origin { Start, Current, End }
+
+pub fn seek(fd: std.os.Fd, offset: i64, origin: Origin) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let base: i32 = match origin { .Start => 0, .Current => 1, .End => 2 }
+    fd.lseek(offset, base)?
+}
+
+@derive(Copy)
+pub enum Interest { Read, Write, Both }
+
+@derive(Copy)
+pub struct Ready {
+    pub readable: bool
+    pub writable: bool
+    pub hangup: bool
+    pub error: bool
+    pub invalid: bool
+    pub bits: i16
+}
+
+priv fn event_mask(interest: Interest) -> i16 {
+    match interest {
+        .Read => std.os.POLLIN,
+        .Write => std.os.POLLOUT,
+        .Both => std.os.POLLIN | std.os.POLLOUT,
+    }
+}
+
+priv fn readiness(bits: i16) -> Ready {
+    Ready {
+        readable: (bits & std.os.POLLIN) != 0,
+        writable: (bits & std.os.POLLOUT) != 0,
+        hangup: (bits & std.os.POLLHUP) != 0,
+        error: (bits & std.os.POLLERR) != 0,
+        invalid: (bits & 32) != 0,
+        bits,
+    }
+}
+
+/// Poll once. A negative timeout other than -1 is rejected. EINTR reaches the caller.
+pub fn poll(fd: std.os.BorrowedFd, interest: Interest, timeout_ms: i32) -> Option<Ready>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    if timeout_ms < -1 { fail invalid() }
+    let batch = std.os.poll_batch_fd(fd, event_mask(interest))
+    let n = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)?
+    if n == 0 { return .None }
+    .Some(readiness(batch.items[0].revents))
+}
+
+@derive(Copy)
+pub struct Watch {
+    pub fd: std.os.BorrowedFd
+    pub interest: Interest
+}
+
+@derive(Copy)
+pub struct Event {
+    pub index: u64
+    pub ready: Ready
+}
+
+priv fn poll_buffer(watches: [Watch]) -> Vec<std.os.PollFd> fails { std.os.Errno } {
+    if watches.len() > 2147483647 { fail invalid() }
+    let entries: Vec<std.os.PollFd> = Vec.with_capacity(watches.len())
+    for watch in watches {
+        entries.push(std.os.PollFd {
+            fd: watch.fd.raw_fd(), events: event_mask(watch.interest), revents: 0,
+        })
+    }
+    entries
+}
+
+priv fn collect_events(entries: [std.os.PollFd], count: i32) -> Vec<Event> {
+    let events: Vec<Event> = Vec.with_capacity(count.to_u64())
+    if count > 0 {
+        for i in 0..entries.len() {
+            let bits = entries[i].revents
+            if bits != 0 { events.push(Event { index: i, ready: readiness(bits) }) }
+        }
+    }
+    events
+}
+
+/// One native poll across all watches. Results preserve input indices, including duplicates.
+/// An empty set waits for a finite timeout or probes once at zero.
+pub fn poll_set(watches: [Watch], timeout_ms: i32) -> Vec<Event> needs { Unix } fails { std.os.Errno } {
+    if timeout_ms < -1 || (timeout_ms == -1 && watches.len() == 0) { fail invalid() }
+    let entries = poll_buffer(watches)?
+    let n = poll_entries(mut entries.items.slice_mut(0, watches.len()), timeout_ms)?
+    collect_events(entries, n)
+}
+
+priv fn count_until(deadline: u64, attempt: i32 -> Result<i32, std.os.Errno>) -> i32
+    needs { std.sys.Clock } fails { std.os.Errno } {
+    loop {
+        let ms = std.os.remaining_ms(deadline, std.sys.Clock.now())
+        match attempt(ms) {
+            .Ok(n) => {
+                if n > 0 || ms == 0 || std.sys.Clock.now() >= deadline { return n }
+            },
+            .Err(e) => {
+                if e.code != std.os.EINTR || ms == 0 { fail e }
+            },
+        }
+    }
+}
+
+/// Keep one absolute deadline across interruptions, even with no watches.
+/// An already expired deadline gets one nonblocking probe.
+pub fn wait_set_until(watches: [Watch], deadline: u64) -> Vec<Event>
+    needs { Unix, std.sys.Clock } fails { std.os.Errno } {
+    let entries = poll_buffer(watches)?
+    let size = watches.len()
+    let n = count_until(deadline) { ms =>
+        try poll_entries(mut entries.items.slice_mut(0, size), ms)
+    }?
+    collect_events(entries, n)
+}
+
+/// Absolute monotonic nanoseconds. Even an expired deadline gets one zero-time probe.
+pub fn wait_until(fd: std.os.BorrowedFd, interest: Interest, deadline: u64) -> Option<Ready>
+    needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    loop {
+        let ms = std.os.remaining_ms(deadline, std.sys.Clock.now())
+        match try poll(fd, interest, ms) {
+            .Ok(.Some(ready)) => return .Some(ready),
+            .Ok(.None) => {
+                if ms == 0 || std.sys.Clock.now() >= deadline { return .None }
+            },
+            .Err(e) => {
+                if e.code != std.os.EINTR || std.sys.Clock.now() >= deadline { fail e }
+            },
+        }
+    }
+}

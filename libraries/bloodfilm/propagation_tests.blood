@@ -1,0 +1,110 @@
+namespace bloodfilm
+
+@derive(Copy, Show)
+priv struct Rejected {
+    priv row: u64,
+}
+
+priv fn reject() -> str fails { Rejected } {
+    fail Rejected { row: 13 }
+}
+
+priv fn reserve(count: u64, mut reached: bool) fails { Error } {
+    ensure(count > 0, { => "invalid count $count" })?
+    if count > 5 { bail("only five seats")? }
+    reached = true
+}
+
+test "preconditions and unconditional failure stop immediately" {
+    let reached = false
+    let zero: Result<(), Error> = try reserve(0, mut reached)
+    assert !reached
+    assert zero.error()?.report.alternate() == "invalid count 0"
+    let full: Result<(), Error> = try reserve(6, mut reached)
+    assert !reached
+    assert std.text.show(full.error()?) == "only five seats"
+    reserve(2, mut reached)?
+    assert reached
+}
+
+test "lazy builders never run for success" {
+    let calls: u64 = 0
+    ensure(true, { =>
+        calls += 1
+        "condition"
+    })?
+    let slot: Option<str> = .Some("open")
+    let text = require(move slot, { =>
+        calls += 1
+        "slot"
+    })?
+    assert text == "open"
+    let ok: Result<str, Rejected> = .Ok("data")
+    let got = with_context(move ok) { reason =>
+        calls += 1
+        "bad row ${reason.row}"
+    }
+    let next = annotate(move got) {
+        calls += 1
+        "load"
+    }
+    assert next.value()? == "data"
+    let saved: Result<str, Error> = .Ok("saved")
+    let value = propagate(move saved, { =>
+        calls += 1
+        "failure"
+    })?
+    assert value == "saved"
+    assert calls == 0
+}
+
+test "try preserves typed data through lazy annotation" {
+    let calls: u64 = 0
+    let raw: Result<str, Rejected> = try reject()
+    let tagged = with_context(move raw) { reason =>
+        calls += 1
+        "row ${reason.row}"
+    }
+    let wrapped = annotate(move tagged) { "load" }
+    let r = wrapped.error()?
+    assert calls == 1
+    assert r.len() == 3
+    assert r.root_cause().row == 13
+    assert r.chain()[1] == "row 13"
+    assert "$r" == "load"
+}
+
+test "eager wrapping distinguishes raw failure from success" {
+    let raw: Result<str, str> = .Err("fault")
+    let ok: Result<str, str> = .Ok("data")
+    assert context(move raw, "check").error()?.alternate() == "check: fault"
+    assert context(move ok, "check").value()? == "data"
+}
+
+test "missing values start a single cause and propagate without nesting" {
+    let missing: Option<str> = .None
+    let first: Result<str, Error> = try require(move missing, { => "empty" })
+    assert first.error()?.report.len() == 1
+    let second: Result<str, Error> = try propagate(move first, { => "select" })
+    let third: Result<str, Error> = try propagate(move second, { => "display" })
+    assert third.error()?.report.chain() == ["display", "select", "empty"]
+}
+
+test "typed optional causes are built once on absence" {
+    let calls: u64 = 0
+    let present: Option<u64> = .Some(0)
+    let absent: Option<u64> = .None
+    let ok = or_report(move present) {
+        calls += 1
+        Rejected { row: 1 }
+    }
+    assert ok.value()? == 0
+    assert calls == 0
+    let bad = or_report(move absent) {
+        calls += 1
+        Rejected { row: 2 }
+    }
+    let report = bad.error()?
+    assert report.root.row == 2
+    assert calls == 1
+}

@@ -1,0 +1,80 @@
+namespace cannula
+
+priv fn captured_child(script: str, budget_ns: u64) -> Child needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd.env = .Some([])
+    cmd.timeout_ns = budget_ns
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: false,
+    }
+    let raw = std.sys.spawn_io(cmd, options)?
+    Child.take(move raw)
+}
+
+priv fn full_stream(text: str, marker: str) -> bool {
+    let row = std.text.repeat(" ", 4095)
+    row.push(marker)
+    text == std.text.repeat(row, 512)
+}
+
+@target(os: "linux")
+test "collect drains two interleaved streams larger than pipe capacity" {
+    provide { std.sys.SystemProcess } {
+        let script = r"i=0; while [ $i -lt 512 ]; do printf '%4096s' O; printf '%4096s' E >&2; i=$((i+1)); done; exit 7"
+        let child = captured_child(script, 10000000000)?
+        let output = Child.collect(move child)?
+        assert output.status == WaitStatus.Exited(7)
+        assert output.stdout.len() == 2097152
+        assert output.stderr.len() == 2097152
+        assert full_stream(output.stdout, "O")
+        assert full_stream(output.stderr, "E")
+    }
+}
+
+@target(os: "linux")
+test "collection after a timed wait keeps diagnostics without repeating the exit" {
+    provide { std.sys.SystemProcess } {
+        let child = captured_child(r"printf 'one\ntwo\n'; printf 'warning\n' >&2; exit 7", 10000000000)?
+        {
+            errdefer Child.abort(move child)
+            assert child.wait_within(5000000000)? == WaitStatus.Exited(7)
+            assert child.try_wait()? is .Reaped
+        }
+        let output = Child.collect(move child)?
+        assert output.status is .Reaped
+        assert output.stdout == "one\ntwo\n"
+        assert output.stderr == "warning\n"
+    }
+}
+
+@target(os: "linux")
+test "collection replaces malformed text independently on each stream" {
+    provide { std.sys.SystemProcess } {
+        let child = captured_child(r"printf 'x\377y'; printf '\376z' >&2", 10000000000)?
+        let output = Child.collect(move child)?
+        assert output.status == WaitStatus.Exited(0)
+        assert output.stdout == "x\u{FFFD}y"
+        assert output.stderr == "\u{FFFD}z"
+    }
+}
+
+@target(os: "linux")
+test "collection preserves the command timeout and releases the owned child" {
+    provide { std.sys.SystemProcess } {
+        let child = captured_child("printf start; printf pending >&2; exec /bin/sleep 2", 100000000)?
+        let timed_out = try {
+            Child.collect(move child)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .TimedOut,
+        }
+        assert timed_out
+        let next = captured_child("printf done", 10000000000)?
+        let output = Child.collect(move next)?
+        assert output.status == WaitStatus.Exited(0)
+        assert output.stdout == "done"
+        assert output.stderr.is_empty()
+    }
+}

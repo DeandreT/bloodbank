@@ -1,0 +1,201 @@
+namespace afferent
+
+pub enum StreamError {
+    Read(std.sys.IoError),
+    Write(std.sys.IoError),
+    Closed,
+    Cancelled,
+    Refused(u16),
+    OutputLimit,
+    Incomplete,
+    InvalidState,
+}
+
+/// Append at most cap bytes on read. Write returns the number accepted from tx[offset..].
+pub service StreamWire {
+    fn read(mut dst: std.bytes.Bytes, cap: u64) -> u64 fails { std.sys.IoError }
+    fn write(tx: std.bytes.Bytes, offset: u64) -> u64 fails { std.sys.IoError }
+    fn cancelled() -> bool { std.tasks.scope_cancelled() }
+}
+
+/// Borrow one accepted blocking socket. Its owner closes it on every exit.
+pub layer SocketWire(fd: std.os.Fd): StreamWire needs { std.sys.Net } {
+    fn read(mut dst: std.bytes.Bytes, cap: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.recv_upto(fd, mut dst, cap)?
+    }
+
+    fn write(tx: std.bytes.Bytes, offset: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_from(fd, tx, offset)?
+    }
+}
+
+pub service StreamHandler {
+    fn run(name: str, req: http.Request, ctx: Context, mut flow: Transfer) fails { StreamError }
+}
+
+pub struct Transfer {
+    priv conn: http.Conn,
+    priv config: http.Config,
+    priv remaining: u64,
+    priv done: bool,
+    priv started: bool = false,
+}
+
+priv const BLOCK: u64 = 8192
+
+priv fn receive(mut dst: std.bytes.Bytes, cap: u64) needs { StreamWire } fails { StreamError } {
+    if StreamWire.cancelled() { fail .Cancelled }
+    let prior = dst.len()
+    let n = StreamWire.read(mut dst, cap) catch { err => fail .Read(move err) }
+    if n == 0 { fail .Closed }
+    if n > cap || dst.len() != prior + n { fail .InvalidState }
+}
+
+priv fn flush(tx: std.bytes.Bytes) needs { StreamWire } fails { StreamError } {
+    let offset: u64 = 0
+    while offset < tx.len() {
+        if StreamWire.cancelled() { fail .Cancelled }
+        let n = StreamWire.write(tx, offset) catch { err => fail .Write(move err) }
+        if n == 0 { fail .Closed }
+        if n > tx.len() - offset { fail .InvalidState }
+        offset += n
+    }
+}
+
+/// Replace dst with the next available decoded payload. False means clean end of input.
+pub fn Transfer.read(mut flow: Transfer, mut dst: std.bytes.Bytes) -> bool
+    needs { StreamWire } fails { StreamError } {
+    dst.clear()
+    while !flow.done {
+        if StreamWire.cancelled() { fail .Cancelled }
+        match flow.conn.take_body_chunk(flow.config, mut dst, 0) {
+            .NeedMore => receive(mut flow.conn.rx, BLOCK)?,
+            .Data { added, complete } => {
+                flow.done = complete
+                if added > 0 { return true }
+            },
+            .Complete => flow.done = true,
+            .Refused { status } => fail .Refused(status),
+        }
+    }
+    false
+}
+
+/// Select the response once. The first write otherwise starts a binary 200 response.
+pub fn Transfer.start(mut flow: Transfer, status: u16, media_type: str)
+    needs { StreamWire } fails { StreamError } {
+    if flow.started || status < 200 || status > 599 || status == 204 || status == 205 || status == 304
+        || media_type.is_empty() || media_type.len() > 1024 {
+        fail .InvalidState
+    }
+    let tx = std.bytes.Bytes.new()
+    let writer = http.begin_response(mut tx, status, b"")
+    let valid = writer.header(mut tx, "Content-Type", media_type)
+    let _ = writer.header(mut tx, "Connection", "close")
+    let framed = writer.header(mut tx, "Transfer-Encoding", "chunked")
+    writer.finish_headers(mut tx)
+    if !valid || !framed { fail .InvalidState }
+    flow.started = true
+    flush(tx)?
+}
+
+priv fn ensure_started(mut flow: Transfer) needs { StreamWire } fails { StreamError } {
+    if !flow.started { flow.start(200, "application/octet-stream")? }
+}
+
+/// Flush each bounded frame fully before accepting further input from the handler.
+pub fn Transfer.write(mut flow: Transfer, bytes: [u8]) needs { StreamWire } fails { StreamError } {
+    if bytes.len() > flow.remaining { fail .OutputLimit }
+    if bytes.len() == 0 { return }
+    ensure_started(mut flow)?
+    let tx = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = std.num.min(BLOCK, bytes.len() - at)
+        tx.clear()
+        http.encode_chunk(mut tx, bytes[at..at + n])
+        flush(tx)?
+        flow.remaining -= n
+        at += n
+    }
+}
+
+priv fn read_head(mut conn: http.Conn) -> http.Request needs { StreamWire } fails { StreamError } {
+    let scan: u64 = 0
+    loop {
+        match http.next_head(conn.rx.view_of(), mut scan) {
+            .More => {
+                if conn.rx.len() >= http.MAX_HEAD { fail .Refused(431) }
+                let cap = http.MAX_HEAD - conn.rx.len()
+                receive(mut conn.rx, cap)?
+            },
+            .Refused { status, .. } => fail .Refused(status),
+            .Whole { head, end } => {
+                if head.minor != 1 { fail .Refused(505) }
+                if head.method is .Head || head.method is .Connect || head.is_upgrade() { fail .Refused(501) }
+                let rx = std.bytes.Bytes.new()
+                rx.push_bytes(conn.rx.view_range(0, end))
+                return http.Request { head, rx, body_span: std.bytes.Span { off: 0, len: 0 } }
+            },
+        }
+    }
+}
+
+priv fn run_transfer(name: str, req: http.Request, ctx: Context, mut flow: Transfer)
+    needs { StreamHandler, StreamWire } fails { StreamError } {
+    if !flow.done && req.head.expect_continue {
+        let interim = std.bytes.Bytes.new()
+        interim.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        flush(interim)?
+    }
+    StreamHandler.run(name, req, ctx, mut flow)?
+    if !flow.done { fail .Incomplete }
+    ensure_started(mut flow)?
+    let tx = std.bytes.Bytes.new()
+    http.encode_final_chunk(mut tx)
+    flush(tx)?
+}
+
+priv fn transfer_one(router: Router, mut ctx: Context, mut flow: Transfer)
+    needs { StreamHandler, StreamWire } fails { StreamError } {
+    let req = read_head(mut flow.conn)?
+    ctx.path = std.text.from_utf8_slice(req.path()) catch { _ => fail .Refused(400) }
+    let pick = select_route(router, req.method(), mut ctx)
+    // A distinct service handles streams. Never silently skip a buffered authorization hook.
+    if !router.hooks.is_empty() || !pick.hooks.is_empty() { fail .Refused(500) }
+    let .Some(name) = pick.name else { fail .Refused(pick.status) }
+    flow.config.max_body = std.num.min(router.limit, pick.limit)
+    match flow.conn.begin_body_stream(flow.config, req.head, req.rx.len(), 0) {
+        .Complete => flow.done = true,
+        .Streaming { .. } => flow.done = false,
+        .Refused { status } => fail .Refused(status),
+    }
+    run_transfer(name, req, ctx, mut flow)?
+}
+
+/// Serve exactly one HTTP/1.1 exchange. A failed stream is never retried or cleanly terminated.
+pub fn Router.stream_one(router: Router, max_output: u64)
+    needs { StreamHandler, StreamWire } fails { StreamError } {
+    serve_transfer(router, max_output)?
+}
+
+priv fn serve_transfer(router: Router, max_output: u64)
+    needs { StreamHandler, StreamWire } fails { StreamError } {
+    let config = http.Config { max_body: router.limit }
+    let flow = Transfer { conn: http.Conn.open(config, 0), config, remaining: max_output, done: false }
+    let ctx = Context { meta: http.RequestMeta {}, path: "" }
+    transfer_one(router, mut ctx, mut flow) catch {
+        StreamError.Refused(status) => {
+            if !flow.started {
+                let tx = std.bytes.Bytes.new()
+                let writer = http.begin_response(mut tx, status, b"")
+                let _ = writer.header(mut tx, "Connection", "close")
+                if status == 405 { let _ = writer.header(mut tx, "Allow", ctx.allow) }
+                writer.finish_headers(mut tx)
+                flush(tx)?
+            }
+            fail .Refused(status)
+        },
+        _ => ?,
+    }
+}

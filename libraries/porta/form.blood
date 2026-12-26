@@ -1,0 +1,83 @@
+namespace porta
+
+/// Percent-encode UTF-8 with the RFC 3986 unreserved set.
+pub fn encode(input: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, input)
+    out
+}
+
+/// Reject malformed escapes and invalid UTF-8. Preserve literal plus signs.
+pub fn decode(input: str) -> str fails { std.Malformed } {
+    let out = ""
+    std.url.decode_segment(input, mut out)?
+    out
+}
+
+pub fn decode_lossy(input: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, input)
+    out
+}
+
+priv fn form_field(input: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, input)
+    out
+}
+
+/// Decode a form body without a leading question mark. Keep duplicates and empty values.
+pub fn parse_form(input: str) -> Vec<std.url.Param> {
+    let pairs: Vec<std.url.Param> = []
+    let fields = input.split("&")
+    for field in fields {
+        if field.is_empty() { continue }
+        let at = field.find("=") ?? field.len()
+        let key = form_field(field[0..at])
+        let value = if at < field.len() { form_field(field[at + 1..field.len()]) } else { "" }
+        pairs.push(std.url.Param { key: move key, value: move value })
+    }
+    pairs
+}
+
+priv fn append_field(mut out: str, key: str, value: str) {
+    if !out.is_empty() { out.push("&") }
+    std.url.encode_form(mut out, key)
+    out.push("=")
+    std.url.encode_form(mut out, value)
+}
+
+pub fn serialize_form(pairs: Vec<std.url.Param>) -> str {
+    let out = ""
+    for pair in pairs { append_field(mut out, pair.key, pair.value) }
+    out
+}
+
+pub fn Url.query_pairs(u: Url) -> Vec<std.url.Param> {
+    if u.query() is .Some(query) { return parse_form(query) }
+    []
+}
+
+/// Preserve all pre-existing query spelling and the fragment.
+pub fn Url.append_pairs(mut u: Url, pairs: Vec<std.url.Param>) fails { Error } {
+    if pairs.is_empty() { return }
+    let query = u.query() ?? ""
+    for pair in pairs { append_field(mut query, pair.key, pair.value) }
+    u.set_query(.Some(move query))?
+}
+
+pub fn Url.append_pair(mut u: Url, key: str, value: str) fails { Error } {
+    let query = u.query() ?? ""
+    append_field(mut query, key, value)
+    u.set_query(.Some(move query))?
+}
+
+pub fn Url.set_pairs(mut u: Url, pairs: Vec<std.url.Param>) fails { Error } {
+    u.set_query(.Some(serialize_form(pairs)))?
+}
+
+pub fn parse_with_params(input: str, pairs: Vec<std.url.Param>) -> Url fails { std.Malformed, Error } {
+    let u = parse(input)?
+    u.append_pairs(pairs)?
+    u
+}

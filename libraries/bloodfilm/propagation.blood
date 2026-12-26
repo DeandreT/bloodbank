@@ -1,0 +1,81 @@
+namespace bloodfilm
+
+/// A concrete failure for code that uses text throughout its call chain.
+pub struct Error {
+    pub report: Report<str>,
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        std.Show.show(e.report, mut s)
+    }
+}
+
+pub fn Error.new(move text: str) -> Error {
+    Error { report: message(move text) }
+}
+
+pub fn Error.context(move e: Error, move text: str) -> Error {
+    Error { report: Report.context(move e.report, move text) }
+}
+
+/// Use `bail(text)?` for an unconditional failure in a unit-returning function.
+pub fn bail(move text: str) fails { Error } {
+    fail Error.new(move text)
+}
+
+/// Build the explanation only if the condition fails.
+pub fn ensure(condition: bool, explain: () -> str) fails { Error } {
+    if !condition { fail Error.new(explain()) }
+}
+
+/// Propagate a saved failure without introducing another root.
+pub fn propagate<T>(move result: Result<T, Error>, explain: () -> str) -> T fails { Error } {
+    match move result {
+        .Ok(value) => value,
+        .Err(e) => fail Error.context(move e, explain()),
+    }
+}
+
+/// Require an optional value. Absence creates just the supplied message.
+pub fn require<T>(move item: Option<T>, explain: () -> str) -> T fails { Error } {
+    match move item {
+        .Some(value) => value,
+        .None => fail Error.new(explain()),
+    }
+}
+
+/// Allow missing data to carry the same typed cause as other operations.
+pub fn or_report<T, E>(move item: Option<T>, missing: () -> E) -> Result<T, Report<E>> {
+    match move item {
+        .Some(value) => .Ok(move value),
+        .None => .Err(Report.new(missing())),
+    }
+}
+
+/// Wrap a raw error, including one captured with `try`.
+pub fn context<T, E>(move result: Result<T, E>, move text: str) -> Result<T, Report<E>> {
+    match move result {
+        .Ok(value) => .Ok(move value),
+        .Err(cause) => .Err(Report.new(move cause).context(move text)),
+    }
+}
+
+/// The explanation may inspect the original error before it enters the report.
+pub fn with_context<T, E>(move result: Result<T, E>, explain: E -> str) -> Result<T, Report<E>> {
+    match move result {
+        .Ok(value) => .Ok(move value),
+        .Err(cause) => {
+            let text = explain(cause)
+            return .Err(Report.new(move cause).context(move text))
+        }
+    }
+}
+
+/// Extend a result that already contains a report, keeping the chain flat.
+pub fn annotate<T, E>(move result: Result<T, Report<E>>, explain: () -> str) -> Result<T, Report<E>> {
+    match move result {
+        .Ok(value) => .Ok(move value),
+        .Err(r) => .Err(Report.context(move r, explain())),
+    }
+}

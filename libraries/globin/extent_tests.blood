@@ -1,0 +1,216 @@
+namespace globin
+
+test "one input buffer yields two padded records and an untouched sentinel" {
+    let source = ByteCursor.new(std.bytes.of_str("aQ==aWM=!end"))
+    let first = standard().read_extent(move source, 4)
+    let dst: [u8; 8] = [42; 8]
+    assert first.read(mut dst[0..0])? == 0
+    assert first.progress() == Progress {}
+    assert first.read(mut dst[0..8])? == 1
+    assert dst[0] == 'i' && dst[1] == 42
+    assert first.read(mut dst[0..8])? == 0
+    first.finish()?
+    assert first.progress() == Progress { fetched: 4, accepted: 4, delivered: 1 }
+    let rest = ExtentReader.into_source(move first)
+    assert rest.position() == 4
+    assert std.text.from_utf8_slice(rest.unread())? == "aWM=!end"
+    let second = standard().read_extent(move rest, 4)
+    assert second.read(mut dst[1..2])? == 1
+    let pending = try {
+        second.finish()?
+        0u64
+    } catch {
+        ExtentError.NeedOutput { pending } => pending,
+        err => fail err
+    }
+    assert pending == 1
+    assert second.progress() == Progress { fetched: 4, accepted: 4, delivered: 1 }
+    assert second.read(mut dst[2..8])? == 1
+    assert std.text.from_utf8_slice(dst[0..4])? == "iic*"
+    second.finish()?
+    assert second.read(mut dst[1..8])? == 0
+    let tail = ExtentReader.into_source(move second)
+    assert tail.position() == 8
+    assert std.text.from_utf8_slice(tail.unread())? == "!end"
+}
+
+priv struct Fragmented {
+    priv cursor: ByteCursor
+    priv calls: u64 = 0
+    priv split: u64
+}
+
+impl ByteSource for Fragmented {
+    fn receive(mut s: Fragmented, mut dst: [u8]) -> Option<u64> fails { std.sys.IoError } {
+        s.calls += 1
+        if s.calls == 1 { return .None }
+        if s.calls == 3 { fail std.sys.IoError { kind: .WouldBlock, path: "" } }
+        let n = if s.calls == 2 { std.num.min(s.split, dst.len) } else { std.num.min(dst.len, 1) }
+        s.cursor.receive(mut dst[0..n])?
+    }
+}
+
+test "short source pauses immediately before padding and resumes without reading ahead" {
+    let input = Fragmented { cursor: ByteCursor.new(std.bytes.of_str("Zg==aWM=?")), split: 2 }
+    let r = standard().read_extent(move input, 4)
+    let dst: [u8; 2] = [42; 2]
+    let blocked = r.read(mut dst[0..2]) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => 0,
+        err => fail err
+    }
+    assert blocked == 0 && dst[0] == 42
+    assert r.progress() == Progress { fetched: 2, accepted: 2, delivered: 0 }
+    let left = try {
+        r.finish()?
+        0u64
+    } catch {
+        ExtentError.NeedInput { remaining } => remaining,
+        err => fail err
+    }
+    assert left == 2
+    assert r.read(mut dst[0..2])? == 1
+    assert dst[0] == 'f'
+    r.finish()?
+    let next = ExtentReader.into_source(move r)
+    assert next.calls == 5 && next.cursor.position() == 4
+    let other = standard().read_extent(move next, 4)
+    assert other.read(mut dst[0..2])? == 2
+    assert std.text.from_utf8_slice(dst[0..2])? == "ic"
+    other.finish()?
+    let tail = ExtentReader.into_source(move other)
+    assert tail.calls == 9
+    assert std.text.from_utf8_slice(tail.cursor.unread())? == "?"
+}
+
+test "a complete group drains before the source can advance" {
+    let r = standard().read_extent(ByteCursor.new(std.bytes.of_str("aWNlaQ==!")), 8)
+    let dst: [u8; 4] = [0; 4]
+    for i in 0..3 {
+        assert r.read(mut dst[i..i + 1])? == 1
+        assert r.progress() == Progress { fetched: 4, accepted: 4, delivered: i + 1 }
+    }
+    assert r.read(mut dst[3..4])? == 1
+    assert std.text.from_utf8_slice(dst[0..4])? == "icei"
+    assert r.progress() == Progress { fetched: 8, accepted: 8, delivered: 4 }
+    r.finish()?
+    let tail = ExtentReader.into_source(move r)
+    assert tail.position() == 8
+}
+
+test "finish repeats invalid tail errors and preserves the following record" {
+    let r = standard().read_extent(ByteCursor.new(std.bytes.of_str("aWNlZh==Zg==")), 8)
+    let dst: [u8; 3] = [0; 3]
+    assert r.read(mut dst[0..3])? == 3
+    let pos = r.read(mut dst[0..3]) catch {
+        DecodeError.InvalidLastSymbol { at, .. } => at,
+        err => fail err
+    }
+    assert pos == 5
+    let invalid = try {
+        r.finish()?
+        false
+    } catch {
+        DecodeError.InvalidLastSymbol { at: 5, byte: 'h' } => true,
+        err => fail err
+    }
+    assert invalid
+    assert r.progress() == Progress { fetched: 8, accepted: 8, delivered: 3 }
+    let rest = ExtentReader.into_source(move r)
+    assert std.text.from_utf8_slice(rest.unread())? == "Zg=="
+}
+
+test "a missing pad cannot be borrowed from the next extent" {
+    let r = standard().read_extent(ByteCursor.new(std.bytes.of_str("Zg==!")), 3)
+    let dst: [u8; 1] = [42]
+    let missing = try {
+        let _n = r.read(mut dst[0..1])?
+        false
+    } catch {
+        DecodeError.InvalidPadding => true,
+        err => fail err
+    }
+    assert missing && dst[0] == 42
+    let source = ExtentReader.into_source(move r)
+    assert std.text.from_utf8_slice(source.unread())? == "=!"
+}
+
+test "an invalid symbol separates fetched bytes from accepted input" {
+    let r = standard().read_extent(ByteCursor.new(std.bytes.of_str("a!NlZg==?")), 8)
+    let dst: [u8; 3] = [42; 3]
+    for _ in 0..2 {
+        let pos = r.read(mut dst[0..3]) catch {
+            DecodeError.InvalidByte { at, .. } => at,
+            err => fail err
+        }
+        assert pos == 1
+    }
+    assert r.progress() == Progress { fetched: 4, accepted: 1, delivered: 0 }
+    let tail = ExtentReader.into_source(move r)
+    assert std.text.from_utf8_slice(tail.unread())? == "Zg==?"
+}
+
+test "empty and maximum declared extents only read available bytes" {
+    let empty = standard().read_extent(ByteCursor.new(std.bytes.of_str("Zg")), 0)
+    let dst: [u8; 1] = [42]
+    empty.finish()?
+    assert empty.read(mut dst[0..1])? == 0
+    let source = ExtentReader.into_source(move empty)
+    assert source.position() == 0
+    let r = standard().read_extent(move source, std.u64.MAX)
+    let missing = r.read(mut dst[0..1]) catch {
+        ExtentError.Truncated { missing } => missing,
+        err => fail err
+    }
+    assert missing == std.u64.MAX - 2
+    assert r.progress() == Progress { fetched: 2, accepted: 2, delivered: 0 }
+    let again = try {
+        r.finish()?
+        0u64
+    } catch {
+        ExtentError.Truncated { missing } => missing,
+        err => fail err
+    }
+    assert again == missing
+}
+
+@derive(Copy)
+priv struct Overcount {}
+
+impl ByteSource for Overcount {
+    fn receive(mut _s: Overcount, mut dst: [u8]) -> Option<u64> fails { std.sys.IoError } {
+        .Some(dst.len + 1)
+    }
+}
+
+test "reject a source count larger than the requested final extent" {
+    let r = url_unpadded().read_extent(Overcount {}, 2)
+    let dst: [u8; 1] = [42]
+    let invalid = try {
+        let _n = r.read(mut dst[0..1])?
+        false
+    } catch {
+        ExtentError.InvalidCount { requested: 2, reported: 3 } => true,
+        err => fail err
+    }
+    assert invalid
+    assert r.progress() == Progress {}
+    assert dst[0] == 42
+}
+
+test "a large unpadded record ends between groups without touching its suffix" {
+    let text = ""
+    for _ in 0..1025 { text.push("aWNl") }
+    text.push("-_8!")
+    let r = url_unpadded().read_extent(ByteCursor.new(std.bytes.of_str(text)), 4103)
+    let dst: [u8; 7] = [42; 7]
+    for _ in 0..1025 {
+        assert r.read(mut dst[0..7])? == 3
+        assert std.text.from_utf8_slice(dst[0..3])? == "ice"
+    }
+    assert r.read(mut dst[0..7])? == 2
+    assert dst[0] == 251 && dst[1] == 255 && dst[3] == 42
+    r.finish()?
+    assert r.progress() == Progress { fetched: 4103, accepted: 4103, delivered: 3077 }
+    let source = ExtentReader.into_source(move r)
+    assert std.text.from_utf8_slice(source.unread())? == "!"
+}

@@ -1,0 +1,187 @@
+namespace perfusion
+
+@derive(Copy, std.Eq)
+pub struct EmptyCapacity {}
+
+/// Zero is reserved for explicitly unbounded channels in std.sync.
+pub fn bounded<T: std.Portable>(capacity: u64) -> std.sync.Channel<T> fails { EmptyCapacity } {
+    if capacity == 0 { fail EmptyCapacity {} }
+    std.sync.Channel.new<T>(capacity)
+}
+
+pub linear struct Reply<T> { priv sender: std.sync.Sink<T> }
+pub linear struct Answer<T> { priv queue: std.sync.Channel<T> }
+
+/// Only the Reply endpoint can publish, and sending consumes it.
+pub fn oneshot<T: std.Portable>() -> (Reply<T>, Answer<T>) {
+    let queue = std.sync.Channel.new<T>(1)
+    let sender = queue.sink()
+    (Reply { sender: move sender }, Answer { queue: move queue })
+}
+
+pub fn Reply.send<T: std.Portable>(move reply: Reply<T>, move value: T) -> Result<(), std.sync.SendError<T>> {
+    let Reply { sender } = move reply
+    defer std.sync.Sink.release(move sender)
+    sender.try_send(move value)
+}
+
+pub fn Reply.abandon<T: std.Portable>(move reply: Reply<T>) {
+    let Reply { sender } = move reply
+    std.sync.Sink.release(move sender)
+}
+
+pub fn Answer.close<T: std.Portable>(move answer: Answer<T>) {
+    let Answer { queue } = move answer
+    queue.close()
+    std.sync.Channel.release(move queue)
+}
+
+pub fn Answer.receive<T: std.Portable>(move answer: Answer<T>) -> T
+    fails { std.sync.ChannelClosed, std.tasks.Cancelled } {
+    let Answer { queue } = move answer
+    defer std.sync.Channel.release(move queue)
+    defer queue.close()
+    queue.recv() catch {
+        std.sync.ChannelClosed {} => {
+            if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+            fail std.sync.ChannelClosed {}
+        },
+    }
+}
+
+priv linear struct Waiter {
+    priv id: u64,
+    priv signal: std.sync.Sink<()>,
+}
+
+priv linear struct Waiters {
+    priv queue: Vec<Waiter>,
+    priv permit: bool,
+    priv closed: bool,
+}
+
+/// Registration, one stored permit and the broadcast boundary share one lock.
+pub linear struct Notify { priv state: std.sync.Mutex<Waiters> }
+
+/// Scoped wait access. The owner alone can close and release the notifier.
+@derive(Copy)
+pub struct NotifyWaiter { priv state: view std.sync.Mutex<Waiters> }
+
+pub fn Notify.waiter(n: Notify) -> NotifyWaiter from { n } {
+    NotifyWaiter { state: n.state }
+}
+
+pub fn Notify.new() -> Notify {
+    let state = Waiters { queue: Vec.new_linear<Waiter>(), permit: false, closed: false }
+    Notify { state: std.sync.Mutex.new(move state) }
+}
+
+priv fn finish_waiter(move waiter: Waiter, notify: bool) {
+    let Waiter { signal, .. } = move waiter
+    if notify { let _ = signal.try_send(()) }
+    std.sync.Sink.release(move signal)
+}
+
+pub fn Notify.notify_one(n: Notify) -> bool {
+    n.state.with { mut state =>
+        if state.closed || state.permit {
+            false
+        } else {
+            let next = state.queue.try_remove(0)
+            match move next {
+                .Some(waiter) => finish_waiter(move waiter, true),
+                .None => { state.permit = true },
+            }
+            true
+        }
+    }
+}
+
+/// Wake the registrations present at this instant. A later waiter needs
+/// another notification, unless notify_one already stored a permit.
+pub fn Notify.notify_all(n: Notify) -> u64 {
+    n.state.with { mut state =>
+        let batch = std.mem.replace(mut state.queue, Vec.new_linear<Waiter>())
+        let count = batch.len()
+        for waiter in move batch { finish_waiter(move waiter, true) }
+        count
+    }
+}
+
+pub fn Notify.try_wait(n: Notify) -> bool {
+    n.state.with { mut state =>
+        let ready = state.permit
+        state.permit = false
+        ready
+    }
+}
+
+@derive(Copy)
+priv enum Registration { Ready, Closed, Park }
+
+pub fn Notify.wait(n: Notify) fails { std.tasks.Cancelled, std.sync.ChannelClosed } {
+    let waiter = n.waiter()
+    waiter.wait()?
+}
+
+pub fn NotifyWaiter.wait(n: NotifyWaiter) fails { std.tasks.Cancelled, std.sync.ChannelClosed } {
+    let inbox = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move inbox)
+    let id = std.tasks.job_id()
+    let registration: Registration = n.state.with { mut state =>
+        if state.permit {
+            state.permit = false
+            .Ready
+        } else if state.closed {
+            .Closed
+        } else {
+            state.queue.push_linear(Waiter { id, signal: inbox.sink() })
+            .Park
+        }
+    }
+    if registration is .Ready { return }
+    if registration is .Closed { fail std.sync.ChannelClosed {} }
+    let result = try inbox.recv()
+    if result.is_ok() { return }
+    // If a send raced cancellation, take its assigned permit. Otherwise
+    // remove the registration before another notifier can select it.
+    n.state.with { mut state =>
+        for i in 0..state.queue.len() {
+            if state.queue[i].id == id {
+                let pending = state.queue.try_remove(i)
+                match move pending {
+                    .Some(waiter) => finish_waiter(move waiter, false),
+                    .None => (),
+                }
+                break
+            }
+        }
+    }
+    if inbox.try_recv().is_ok() { return }
+    if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+    fail std.sync.ChannelClosed {}
+}
+
+pub fn Notify.close(n: Notify) {
+    n.state.with { mut state =>
+        state.closed = true
+        let batch = std.mem.replace(mut state.queue, Vec.new_linear<Waiter>())
+        for waiter in move batch { finish_waiter(move waiter, false) }
+    }
+}
+
+pub fn Notify.release(move n: Notify) {
+    let Notify { state } = move n
+    let inner = std.sync.Mutex.into_inner(move state)
+    let Waiters { queue, .. } = move inner
+    for waiter in move queue { finish_waiter(move waiter, false) }
+}
+
+/// Acquire several permits with a finite budget, releasing them on every
+/// structured exit, including a typed failure from the callback.
+pub fn with_permits<R>(gate: view std.sync.Semaphore, count: u64, budget: std.time.Duration,
+    body: () -> R from { body } fails E) -> Option<R> fails E {
+    if !gate.acquire_timeout(count, budget) { return .None }
+    defer gate.release(count)
+    .Some(body()?)
+}

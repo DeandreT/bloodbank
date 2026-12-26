@@ -1,0 +1,240 @@
+namespace graft
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Aborted,
+    Closed,
+    InvalidLimit,
+    MissingValue,
+    Rejected { code: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Poll<T> {
+    Pending,
+    Item { value: T },
+    End,
+}
+
+/// Items own their data. Pending leaves the cursor live. End is permanent.
+pub trait Source<T> {
+    fn pull(mut s: Self) -> Poll<T> from {} fails { Error };
+}
+
+/// Moving the cursor transfers its position, remaining demand and end state together.
+pub struct Stream<S, T> {
+    priv source: S,
+    priv ended: bool = false,
+    priv remaining: u64 = std.u64.MAX,
+}
+
+pub fn stream<S: Source<T>, T>(move source: S) -> Stream<S, T> {
+    Stream { source }
+}
+
+pub fn Stream.is_done<S, T>(s: Stream<S, T>) -> bool {
+    s.ended || s.remaining == 0
+}
+
+pub fn Stream.take<S, T>(move s: Stream<S, T>, count: u64) -> Stream<S, T> {
+    Stream { remaining: std.num.min(s.remaining, count), ..s }
+}
+
+pub fn Stream.poll<S: Source<T>, T>(mut s: Stream<S, T>) -> Poll<T> from {} fails { Error } {
+    if s.is_done() { return .End }
+    let step = Source.pull(mut s.source)?
+    if step is .End { s.ended = true }
+    if step is .Item { s.remaining -= 1 }
+    step
+}
+
+pub fn Stream.poll_until<S: Source<T>, T>(mut s: Stream<S, T>, stop: std.tasks.CancelSource)
+    -> Poll<T> from {} fails { Error } {
+    if s.is_done() { return .End }
+    if stop.is_cancelled() {
+        s.ended = true
+        fail .Aborted
+    }
+    s.poll()?
+}
+
+pub struct Items<T> { priv reversed: Vec<T> }
+
+impl<T: Payload> Source<T> for Items<T> {
+    fn pull(mut s: Self) -> Poll<T> fails { Error } {
+        if s.reversed.is_empty() { return .End }
+        let last = s.reversed.len() - 1
+        let value = Payload.owned(s.reversed[last])
+        s.reversed.truncate(last)
+        .Item(value)
+    }
+}
+
+pub fn items<T: Payload>(move values: Vec<T>) -> Stream<Items<T>, T> {
+    values.reverse()
+    stream(Items { reversed: values })
+}
+
+/// Each pull advances the owned state through its Source implementation.
+pub fn unfold<S: Source<T>, T>(move state: S) -> Stream<S, T> {
+    stream(move state)
+}
+
+/// The transform owns each input and returns a value independent of its state.
+pub trait Transform<T, U> {
+    fn apply(mut op: Self, move value: T) -> U from {};
+}
+
+pub struct Mapped<S, T, F, U> {
+    priv input: Stream<S, T>,
+    priv op: F,
+}
+
+impl<S: Source<T>, T, F: Transform<T, U>, U> Source<U> for Mapped<S, T, F, U> {
+    fn pull(mut s: Self) -> Poll<U> fails { Error } {
+        let step = s.input.poll()?
+        match move step {
+            .Pending => .Pending,
+            .End => .End,
+            .Item(x) => .Item(Transform.apply(mut s.op, move x)),
+        }
+    }
+}
+
+pub fn Stream.map<S: Source<T>, T, F: Transform<T, U>, U>(move s: Stream<S, T>, move op: F)
+    -> Stream<Mapped<S, T, F, U>, U> {
+    let source: Mapped<S, T, F, U> = Mapped { input: s, op }
+    stream(move source)
+}
+
+pub trait TryTransform<T, U> {
+    fn try_apply(mut op: Self, move value: T) -> U from {} fails { Error };
+}
+
+pub struct Checked<S, T, F, U> {
+    priv input: Stream<S, T>,
+    priv op: F,
+}
+
+impl<S: Source<T>, T, F: TryTransform<T, U>, U> Source<U> for Checked<S, T, F, U> {
+    fn pull(mut s: Self) -> Poll<U> fails { Error } {
+        let step = s.input.poll()?
+        match move step {
+            .Pending => .Pending,
+            .End => .End,
+            .Item(x) => .Item(TryTransform.try_apply(mut s.op, move x)?),
+        }
+    }
+}
+
+pub fn Stream.try_map<S: Source<T>, T, F: TryTransform<T, U>, U>(move s: Stream<S, T>, move op: F)
+    -> Stream<Checked<S, T, F, U>, U> {
+    let source: Checked<S, T, F, U> = Checked { input: s, op }
+    stream(move source)
+}
+
+pub struct Filtered<S, T> {
+    priv input: Stream<S, T>,
+    priv keep: fn(T) -> bool,
+    priv exhausted_budget: bool = false,
+}
+
+impl<S: Source<T>, T> Source<T> for Filtered<S, T> {
+    fn pull(mut s: Self) -> Poll<T> fails { Error } {
+        let keep = s.keep
+        s.exhausted_budget = false
+        // Yield control even when an infinite input rejects every item.
+        for i in 0..64 {
+            match s.input.poll()? {
+                .Pending => return .Pending,
+                .End => return .End,
+                .Item(x) => if keep(x) { return .Item(x) },
+            }
+        }
+        s.exhausted_budget = true
+        .Pending
+    }
+}
+
+pub fn Stream.filter<S: Source<T>, T>(move s: Stream<S, T>, keep: fn(T) -> bool)
+    -> Stream<Filtered<S, T>, T> {
+    stream(Filtered { input: s, keep })
+}
+
+/// A queued search yields after 64 misses but sleeps on real input stalls.
+pub fn Stream.first_matching<S: Source<T>, T>(move s: Stream<S, T>, keep: fn(T) -> bool)
+    -> Filtered<S, T> {
+    Filtered { input: s, keep }
+}
+
+impl<S: Source<T>, T> Runnable<T> for Filtered<S, T> {
+    fn resume(mut job: Self, wake: Registration) -> Turn<T> fails { Error } {
+        let step: Poll<T> = Source.pull(mut job)?
+        match move step {
+            .Pending => if job.exhausted_budget { .Yield } else { .Idle },
+            .End => .End,
+            .Item(x) => .Item(move x),
+        }
+    }
+}
+
+pub struct Pair<A, B, T> {
+    priv left: Stream<A, T>,
+    priv right: Stream<B, T>,
+    priv alternate: bool,
+    priv prefer_right: bool = false,
+}
+
+impl<A: Source<T>, B: Source<T>, T> Source<T> for Pair<A, B, T> {
+    fn pull(mut s: Self) -> Poll<T> fails { Error } {
+        if !s.alternate {
+            let first = s.left.poll()?
+            if first is .End { return s.right.poll()? }
+            return first
+        }
+        let right = s.prefer_right
+        s.prefer_right = !right
+        let a = if right { s.right.poll()? } else { s.left.poll()? }
+        if a is .Item { return a }
+        let b = if right { s.left.poll()? } else { s.right.poll()? }
+        if b is .Item { return b }
+        if s.left.is_done() && s.right.is_done() { .End } else { .Pending }
+    }
+}
+
+pub fn Stream.chain<A: Source<T>, B: Source<T>, T>(move left: Stream<A, T>, move right: Stream<B, T>)
+    -> Stream<Pair<A, B, T>, T> {
+    stream(Pair { left, right, alternate: false })
+}
+
+pub fn Stream.merge<A: Source<T>, B: Source<T>, T>(move left: Stream<A, T>, move right: Stream<B, T>)
+    -> Stream<Pair<A, B, T>, T> {
+    stream(Pair { left, right, alternate: true })
+}
+
+/// Accumulators live with the caller across pending steps and recoverable failures.
+pub fn Stream.fold<S: Source<T>, T, A>(mut s: Stream<S, T>, mut acc: A,
+    reduce: (mut A, move T) -> Result<(), Error> from {}) -> bool fails { Error } {
+    for i in 0..64 {
+        let step = s.poll()?
+        match move step {
+            .End => return true,
+            .Pending => return false,
+            .Item(x) => { reduce(mut acc, move x)? },
+        }
+    }
+    s.is_done()
+}
+
+pub fn Stream.collect<S: Source<T>, T>(mut s: Stream<S, T>, mut out: Vec<T>)
+    -> bool fails { Error } {
+    for i in 0..64 {
+        let step = s.poll()?
+        match move step {
+            .End => return true,
+            .Pending => return false,
+            .Item(x) => out.push(move x),
+        }
+    }
+    s.is_done()
+}

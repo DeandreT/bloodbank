@@ -1,0 +1,54 @@
+namespace graft
+
+/// Materialize a value independent of the source, callback or slot that supplied it.
+/// Custom records implement this by rebuilding any fields that own storage.
+pub trait Payload {
+    fn owned(value: Self) -> Self from {};
+}
+
+impl Payload for () { fn owned(_value: ()) -> () { () } }
+impl Payload for bool { fn owned(value: bool) -> bool { value } }
+impl Payload for u8 { fn owned(value: u8) -> u8 { value } }
+impl Payload for u16 { fn owned(value: u16) -> u16 { value } }
+impl Payload for u32 { fn owned(value: u32) -> u32 { value } }
+impl Payload for u64 { fn owned(value: u64) -> u64 { value } }
+impl Payload for i8 { fn owned(value: i8) -> i8 { value } }
+impl Payload for i16 { fn owned(value: i16) -> i16 { value } }
+impl Payload for i32 { fn owned(value: i32) -> i32 { value } }
+impl Payload for i64 { fn owned(value: i64) -> i64 { value } }
+impl Payload for f32 { fn owned(value: f32) -> f32 { value } }
+impl Payload for f64 { fn owned(value: f64) -> f64 { value } }
+impl Payload for str { fn owned(value: str) -> str { value.clone() } }
+impl Payload for Error { fn owned(value: Error) -> Error { value } }
+
+impl<A: Payload, B: Payload> Payload for (A, B) {
+    fn owned(value: (A, B)) -> (A, B) {
+        (Payload.owned(value.0), Payload.owned(value.1))
+    }
+}
+
+impl<T: Payload> Payload for Vec<T> {
+    fn owned(value: Vec<T>) -> Vec<T> {
+        let out: Vec<T> = Vec.with_capacity(value.len())
+        for element in value { out.push(Payload.owned(element)) }
+        out
+    }
+}
+
+impl<T: Payload> Payload for Option<T> {
+    fn owned(value: Option<T>) -> Option<T> {
+        match value {
+            .None => .None,
+            .Some(x) => .Some(Payload.owned(x)),
+        }
+    }
+}
+
+impl<T: Payload, E: Payload> Payload for Result<T, E> {
+    fn owned(value: Result<T, E>) -> Result<T, E> {
+        match value {
+            .Ok(x) => .Ok(Payload.owned(x)),
+            .Err(e) => .Err(Payload.owned(e)),
+        }
+    }
+}

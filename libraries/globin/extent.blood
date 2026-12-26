@@ -1,0 +1,151 @@
+namespace globin
+
+/// Fill at most dst.len bytes. Some(0) is EOF, None retries an interruption.
+/// An I/O failure must leave the source position unchanged for this attempt.
+pub trait ByteSource {
+    fn receive(mut source: Self, mut dst: [u8]) -> Option<u64> fails { std.sys.IoError }
+}
+
+/// An owned input buffer with a cursor that survives record boundaries.
+pub struct ByteCursor {
+    priv bytes: Vec<u8>
+    priv pos: u64 = 0
+}
+
+pub fn ByteCursor.new(move bytes: Vec<u8>) -> ByteCursor {
+    ByteCursor { bytes: bytes }
+}
+
+pub fn ByteCursor.position(c: ByteCursor) -> u64 { c.pos }
+
+pub fn ByteCursor.unread(c: ByteCursor) -> [u8] from { c } {
+    c.bytes.view_of()[c.pos..c.bytes.len()]
+}
+
+impl ByteSource for ByteCursor {
+    fn receive(mut c: ByteCursor, mut dst: [u8]) -> Option<u64> fails { std.sys.IoError } {
+        let n = std.num.min(dst.len, c.bytes.len() - c.pos)
+        for i in 0..n { dst[i] = c.bytes[c.pos + i] }
+        c.pos += n
+        return .Some(n)
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum ExtentError {
+    NeedInput { remaining: u64 }
+    NeedOutput { pending: u64 }
+    Truncated { missing: u64 }
+    InvalidCount { requested: u64, reported: u64 }
+}
+
+/// Counts start at zero for each record. Padding contributes to both input counts.
+@derive(Eq, Show, Copy)
+pub struct Progress {
+    pub fetched: u64 = 0
+    pub accepted: u64 = 0
+    pub delivered: u64 = 0
+}
+
+/// Own one encoded extent. The caller supplies the length in encoded bytes.
+pub struct ExtentReader<S: ByteSource> {
+    priv source: S
+    priv decoder: Decoder
+    priv length: u64
+    priv counts: Progress
+    priv ready: Vec<u8>
+    priv start: u64 = 0
+    priv finalized: bool = false
+    priv rejected: Option<DecodeError> = .None
+    priv stopped: Option<ExtentError> = .None
+}
+
+pub fn Engine.read_extent<S: ByteSource>(e: Engine, move source: S, length: u64) -> ExtentReader<S> {
+    ExtentReader {
+        source: source
+        decoder: e.decoder()
+        length: length
+        counts: Progress {}
+        ready: Vec.with_capacity<u8>(3)
+    }
+}
+
+pub fn ExtentReader.progress<S: ByteSource>(r: ExtentReader<S>) -> Progress { r.counts }
+
+priv fn check_extent<S: ByteSource>(r: ExtentReader<S>) fails { DecodeError, ExtentError } {
+    if r.rejected is .Some(err) { fail err }
+    if r.stopped is .Some(err) { fail err }
+}
+
+// The same suffix check as Decoder.finish, keeping the decoder available on error.
+priv fn seal_extent<S: ByteSource>(mut r: ExtentReader<S>) fails { DecodeError } {
+    if r.finalized { return }
+    let n = final_count(r.decoder)?
+    if n > 0 { append_group(r.decoder.bits, n, mut r.ready) }
+    r.finalized = true
+}
+
+/// A nonempty destination receives up to one group. Zero then means a validated end.
+pub fn ExtentReader.read<S: ByteSource>(mut r: ExtentReader<S>, mut dst: [u8]) -> u64 fails { DecodeError, ExtentError, std.sys.IoError } {
+    if dst.len == 0 { return 0 }
+    check_extent(r)?
+    let block: [u8; 4] = [0; 4]
+    while r.start == r.ready.len() {
+        if r.finalized { return 0 }
+        r.ready.clear()
+        r.start = 0
+        let left = r.length - r.counts.fetched
+        if left == 0 {
+            seal_extent(mut r)?
+            continue
+        }
+        let want = std.num.min(left, 4 - r.counts.accepted % 4)
+        let result = r.source.receive(mut block[0..want])?
+        let .Some(n) = result else { continue }
+        if n == 0 {
+            let err = ExtentError.Truncated { missing: left }
+            r.stopped = .Some(err)
+            fail err
+        }
+        if n > want {
+            let err = ExtentError.InvalidCount { requested: want, reported: n }
+            r.stopped = .Some(err)
+            fail err
+        }
+        r.counts.fetched += n
+        for i in 0..n {
+            r.decoder.feed(block[i..i + 1], mut r.ready) catch {
+                err => {
+                    r.rejected = .Some(err)
+                    fail err
+                }
+            }
+            r.counts.accepted += 1
+        }
+    }
+    let n = std.num.min(dst.len, r.ready.len() - r.start)
+    for i in 0..n { dst[i] = r.ready[r.start + i] }
+    r.start += n
+    r.counts.delivered += n
+    n
+}
+
+/// Check completion without pulling from the source or discarding pending output.
+pub fn ExtentReader.finish<S: ByteSource>(mut r: ExtentReader<S>) fails { DecodeError, ExtentError } {
+    check_extent(r)?
+    if r.start == r.ready.len() {
+        if r.counts.fetched < r.length {
+            fail ExtentError.NeedInput { remaining: r.length - r.counts.fetched }
+        }
+        seal_extent(mut r)?
+    }
+    if r.start < r.ready.len() {
+        fail ExtentError.NeedOutput { pending: r.ready.len() - r.start }
+    }
+}
+
+/// Return the source at the fetched position, without reading or checking the tail.
+pub fn ExtentReader.into_source<S: ByteSource>(move r: ExtentReader<S>) -> S {
+    let ExtentReader { source, .. } = move r
+    source
+}

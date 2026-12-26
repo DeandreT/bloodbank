@@ -1,0 +1,101 @@
+namespace graft
+
+/// Turn an asynchronous sequence of chunks into bounded reads.
+pub struct Reader<S> {
+    priv chunks: Stream<S, Vec<u8>>,
+    priv current: Vec<u8>,
+    priv offset: u64 = 0,
+}
+
+pub fn reader<S: Source<Vec<u8>>>(move chunks: Stream<S, Vec<u8>>) -> Reader<S> {
+    Reader { chunks, current: [] }
+}
+
+/// Append at most limit bytes. Empty chunks do not signal EOF.
+pub fn Reader.read<S: Source<Vec<u8>>>(mut r: Reader<S>, mut out: Vec<u8>, limit: u64)
+    -> Poll<u64> fails { Error } {
+    if limit == 0 { return .Item(0) }
+    for i in 0..64 {
+        if r.offset < r.current.len() {
+            let n = std.num.min(limit, r.current.len() - r.offset)
+            for j in 0..n { out.push(r.current[r.offset + j]) }
+            r.offset += n
+            return .Item(n)
+        }
+        match r.chunks.poll()? {
+            .Pending => return .Pending,
+            .End => return .End,
+            .Item(bytes) => {
+                r.current = bytes
+                r.offset = 0
+            },
+        }
+    }
+    .Pending
+}
+
+/// Return the accepted prefix length. Pending accepts nothing.
+pub trait ByteOutput {
+    fn write_some(mut d: Self, bytes: [u8]) -> Poll<u64> fails { Error };
+}
+
+pub struct Write {
+    priv bytes: Vec<u8>,
+    priv offset: u64 = 0,
+}
+
+pub fn write_all(move bytes: Vec<u8>) -> Write { Write { bytes } }
+
+pub fn Write.remaining(w: Write) -> u64 { w.bytes.len() - w.offset }
+
+pub fn Write.poll<D: ByteOutput>(mut w: Write, mut dest: D, stop: std.tasks.CancelSource)
+    -> bool fails { Error } {
+    if w.remaining() == 0 { return true }
+    if stop.is_cancelled() { fail .Aborted }
+    match ByteOutput.write_some(mut dest, w.bytes.view_of()[w.offset..w.bytes.len()])? {
+        .Pending => false,
+        .End => fail .Closed,
+        .Item(n) => {
+            if n == 0 || n > w.remaining() { fail .InvalidLimit }
+            w.offset += n
+            w.remaining() == 0
+        },
+    }
+}
+
+/// A copy operation keeps a single bounded read until the destination accepts it.
+pub struct Transfer<S> {
+    priv input: Reader<S>,
+    priv output: Write,
+    priv limit: u64,
+    priv transferred: u64 = 0,
+    priv done: bool = false,
+}
+
+pub fn transfer<S: Source<Vec<u8>>>(move input: Reader<S>, limit: u64) -> Transfer<S> fails { Error } {
+    if limit == 0 { fail .InvalidLimit }
+    Transfer { input, output: write_all([]), limit }
+}
+
+pub fn Transfer.count<S>(t: Transfer<S>) -> u64 { t.transferred }
+
+pub fn Transfer.poll<S: Source<Vec<u8>>, D: ByteOutput>(mut t: Transfer<S>, mut dest: D,
+    stop: std.tasks.CancelSource) -> bool fails { Error } {
+    if t.done { return true }
+    if stop.is_cancelled() { fail .Aborted }
+    if t.output.remaining() == 0 {
+        let bytes: Vec<u8> = []
+        match t.input.read(mut bytes, t.limit)? {
+            .End => {
+                t.done = true
+                return true
+            },
+            .Pending => return false,
+            .Item(_) => { t.output = write_all(move bytes) },
+        }
+    }
+    let before = t.output.remaining()
+    let _ = t.output.poll(mut dest, stop)?
+    t.transferred += before - t.output.remaining()
+    false
+}

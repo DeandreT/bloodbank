@@ -1,0 +1,142 @@
+namespace graft
+
+/// Exactly one branch owns a source. Its concrete type stays visible to callers.
+pub struct EitherSource<A, B> {
+    priv left: Vec<A>,
+    priv right: Vec<B>,
+}
+
+pub fn EitherSource.left<A, B>(move source: A) -> EitherSource<A, B> {
+    let left: Vec<A> = []
+    left.push(move source)
+    EitherSource { left, right: [] }
+}
+
+pub fn EitherSource.right<A, B>(move source: B) -> EitherSource<A, B> {
+    let right: Vec<B> = []
+    right.push(move source)
+    EitherSource { left: [], right }
+}
+
+impl<A: Source<T>, B: Source<T>, T> Source<T> for EitherSource<A, B> {
+    fn pull(mut s: Self) -> Poll<T> fails { Error } {
+        if s.left.is_empty() { return Source.pull(mut s.right[0])? }
+        Source.pull(mut s.left[0])?
+    }
+}
+
+/// Keep one item from each side until a pair is available.
+pub struct Zipped<A, B, T, U> {
+    priv left: Stream<A, T>,
+    priv right: Stream<B, U>,
+    priv a: Vec<T>,
+    priv b: Vec<U>,
+}
+
+impl<A: Source<T>, B: Source<U>, T: Payload, U: Payload> Source<(T, U)> for Zipped<A, B, T, U> {
+    fn pull(mut s: Self) -> Poll<(T, U)> fails { Error } {
+        if s.a.is_empty() {
+            let step = s.left.poll()?
+            match move step {
+                .End => {
+                    s.b.clear()
+                    return .End
+                },
+                .Pending => {},
+                .Item(x) => s.a.push(move x),
+            }
+        }
+        if s.b.is_empty() {
+            let step = s.right.poll()?
+            match move step {
+                .End => {
+                    s.a.clear()
+                    return .End
+                },
+                .Pending => {},
+                .Item(y) => s.b.push(move y),
+            }
+        }
+        if s.a.is_empty() || s.b.is_empty() { return .Pending }
+        let x = Payload.owned(s.a[0])
+        let y = Payload.owned(s.b[0])
+        s.a.clear()
+        s.b.clear()
+        .Item((x, y))
+    }
+}
+
+pub fn Stream.zip<A: Source<T>, B: Source<U>, T: Payload, U: Payload>(
+    move left: Stream<A, T>, move right: Stream<B, U>
+) -> Stream<Zipped<A, B, T, U>, (T, U)> {
+    stream(Zipped { left, right, a: [], b: [] })
+}
+
+pub struct Lookahead<S, T> {
+    priv input: Stream<S, T>,
+    priv held: Vec<T>,
+}
+
+pub fn Stream.peekable<S: Source<T>, T: Payload>(move input: Stream<S, T>) -> Lookahead<S, T> {
+    Lookahead { input, held: [] }
+}
+
+/// Every peek returns an independent value. A pending poll caches nothing.
+pub fn Lookahead.peek<S: Source<T>, T: Payload>(mut s: Lookahead<S, T>) -> Poll<T> from {} fails { Error } {
+    if s.held.is_empty() {
+        let step = s.input.poll()?
+        match move step {
+            .Pending => return .Pending,
+            .End => return .End,
+            .Item(x) => s.held.push(move x),
+        }
+    }
+    let x = Payload.owned(s.held[0])
+    .Item(x)
+}
+
+impl<S: Source<T>, T: Payload> Source<T> for Lookahead<S, T> {
+    fn pull(mut s: Self) -> Poll<T> fails { Error } {
+        if s.held.is_empty() { return s.input.poll()? }
+        let x = Payload.owned(s.held[0])
+        s.held.clear()
+        .Item(x)
+    }
+}
+
+pub fn Lookahead.poll<S: Source<T>, T: Payload>(mut s: Lookahead<S, T>) -> Poll<T> from {} fails { Error } {
+    Source.pull(mut s)?
+}
+
+pub fn Lookahead.into_stream<S: Source<T>, T: Payload>(move s: Lookahead<S, T>) -> Stream<Lookahead<S, T>, T> {
+    stream(move s)
+}
+
+pub struct Chunks<S, T> {
+    priv input: Stream<S, T>,
+    priv size: u64,
+    priv tail: Vec<T>,
+}
+
+impl<S: Source<T>, T: Payload> Source<Vec<T>> for Chunks<S, T> {
+    fn pull(mut s: Self) -> Poll<Vec<T>> fails { Error } {
+        while s.tail.len() < s.size {
+            let step = s.input.poll()?
+            match move step {
+                .Pending => return .Pending,
+                .End => break,
+                .Item(x) => s.tail.push(move x),
+            }
+        }
+        if s.tail.is_empty() { return .End }
+        let chunk = Payload.owned(s.tail)
+        s.tail.clear()
+        .Item(chunk)
+    }
+}
+
+pub fn Stream.chunks<S: Source<T>, T: Payload>(move input: Stream<S, T>, size: u64)
+    -> Stream<Chunks<S, T>, Vec<T>> fails { Error } {
+    if size == 0 { fail .InvalidLimit }
+    stream(Chunks { input, size, tail: [] })
+}

@@ -1,0 +1,269 @@
+namespace aliquot
+
+@derive(Copy)
+pub enum Error {
+    Short { requested: u64, available: u64 },
+    Full { requested: u64, available: u64 },
+    InvalidRange,
+    InvalidWidth,
+}
+
+priv fn check_read(n: u64, available: u64) fails { Error } {
+    if n > available { fail .Short { requested: n, available } }
+}
+
+priv fn check_range(start: u64, end: u64, len: u64) fails { Error } {
+    if start > end || end > len { fail .InvalidRange }
+}
+
+priv fn copy_range(src: [u8]) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_bytes(src)
+    data
+}
+
+/// Owns a sequence whose contents are immutable. Positions are relative to head.
+pub struct Frozen {
+    priv data: Vec<u8>,
+    priv head: u64,
+}
+
+pub fn Frozen.new() -> Frozen { Frozen { data: [], head: 0 } }
+
+pub fn Frozen.from_vec(move data: Vec<u8>) -> Frozen {
+    Frozen { data: move data, head: 0 }
+}
+
+pub fn Frozen.copy_from(src: [u8]) -> Frozen { Frozen.from_vec(copy_range(src)) }
+
+pub fn Frozen.len(f: Frozen) -> u64 { f.data.len() - f.head }
+pub fn Frozen.remaining(f: Frozen) -> u64 { f.len() }
+pub fn Frozen.is_empty(f: Frozen) -> bool { f.len() == 0 }
+pub fn Frozen.view_of(f: Frozen) -> [u8] { f.data.view_range(f.head, f.data.len()) }
+pub fn Frozen.cursor(f: Frozen) -> Cursor { Cursor.new(f.view_of()) }
+
+/// Borrow until the owner's next exclusive use.
+pub fn Frozen.view_range(f: Frozen, start: u64, end: u64) -> [u8] fails { Error } {
+    check_range(start, end, f.len())?
+    f.data.view_range(f.head + start, f.head + end)
+}
+
+/// Retain the selected content independently of the source.
+pub fn Frozen.slice(f: Frozen, start: u64, end: u64) -> Frozen fails { Error } {
+    Frozen.copy_from(f.view_range(start, end)?)
+}
+
+pub fn Frozen.advance(mut f: Frozen, n: u64) fails { Error } {
+    check_read(n, f.len())?
+    f.head += n
+}
+
+pub fn Frozen.truncate(mut f: Frozen, n: u64) {
+    if n < f.len() { f.data.truncate(f.head + n) }
+}
+
+pub fn Frozen.clear(mut f: Frozen) {
+    f.data.clear()
+    f.head = 0
+}
+
+pub fn Frozen.split_to(mut f: Frozen, n: u64) -> Frozen fails { Error } {
+    let front = f.slice(0, n)?
+    f.head += n
+    front
+}
+
+pub fn Frozen.split_off(mut f: Frozen, at: u64) -> Frozen fails { Error } {
+    let tail = f.slice(at, f.len())?
+    f.truncate(at)
+    tail
+}
+
+pub fn Frozen.into_vec(move f: Frozen) -> Vec<u8> {
+    let Frozen { data, head } = move f
+    data.drop_front(head)
+    data
+}
+
+/// An appendable sequence. The write budget counts future appends only.
+pub struct Buffer {
+    priv data: Vec<u8>,
+    priv head: u64,
+    priv budget: u64,
+}
+
+pub fn Buffer.from_vec(move data: Vec<u8>) -> Buffer {
+    Buffer { data: move data, head: 0, budget: std.u64.MAX }
+}
+
+pub fn Buffer.new() -> Buffer { Buffer.from_vec([]) }
+pub fn Buffer.with_capacity(n: u64) -> Buffer { Buffer.from_vec(Vec.with_capacity_u8(n)) }
+pub fn Buffer.zeroed(n: u64) -> Buffer { Buffer.from_vec(Vec.filled(n, 0)) }
+pub fn Buffer.copy_from(src: [u8]) -> Buffer { Buffer.from_vec(copy_range(src)) }
+
+pub fn Buffer.freeze(move b: Buffer) -> Frozen {
+    freeze_buffer(move b)
+}
+
+priv fn freeze_buffer(move b: Buffer) -> Frozen {
+    let Buffer { data, head, .. } = move b
+    Frozen { data: move data, head }
+}
+
+pub fn Frozen.thaw(move f: Frozen) -> Buffer {
+    thaw_frozen(move f)
+}
+
+priv fn thaw_frozen(move f: Frozen) -> Buffer {
+    let Frozen { data, head } = move f
+    Buffer { data: move data, head, budget: std.u64.MAX }
+}
+
+pub fn Buffer.into_vec(move b: Buffer) -> Vec<u8> {
+    let Buffer { data, head, .. } = move b
+    data.drop_front(head)
+    data
+}
+
+pub fn Buffer.len(b: Buffer) -> u64 { b.data.len() - b.head }
+pub fn Buffer.remaining(b: Buffer) -> u64 { b.len() }
+pub fn Buffer.is_empty(b: Buffer) -> bool { b.len() == 0 }
+pub fn Buffer.capacity(b: Buffer) -> u64 { b.data.cap() - b.head }
+pub fn Buffer.view_of(b: Buffer) -> [u8] { b.data.view_range(b.head, b.data.len()) }
+pub fn Buffer.cursor(b: Buffer) -> Cursor { Cursor.new(b.view_of()) }
+
+pub fn Buffer.slice_mut(mut b: Buffer, start: u64, end: u64) -> [u8] fails { Error } {
+    check_range(start, end, b.len())?
+    let base = b.head
+    b.data.slice_mut(base + start, base + end)
+}
+
+pub fn Buffer.advance(mut b: Buffer, n: u64) fails { Error } {
+    check_read(n, b.len())?
+    b.head += n
+}
+
+pub fn Buffer.clear(mut b: Buffer) {
+    b.data.clear()
+    b.head = 0
+}
+
+pub fn Buffer.truncate(mut b: Buffer, n: u64) {
+    if n < b.len() { b.data.truncate(b.head + n) }
+}
+
+/// Reuse consumed space if doing so can fit the entire append.
+pub fn Buffer.try_reclaim(mut b: Buffer, spare: u64) -> bool {
+    if spare > b.data.cap() - b.len() { return false }
+    if spare > b.data.cap() - b.data.len() {
+        b.data.drop_front(b.head)
+        b.head = 0
+    }
+    true
+}
+
+pub fn Buffer.reserve(mut b: Buffer, spare: u64) fails { Error } {
+    if spare > std.i64.MAX.to_u64() - b.len() {
+        fail .Full { requested: spare, available: std.i64.MAX.to_u64() - b.len() }
+    }
+    if !b.try_reclaim(spare) {
+        b.data.drop_front(b.head)
+        b.head = 0
+        b.data.reserve_u8(spare)
+    }
+}
+
+pub fn Buffer.limit(mut b: Buffer, n: u64) { b.budget = n }
+
+pub fn Buffer.remaining_mut(b: Buffer) -> u64 {
+    std.num.min(b.budget, std.i64.MAX.to_u64() - b.len())
+}
+
+priv fn prepare(mut b: Buffer, n: u64) fails { Error } {
+    let available = b.remaining_mut()
+    if n > available { fail .Full { requested: n, available } }
+    b.reserve(n)?
+    if b.budget != std.u64.MAX { b.budget -= n }
+}
+
+pub fn Buffer.put_slice(mut b: Buffer, src: [u8]) fails { Error } {
+    prepare(mut b, src.len())?
+    b.data.push_bytes(src)
+}
+
+pub fn Buffer.put_bytes(mut b: Buffer, value: u8, count: u64) fails { Error } {
+    prepare(mut b, count)?
+    for i in 0..count { b.data.push(value) }
+}
+
+/// Offer initialized writable storage. Commit only the reported prefix.
+pub fn Buffer.write_spare(mut b: Buffer, n: u64, fill: |mut [u8]| -> u64) -> u64 fails { Error } {
+    let available = b.remaining_mut()
+    if n > available { fail .Full { requested: n, available } }
+    b.reserve(n)?
+    let invalid = false
+    let written = b.data.write_zeroed_u8(n, { mut dst: [u8] =>
+        let used = fill(mut dst)
+        if used > n {
+            invalid = true
+            0
+        } else { used }
+    })
+    if invalid { fail .InvalidRange }
+    if b.budget != std.u64.MAX { b.budget -= written }
+    written
+}
+
+pub fn Buffer.resize(mut b: Buffer, size: u64, fill: u8) fails { Error } {
+    let n = b.len()
+    if size > n { b.put_bytes(fill, size - n)? } else { b.truncate(size) }
+}
+
+pub fn Buffer.extend_from_within(mut b: Buffer, start: u64, end: u64) fails { Error } {
+    check_range(start, end, b.len())?
+    prepare(mut b, end - start)?
+    for i in start..end {
+        let value = b.data[b.head + i]
+        b.data.push(value)
+    }
+}
+
+pub fn Buffer.split_to(mut b: Buffer, n: u64) -> Buffer fails { Error } {
+    check_read(n, b.len())?
+    let front = Buffer.copy_from(b.view_of()[..n])
+    b.head += n
+    front
+}
+
+/// Divide the initialized region and reserve any spare tail on the new owner.
+pub fn Buffer.split_off(mut b: Buffer, at: u64) -> Buffer fails { Error } {
+    if at > b.capacity() { fail .InvalidRange }
+    let tail = Buffer.with_capacity(b.capacity() - at)
+    if at < b.len() {
+        tail.put_slice(b.view_of()[at..])?
+        b.truncate(at)
+    }
+    tail
+}
+
+pub fn Buffer.split(mut b: Buffer) -> Buffer {
+    let front = Buffer.copy_from(b.view_of())
+    b.head = b.data.len()
+    front
+}
+
+/// On failure both owners keep their content. Success empties the donor.
+pub fn Buffer.unsplit(mut b: Buffer, mut donor: Buffer) fails { Error } {
+    b.put_slice(donor.view_of())?
+    donor.clear()
+}
+
+/// Fill two successive outputs, honoring each one's write budget.
+pub fn put_chain(mut first: Buffer, mut second: Buffer, src: [u8]) fails { Error } {
+    let cut = std.num.min(first.remaining_mut(), src.len())
+    if src.len() - cut > second.remaining_mut() {
+        fail .Full { requested: src.len(), available: cut + second.remaining_mut() }
+    }
+    first.put_slice(src[..cut])?
+    second.put_slice(src[cut..])?
+}
