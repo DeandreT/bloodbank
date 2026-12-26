@@ -18,7 +18,7 @@ Package {
     deps: [
         Dep {
             name: "perfusion"
-            source: .Git { url: "https://github.com/DeandreT/perfusion.git", branch: "main" }
+            source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "18ea1a46f94702c5d33b9d1a18c681278c72ab75", path: "libraries/perfusion" }
             caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio]
         }
     ]
