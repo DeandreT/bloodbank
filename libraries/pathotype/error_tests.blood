@@ -1,0 +1,382 @@
+namespace pathotype
+
+@derive(pathotype.Error, pathotype.Display, Eq)
+@pathotype.Error(message: "slot {slot} rejected {token:?}")
+priv struct BadToken {
+    priv slot: u64,
+    priv token: str,
+}
+
+@derive(pathotype.Error, pathotype.Convert)
+priv enum DecodeFault {
+    @pathotype.Error(message: "record unreadable", convert)
+    Invalid(BadToken),
+    @pathotype.Error(message: "{1}: need {0} bytes at {1}")
+    Short(u64, str),
+    @pathotype.Error(message: "expected {expected}, got {1}")
+    Version { expected: u64, actual: u64 },
+    @pathotype.Error(message: "no records")
+    Empty,
+    Offline,
+}
+
+@derive(pathotype.Error)
+@pathotype.Error(message: "load {file}")
+priv struct LoadFault {
+    priv file: str,
+    priv source: DecodeFault,
+}
+
+@derive(pathotype.Error, pathotype.Convert, pathotype.Display)
+@pathotype.Error(transparent, convert)
+priv struct PublicFault {
+    priv detail: LoadFault,
+}
+
+priv fn scan(token: str) -> u64 fails { BadToken } {
+    if token == "ready" { return 1 }
+    fail BadToken { slot: 7, token: token.clone() }
+}
+
+priv fn decode_record(token: str) -> u64 fails { DecodeFault } {
+    if token.is_empty() { fail .Empty }
+    scan(token) catch { e => fail DecodeFault.from_source(move e) }
+}
+
+priv fn load_record(file: str, token: str) -> u64 fails { PublicFault } {
+    decode_record(token) catch {
+        e => fail PublicFault.from_source(LoadFault { file: file.clone(), source: e }),
+    }
+}
+
+test "success bypasses conversion" {
+    assert load_record("a", "ready")? == 1
+}
+
+test "a typed failure crosses three boundaries and retains its payload" {
+    let result: Result<u64, PublicFault> = try load_record("a", "late")
+    let .Err(e) = result else { fail NotFound {} }
+    assert "$e" == "load a"
+    let r = Error.report(e)
+    assert r.len() == 3
+    assert r.current.tag == "LoadFault"
+    assert r.chain(" / ") == "load a / record unreadable / slot 7 rejected \"late\""
+    let .Some(first) = r.source() else { fail NotFound {} }
+    assert first.tag == "DecodeFault.Invalid"
+    assert r.root().tag == "BadToken"
+    assert r.at(0) is .Some(_)
+    assert r.at(3).is_none()
+    assert r.at(std.u64.MAX).is_none()
+    let .Invalid(bad) = e.detail.source else { fail NotFound {} }
+    assert bad == BadToken { slot: 7, token: "late" }
+}
+
+test "unit variants have no implicit causes" {
+    let e: DecodeFault = .Empty
+    let r = Error.report(e)
+    assert r.source().is_none()
+    assert r.root().message == "no records"
+    assert r.backtrace().is_none()
+    let other: DecodeFault = .Offline
+    assert display(other) == "DecodeFault.Offline"
+}
+
+test "named and positional fields can mix and repeat" {
+    let short: DecodeFault = .Short(19, "α")
+    assert display(short) == "α: need 19 bytes at α"
+    let version: DecodeFault = .Version { expected: 3, actual: 2 }
+    assert display(version) == "expected 3, got 2"
+    assert Error.report(version).current.tag == "DecodeFault.Version"
+}
+
+test "quoted strings escape controls and never reinterpret field contents" {
+    let bad = BadToken { slot: 0, token: "{slot}\n\"λ" }
+    assert "$bad" == "slot 0 rejected \"{slot}\\n\\\"λ\""
+}
+
+@derive(pathotype.Error)
+@pathotype.Error(message: "check {{β}} {0} = {value}")
+priv struct CheckMessage {
+    priv value: str,
+}
+
+@derive(Copy)
+priv struct Mismatch<T: Show + Discard> {
+    priv value: T,
+}
+
+impl<T: Show> pathotype.Error for Mismatch<T> {
+    fn report(x: Self) -> Report {
+        let text = CheckMessage { value: std.text.show(x.value) }
+        Report.new("Mismatch", display(text))
+    }
+}
+
+test "generic fields use their Show implementation" {
+    let m = Mismatch<str> { value: "β" }
+    assert display(m) == "check {β} β = β"
+    let count = Mismatch<u64> { value: 42 }
+    assert display(count) == "check {β} 42 = 42"
+    let r = Error.report(count)
+    assert r.current.tag == "Mismatch"
+    assert r.source().is_none()
+}
+
+@derive(Copy, pathotype.Error)
+@pathotype.Error(message: "batch: {source}")
+priv struct BatchFault<E: pathotype.Error + Discard> {
+    priv source: E,
+}
+
+test "generic causes preserve their report without a Show bound" {
+    let e = BatchFault<DecodeFault> { source: .Empty }
+    let r = Error.report(e)
+    assert r.current.message == "batch: no records"
+    assert r.len() == 2
+    assert r.root().tag == "DecodeFault.Empty"
+}
+
+@derive(pathotype.Error)
+@pathotype.Error(message: "filter stopped")
+priv struct FilterFault {
+    @pathotype.Error(source)
+    priv problem: Option<BadToken>,
+}
+
+test "absent and present optional sources differ by exactly one frame" {
+    let e = FilterFault { problem: .None }
+    assert Error.report(e).len() == 1
+    e.problem = .Some(BadToken { slot: 9, token: "?" })
+    assert Error.report(e).len() == 2
+}
+
+@derive(pathotype.Error, pathotype.Convert)
+priv enum DeliveryFault {
+    @pathotype.Error(message: "send: {reason}")
+    Send {
+        @pathotype.Error(convert)
+        reason: BadToken,
+        trace: Backtrace = Backtrace { sites: ["delivery"] },
+    },
+    @pathotype.Error(transparent)
+    Retry(BadToken),
+}
+
+test "named conversion keeps the source and initializes the trace" {
+    let bad = BadToken { slot: 4, token: "x" }
+    let fault = DeliveryFault.from_source(bad.clone())
+    let r = Error.report(fault)
+    assert r.current.message == "send: slot 4 rejected \"x\""
+    assert r.len() == 2
+    let .Send { reason, .. } = fault else { fail NotFound {} }
+    assert reason == bad
+    let outer = Report.context(move r, "Queue", "flush")
+    let .Some(trace) = outer.backtrace() else { fail NotFound {} }
+    assert trace.sites[0] == "delivery"
+    let newer = with_trace(move outer, Backtrace { sites: ["flush"] })
+    let .Some(latest) = newer.backtrace() else { fail NotFound {} }
+    assert latest.sites[0] == "flush"
+    let .Some(prior) = newer.source() else { fail NotFound {} }
+    assert prior.trace.is_some()
+}
+
+test "transparent enum delegates the entire diagnostic" {
+    let bad = BadToken { slot: 4, token: "x" }
+    let e: DeliveryFault = .Retry(bad.clone())
+    assert Error.report(e) == Error.report(bad)
+}
+
+test "long context chains walk without recursion and preserve duplicate messages" {
+    let r = Report.new("root", "x")
+    for i in 0..256 {
+        r = Report.context(move r, "$i", "x")
+    }
+    assert r.len() == 257
+    let .Some(frame) = r.at(255) else { fail NotFound {} }
+    assert frame.tag == "0"
+    assert r.root().tag == "root"
+    assert r.chain("").len() == 257
+}
+
+@derive(pathotype.Error, pathotype.Convert)
+@pathotype.Error(message: "submit", convert)
+priv struct SubmitFault {
+    priv source: BadToken,
+    priv origin: Backtrace,
+}
+
+priv layer TestTrace: Trace {
+    fn capture() -> Backtrace { Backtrace { sites: ["submit", "batch"] } }
+}
+
+test "required trace is supplied once at conversion and survives its provider" {
+    let fault = provide { TestTrace } {
+        SubmitFault.from_source(BadToken { slot: 8, token: "raw" })
+    }
+    let r = Error.report(fault)
+    let .Some(trace) = r.backtrace() else { fail NotFound {} }
+    assert trace.sites.len() == 2
+    assert trace.sites[1] == "batch"
+    assert r.root().tag == "BadToken"
+}
+
+@derive(pathotype.Error, Eq)
+@pathotype.Error(message: "lost link {address}")
+priv struct LostLink {
+    priv address: str,
+}
+
+@derive(pathotype.Error, pathotype.Convert, pathotype.Display)
+priv enum PublishFault {
+    @pathotype.Error(message: "payload refused", convert)
+    Invalid(BadToken),
+    @pathotype.Error(transparent)
+    Offline { @pathotype.Error(convert) reason: LostLink },
+    @pathotype.Error(message: "closed")
+    Closed,
+}
+
+test "distinct generated cause constructors preserve both typed payloads" {
+    let bad = BadToken { slot: 12, token: "queued" }
+    let direct = PublishFault.from_source(bad.clone())
+    let choice = PublishFault.Cause.Invalid { cause: bad.clone() }
+    let first = PublishFault.from_cause(move choice)
+    assert Error.report(first) == Error.report(direct)
+    assert Error.report(first).len() == 2
+    let .Invalid(token) = first else { fail NotFound {} }
+    assert token == bad
+    let link = LostLink { address: "relay-7" }
+    let second = PublishFault.from_cause(.Offline { cause: link.clone() })
+    assert "$second" == "lost link relay-7"
+    assert Error.report(second) == Error.report(link)
+    let .Offline { reason } = second else { fail NotFound {} }
+    assert reason == link
+}
+
+@derive(pathotype.Error, pathotype.Convert)
+@pathotype.Error(transparent, convert)
+priv struct RelayFault {
+    priv detail: SubmitFault,
+}
+
+@deriver(
+    pathotype.derive_constructors,
+    attr_owner: pathotype.Error,
+    outputs: ["fn {T}.from_disconnected", "fn {T}.from_stalled"],
+    uses: [pathotype.Trace, pathotype.Backtrace, pathotype.trace_for],
+)
+priv trait QueueConstructors {}
+
+@derive(pathotype.Error, pathotype.Convert, QueueConstructors)
+priv enum QueueFault {
+    @pathotype.Error(message: "queue stalled", convert)
+    Stalled { source: RelayFault, trace: Backtrace },
+    @pathotype.Error(message: "no route", convert)
+    Disconnected(LostLink),
+}
+
+@derive(pathotype.Error, pathotype.Convert, QueueConstructors)
+priv enum ReorderedQueueFault {
+    @pathotype.Error(message: "no route", convert)
+    Disconnected(LostLink),
+    @pathotype.Error(message: "queue stalled")
+    Stalled { @pathotype.Error(convert) source: RelayFault, trace: Backtrace },
+}
+
+test "named constructors consume the same positional source in either order without trace access" {
+    let link = LostLink { address: "station-9" }
+    let first = QueueFault.from_disconnected(link.clone())
+    let second = ReorderedQueueFault.from_disconnected(link.clone())
+    let legacy = ReorderedQueueFault.from_source(link.clone())
+    let a = Error.report(first)
+    let b = Error.report(second)
+    assert a.current.tag == "QueueFault.Disconnected"
+    assert b.current.tag == "ReorderedQueueFault.Disconnected"
+    assert a.chain(": ") == "no route: lost link station-9"
+    assert b.chain(": ") == a.chain(": ")
+    assert b == Error.report(legacy)
+    let .Disconnected(left) = first else { fail NotFound {} }
+    let .Disconnected(right) = second else { fail NotFound {} }
+    assert left == link
+    assert right == link
+}
+
+test "reordered named trace constructors forward the existing capture and preserve typed causes" {
+    provide { std.sys.Clock.Test, CountingTrace } {
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1 })
+        let inner = SubmitFault.from_source(BadToken { slot: 18, token: "blocked" })
+        let relay = RelayFault.from_source(move inner)
+        let first = QueueFault.from_stalled(relay.clone())
+        let second = ReorderedQueueFault.from_stalled(relay.clone())
+        let legacy = QueueFault.from_source(relay.clone())
+        let tagged = ReorderedQueueFault.from_cause(.Stalled { cause: relay })
+        let a = Error.report(first)
+        let b = Error.report(second)
+        assert a == Error.report(legacy)
+        assert b == Error.report(tagged)
+        assert a.current.tag == "QueueFault.Stalled"
+        assert b.current.tag == "ReorderedQueueFault.Stalled"
+        assert a.chain(": ") == b.chain(": ")
+        let .Stalled { source: left, trace: trace_a } = first else { fail NotFound {} }
+        let .Stalled { source: right, trace: trace_b } = second else { fail NotFound {} }
+        assert left.detail.source.slot == 18
+        assert right.detail.source == left.detail.source
+        assert trace_a.sites[0] == "capture 0"
+        assert trace_a == trace_b
+        assert std.sys.Clock.Test.reading() == 1
+    }
+}
+
+/// Each capture advances the test clock by exactly one tick.
+priv layer CountingTrace: Trace needs { std.sys.Clock } {
+    fn capture() -> Backtrace {
+        let tick = std.sys.Clock.now()
+        Backtrace { sites: ["capture $tick"] }
+    }
+}
+
+test "transparent and ordinary conversions share the nearest trace with one capture" {
+    provide { std.sys.Clock.Test, CountingTrace } {
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1 })
+        let inner = SubmitFault.from_source(BadToken { slot: 1, token: "stop" })
+        let relay = RelayFault.from_source(move inner)
+        let fault = QueueFault.from_cause(.Stalled { cause: relay })
+        let r = Error.report(fault)
+        assert r.len() == 3
+        let .Some(source) = r.source() else { fail NotFound {} }
+        assert source.tag == "SubmitFault"
+        assert r.current.trace == source.trace
+        let .Some(trace) = r.backtrace() else { fail NotFound {} }
+        assert trace.sites[0] == "capture 0"
+        let other = QueueFault.from_cause(.Disconnected { cause: LostLink { address: "b" } })
+        assert Error.report(other).backtrace().is_none()
+        assert std.sys.Clock.Test.reading() == 1
+    }
+}
+
+priv fn count_samples(samples: Vec<u64>) -> str {
+    "${samples.len()} samples"
+}
+
+@derive(pathotype.Error)
+@pathotype.Error(message: "{code:04x}/{0:02X} {details}")
+priv struct SampleFault {
+    priv code: u64,
+    priv details: Formatted<Vec<u64>>,
+}
+
+test "padded hexadecimal and computed display preserve the original input" {
+    let fault = SampleFault {
+        code: 31,
+        details: Formatted<Vec<u64>> { value: [7, 11, 19], format: count_samples },
+    }
+    assert display(fault) == "001f/1F 3 samples"
+    assert fault.details.value[1] == 11
+    fault.code = std.u64.MAX
+    assert display(fault) == "ffffffffffffffff/FFFFFFFFFFFFFFFF 3 samples"
+    fault.details.value.clear()
+    fault.code = 0
+    assert display(fault) == "0000/00 0 samples"
+    let wrapper = Mismatch<Formatted<Vec<u64>>> { value: fault.details }
+    assert display(wrapper) == "check {β} 0 samples = 0 samples"
+}

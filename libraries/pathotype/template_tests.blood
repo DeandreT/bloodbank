@@ -1,0 +1,174 @@
+namespace pathotype
+
+priv fn rejection(text: str) -> str {
+    try {
+        let _ = parts(text, ["value"], "Example")?
+        ""
+    } catch {
+        std.meta.Refused { field, reason } => "$field: $reason",
+    }
+}
+
+test "invalid messages identify the declaration and failing byte or key" {
+    assert rejection("λ{value") == "Example: unclosed field at byte 2"
+    assert rejection("}}}") == "Example: unexpected closing brace at byte 2"
+    assert rejection("{missing}") == "Example: unknown message field `missing`"
+    assert rejection("{1}").contains("unknown message field")
+    assert rejection("{18446744073709551616}").contains("unknown message field")
+    assert rejection("{00}").contains("unknown message field")
+    assert rejection("{}").contains("expected a field")
+    assert rejection("{:?}").contains("expected a field")
+    assert rejection("{value:x}").contains("expected a field")
+    assert rejection("{{{value}}}").is_empty()
+    assert rejection("").is_empty()
+}
+
+test "conversion collisions identify both declarations" {
+    let diagnostic = try {
+        check_selection("Read", "Write")?
+        ""
+    } catch {
+        std.meta.Refused { field, reason } => "$field: $reason",
+    }
+    assert diagnostic.starts_with("Write:")
+    assert diagnostic.contains("Read")
+}
+
+test "duplicate conversion rejects repeated named types across separate schema slots" {
+    let target = std.meta.Def { id: 0 }
+    let cause = std.meta.Def { id: 1 }
+    let first = string_field("source", [])
+    let second = string_field("reason", [])
+    second.ty = std.meta.Ty { id: 1 }
+    let variants: Vec<std.meta.Variant> = [
+        std.meta.Variant { name: "Read", fields: [first], attrs: [flag("convert")] },
+        std.meta.Variant { name: "Write", fields: [second], attrs: [flag("convert")] },
+    ]
+    let info = std.meta.DefInfo {
+        name: "Conflict", path: "example.Conflict", generic_path: "", type_args: [],
+        has_origin: false, shape: .Enum { linear: false, variants },
+    }
+    let inner = std.meta.DefInfo {
+        name: "Fault", path: "example.Fault", generic_path: "", type_args: [],
+        has_origin: false, shape: .Struct { linear: false, fields: [] },
+    }
+    let s = std.meta.Schema {
+        target, trait_def: target, defs: [info, inner],
+        types: [.Named { def: cause, args: [] }, .Named { def: cause, args: [] }],
+        implemented: [], uses: [],
+    }
+    let .Refuse { field, reason } = derive_convert(s) else { fail NotFound {} }
+    assert field == "Write"
+    assert reason.contains("duplicate conversion")
+    assert reason.contains("Read")
+    let .Refuse { field: named, reason: why } = derive_constructors(s) else { fail NotFound {} }
+    assert named == field
+    assert why == reason
+}
+
+priv fn constructor_refusal(first: str, second: str) -> str {
+    let target = std.meta.Def { id: 0 }
+    let a = string_field("source", [])
+    let b = string_field("source", [])
+    b.ty = std.meta.Ty { id: 1 }
+    let variants: Vec<std.meta.Variant> = [
+        std.meta.Variant { name: first.clone(), fields: [a], attrs: [flag("convert")] },
+        std.meta.Variant { name: second.clone(), fields: [b], attrs: [flag("convert")] },
+    ]
+    let info = std.meta.DefInfo {
+        name: "Mapping", path: "example.Mapping", generic_path: "", type_args: [],
+        has_origin: false, shape: .Enum { linear: false, variants },
+    }
+    let s = std.meta.Schema {
+        target, trait_def: target, defs: [info], types: [.Str, .Bool],
+        implemented: [], uses: [],
+    }
+    match derive_constructors(s) {
+        .Refuse { field, reason } => "$field: $reason",
+        _ => "",
+    }
+}
+
+test "named constructors reject ambiguous normalized names and reserved dispatch names" {
+    assert entry_name("BadHeader")? == "from_bad_header"
+    let collision = constructor_refusal("BadHeader", "Bad_header")
+    assert collision.starts_with("Bad_header:")
+    assert collision.contains("from_bad_header")
+    assert collision.contains("BadHeader")
+    assert constructor_refusal("Source", "Busy").contains("from_source")
+    assert constructor_refusal("Busy", "Cause").contains("from_cause")
+    assert constructor_refusal("Bad-Name", "Busy").contains("ASCII")
+    assert constructor_refusal("Busy", "Bad_").contains("snake_case")
+}
+
+test "named constructor cannot synthesize a missing context field" {
+    let target = std.meta.Def { id: 0 }
+    let route = std.meta.Variant {
+        name: "Send",
+        fields: [string_field("source", []), string_field("destination", [])],
+        attrs: [flag("convert")],
+    }
+    let info = std.meta.DefInfo {
+        name: "Outbound", path: "example.Outbound", generic_path: "", type_args: [],
+        has_origin: false, shape: .Enum { linear: false, variants: [route] },
+    }
+    let s = std.meta.Schema {
+        target, trait_def: target, defs: [info], types: [.Str], implemented: [], uses: [],
+    }
+    let .Refuse { field, reason } = derive_constructors(s) else { fail NotFound {} }
+    assert field == "destination"
+    assert reason.contains("conversion only supplies the source")
+}
+
+test "hexadecimal widths are bounded and validate names" {
+    assert rejection("{value:016x}").is_empty()
+    assert rejection("{0:01X}").is_empty()
+    assert rejection("{value:017x}").contains("between 1 and 16")
+    assert rejection("{value:00x}").contains("invalid hexadecimal width")
+    assert rejection("{value:0λx}").contains("invalid hexadecimal width")
+    assert rejection("{unknown:04x}").contains("unknown message field")
+    assert rejection("{value:04x:?}").contains("expected a field")
+}
+
+priv fn flag(key: str) -> std.meta.AttrArg {
+    std.meta.AttrArg { key: key.clone(), value: .Bool { value: true } }
+}
+
+priv fn string_field(name: str, move attrs: Vec<std.meta.AttrArg>) -> std.meta.Field {
+    std.meta.Field {
+        name: name.clone(), born: name.clone(), ty: std.meta.Ty { id: 0 },
+        attrs, refined: .None,
+    }
+}
+
+/// Exercise refusals without including ill-formed declarations in the package.
+priv fn invalid_shape(move attrs: Vec<std.meta.AttrArg>, move fields: Vec<std.meta.Field>) -> str {
+    let target = std.meta.Def { id: 0 }
+    let info = std.meta.DefInfo {
+        name: "Broken", path: "sample.Broken", generic_path: "", type_args: [],
+        has_origin: false, shape: .Struct { linear: false, fields },
+    }
+    let s = std.meta.Schema {
+        target, trait_def: target, defs: [info], types: [.Str],
+        implemented: [], uses: [], def_attrs: [attrs],
+    }
+    match derive_error(s) {
+        .Refuse { field, reason } => "$field: $reason",
+        _ => "",
+    }
+}
+
+test "refuse ambiguous source annotations before emitting a report" {
+    let a = string_field("source", [])
+    let b = string_field("detail", [flag("source")])
+    assert invalid_shape([], [a, b]).contains("only one source")
+    assert invalid_shape([flag("source")], []).contains("source field is required")
+}
+
+test "reject transparent messages and unexpected conversion payloads" {
+    let msg = std.meta.AttrArg { key: "message", value: .Str { value: "hidden" } }
+    assert invalid_shape([flag("transparent"), msg], [string_field("x", [])]).contains("no message")
+    assert invalid_shape([flag("transparent")], []).contains("exactly one field")
+    let fields: Vec<std.meta.Field> = [string_field("source", []), string_field("label", [])]
+    assert invalid_shape([flag("convert")], move fields).starts_with("label: conversion only")
+}

@@ -1,0 +1,235 @@
+namespace pathotype
+
+priv struct Selection {
+    priv variant: str,
+    priv field: std.meta.Field,
+    priv positional: bool,
+    priv capture: str,
+}
+
+priv fn same_args(s: std.meta.Schema, args: Vec<std.meta.Ty>, rest: Vec<std.meta.Ty>) -> bool {
+    if args.len() != rest.len() { return false }
+    for i in 0..args.len() {
+        if !same_source(s, args[i], rest[i]) { return false }
+    }
+    true
+}
+
+/// Two occurrences of a named type can occupy different schema slots.
+priv fn same_source(s: std.meta.Schema, a: std.meta.Ty, b: std.meta.Ty) -> bool {
+    if a.id == b.id { return true }
+    let right = std.meta.ty_node(s, b)
+    match std.meta.ty_node(s, a) {
+        .Named { def, args } => right is .Named { def: other, args: rest }
+            && def.id == other.id && same_args(s, args, rest),
+        .Tuple(items) => right is .Tuple(rest) && same_args(s, items, rest),
+        .Array { len, elem } => right is .Array { len: n, elem: e }
+            && len == n && same_source(s, elem, e),
+        .Slice(elem) => right is .Slice(e) && same_source(s, elem, e),
+        .Buf(elem) => right is .Buf(e) && same_source(s, elem, e),
+        .View(elem) => right is .View(e) && same_source(s, elem, e),
+        .Mut(elem) => right is .Mut(e) && same_source(s, elem, e),
+        .Str => right is .Str,
+        .Bool => right is .Bool,
+        .Unit => right is .Unit,
+        .Scalar { kind } => right is .Scalar { kind: other } && kind == other,
+        .Param { index } => right is .Param { index: other } && index == other,
+        _ => false,
+    }
+}
+
+priv fn register_conversion(
+    s: std.meta.Schema,
+    mut selected: Vec<Selection>,
+    variant: str,
+    fields: Vec<std.meta.Field>,
+    r: Roles,
+) fails { std.meta.Refused } {
+    if !r.convert { return }
+    let .Some(i) = r.source else { fail refuse(variant, "a source field is required") }
+    for previous in selected {
+        if same_source(s, previous.field.ty, fields[i].ty) {
+            check_selection(previous.variant, variant)?
+        }
+    }
+    let capture = ""
+    if r.trace is .Some(j) {
+        if fields[j].default is .Required { capture = fields[j].name.clone() }
+    }
+    selected.push(Selection {
+        variant: variant.clone(), field: fields[i].clone(),
+        positional: std.meta.is_positional(fields.view_of()), capture,
+    })
+}
+
+priv fn selections(s: std.meta.Schema) -> Vec<Selection> fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let selected: Vec<Selection> = []
+    if info.shape is .Struct { fields, .. } {
+        let r = roles(s, info.name, std.meta.def_attrs(s, s.target), fields)?
+        register_conversion(s, mut selected, "", fields, r)?
+        if selected.is_empty() { fail refuse(info.name, "mark the struct or its source field with convert") }
+    } else {
+        let variants = s.variants()
+        for v in variants {
+            let r = roles(s, v.name, v.attrs, v.fields)?
+            register_conversion(s, mut selected, v.name, v.fields, r)?
+        }
+        if selected.is_empty() { fail refuse(info.name, "mark one variant or source field with convert") }
+    }
+    selected
+}
+
+/// Evaluate trace lookup before the source is consumed by the aggregate.
+priv fn construct(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    selected: Selection,
+    cause: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let target = s.target
+    let variant = selected.variant
+    if selected.positional {
+        let args: Vec<std.meta.CallArg> = [std.meta.CallArg { convention: .Move, value: cause }]
+        return quote { $target.$variant(..$args) }
+    }
+    let inits: Vec<std.meta.FieldInit> = [
+        std.meta.FieldInit { name: selected.field.name.clone(), value: cause },
+    ]
+    if !selected.capture.is_empty() {
+        inits.push(std.meta.FieldInit {
+            name: selected.capture.clone(), value: std.meta.local(mut b, "saved_trace"),
+        })
+    }
+    let body: std.meta.Expr = if variant.is_empty() {
+        quote { $target { ..$inits } }
+    } else {
+        quote { $target.$variant { ..$inits } }
+    }
+    if selected.capture.is_empty() { return body }
+    let lookup_trace = std.meta.declared_use(s, "pathotype.trace_for")?
+    let trace_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "pathotype.Backtrace")?)
+    let trace: std.meta.Expr = quote { $lookup_trace($cause) }
+    std.meta.let_expr(mut b, "saved_trace", trace_ty, trace, body)
+}
+
+priv fn constructor(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    move name: str,
+    input: std.meta.Ty,
+    body: std.meta.Expr,
+    capture: bool,
+) -> std.meta.Item fails { std.meta.Refused } {
+    let services: Vec<std.meta.Ty> = []
+    if capture {
+        let trace = std.meta.declared_use(s, "pathotype.Trace")?
+        services.push(std.meta.named_ty(mut b, trace))
+    }
+    .Fn {
+        name,
+        params: [std.meta.ParamSig {
+            name: "cause", ty: input, convention: .Move, attrs: [], refined: .None,
+        }],
+        return_type: std.meta.named_ty(mut b, s.target),
+        needs: services, overflow: .Default, body,
+    }
+}
+
+priv fn entry_name(variant: str) -> str fails { std.meta.Refused } {
+    let suffix = std.text.camel_case(variant, '_')
+    if suffix.is_empty() || !std.text.is_ascii_lower(suffix.byte(0))
+        || suffix.ends_with("_") || suffix.contains("__")
+    {
+        fail refuse(variant, "expected a variant that yields a snake_case constructor name")
+    }
+    for i in 0..suffix.len() {
+        let c = suffix.byte(i)
+        if c != '_' && !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) {
+            fail refuse(variant, "constructor names use ASCII letters, digits and underscores")
+        }
+    }
+    let name = "from_$suffix"
+    if name == "from_source" || name == "from_cause" {
+        fail refuse(variant, "`$name` is reserved by pathotype.Convert")
+    }
+    name
+}
+
+/// A local marker trait declares `fn {T}.from_<variant>` outputs in lexical
+/// order, with `attr_owner: pathotype.Error`. Each function consumes the
+/// corresponding source and needs only that variant's trace service.
+@budget(max_steps: 4000000)
+pub fn derive_constructors(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let info = std.meta.def_info(s, s.target)
+        if !(info.shape is .Enum { .. }) {
+            fail refuse(info.name, "named source constructors require an enum")
+        }
+        let choices = selections(s)?
+        let names: Vec<str> = []
+        let indices: Map<str, u64> = Map.new()
+        for i in 0..choices.len() {
+            let variant = choices[i].variant
+            let name = entry_name(variant)?
+            if indices.get_cloned(name) is .Some(previous) {
+                fail refuse(variant, "`$name` also selects ${choices[previous].variant}")
+            }
+            indices.insert(name.clone(), i)
+            names.push(move name)
+        }
+        // The order of the declared outputs is independent of the source enum.
+        names.sort()
+        let b = std.meta.builder(s)
+        let items: Vec<std.meta.Item> = []
+        for name in names {
+            let .Some(i) = indices.get_cloned(name) else {
+                fail refuse(info.name, "no source mapping for `$name`")
+            }
+            let choice = choices[i]
+            let arg = std.meta.param(mut b, 0)
+            let body = construct(mut b, s, choice, arg)?
+            items.push(constructor(mut b, s, "${info.name}.$name", choice.field.ty, body, !choice.capture.is_empty())?)
+        }
+        std.meta.items(b, items)
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_convert(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let selected = selections(s)?
+        let name = std.meta.def_info(s, s.target).name
+        let b = std.meta.builder(s)
+        let cause_ty = std.meta.push_ty(mut b, .Emitted { item: 0 })
+        let variants: Vec<std.meta.Variant> = []
+        let arms: Vec<std.meta.MatchArm> = []
+        let capture = false
+        for choice in selected {
+            let tag = if choice.variant.is_empty() { "Source" } else { choice.variant.clone() }
+            let fields: Vec<std.meta.Field> = [std.meta.Field {
+                name: "cause", born: "cause", ty: choice.field.ty, attrs: [], refined: .None,
+            }]
+            let pat = std.meta.variant_bind_pat(mut b, std.meta.emitted_def(0), tag, "p_", fields)
+            let value = std.meta.local(mut b, "p_cause")
+            let body = construct(mut b, s, choice, value)?
+            arms.push(std.meta.arm(mut b, pat, body))
+            variants.push(std.meta.Variant { name: tag, fields, attrs: [] })
+            if !choice.capture.is_empty() { capture = true }
+        }
+        let choices: std.meta.Item = .Type { name: "${name}.Cause", linear: false, variants }
+        let arg = std.meta.param(mut b, 0)
+        let direct = construct(mut b, s, selected[0], arg)?
+        let first = constructor(mut b, s, "${name}.from_source", selected[0].field.ty, direct, !selected[0].capture.is_empty())?
+        let input = std.meta.param(mut b, 0)
+        let dispatch: std.meta.Expr = quote { match move $input { ..$arms } }
+        let all = constructor(mut b, s, "${name}.from_cause", cause_ty, dispatch, capture)?
+        std.meta.items(b, [choices, first, all])
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
