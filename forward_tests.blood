@@ -117,6 +117,7 @@ test "sink failure reports the accepted prefix and retry continues at the next b
     }
 }
 
+@derive(Copy)
 priv struct Counter {
     priv count: u64 = 0
     priv excess: bool = false
