@@ -65,7 +65,10 @@ pub fn Router.respond_h2(router: Router, message: http.H2Message, config: http.C
     let reply = router.call(req, config)
     if reply.error.is_some() { return http.H2Message.response(400, b"") }
     let response = http.H2Message.response(reply.status, reply.body)
-    if req.req_method() is .Head { response.headers = [http.H2Field.new(":status", "${reply.status}")] }
+    if req.req_method() is .Head {
+        response.headers.clear()
+        response.headers.push(http.H2Field.new(":status", "${reply.status}"))
+    }
     for field in reply.headers {
         let name = std.text.ascii_lower_str(field.0)
         if connection_header(name) || name == "trailer" || name == "te" { continue }

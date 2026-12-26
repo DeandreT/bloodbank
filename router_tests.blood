@@ -1,6 +1,6 @@
 namespace afferent
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct Reading { pub count: u64 }
 
 @derive(http.Query)
@@ -30,6 +30,10 @@ priv layer Observatory(site: str): Handlers {
             let record = json<Reading>(req)?
             return .Reply(http.Response.json(201, record))
         }
+        if name == "locate" {
+            let record = json<Reading>(req)?
+            return .Reply(http.Response.empty(302).with_header("Location", "/readings/${record.count}"))
+        }
         if name == "search" {
             let fields = form<Search>(req)?
             return .Reply(http.Response.ok(fields.term.clone()))
@@ -41,15 +45,15 @@ priv layer Observatory(site: str): Handlers {
         if name == "file" { return .Reply(http.Response.ok(ctx.param("file")?)) }
         if name == "echo" { return .Reply(http.Response.ok(text(req)?)) }
         if name == "nested" {
-            let region = ctx.param("region")?
+            let zone = ctx.param("region")?
             let id = ctx.param("id")?
-            return .Reply(http.Response.ok("$region:$id:${ctx.path}"))
+            return .Reply(http.Response.ok("$zone:$id:${ctx.path}"))
         }
         if name == "trace" { return .Reply(http.Response.ok(ctx.extension("trace")?)) }
         if name == "head" { return .Reply(http.Response.empty(202)) }
         if name == "blocked" { return .Reply(http.Response.empty(405).with_header("Allow", ctx.allow)) }
         if name == "updates" {
-            let rows = [http.SseEvent { event: "tick", id: "8", data: "red\nblue", retry: .Some(1000) }]
+            let rows: Vec<http.SseEvent> = [http.SseEvent { event: "tick", id: "8", data: "red\nblue", retry: .Some(1000) }]
             return .Reply(replay(rows)?)
         }
         .Reply(http.Response.ok(name.clone()))
@@ -177,6 +181,16 @@ test "forms decode plus, reject duplicates and require content type for writes" 
     }
 }
 
+test "typed submission exposes the redirect without following it" {
+    let app = Router.new()
+    app.route(.Post, "/locate", "locate")?
+    provide { Observatory("lake") } {
+        let response = app.call(http.TestReq.post("/locate").json(Reading { count: 7 }))
+        assert response.status == 302
+        assert (response.header("Location") ?? "") == "/readings/7"
+    }
+}
+
 test "collector checks each chunk before appending and preserves the exact boundary" {
     let body = Collector.new(5)
     body.append("ab")?
@@ -218,7 +232,7 @@ test "events preserve multiline data and reject newline injection" {
         assert event.id == "8"
         assert event.event == "tick"
     }
-    let bad = [http.SseEvent { id: "line\nid: x" }]
+    let bad: Vec<http.SseEvent> = [http.SseEvent { id: "line\nid: x" }]
     assert (try replay(bad)).is_err()
     assert (try redirect("/here\r\nBad: yes")).is_err()
 }
@@ -235,7 +249,7 @@ priv fn upgrade_request(key: str) -> http.Request fails { std.Malformed } {
 test "upgrade validates nonce and selects by server preference" {
     let key = "AAECAwQFBgcICQoLDA0ODw=="
     let req = upgrade_request(key)?
-    let protocols = ["b", "a"]
+    let protocols: Vec<str> = ["b", "a"]
     let decision = websocket(req, http.FlightId.new(9), protocols)?
     let .Upgrade { head, flight } = move decision else {
         assert false
@@ -252,12 +266,13 @@ test "upgrade validates nonce and selects by server preference" {
 test "buffered HTTP/2 dispatch keeps path semantics and refuses conflicting framing" {
     let app = Router.new()
     app.route(.Get, "/s/{id}", "detail")?
-    let message = http.H2Message { headers: [
+    let headers: Vec<http.H2Field> = [
         http.H2Field.new(":method", "GET"),
         http.H2Field.new(":scheme", "https"),
         http.H2Field.new(":authority", "samples.local"),
         http.H2Field.new(":path", "/s/12"),
-    ] }
+    ]
+    let message = http.H2Message { headers }
     provide { Observatory("cliff") } {
         let reply = app.respond_h2(message)
         assert std.text.from_utf8(reply.body)? == "cliff/12"

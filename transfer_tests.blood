@@ -1,0 +1,155 @@
+namespace afferent
+
+priv struct Script {
+    pub packets: Vec<str>,
+    pub output: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub reads: u64 = 0,
+    pub writes: u64 = 0,
+    pub gate: bool = false,
+    pub cancel_after_first: bool = false,
+    pub write_size: u64 = 2,
+    pub max_read: u64 = 0,
+}
+
+priv fn acknowledged(s: Script) -> bool {
+    let text = s.output.to_str() ?? ""
+    text.ends_with("3\r\none\r\n")
+}
+
+priv layer ScriptWire(state: std.sync.Mutex<Script>): StreamWire {
+    fn read(mut dst: std.bytes.Bytes, cap: u64) -> u64 fails { std.sys.IoError } {
+        let packet = std.sync.Mutex.with<Script, Option<str>>(state) { mut s =>
+            let at = s.reads
+            s.reads += 1
+            s.max_read = std.num.max(s.max_read, cap)
+            if s.gate && at == 1 {
+                if acknowledged(s) { .Some("3\r\ntwo\r\n0\r\n\r\n") } else { .None }
+            } else {
+                s.packets.get_cloned(at)
+            }
+        }
+        let .Some(data) = move packet else { fail std.sys.io(.Invalid, "unexpected read") }
+        if data.len() > cap { fail std.sys.io(.Invalid, "oversized packet") }
+        dst.push_str(data)
+        data.len()
+    }
+
+    fn write(tx: std.bytes.Bytes, offset: u64) -> u64 {
+        std.sync.Mutex.with<Script, u64>(state) { mut s =>
+            s.writes += 1
+            let count = std.num.min(s.write_size, tx.len() - offset)
+            s.output.push_bytes(tx.view_range(offset, offset + count))
+            count
+        }
+    }
+
+    fn cancelled() -> bool {
+        std.sync.Mutex.with<Script, bool>(state) { mut s =>
+            s.cancel_after_first && acknowledged(s)
+        }
+    }
+}
+
+priv layer Relay: StreamHandler needs { StreamWire } {
+    fn run(name: str, req: http.Request, ctx: Context, mut flow: Transfer) fails { StreamError } {
+        if name != "relay" || (ctx.params.get("key") ?? "") != "a+b" || req.body_bytes().len() != 0 {
+            fail .InvalidState
+        }
+        let part = std.bytes.Bytes.new()
+        while flow.read(mut part)? {
+            flow.write(part.view_of())?
+        }
+    }
+}
+
+priv fn pump(move script: Script, limit: u64, output_limit: u64)
+    -> (Script, Result<(), StreamError>) fails { RouteError } {
+    let app = Router.new()
+    app.limit = limit
+    app.route(.Post, "/forward/{key}", "relay")?
+    let state = std.sync.Mutex.new(move script)
+    let result: Result<(), StreamError> = provide { ScriptWire(state), Relay } {
+        try app.stream_one(output_limit)
+    }
+    (state.into_inner(), move result)
+}
+
+priv const START: str = "POST /forward/a%2Bb HTTP/1.1\r\nHost: inlet.local\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+test "the next packet stays unavailable until the first response frame flushes" {
+    let input = Script { gate: true, packets: ["${START}3\r\none\r\n"] }
+    let (s, result) = pump(move input, 6, 6)?
+    assert result.is_ok()
+    assert s.reads == 2
+    assert s.max_read <= 8192
+    assert s.writes > 10
+    let wire = s.output.to_str()?
+    assert wire.starts_with("HTTP/1.1 200 ")
+    assert wire.contains("Transfer-Encoding: chunked\r\n")
+    assert wire.ends_with("\r\n\r\n3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n")
+}
+
+test "decoded input limit stops a later chunk without a clean response terminator" {
+    let input = Script { gate: true, packets: ["${START}3\r\none\r\n"] }
+    let (s, result) = pump(move input, 5, 6)?
+    assert result is .Err(.Refused(413))
+    assert s.reads == 2
+    assert acknowledged(s)
+}
+
+test "a handler cannot write beyond its cumulative output budget" {
+    let input = Script { gate: true, packets: ["${START}3\r\none\r\n"] }
+    let (s, result) = pump(move input, 6, 5)?
+    assert result is .Err(.OutputLimit)
+    assert acknowledged(s)
+}
+
+test "cancellation after acknowledgement performs no more reads or writes" {
+    let input = Script { cancel_after_first: true, packets: ["${START}3\r\none\r\n", "0\r\n\r\n"] }
+    let (s, result) = pump(move input, 6, 6)?
+    assert result is .Err(.Cancelled)
+    assert s.reads == 1
+    assert acknowledged(s)
+}
+
+test "read error propagates once without retrying a consumed payload" {
+    let input = Script { packets: ["${START}3\r\none\r\n"] }
+    let (s, result) = pump(move input, 6, 6)?
+    assert result is .Err(.Read(_))
+    assert s.reads == 2
+    assert acknowledged(s)
+}
+
+test "zero write progress terminates before any additional read" {
+    let input = Script { write_size: 0, packets: ["${START}3\r\none\r\n"] }
+    let (s, result) = pump(move input, 6, 6)?
+    assert result is .Err(.Closed)
+    assert s.writes == 1
+    assert s.reads == 1
+    assert s.output.is_empty()
+}
+
+test "split heads and fixed length bodies respect the declared size" {
+    let input = Script { packets: [
+        "POST /forward/a%2Bb HTTP/1.1\r\nHost: inlet.local\r\nContent-L",
+        "ength: 6\r\nExpect: 100-continue\r\n\r\n",
+        "one",
+        "two",
+    ] }
+    let (s, result) = pump(move input, 6, 6)?
+    assert result.is_ok()
+    assert s.reads == 4
+    let wire = s.output.to_str()?
+    assert wire.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 ")
+    assert wire.ends_with("3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n")
+}
+
+test "oversized declared bodies reject before continue or payload read" {
+    let input = Script { packets: [
+        "POST /forward/a%2Bb HTTP/1.1\r\nHost: inlet.local\r\nContent-Length: 7\r\nExpect: 100-continue\r\n\r\n",
+    ] }
+    let (s, result) = pump(move input, 6, 6)?
+    assert result is .Err(.Refused(413))
+    assert s.reads == 1
+    assert s.output.to_str()?.starts_with("HTTP/1.1 413 ")
+}

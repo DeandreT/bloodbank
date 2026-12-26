@@ -5,23 +5,22 @@ requests and an HTTP/1.1 server. An application supplies a `Handlers` layer,
 so its state, network access and other effects stay explicit.
 
 Use `afferent` and the official `http` package in the calling package.
-For this checkout, resolve the dependencies with `blood pkg lock` before
-running `blood test`.
+This checkout pins its dependencies in `package.lock`.
 
 ## A small application
 
 ```blood
 namespace sensors
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct Reading { pub value: u64 }
 
-pub layer Stations(region: str): afferent.Handlers {
+pub layer Stations(zone: str): afferent.Handlers {
     fn handle(name: str, req: http.Request, ctx: afferent.Context)
         -> http.Outcome fails { http.Answered } {
         if name == "read" {
             let id = ctx.number("id")?
-            return .Reply(http.Response.ok("$region/$id"))
+            return .Reply(http.Response.ok("$zone/$id"))
         }
         if name == "submit" {
             let reading = afferent.json<Reading>(req)?
@@ -90,7 +89,7 @@ leaves the accepted prefix intact.
 ```blood
 fn enter(name: str, req: http.Request, mut ctx: afferent.Context) fails { http.Answered } {
     if name == "auth" && req.bearer().is_none() { fail afferent.reject(401) }
-    ctx.extensions.insert("region", region.clone())
+    ctx.extensions.insert("region", zone.clone())
 }
 ```
 
@@ -103,6 +102,49 @@ returns 415, invalid syntax 400, and incompatible values 422. Build replies
 with `http.Response`, `afferent.redirect`, or `fail afferent.reject(status)`.
 
 ## Streams and protocol boundaries
+
+For incremental HTTP/1.1 input and output, give `Router.stream_one` a
+`StreamWire` and a `StreamHandler`. The handler gets the matched route,
+request head and captures before the host waits for the body. Read payload
+bytes from `Transfer`; `req.body_bytes()` is empty in this interface.
+
+```blood
+pub layer Relay: afferent.StreamHandler needs { afferent.StreamWire } {
+    fn run(name: str, _req: http.Request, _ctx: afferent.Context, mut flow: afferent.Transfer)
+        fails { afferent.StreamError } {
+        if name != "relay" { fail .Refused(404) }
+        let part = std.bytes.Bytes.new()
+        while flow.read(mut part)? {
+            flow.write(part.view_of())?
+        }
+    }
+}
+
+pub fn exchange(fd: std.os.Fd) needs { std.sys.Net }
+    fails { afferent.RouteError, afferent.StreamError } {
+    let app = afferent.Router.new()
+    app.limit = 65536
+    app.route(.Post, "/relay", "relay")?
+    provide { afferent.SocketWire(fd), Relay } {
+        app.stream_one(65536)?
+    }
+}
+```
+
+Use one accepted blocking socket per call. The caller sets timeouts and
+closes the socket on success or failure. Cancellation is checked between
+I/O operations. The stream path rejects HEAD, CONNECT, upgrades and routes
+with buffered middleware; put authorization in the stream handler.
+
+`read` clears its destination, decodes fixed-length or chunked input and
+returns false at completion. Reads and response frames are capped at 8 KiB.
+`app.limit` bounds total decoded input; `stream_one` takes the output byte
+budget. Call `flow.start(status, media_type)?` before writing to override
+the binary 200 default. Each `write` finishes its short writes before
+returning. Propagate failures with `?`: only a successful handler that
+consumed the entire request gets a final chunk. A failure after headers
+leaves the response truncated. See [transfer_tests.blood](transfer_tests.blood)
+for a transport that withholds the second packet until the first reply arrives.
 
 `afferent.replay` encodes a finite slice of `http.SseEvent`. For a live
 topic, declare `needs { http.SseHub }` on the handler layer, provide an
