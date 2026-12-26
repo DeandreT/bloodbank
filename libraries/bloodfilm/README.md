@@ -165,6 +165,41 @@ cause into the report, use `chain()` directly. The explicit split records
 the wrapper as a context and its cause as the underlying report. Ordinary
 rendering never follows additional source fields.
 
+A `Layer` forwards source lookups through `Inner` only. Repeated `wrap`
+calls keep the same source indices. For example, given `Load` and `Stage`
+above, a sheet context can accompany a retained load failure:
+
+```blood
+let r = bloodfilm.Report.new(Load { causes: [Stage { code: 17 }] }).wrap(Sheet { number: 3 })
+let lines = bloodfilm.Report.chain_with_sources<bloodfilm.Layer<Load, Sheet>, Stage>(r)
+```
+
+The lines contain the sheet, the load and its one stage. If a wrapper
+has already been split, its context contributes no further sources.
+Only the remaining root can supply additional causes.
+
+## Move a report into an application error type
+
+Use `map_typed` when several operations return the same error type:
+
+```blood
+@derive(Show)
+pub enum JobError {
+    Packet { bytes: Vec<u8> },
+    Label { name: str },
+}
+
+pub fn packet_failure(move r: bloodfilm.Report<Vec<u8>>) -> bloodfilm.Report<JobError> {
+    r.map_typed { move bytes => JobError.Packet(move bytes) }
+}
+```
+
+The converter consumes the root first, then each typed context from
+oldest to newest. It runs once per typed slot and must return a value
+without failing. Text frames, notes and the captured trace move unchanged.
+Rendering still starts at the outermost context. To inspect embedded
+sources after conversion, implement `SourceChain` on the destination type.
+
 ## Correct a typed context
 
 Use `visit_mut` to correct the first matching slot without consuming the

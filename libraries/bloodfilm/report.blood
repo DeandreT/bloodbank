@@ -90,6 +90,24 @@ pub fn Report.wrap<E, C>(move r: Report<E>, move context: C) -> Report<Layer<E, 
     }
 }
 
+/// Move the root and then the typed contexts, oldest first, into a new slot type.
+pub fn Report.map_typed<E, U>(move r: Report<E>, convert: (move E) -> U) -> Report<U> {
+    let root = convert(move r.root)
+    let frames: Vec<Frame<U>> = Vec.with_capacity(r.frames.len())
+    for frame in move r.frames {
+        match move frame {
+            .Text(text) => frames.push(.Text(move text)),
+            .Typed(value) => frames.push(.Typed(convert(move value))),
+        }
+    }
+    Report<U> {
+        root: move root,
+        frames: move frames,
+        notes: move r.notes,
+        trace: move r.trace,
+    }
+}
+
 /// Separate a wrapper's own data from its source, composing the source just once.
 pub fn from_source<W, C, E>(move wrapper: W, split: (move W) -> (C, Report<E>)) -> Report<Layer<E, C>> {
     let (context, source) = split(move wrapper)
@@ -258,6 +276,29 @@ pub fn Report.chain<E: std.Show>(r: Report<E>) -> Vec<str> {
 /// Return None at the end. Never include the root or any report frames.
 pub trait SourceChain<S> {
     fn source_at(root: Self, index: u64) -> Option<view S> from { root }
+}
+
+/// Project the inner payload as a view of the original layer.
+priv fn Layer.inner_view<E, C>(root: Layer<E, C>) -> Option<view E> from { root } {
+    match root {
+        .Inner(value) => Option<view E>.Some { value: value },
+        .Outer(_) => .None,
+    }
+}
+
+/// Dispatch on E while borrowing the inner payload from the layer.
+priv fn inner_source_at<E: SourceChain<S>, S>(root: E, index: u64) -> Option<view S> from { root } {
+    SourceChain.source_at(root, index)
+}
+
+/// Only the retained inner root supplies embedded sources.
+impl<E: SourceChain<S>, C, S> SourceChain<S> for Layer<E, C> {
+    fn source_at(root: Self, index: u64) -> Option<view S> {
+        match root.inner_view() {
+            .Some(inner) => inner_source_at<E, S>(inner, index),
+            .None => .None,
+        }
+    }
 }
 
 /// Borrow successive embedded causes without moving or replacing the root.
