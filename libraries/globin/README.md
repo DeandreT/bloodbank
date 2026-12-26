@@ -29,7 +29,15 @@ Package {
 }
 ```
 
-For a Git dependency, keep your `source: .Git { ... }` on that `Dep`.
+The revision below is a basic example. If you use additional APIs, pin a
+commit that contains them.
+
+For Git, add this field to the `globin` dependency above:
+
+```blood
+source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "18ea1a46f94702c5d33b9d1a18c681278c72ab75", path: "libraries/globin" }
+```
+
 A direct dependency needs no separate `Grant`. If globin is only transitive,
 approve `.Stdio` along its dependency path in the root `grants`, for example
 `Grant { via: ["tickets", "globin"], caps: [.Stdio] }` in `workspace.blood`

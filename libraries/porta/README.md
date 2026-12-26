@@ -8,8 +8,7 @@ require no host services.
 
 Blood 0.0.23 checks every function in a downloaded package, even if you only
 call `porta.parse`. Because `Url.socket_addrs` needs `std.sys.Dns`, include
-`.Net` in your package's `caps` and in the `Dep` entry for `porta`. Replace
-the placeholders with the repository URL and a reviewed commit:
+`.Net` in your package's `caps` and in the `Dep` entry for `porta`:
 
 ```blood
 Package {
@@ -19,14 +18,15 @@ Package {
     deps: [
         Dep {
             name: "porta"
-            source: .Git { url: "<repository URL>", rev: "<commit>" }
+            source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "18ea1a46f94702c5d33b9d1a18c681278c72ab75", path: "libraries/porta" }
             caps: [.Net]
         }
     ]
 }
 ```
 
-This direct dependency requires no other capabilities or `Grant` entries.
+Choose a commit that contains the APIs you use. Run `blood pkg lock` in your
+application directory. This direct dependency needs no separate `Grant`.
 If `porta` is transitive, the root must also approve `.Net` with a `Grant`
 whose `via` lists the dependency path to `porta`.
 
