@@ -5,6 +5,7 @@ priv struct Selection {
     priv field: std.meta.Field,
     priv positional: bool,
     priv capture: str,
+    priv forward_trace: bool,
 }
 
 priv fn same_args(s: std.meta.Schema, args: Vec<std.meta.Ty>, rest: Vec<std.meta.Ty>) -> bool {
@@ -59,6 +60,7 @@ priv fn register_conversion(
     selected.push(Selection {
         variant: variant.clone(), field: fields[i].clone(),
         positional: std.meta.is_positional(fields.view_of()), capture,
+        forward_trace: r.forward_trace,
     })
 }
 
@@ -107,7 +109,11 @@ priv fn construct(
         quote { $target.$variant { ..$inits } }
     }
     if selected.capture.is_empty() { return body }
-    let lookup_trace = std.meta.declared_use(s, "pathotype.trace_for")?
+    let lookup_trace = if selected.forward_trace {
+        std.meta.declared_use(s, "pathotype.forward_or_capture")?
+    } else {
+        std.meta.declared_use(s, "pathotype.trace_for")?
+    }
     let trace_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "pathotype.Backtrace")?)
     let trace: std.meta.Expr = quote { $lookup_trace($cause) }
     std.meta.let_expr(mut b, "saved_trace", trace_ty, trace, body)

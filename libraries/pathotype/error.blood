@@ -22,6 +22,39 @@ pub fn trace_for<E: Error>(cause: E) -> Backtrace needs { Trace } {
     capture_trace()
 }
 
+/// Borrow the nearest stored trace without constructing a report.
+@deriver(pathotype.derive_trace_view, attr_owner: pathotype.Error, uses: [std.Option, pathotype.optional_trace_view])
+pub trait TraceView {
+    fn trace_view(x: Self) -> Option<view Backtrace> from { x }
+}
+
+priv fn lend_optional<E>(cause: Option<E>) -> Option<view E> from { cause } {
+    let input: view Option<E> = cause
+    match input {
+        .Some(value) => .Some(value),
+        .None => .None,
+    }
+}
+
+/// Project a trace through a view of the original optional payload.
+pub fn optional_trace_view<E: TraceView>(cause: Option<E>) -> Option<view Backtrace> from { cause } {
+    let .Some(inner) = lend_optional(cause) else { return .None }
+    borrowed_trace<E>(inner)
+}
+
+// Select the payload's implementation while borrowing through the view.
+priv fn borrowed_trace<E: TraceView>(value: E) -> Option<view Backtrace> from { value } {
+    TraceView.trace_view(value)
+}
+
+/// Save an independent trace before moving the cause into its wrapper.
+pub fn forward_or_capture<E: TraceView>(cause: E) -> Backtrace needs { Trace } {
+    if TraceView.trace_view(cause) is .Some(trace) {
+        return Backtrace { sites: trace.sites.clone() }
+    }
+    capture_trace()
+}
+
 /// One visible failure. The tag identifies the type and, for an enum, the variant.
 @derive(Eq, Show)
 pub struct Frame {
@@ -51,6 +84,13 @@ pub fn Report.context(move r: Report, move tag: str, move message: str) -> Repor
     let old = std.mem.replace(mut r.current, Frame { tag, message })
     r.causes.push(move old)
     r
+}
+
+/// Display one item and retain its independently typed cause.
+pub fn Report.with_item<T: Show, E: Error>(move tag: str, prefix: str, item: T, cause: E) -> Report {
+    let text = prefix.clone()
+    text.push(std.text.show(item))
+    Report.context(Error.report(cause), move tag, move text)
 }
 
 pub fn Report.len(r: Report) -> u64 { r.causes.len() + 1 }
@@ -116,6 +156,7 @@ pub struct Attrs {
     pub trace: bool = false,
     pub convert: bool = false,
     pub computed: bool = false,
+    pub forward_trace: bool = false,
 }
 
 pub fn display<E: Error>(x: E) -> str {
@@ -155,7 +196,7 @@ pub trait Display {}
     pathotype.derive_convert,
     attr_owner: pathotype.Error,
     outputs: ["enum {T}.Cause", "fn {T}.from_source", "fn {T}.from_cause"],
-    uses: [pathotype.Trace, pathotype.Backtrace, pathotype.trace_for],
+    uses: [pathotype.Trace, pathotype.Backtrace, pathotype.trace_for, pathotype.forward_or_capture],
 )
 pub trait Convert {}
 
@@ -167,8 +208,12 @@ pub fn with_trace(move r: Report, trace: Backtrace) -> Report {
 
 /// A missing optional cause ends the chain at the current frame.
 pub fn with_optional<E: Error>(cause: Option<E>, move tag: str, move message: str) -> Report {
-    if cause is .Some(x) {
-        return Report.context(Error.report(x), move tag, move message)
+    if lend_optional(cause) is .Some(x) {
+        return Report.context(borrowed_report<E>(x), move tag, move message)
     }
     Report.new(move tag, move message)
+}
+
+priv fn borrowed_report<E: Error>(value: E) -> Report {
+    Error.report(value)
 }

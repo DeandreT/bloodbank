@@ -22,6 +22,7 @@ priv struct Roles {
     priv transparent: bool,
     priv convert: bool,
     priv computed: bool,
+    priv forward_trace: bool,
 }
 
 priv fn refuse(field: str, reason: str) -> std.meta.Refused {
@@ -38,6 +39,7 @@ priv fn roles(
         transparent: std.meta.attr_bool(attrs, "transparent")?,
         convert: std.meta.attr_bool(attrs, "convert")?,
         computed: std.meta.attr_bool(attrs, "computed")?,
+        forward_trace: std.meta.attr_bool(attrs, "forward_trace")?,
     }
     if r.computed && (r.transparent || std.meta.has_attr(attrs, "message")?) {
         fail refuse(tag, "computed cannot be combined with message or transparent")
@@ -48,6 +50,9 @@ priv fn roles(
     }
     for i in 0..fields.len() {
         let f = fields[i]
+        if std.meta.has_attr(f.attrs, "forward_trace")? {
+            fail refuse(f.name, "put forward_trace on the struct or variant")
+        }
         if std.meta.has_attr(f.attrs, "computed")? {
             fail refuse(f.name, "put computed on the struct or variant")
         }
@@ -79,6 +84,14 @@ priv fn roles(
         if r.trace == .Some(index) { fail refuse(tag, "a source cannot also store the trace") }
         if (r.transparent || r.convert) && optional(s, fields[index].ty) {
             fail refuse(tag, "transparent and converting sources must be present")
+        }
+    }
+    if r.forward_trace {
+        let .Some(i) = r.trace else {
+            fail refuse(tag, "forward_trace requires a trace field")
+        }
+        if !r.convert || !(fields[i].default is .Required) {
+            fail refuse(tag, "forward_trace requires conversion and a required trace")
         }
     }
     if r.convert {
@@ -144,6 +157,29 @@ priv fn check_selection(previous: str, tag: str) fails { std.meta.Refused } {
     }
 }
 
+/// Whole-value messages and trace inspection never need to bind unrelated
+/// payloads. Preserve each field's position while ignoring those values.
+priv fn role_pattern(
+    mut b: std.meta.Builder,
+    target: std.meta.Def,
+    v: std.meta.Variant,
+    prefix: str,
+    source: Option<u64>,
+    trace: Option<u64>,
+) -> std.meta.Pat {
+    let fields: Vec<std.meta.PatField> = []
+    for i in 0..v.fields.len() {
+        let name = v.fields[i].name
+        let pat = if source == .Some(i) || trace == .Some(i) {
+            std.meta.bind_pat(mut b, prefix.concat(name))
+        } else {
+            std.meta.wild_pat(mut b)
+        }
+        fields.push(std.meta.PatField { name: name.clone(), pat })
+    }
+    std.meta.push_pat(mut b, .Variant { ty: target, variant: v.name.clone(), fields })
+}
+
 priv fn report_body(mut b: std.meta.Builder, s: std.meta.Schema) -> std.meta.Expr fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)
     let attrs = std.meta.def_attrs(s, s.target)
@@ -155,18 +191,30 @@ priv fn report_body(mut b: std.meta.Builder, s: std.meta.Schema) -> std.meta.Exp
     let arms: Vec<std.meta.MatchArm> = []
     let variants = s.variants()
     let selected: Vec<Selection> = []
+    let computed = false
     for v in variants {
         let tag = "${info.name}.${v.name}"
         let r = roles(s, tag, v.attrs, v.fields)?
         register_conversion(s, mut selected, v.name, v.fields, r)?
-        let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "p_", v.fields)
+        let pat = if r.computed {
+            computed = true
+            role_pattern(mut b, s.target, v, "p_", r.source, r.trace)
+        } else {
+            std.meta.variant_bind_pat(mut b, s.target, v.name, "p_", v.fields)
+        }
         let ops = std.meta.local_ops("p_", v.fields)
         let body = frame_body(mut b, s, tag, v.attrs, v.fields, ops, r)?
         arms.push(std.meta.arm(mut b, pat, body))
     }
     if arms.is_empty() { fail refuse(info.name, "an empty enum has no failure to report") }
     let value = std.meta.param(mut b, 0)
-    quote { match $value { ..$arms } }
+    if !computed { return quote { match $value { ..$arms } } }
+    // Match the borrowed enum even when the formatter reads the whole value.
+    let target = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+    let borrowed = std.meta.push_ty(mut b, std.meta.TyNode.View { elem: target })
+    let input = std.meta.local(mut b, "report_input")
+    let report = quote { match $input { ..$arms } }
+    std.meta.let_expr(mut b, "report_input", borrowed, value, report)
 }
 
 @budget(max_steps: 4000000)
@@ -247,12 +295,18 @@ priv fn source_case(
     let bind = std.meta.push_pat(mut b, .Bind { name: "present_cause" })
     let inner = std.meta.local(mut b, "present_cause")
     let present = present_source(mut b, p, variant, inner)
-    quote {
-        match $value {
+    // Match a borrowed optional field so the payload stays in the receiver.
+    let direct = ops[i] is .Field { .. }
+    let input = if direct { std.meta.local(mut b, "source_slot") } else { value }
+    let body = quote {
+        match $input {
             $opt.Some { value: $bind } => $present,
             $opt.None => $opt.None {},
         }
     }
+    if !direct { return body }
+    let ty = std.meta.push_ty(mut b, .View { elem: fields[i].ty })
+    std.meta.let_expr(mut b, "source_slot", ty, value, body)
 }
 
 /// Derive an immediate-source projection on the original error, independent
@@ -283,6 +337,69 @@ pub fn derive_source(s: std.meta.Schema) -> std.meta.DerivePlan {
             quote { match $x { ..$arms } }
         }
         std.meta.emit_one(b, "source", .Default, body)
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+priv fn trace_case(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    fields: Vec<std.meta.Field>,
+    ops: Vec<std.meta.Operand>,
+    r: Roles,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let opt = std.meta.declared_use(s, "std.Option")?
+    if r.trace is .Some(index) {
+        let stored = std.meta.read_op(mut b, ops[index])
+        return quote { $opt.Some { value: $stored } }
+    }
+    let .Some(i) = r.source else { return quote { $opt.None {} } }
+    let cause = std.meta.read_op(mut b, ops[i])
+    let tr = s.trait_def
+    if !optional(s, fields[i].ty) {
+        return quote { $tr.trace_view($cause) }
+    }
+    let lookup = std.meta.declared_use(s, "pathotype.optional_trace_view")?
+    if ops[i] is .Field { .. } { return quote { $lookup($cause) } }
+    // Project the enum field as a view before lending it to the lookup.
+    let ty = std.meta.push_ty(mut b, .View { elem: fields[i].ty })
+    let slot = std.meta.local(mut b, "trace_slot")
+    let body = quote { $lookup($slot) }
+    std.meta.let_expr(mut b, "trace_slot", ty, cause, body)
+}
+
+/// Inspect only the fields on the path to the nearest trace.
+@budget(max_steps: 4000000)
+pub fn derive_trace_view(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let b = std.meta.builder(s)
+        let info = std.meta.def_info(s, s.target)
+        let body: std.meta.Expr = if info.shape is .Struct { fields, .. } {
+            let r = roles(s, info.name, std.meta.def_attrs(s, s.target), fields)?
+            trace_case(mut b, s, fields, std.meta.struct_ops(0, fields), r)?
+        } else {
+            let arms: Vec<std.meta.MatchArm> = []
+            let variants = s.variants()
+            for v in variants {
+                let r = roles(s, v.name, v.attrs, v.fields)?
+                let source: Option<u64> = if r.trace.is_some() { .None } else { r.source }
+                let pat = role_pattern(mut b, s.target, v, "t_", source, r.trace)
+                let ops = std.meta.local_ops("t_", v.fields)
+                let projected = trace_case(mut b, s, v.fields, ops, r)?
+                arms.push(std.meta.arm(mut b, pat, projected))
+            }
+            if arms.is_empty() { fail refuse(info.name, "an empty enum cannot be inspected") }
+            // Match a view so every arm lends fields of the caller's enum.
+            let target = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+            let borrowed = std.meta.push_ty(mut b, std.meta.TyNode.View { elem: target })
+            let x = std.meta.param(mut b, 0)
+            let input = std.meta.local(mut b, "trace_input")
+            let lookup = quote { match $input { ..$arms } }
+            std.meta.let_expr(mut b, "trace_input", borrowed, x, lookup)
+        }
+        std.meta.emit_one(b, "trace_view", .Default, body)
     } catch {
         std.meta.Refused { field, reason } => .Refuse { field, reason },
     }
