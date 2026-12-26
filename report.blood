@@ -57,6 +57,7 @@ pub fn Report.typed_context<E>(move r: Report<E>, move cause: E) -> Report<E> {
 }
 
 /// Each wrap adds one type without requiring a shared application enum.
+@derive(Copy)
 pub enum Layer<E, C> {
     Inner { value: E },
     Outer { value: C },
