@@ -52,6 +52,17 @@ fragment while the sender retries a large write. Closure checks cover
 ordinary, simultaneous and already-buffered alerts. Cancellation and fatal
 paths release every connection.
 
+Server-only cases cover exact TLS 1.2 and 1.3, mixed bounds, two separately
+selected DNS identities, an IP reference without SNI, wrong names, unrelated
+issuers and certificate purpose. They check ALPN omission, conflict and
+mandatory selection. A credential-free client must fail on a mutual listener.
+
+The public pump drives an independent server with alternating 37- and
+151-byte write limits. It checks stalled writes, excess acknowledgements,
+overlapping submissions, the complete binary response and authenticated
+closure. Separate cases exercise abrupt EOF and cancellation with a retained
+ciphertext suffix.
+
 The independent peer in `lab.c` has its own TLS context, separate memory
 BIOs, verification parameters, ALPN selection, application exchange and
 shutdown. It calls `SSL_connect` or `SSL_accept` and shares no connection

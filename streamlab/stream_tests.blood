@@ -20,6 +20,12 @@ priv struct Trial {
     priv server_root: u32 = 0
     priv leaf: u32 = 3
     priv key: u32 = 13
+    priv no_client_identity: bool = false
+    priv server_only: bool = false
+    priv optional_client: bool = false
+    priv optional_server: bool = false
+    priv server_protocol: str = "ink1"
+    priv service: u32 = 2
 }
 
 priv struct Pair { priv client: tunica.native.Connection, priv server: tunica.native.Connection }
@@ -35,17 +41,25 @@ priv fn material(p: std.ffi.MutPtr<u8>, id: u32) -> std.bytes.Bytes needs { Lab 
 
 priv fn participant(p: std.ffi.MutPtr<u8>, t: Trial) -> tunica.native.Connection
     needs { tunica.native.Provider, Lab } fails { tunica.native.Error } {
-    let policy = tunica.native.Policy { versions: t.client, peer: t.host.clone(), protocol: t.protocol.clone() }
+    let policy = tunica.native.Policy { versions: t.client, peer: t.host.clone(),
+        protocol: t.protocol.clone(), allow_absent: t.optional_client }
     let roots = material(p, t.client_root)?
+    if t.no_client_identity { return tunica.native.Connection.verify_server(policy, roots.view_of())? }
     let cert = material(p, t.leaf)?
     tunica.native.Connection.client(policy, roots.view_of(), cert.view_of(), material(p, t.key)?)?
 }
 
 priv fn listener(p: std.ffi.MutPtr<u8>, t: Trial) -> tunica.native.Connection
     needs { tunica.native.Provider, Lab } fails { tunica.native.Error } {
-    let policy = tunica.native.Policy { versions: t.server, peer: t.member.clone(), protocol: "ink1" }
+    let cert = material(p, t.service)?
+    if t.server_only {
+        let local = tunica.native.ServerPolicy { versions: t.server,
+            protocol: t.server_protocol.clone(), allow_absent: t.optional_server }
+        return tunica.native.Connection.server_only(local, cert.view_of(), material(p, t.service + 10)?)?
+    }
+    let policy = tunica.native.Policy { versions: t.server, peer: t.member.clone(),
+        protocol: t.server_protocol.clone(), allow_absent: t.optional_server }
     let roots = material(p, t.server_root)?
-    let cert = material(p, 2)?
     tunica.native.Connection.server(policy, roots.view_of(), cert.view_of(), material(p, 12)?)?
 }
 
@@ -558,4 +572,240 @@ test "TLS 1.2 server exchanges binary data with independent client" {
 
 test "TLS 1.3 client exchanges binary data with independent server" {
     provide { tunica.native.Provider, Lab } { interop(true, 13, 0)? }
+}
+
+priv fn one_way() -> Trial { Trial { no_client_identity: true, server_only: true } }
+
+priv fn verified(t: Trial, expected: tunica.native.Version, absent: bool)
+    needs { tunica.native.Provider, Lab } fails { tunica.native.Error } {
+    let Pair { client, server } = pair(t)?
+    defer client.close()
+    defer server.close()
+    assert (try client.negotiated()) is .Err(.State)
+    negotiate(mut client, mut server)?
+    let a = client.negotiated()?
+    let b = server.negotiated()?
+    assert a.version == expected && b.version == expected
+    assert a.peer_authenticated && !b.peer_authenticated
+    if absent {
+        assert a.protocol.is_none() && b.protocol.is_none()
+        assert client.protocol()? == "" && server.protocol()? == ""
+    } else {
+        assert a.protocol == .Some("ink1") && b.protocol == .Some("ink1")
+    }
+    if t.host == "192.0.2.6" { assert server.sni()?.is_none() }
+    else { assert server.sni()? == .Some(t.host.clone()) }
+    send_record(mut client, mut server, "question")?
+    send_record(mut server, mut client, "answer")?
+    finish_pair(mut client, mut server, false)?
+}
+
+test "server authentication supports exact bounds and the highest common version" {
+    provide { tunica.native.Provider, Lab } {
+        let t = one_way()
+        verified(t, .Tls13, false)?
+        t.server = .Both
+        t.client = .Both
+        verified(t, .Tls13, false)?
+        t.server = .Only12
+        verified(t, .Tls12, false)?
+        t.client = .Only12
+        verified(t, .Tls12, false)?
+        t.server = .Only13
+        rejected(t, true, .ProtocolVersion)?
+    }
+}
+
+test "server authentication checks both named leaves and the IP SAN without SNI" {
+    provide { tunica.native.Provider, Lab } {
+        let t = one_way()
+        t.host = "192.0.2.6"
+        verified(t, .Tls13, false)?
+        t.host = "member.test"
+        rejected(t, false, .PeerName)?
+        t.service = 4
+        verified(t, .Tls13, false)?
+        t.host = "hub.test"
+        rejected(t, false, .PeerName)?
+        t.host = ""
+        assert invalid(t)? == .PeerName
+    }
+}
+
+test "server authentication rejects an unrelated root and a client purpose leaf" {
+    provide { tunica.native.Provider, Lab } {
+        let missing = try {
+            let policy = tunica.native.Policy { peer: "hub.test", protocol: "ink1" }
+            let client = tunica.native.Connection.verify_server(policy, b"")?
+            client.close()
+            false
+        } catch {
+            tunica.native.Error.Trust => true
+            _ => ?
+        }
+        assert missing
+        let t = one_way()
+        t.client_root = 1
+        rejected(t, false, .Trust)?
+        t.client_root = 0
+        t.host = "member.test"
+        t.service = 3
+        rejected(t, false, .Purpose)?
+    }
+}
+
+test "credential free client cannot enter a mutual listener" {
+    provide { tunica.native.Provider, Lab } {
+        let t = Trial { no_client_identity: true }
+        rejected(t, true, .MissingCertificate)?
+        t.client = .Only12
+        t.server = .Only12
+        rejected(t, true, .MissingCertificate)?
+    }
+}
+
+test "optional ALPN accepts absence and still rejects conflicting offers" {
+    provide { tunica.native.Provider, Lab } {
+        let t = one_way()
+        t.optional_client = true
+        t.optional_server = true
+        verified(t, .Tls13, false)?
+        t.protocol = "ink2"
+        rejected(t, true, .ApplicationProtocol)?
+        t.protocol = ""
+        verified(t, .Tls13, true)?
+        t.optional_server = false
+        rejected(t, true, .ApplicationProtocol)?
+        t.optional_server = true
+        t.client = .Only12
+        t.server = .Only12
+        t.protocol = "ink1"
+        t.server_protocol = ""
+        verified(t, .Tls12, true)?
+        t.optional_client = false
+        let Pair { client, server } = pair(t)?
+        defer client.close()
+        defer server.close()
+        assert (try negotiate(mut client, mut server)) is .Err(.ApplicationProtocol)
+        assert (try client.queue("late")) is .Err(.ApplicationProtocol)
+    }
+}
+
+test "pump retains blocked writes and authenticates close with an independent server" {
+    provide { tunica.native.Provider, Lab } {
+        let .Some(p) = Lab.issue() else { fail tunica.native.Error.ProviderFailure }
+        defer Lab.release(p)
+        assert Lab.peer(p, 1, 13, 0) == 1
+        let driver = tunica.native.Pump.new(participant(p, Trial {})?)
+        defer driver.close()
+        let action: tunica.native.Action = .Handshake
+        let submitted = false
+        let blocked = false
+        let finished = false
+        let received: u64 = 0
+        let peer: i32 = 0
+        let held = std.bytes.Bytes.new()
+        for round in 0..2048 {
+            let previous = action
+            let moved: u64 = 0
+            let again = false
+            if driver.output().is_empty() && !finished {
+                if action == .Flush && !submitted {
+                    let data = request()
+                    assert driver.submit(data.view_of())? == 12001
+                    data.zeroize()
+                    assert (try driver.submit("replace")) is .Err(.State)
+                    submitted = true
+                }
+                let plain: [u8; 193] = [0; 193]
+                let (state, n) = driver.step(action, mut plain)?
+                again = state == .Again
+                if action == .Handshake && state == .Done {
+                    let info = driver.negotiated()?
+                    assert info.peer_authenticated && info.version == .Tls13
+                    assert info.protocol == .Some("ink1")
+                    action = .Flush
+                } else if action == .Flush && state == .NeedOutput && !blocked {
+                    let size = driver.output().len()
+                    assert size > 0
+                    driver.sent(0)?
+                    assert (try driver.sent(size + 1)) is .Err(.State)
+                    let (waiting, count) = driver.step(.Flush, mut plain)?
+                    assert waiting == .NeedOutput && count == 0 && driver.output().len() == size
+                    assert (try driver.submit("replace")) is .Err(.State)
+                    blocked = true
+                } else if action == .Flush && state == .Done {
+                    action = .Read
+                } else if action == .Read && state == .Done {
+                    for j in 0..n { assert plain[j] == (255 - ((received + j) % 256)).to_u8() }
+                    received += n
+                    moved += n
+                } else if action == .Read && state == .PeerClosed {
+                    assert received == 12001 && n == 0
+                    action = .Shutdown
+                } else if action == .Shutdown && state == .Done {
+                    finished = true
+                }
+            }
+            if held.is_empty() && peer == 0 {
+                let limit: u64 = if round % 2 == 0 { 37 } else { 151 }
+                let available = driver.output().len()
+                let sent = if available < limit { available } else { limit }
+                let rx: [u8; 211] = [0; 211]
+                let used = std.ffi.CSize.from_u64(0)
+                peer = Lab.step(p, driver.output()[0..sent], mut rx, mut used)
+                assert peer == 0 || peer == 1
+                driver.sent(sent)?
+                held.push_bytes(rx[0..used.to_u64()])
+                moved += sent
+            }
+            if !held.is_empty() {
+                let n = driver.feed(held.view_of())?
+                held.consume(n)
+                moved += n
+            }
+            if finished && peer == 1 { break }
+            assert previous != action || moved > 0 || again
+        }
+        assert blocked && finished && peer == 1
+        assert held.is_empty() && driver.output().is_empty()
+    }
+}
+
+priv fn ready_pump(move client: tunica.native.Connection, mut server: tunica.native.Connection)
+    -> tunica.native.Pump needs { tunica.native.Provider } fails { tunica.native.Error } {
+    errdefer client.close()
+    negotiate(mut client, mut server)?
+    tunica.native.Pump.new(move client)
+}
+
+test "pump stops on transport EOF without a close alert" {
+    provide { tunica.native.Provider, Lab } {
+        let Pair { client, server } = pair(one_way())?
+        defer server.close()
+        let driver = ready_pump(move client, mut server)?
+        defer driver.close()
+        let out: [u8; 1] = [0; 1]
+        let (state, n) = driver.step(.Read, mut out)?
+        assert state == .NeedInput && n == 0
+        driver.end_input()?
+        assert (try driver.step(.Read, mut out)) is .Err(.Truncated)
+        assert (try driver.submit("late")) is .Err(.Truncated)
+    }
+}
+
+test "cancel a pump with a partially written handshake" {
+    provide { tunica.native.Provider, Lab } {
+        let Pair { client, server } = pair(one_way())?
+        defer server.close()
+        let driver = tunica.native.Pump.new(move client)
+        defer driver.close()
+        let out: [u8; 1] = [0; 1]
+        let (state, n) = driver.step(.Handshake, mut out)?
+        assert state == .NeedInput && n == 0
+        let available = driver.output().len()
+        assert available > 1
+        driver.sent(1)?
+        assert driver.output().len() == available - 1
+    }
 }

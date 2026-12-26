@@ -15,16 +15,22 @@ configuration. Use a controlled process with trusted provider configuration.
 Linux needs C11, development headers and matching `ssl` and `crypto` link
 and runtime libraries. Callbacks stay inside C.
 
-Provide `tunica.native.Provider` at the application boundary. Both endpoints
-authenticate the other certificate chain, TLS purpose, validity and expected
-DNS or IP subject alternative name. Supply a host alone, with any DNS name
+Provide `tunica.native.Provider` at the application boundary. Every client
+checks the server's certificate chain, TLS purpose, validity and expected
+DNS or IP subject alternative name against explicit trust anchors. A mutual
+listener performs the same checks on the client. Supply a host alone, with any DNS name
 already converted to ASCII. The client sends DNS names as SNI and omits SNI
 for IP literals. `server.sni()` returns untrusted routing metadata. It does
 not identify the client.
 
-Every connection requires one exact UTF-8 ALPN token (1–255 bytes). Both
-endpoints must select it. `.Only13` is the default. `.Only12` and `.Both`
-set exact or inclusive TLS version bounds. Sessions do not resume. There is
+By default, require one exact UTF-8 ALPN token (1–255 bytes). To allow
+absence, set `allow_absent: true` on each endpoint that permits it. With
+that flag an empty `protocol` omits the offer or disables selection. Two
+nonempty, disjoint tokens fail even with the flag. A mandatory client
+rejects an absent selection locally before it can send application bytes.
+`.Only13` is the default. `.Only12` fixes TLS 1.2. `.Both` allows 1.2 and
+1.3 in the same handshake. A failed handshake never triggers a second
+attempt with weaker settings. Sessions do not resume. There is
 no early data, renegotiation, online revocation check or network adapter.
 
 ## Construct a connection
@@ -47,11 +53,81 @@ pub fn connect(roots: [u8], certificates: [u8], move credential: std.bytes.Bytes
 }
 ```
 
-Use `Connection.server` with the expected **client** name and the client's
-trust anchors. Each `Connection` owns one SSL session. Arrange
+Pair `Connection.client` with `Connection.server` for mutual authentication.
+The server requires the expected **client** name and the client's trust
+anchors. A missing or invalid client identity fails admission.
+
+For server authentication alone, use `verify_server` without client
+credentials and `server_only` with the server's chain and key:
+
+```blood
+namespace sample
+
+pub fn dial(roots: [u8]) -> tunica.native.Connection
+    needs { tunica.native.Provider } fails { tunica.native.Error } {
+    let policy = tunica.native.Policy { versions: .Both, peer: "hub.test",
+        protocol: "ink1", allow_absent: true }
+    tunica.native.Connection.verify_server(policy, roots)?
+}
+
+pub fn listen(chain: [u8], move key: std.bytes.Bytes) -> tunica.native.Connection
+    needs { tunica.native.Provider } fails { tunica.native.Error } {
+    let policy = tunica.native.ServerPolicy { versions: .Only12,
+        protocol: "ink1", allow_absent: true }
+    tunica.native.Connection.server_only(policy, chain, move key)?
+}
+```
+
+The application selects the server identity before construction. There is
+no SNI-based certificate switch or implicit default identity. `negotiated()`
+returns the actual version, `Option<str>` ALPN selection and whether this
+endpoint verified a peer certificate. The server-only listener reports
+`peer_authenticated: false`; never grant client privileges based on its
+handshake. `protocol()` returns `""` for absent ALPN.
+
+Each `Connection` owns one SSL session. Arrange
 `defer connection.close()` as soon as it is acquired. `close` consumes the
 handle and releases resources even on cancellation. Finish graceful shutdown
 before releasing a healthy session.
+
+## Bounded pump
+
+Move a fresh or fully drained connection into `Pump.new(move connection)`.
+The pump owns the session. Arrange `defer driver.close()` immediately for
+cancellation and cleanup. The application owns the transport and its input
+buffer. No callback or transport handle is stored.
+
+```blood
+namespace sample
+
+pub fn advance(mut driver: tunica.native.Pump, input: [u8]) -> (u64, tunica.native.Progress)
+    needs { tunica.native.Provider } fails { tunica.native.Error } {
+    let used = driver.feed(input)?
+    let scratch: [u8; 1] = [0; 1]
+    let (state, _) = driver.step(.Handshake, mut scratch)?
+    (used, state)
+}
+```
+
+- Retain `input[used..]`. After every step, including `.Done`, write from
+  `driver.output()` and acknowledge only the accepted prefix with
+  `driver.sent(count)`. This borrowed slice lasts until the next mutation.
+  A blocked write leaves the suffix intact. Wait for writability before
+  trying again. A step with outstanding output returns `.NeedOutput`.
+- Each `step` attempts at most one public TLS operation and stages at most
+  4096 bytes. On `.NeedInput`, wait for readable input after sending pending
+  output. Bound `.Again` retries, enforce a deadline and yield when no bytes
+  or state changed. The pump never waits internally.
+- After `.Handshake` completes, inspect `driver.negotiated()`. `submit`
+  copies a plaintext prefix up to 16 KiB. Keep the rest and step `.Flush`
+  until `.Done`. Finish sending the output before submitting again.
+  Overlapping submissions fail with `.State`.
+- Step `.Read` with a nonempty destination, processing only the returned
+  plaintext count. `.PeerClosed` means an authenticated close alert. Reply
+  with `.Shutdown` and send the final bytes. After all transport input has
+  been fed, `end_input()` signals EOF; continue stepping to distinguish
+  `.Truncated` from clean closure. On fatal failure `collect()` can stage
+  a pending alert. Cancel by consuming the pump with `close()` at any point.
 
 ## Drive the transport
 

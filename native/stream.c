@@ -108,7 +108,9 @@ static int peer_name(SSL *ssl, const unsigned char *name, size_t n, int server) 
            (server || SSL_set_tlsext_host_name(ssl, host) == 1);
 }
 
-tn_stream *tn_open(uint32_t server, uint32_t mode,
+enum { TN_MUTUAL_CLIENT, TN_MUTUAL_SERVER, TN_VERIFY_SERVER, TN_SERVER_ONLY };
+
+tn_stream *tn_open(uint32_t role, uint32_t mode, uint32_t allow_absent,
                    const unsigned char *roots, size_t nr,
                    const unsigned char *chain, size_t nc,
                    const unsigned char *key, size_t nk,
@@ -116,7 +118,11 @@ tn_stream *tn_open(uint32_t server, uint32_t mode,
                    const unsigned char *alpn, size_t na, int32_t *status) {
     ERR_clear_error();
     *status = TN_CONFIG;
-    if (server > 1 || mode > 2 || !alpn || !na || na > 255) return NULL;
+    if (role > TN_SERVER_ONLY || mode > 2 || allow_absent > 1 || (!na && !allow_absent) ||
+        na > 255 || (na && !alpn)) return NULL;
+    if ((role == TN_VERIFY_SERVER && (nc || nk)) ||
+        (role == TN_SERVER_ONLY && (nr || np))) return NULL;
+    int server = role == TN_MUTUAL_SERVER || role == TN_SERVER_ONLY;
     *status = TN_PROVIDER;
     SSL_CTX *ctx = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
     tn_stream *s = OPENSSL_zalloc(sizeof *s);
@@ -124,8 +130,10 @@ tn_stream *tn_open(uint32_t server, uint32_t mode,
     X509_STORE *store = X509_STORE_new();
     if (!store) goto done;
     SSL_CTX_set_cert_store(ctx, store);
+    s->verify_peer = role != TN_SERVER_ONLY;
+    s->allow_absent = (int)allow_absent;
     s->alpn[0] = (unsigned char)na;
-    memcpy(s->alpn + 1, alpn, na);
+    if (na) memcpy(s->alpn + 1, alpn, na);
     if (!SSL_CTX_set_min_proto_version(ctx, mode == 1 ? TLS1_3_VERSION : TLS1_2_VERSION) ||
         !SSL_CTX_set_max_proto_version(ctx, mode == 0 ? TLS1_2_VERSION : TLS1_3_VERSION) ||
         !SSL_CTX_set_max_early_data(ctx, 0) ||
@@ -140,22 +148,26 @@ tn_stream *tn_open(uint32_t server, uint32_t mode,
     SSL_CTX_set_quiet_shutdown(ctx, 0);
     SSL_CTX_set_verify_depth(ctx, 9);
     SSL_CTX_set_max_cert_list(ctx, 262144);
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER |
-                      (server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), NULL);
-    if (server) {
-        SSL_CTX_set_client_hello_cb(ctx, require_offer, s);
+    if (s->verify_peer) {
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER |
+                          (server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), NULL);
+        *status = TN_TRUST;
+        if (!certificates(ctx, roots, nr, 1)) goto done;
+    }
+    if (server && na) {
+        if (!allow_absent) SSL_CTX_set_client_hello_cb(ctx, require_offer, s);
         SSL_CTX_set_alpn_select_cb(ctx, select_protocol, s);
     }
-    *status = TN_TRUST;
-    if (!certificates(ctx, roots, nr, 1)) goto done;
-    *status = TN_IDENTITY;
-    if (!certificates(ctx, chain, nc, 0) || !credential(ctx, key, nk)) goto done;
+    if (role != TN_VERIFY_SERVER) {
+        *status = TN_IDENTITY;
+        if (!certificates(ctx, chain, nc, 0) || !credential(ctx, key, nk)) goto done;
+    }
     *status = TN_PROVIDER;
     if (!tn_attach(ctx, s, server)) goto done;
     *status = TN_NAME;
-    if (!peer_name(s->ssl, peer, np, server)) goto done;
+    if (s->verify_peer && !peer_name(s->ssl, peer, np, server)) goto done;
     *status = TN_ALPN;
-    if (!server && SSL_set_alpn_protos(s->ssl, s->alpn, (unsigned int)na + 1) != 0) goto done;
+    if (!server && na && SSL_set_alpn_protos(s->ssl, s->alpn, (unsigned int)na + 1) != 0) goto done;
     *status = TN_OK;
 done:
     SSL_CTX_free(ctx);
@@ -222,14 +234,15 @@ int32_t tn_handshake(tn_stream *s) {
     ERR_clear_error();
     int result = SSL_do_handshake(s->ssl);
     if (result != 1) return classify(s, result);
-    if (!SSL_get0_peer_certificate(s->ssl)) return fail_stream(s, TN_MISSING);
+    if (s->verify_peer && !SSL_get0_peer_certificate(s->ssl)) return fail_stream(s, TN_MISSING);
     int check = verification(SSL_get_verify_result(s->ssl));
     if (check) return fail_stream(s, check);
     const unsigned char *selected = NULL;
     unsigned int n = 0;
     SSL_get0_alpn_selected(s->ssl, &selected, &n);
-    if (!n || n != s->alpn[0] || memcmp(selected, s->alpn + 1, n))
+    if ((!n && !s->allow_absent) || (n && (n != s->alpn[0] || memcmp(selected, s->alpn + 1, n))))
         return fail_stream(s, TN_ALPN);
+    s->alpn[0] = (unsigned char)n;
     if (SSL_session_reused(s->ssl)) return fail_stream(s, TN_PROTOCOL);
     s->ready = 1;
     return TN_OK;
@@ -324,7 +337,7 @@ int32_t tn_version(tn_stream *s) {
 
 int32_t tn_protocol(tn_stream *s, unsigned char *out, size_t n) {
     if (!s->ready || s->failure || n < s->alpn[0]) return TN_STATE;
-    memcpy(out, s->alpn + 1, s->alpn[0]);
+    if (s->alpn[0]) memcpy(out, s->alpn + 1, s->alpn[0]);
     return s->alpn[0];
 }
 

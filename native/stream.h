@@ -17,7 +17,7 @@ typedef struct {
     SSL *ssl;
     BIO *wire;
     int failure, ready, closing, finished, eof, peer_closed, no_protocol;
-    int retry_read;
+    int retry_read, verify_peer, allow_absent;
     unsigned char alpn[256];
     unsigned char pending[16384];
     size_t pending_len;
