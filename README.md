@@ -14,6 +14,31 @@ test "encode a short ticket" {
 }
 ```
 
+## Dependency permissions
+
+Blood 0.0.23 checks both `globin.Stdin` and `globin.Stdout` when it checks
+an external package, even if you only call `encode` or `decode`. Include
+`.Stdio` in your package's `caps` and grant only `.Stdio` on the direct
+`globin` dependency. For example, with both packages in one workspace:
+
+```blood
+Package {
+    name: "tickets"
+    caps: [.Stdio]
+    deps: [Dep { name: "globin", caps: [.Stdio] }]
+}
+```
+
+For a Git dependency, keep your `source: .Git { ... }` on that `Dep`.
+A direct dependency needs no separate `Grant`. If globin is only transitive,
+approve `.Stdio` along its dependency path in the root `grants`, for example
+`Grant { via: ["tickets", "globin"], caps: [.Stdio] }` in `workspace.blood`
+or, without a workspace, the root `package.blood`.
+
+These declarations supply no live I/O provider. In-memory operations use
+no host services. The standard stream adapters require an explicit
+`std.sys.Stdio` provider; use `std.sys.Stdio.Capture` in tests.
+
 ## Choose a format
 
 | Engine | Last two symbols | Padding on output and input |
@@ -77,9 +102,7 @@ a policy mismatch. The decoder skips no whitespace.
 
 ## Incremental input and output
 
-The decoder needs no host capabilities. To run the writer example in a
-package with `caps: []`, add `test_caps: [.Stdio]` to its `package.blood`.
-The test captures all output in memory.
+The writer example captures all output in memory.
 
 ```blood
 test "split the last group" {

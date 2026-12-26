@@ -2,6 +2,5 @@ Package {
     name: "globin"
     toolchain: "0.0.23"
     src: "."
-    caps: []
-    test_caps: [.Stdio]
+    caps: [.Stdio]
 }
