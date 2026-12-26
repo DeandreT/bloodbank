@@ -18,6 +18,17 @@ pub fn to_hex_upper<T: ToHex>(value: T) -> str {
     encode_upper(ToHex.hex_bytes(value))
 }
 
+/// Fixed fields of 28, 33 and 65 bytes take 56, 66 and 130 digits.
+/// For example:
+/// ```blood
+/// let digits = "00abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+/// let label = tetramer.from_hex<[u8; 28]>(digits)?
+/// assert label[0] == 0
+/// assert tetramer.to_hex(label) == digits
+/// ```
+/// Fixed decoding takes linear time and one local array, with no heap buffer.
+/// OddLength precedes InvalidLength, then InvalidCharacter reports the first
+/// bad byte. Only complete values escape. Use decode_into for other widths.
 pub fn from_hex<T: FromHex>(digits: [u8]) -> T fails { Error } {
     T.from_hex(digits)?
 }
@@ -52,9 +63,12 @@ impl ToHex for [u8; 12] { fn hex_bytes(value: Self) -> [u8] { field_view(value) 
 impl ToHex for [u8; 16] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
 impl ToHex for [u8; 20] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
 impl ToHex for [u8; 24] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+impl ToHex for [u8; 28] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
 impl ToHex for [u8; 32] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+impl ToHex for [u8; 33] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
 impl ToHex for [u8; 48] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
 impl ToHex for [u8; 64] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+impl ToHex for [u8; 65] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
 
 impl FromHex for [u8; 0] {
     fn from_hex(digits: [u8]) -> Self fails { Error } {
@@ -133,9 +147,23 @@ impl FromHex for [u8; 24] {
         out
     }
 }
+impl FromHex for [u8; 28] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 28] = [0; 28]
+        decode_into(digits, mut out)?
+        out
+    }
+}
 impl FromHex for [u8; 32] {
     fn from_hex(digits: [u8]) -> Self fails { Error } {
         let out: [u8; 32] = [0; 32]
+        decode_into(digits, mut out)?
+        out
+    }
+}
+impl FromHex for [u8; 33] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 33] = [0; 33]
         decode_into(digits, mut out)?
         out
     }
@@ -150,6 +178,13 @@ impl FromHex for [u8; 48] {
 impl FromHex for [u8; 64] {
     fn from_hex(digits: [u8]) -> Self fails { Error } {
         let out: [u8; 64] = [0; 64]
+        decode_into(digits, mut out)?
+        out
+    }
+}
+impl FromHex for [u8; 65] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 65] = [0; 65]
         decode_into(digits, mut out)?
         out
     }

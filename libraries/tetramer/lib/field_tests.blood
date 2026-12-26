@@ -1,0 +1,41 @@
+namespace tetramer
+
+priv fn exact_field<T: ToHex + FromHex>(width: u64) fails { Error, std.NotFound } {
+    let digits = std.bytes.Bytes.new()
+    let upper = std.bytes.Bytes.new()
+    digits.push_bytes("00")
+    upper.push_bytes("00")
+    for _ in 0..(width - 2) {
+        digits.push_bytes("aF")
+        upper.push_bytes("AF")
+    }
+    let short = try from_hex<T>(digits)
+    assert short.error()? == Error.InvalidLength
+    digits.push_bytes("ff")
+    upper.push_bytes("FF")
+    assert digits.len() == 2 * width
+    let value = from_hex<T>(digits)?
+    let bytes = ToHex.hex_bytes(value)
+    assert bytes.len() == width
+    assert bytes[0] == 0
+    for i in 1..(width - 1) {
+        assert bytes[i] == 0xaf
+    }
+    assert bytes[width - 1] == 0xff
+    assert std.bytes.eq(to_hex_upper(value), upper)
+    digits.push_bytes("00")
+    let long = try from_hex<T>(digits)
+    assert long.error()? == Error.InvalidLength
+}
+
+test "28 byte field preserves every pair and rejects adjacent lengths" {
+    exact_field<[u8; 28]>(28)?
+}
+
+test "33 byte field preserves every pair and rejects adjacent lengths" {
+    exact_field<[u8; 33]>(33)?
+}
+
+test "65 byte field preserves every pair and rejects adjacent lengths" {
+    exact_field<[u8; 65]>(65)?
+}

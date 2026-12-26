@@ -1,0 +1,40 @@
+namespace tetramer
+
+/// A serializer supplies the tag, length, quoting and any other framing.
+pub trait StringWriter {
+    fn push_string(mut writer: Self, text: str);
+}
+
+/// Emit exactly one string, including for an empty field. For example,
+/// `tetramer.write_token(mut writer, b"\x00\xaf", .Upper)` sends `00AF`.
+/// Encoding takes linear time and builds two ASCII bytes per input byte.
+/// The writer borrows that text for the call and may copy it for storage.
+pub fn write_token<W: StringWriter, T: ToHex>(mut writer: W, value: T, case: std.enc.Case) {
+    let text = std.enc.hex_str_in(ToHex.hex_bytes(value), case)
+    StringWriter.push_string(mut writer, text)
+}
+
+/// The outer reader identifies one unframed value. Only Text carries digits.
+pub enum Token {
+    Text(str),
+    Bytes(Vec<u8>),
+    Other,
+}
+
+/// A binary or other non-string field was supplied where text was required.
+@derive(Copy, Eq, Show)
+pub struct ExpectedString {}
+
+/// Decode an already unescaped string in either case:
+/// ```blood
+/// let code = tetramer.read_token<[u8; 2]>(tetramer.Token.Text("00aF"))?
+/// assert std.bytes.eq(code, b"\x00\xaf")
+/// ```
+/// Non-strings fail with ExpectedString before decoding. Text uses FromHex
+/// length and digit errors, with zero-based byte offsets in the token text.
+/// The built-in decoders scan linearly without copying the text. Variable
+/// length results allocate storage for the decoded bytes.
+pub fn read_token<T: FromHex>(token: Token) -> T fails { ExpectedString, Error } {
+    let .Text(text) = token else { fail ExpectedString {} }
+    T.from_hex(text)?
+}
