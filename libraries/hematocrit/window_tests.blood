@@ -1,0 +1,207 @@
+namespace hematocrit
+
+priv fn ramp() -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for i in 0u64..1024 { bytes.push((i % 256).to_u8()) }
+    bytes
+}
+
+// One stored block (LEN 256), then a fixed block spelling three matches:
+// (258, 256), (258, 256), (252, 256). Adler-32 covers four full ramps.
+priv fn ramp_record(wide: bool) -> Vec<u8> {
+    let wire: Vec<u8> = if wide { [120, 156] } else { [24, 149] }
+    let stored_prefix: Vec<u8> = [0, 0, 1, 255, 254]
+    wire.push_bytes(stored_prefix)
+    for i in 0u64..256 { wire.push(i.to_u8()) }
+    let tail: Vec<u8> = [27, 245, 255, 168, 255, 71, 178, 255, 1, 228, 201, 254, 16, 33]
+    wire.push_bytes(tail)
+    wire
+}
+
+// One final fixed block, 513 literal A codes, length 3 at distance
+// 513, then end-of-block. The first literal shares a byte with BFINAL.
+priv fn far_match() -> Vec<u8> {
+    let wire: Vec<u8> = [0x73]
+    for _ in 0u64..512 { wire.push(0x74) }
+    let tail: Vec<u8> = [4, 38, 0, 0]
+    wire.push_bytes(tail)
+    wire
+}
+
+test "checked window constructors preserve the default and reject invalid sizes" {
+    let e = Encoder.new(.Raw, DEFAULT_LEVEL)?
+    let d = Decoder.new(.Zlib, Limits {})
+    assert e.window_bits() == 15 && d.window_bits() == 15
+    let bad: Vec<u8> = [0, 8, 16, 255]
+    for n in bad {
+        let encode_error = try Encoder.with_window_bits(.Zlib, FAST, n)
+        let decode_error = try Decoder.with_window_bits(.Raw, Limits {}, n)
+        assert encode_error.err() == .Some(.InvalidWindow)
+        assert decode_error.err() == .Some(.InvalidWindow)
+    }
+}
+
+test "independent zlib records enforce CINFO before consuming a suffix" {
+    let narrow = ramp_record(false)
+    let wide = ramp_record(true)
+    let d = Decoder.with_window_bits(.Zlib, Limits { output: 1024 }, 9)?
+    let out: Vec<u8> = []
+    let step = d.push(narrow, mut out)?
+    assert step.status == .StreamEnd && step.consumed == narrow.len() - 1
+    assert narrow[step.consumed] == 33 && out == ramp()
+    d.reset()
+    assert d.window_bits() == 9
+    out.clear()
+    let _ = d.push(wide.view_of()[0..1], mut out)?
+    let error = try d.push(wide.view_of()[1..2], mut out)
+    assert error.err() == .Some(.WindowLimit)
+    assert out.is_empty()
+    let full = Decoder.with_window_bits(.Zlib, Limits {}, 15)?
+    let done = full.push(wide, mut out)?
+    assert done.consumed == wide.len() - 1 && out == ramp()
+}
+
+test "all seven zlib window sizes advertise and honor the chosen limit" {
+    let data = ramp()
+    for n in 9u64..16 {
+        let e = Encoder.with_window_bits(.Zlib, DEFAULT_LEVEL, n.to_u8())?
+        let wire: Vec<u8> = []
+        let _ = e.push(data, .Finish, mut wire)?
+        assert (wire[0] >> 4).to_u64() == n - 8
+        assert std.bytes.load_u16_be(wire, 0) % 31 == 0
+        wire.push(33)
+        let out: Vec<u8> = []
+        let opts = std.compress.deflate.Options { max_out: 1024 }
+        let result = std.compress.deflate.inflate_zlib_consumed_into(wire, opts, mut out)?
+        assert result.consumed == wire.len() - 1 && wire[result.consumed] == 33
+        assert result.written == 1024 && out == data
+        e.reset()?
+        assert e.window_bits().to_u64() == n && e.total_in() == 0
+    }
+}
+
+test "fixed distance 513 crosses the nine bit boundary" {
+    let wire = far_match()
+    let expected: Vec<u8> = Vec.filled(516, 65)
+    assert std.compress.deflate.inflate_raw(wire, 516)? == expected
+    let small = Decoder.with_window_bits(.Raw, Limits {}, 9)?
+    let out: Vec<u8> = []
+    let bad = try small.push(wire, mut out)
+    assert bad.err() == .Some(.InvalidBlock)
+    assert out.len() == 513
+    let large = Decoder.with_window_bits(.Raw, Limits {}, 15)?
+    out.clear()
+    wire.push(33)
+    let done = large.push(wire, mut out)?
+    assert done.consumed == wire.len() - 1 && out == expected
+    large.reset()
+    let bare: Vec<u8> = [3, 38, 0, 0]
+    let stale = try large.push(bare, mut out)
+    assert stale.err() == .Some(.InvalidBlock)
+}
+
+test "a wide decoder still enforces the narrower advertised distance" {
+    let wire: Vec<u8> = [24, 149]
+    wire.push_bytes(far_match())
+    wire.push_u32_be(0x554a_8305)
+    let d = Decoder.with_window_bits(.Zlib, Limits {}, 15)?
+    let out: Vec<u8> = []
+    let rejected = try d.push(wire, mut out)
+    assert rejected.err() == .Some(.InvalidBlock)
+    wire[0] = 120
+    wire[1] = 156
+    d.reset()
+    out.clear()
+    assert d.push(wire, mut out)?.status == .StreamEnd
+    assert out.len() == 516
+}
+
+test "short history rejects distant matches inside a block and after sync" {
+    // The only previous occurrence of the first three bytes is 513 back.
+    let data: Vec<u8> = Vec.filled(513, 0)
+    data[0] = 90
+    data[1] = 91
+    data[2] = 92
+    let prefix = data.slice(0, 48)
+    data.push_bytes(prefix)
+    let modes: Vec<Flush> = [.None, .Sync]
+    for mode in modes {
+        let e = Encoder.with_window_bits(.Raw, BEST, 9)?
+        let wire: Vec<u8> = []
+        let _ = e.push(data.view_of()[0..513], mode, mut wire)?
+        let _ = e.push(data.view_of()[513..data.len()], .Finish, mut wire)?
+        let result = std.compress.deflate.inflate_consumed(wire, std.compress.deflate.Options {}, 512)?
+        assert result.bytes == data
+        let d = Decoder.with_window_bits(.Raw, Limits {}, 9)?
+        let out: Vec<u8> = []
+        for i in 0..wire.len() {
+            let _ = d.push(wire.view_of()[i..i + 1], mut out)?
+        }
+        assert d.finish()? == .StreamEnd && out == data
+    }
+}
+
+test "bounded streams wrap history across the input block boundary" {
+    let data: Vec<u8> = []
+    for i in 0u64..33537 { data.push((i % 251).to_u8()) }
+    let e = Encoder.with_window_bits(.Zlib, FAST, 9)?
+    let wire: Vec<u8> = []
+    let at: u64 = 0
+    for _ in 0u64..1024 {
+        let step = e.push_bounded(data.view_of()[at..data.len()], .Finish, 41, mut wire)?
+        at += step.consumed
+        if step.status == .StreamEnd { break }
+        assert step.progressed()
+    }
+    assert at == data.len() && e.pending_output() == 0
+    let d = Decoder.with_window_bits(.Zlib, Limits {}, 9)?
+    let out: Vec<u8> = []
+    at = 0
+    wire.push(33)
+    for _ in 0u64..1024 {
+        let step = d.push_bounded(wire.view_of()[at..wire.len()], 101, mut out)?
+        at += step.consumed
+        if step.status == .StreamEnd { break }
+        assert step.progressed()
+    }
+    assert at == wire.len() - 1 && out == data
+}
+
+test "preset identity covers all bytes while matches use only the selected tail" {
+    let dict: Vec<u8> = Vec.filled(513, 65)
+    dict[0] = 66
+    let tail = dict.slice(1, 513)
+    let e = Encoder.with_window_dictionary(.Zlib, BEST, 9, dict)?
+    let wire: Vec<u8> = []
+    let _ = e.push(b"BAAAAAA", .Finish, mut wire)?
+    assert dictionary_id(wire)? == .Some(std.compress.deflate.adler32(dict))
+    let d = Decoder.with_window_bits(.Zlib, Limits {}, 9)?
+    let out: Vec<u8> = []
+    let request = d.push_bounded(wire, 20, mut out)?
+    assert request.status == .NeedDictionary && request.consumed == 6
+    let mismatch = try d.set_dictionary(tail)
+    assert mismatch.err() == .Some(.DictionaryMismatch)
+    d.set_dictionary(dict)?
+    let _ = d.push(wire.view_of()[6..wire.len()], mut out)?
+    assert d.finish()? == .StreamEnd && out == std.bytes.of_str("BAAAAAA")
+    let raw = Decoder.with_window_bits(.Raw, Limits {}, 9)?
+    raw.set_dictionary(dict)?
+    let far: Vec<u8> = [3, 38, 0, 0]
+    let rejected = try raw.push(far, mut out)
+    assert rejected.err() == .Some(.InvalidBlock)
+}
+
+test "gzip members each start with a fresh small window" {
+    let e = Encoder.gzip_with_window_bits(FAST, Header { check: true }, 9)?
+    let wire: Vec<u8> = []
+    let _ = e.push(ramp(), .Finish, mut wire)?
+    e.reset()?
+    let _ = e.push(b"end", .Finish, mut wire)?
+    let d = Decoder.multi_gzip_with_window_bits(Limits {}, 9)?
+    let out: Vec<u8> = []
+    assert d.push(wire, mut out)?.status == .MemberEnd
+    assert d.finish()? == .StreamEnd && d.member_count() == 2
+    let expected = ramp()
+    expected.push_str("end")
+    assert out == expected
+}

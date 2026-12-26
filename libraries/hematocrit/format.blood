@@ -8,6 +8,7 @@ pub enum Error {
     InvalidLevel, InvalidHeader, HeaderLimit, DictionaryRequired, DictionaryMismatch,
     InvalidBlock, Truncated, ChecksumMismatch, SizeMismatch, TrailingBytes,
     OutputLimit, BlockLimit, MemberLimit, Closed, InvalidProgress, WriteZero,
+    InvalidWindow, WindowLimit,
 }
 
 @derive(Copy, Eq, Show)
@@ -47,6 +48,12 @@ pub struct Header {
 pub const FAST: u8 = 1
 pub const DEFAULT_LEVEL: u8 = 6
 pub const BEST: u8 = 9
+pub const DEFAULT_WINDOW_BITS: u8 = 15
+
+priv fn window_size(window_bits: u8) -> u64 fails { Error } {
+    if window_bits < 9 || window_bits > 15 { fail .InvalidWindow }
+    1u64 << window_bits.to_u64()
+}
 
 priv fn checksum(format: Format, previous: u32, bytes: [u8]) -> u32 {
     match format {
@@ -60,15 +67,16 @@ priv fn initial(format: Format) -> u32 {
     if format == .Zlib { 1 } else { 0 }
 }
 
-priv fn header_bytes(format: Format, level: u8, h: Header, dict: [u8]) -> Vec<u8> fails { Error } {
+priv fn header_bytes(format: Format, level: u8, h: Header, dict: [u8], window_bits: u8) -> Vec<u8> fails { Error } {
     let out: Vec<u8> = []
     if level > 9 { fail .InvalidLevel }
     if format == .Raw { return out }
     if format == .Zlib {
         let flags: u64 = if level < 2 { 0 } else if level < 6 { 64 } else if level == 6 { 128 } else { 192 }
         if dict.len() > 0 { flags += 32 }
-        out.push(120)
-        out.push((flags + (31 - (30720 + flags) % 31) % 31).to_u8())
+        let cmf = (window_bits.to_u64() - 8) * 16 + 8
+        out.push(cmf.to_u8())
+        out.push((flags + (31 - (cmf * 256 + flags) % 31) % 31).to_u8())
         if dict.len() > 0 { out.push_u32_be(std.compress.deflate.adler32(dict)) }
         return out
     }
@@ -108,13 +116,20 @@ priv fn header_bytes(format: Format, level: u8, h: Header, dict: [u8]) -> Vec<u8
 
 /// Return the requested preset's Adler-32, if present.
 pub fn dictionary_id(input: [u8]) -> Option<u32> fails { Error } {
+    let (_, id) = zlib_header(input, 32768)?
+    id
+}
+
+priv fn zlib_header(input: [u8], limit: u64) -> (u64, Option<u32>) fails { Error } {
     if input.len() < 2 { fail .Truncated }
     if (input[0] & 15) != 8 || input[0] > 120 || std.bytes.load_u16_be(input, 0) % 31 != 0 {
         fail .InvalidHeader
     }
-    if (input[1] & 32) == 0 { return .None }
+    let advertised = 256u64 << (input[0] >> 4).to_u64()
+    if advertised > limit { fail .WindowLimit }
+    if (input[1] & 32) == 0 { return (advertised, .None) }
     if input.len() < 6 { fail .Truncated }
-    .Some(std.bytes.load_u32_be(input, 2))
+    (advertised, .Some(std.bytes.load_u32_be(input, 2)))
 }
 
 priv fn terminated(input: Vec<u8>, mut pos: u64) -> Vec<u8> fails { Error } {

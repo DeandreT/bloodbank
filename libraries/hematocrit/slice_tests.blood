@@ -1,0 +1,149 @@
+namespace hematocrit
+
+priv fn stored_record() -> Vec<u8> { [1, 3, 0, 252, 255, 65, 0, 66, 33] }
+
+test "two byte slices preserve guards and the following record" {
+    let wire = stored_record()
+    let dst: Vec<u8> = [91, 17, 17, 93]
+    let d = Decoder.new(.Raw, Limits { output: 3 })
+    let zero = d.push_into(wire, mut dst.slice_mut(1, 1))?
+    assert zero.status == .NeedOutput && !zero.progressed()
+    assert d.total_in() == 0 && d.total_out() == 0
+    assert dst[1] == 17 && dst[2] == 17
+    let a = d.push_into(wire, mut dst.slice_mut(1, 3))?
+    assert a.status == .NeedOutput && a.consumed == 7 && a.written == 2
+    assert dst[0] == 91 && dst[3] == 93
+    assert dst[1] == 65 && dst[2] == 0
+    dst[2] = 77
+    let b = d.push_into(wire.view_of()[a.consumed..wire.len()], mut dst.slice_mut(1, 3))?
+    assert b.status == .StreamEnd && b.consumed == 1 && b.written == 1
+    assert dst[1] == 66 && dst[2] == 77
+    assert dst[0] == 91 && dst[3] == 93
+    assert d.total_in() == 8 && d.total_out() == 3
+    assert wire[d.total_in()] == 33
+    assert d.finish()? == .StreamEnd
+}
+
+priv fn exact_record(input: [u8]) -> u64 fails { Error } {
+    let d = Decoder.new(.Raw, Limits {})
+    let buf = [0u8; 2]
+    let at: u64 = 0
+    loop {
+        let step = d.push_into(input[at..input.len()], mut buf)?
+        at += step.consumed
+        if step.status != .NeedOutput { break }
+        if !step.progressed() { fail .InvalidProgress }
+    }
+    let _ = d.finish()?
+    if at != input.len() { fail .TrailingBytes }
+    d.total_out()
+}
+
+test "exact extents distinguish trailing data from EOF after a full slice" {
+    let wire = stored_record()
+    assert exact_record(wire.view_of()[0..8])? == 3
+    let extra = try exact_record(wire)
+    assert extra.err() == .Some(.TrailingBytes)
+    let cut = try exact_record(wire.view_of()[0..7])
+    assert cut.err() == .Some(.Truncated)
+}
+
+test "slice and vector steps agree across overlapping matches and checksum" {
+    let data: Vec<u8> = Vec.filled(1025, 90)
+    let wire = encode(.Zlib, data, BEST)?
+    wire.push(33)
+    let slices = Decoder.new(.Zlib, Limits {})
+    let vectors = Decoder.new(.Zlib, Limits {})
+    let dst = [0u8; 7]
+    let out: Vec<u8> = [7]
+    let at: u64 = 0
+    for _ in 0u64..160 {
+        let input = wire.view_of()[at..wire.len()]
+        let a = slices.push_into(input, mut dst)?
+        let b = vectors.push_bounded(input, 7, mut out)?
+        assert a == b
+        assert slices.total_in() == vectors.total_in()
+        assert slices.total_out() == vectors.total_out()
+        for i in 0..a.written { assert dst[i] == 90 }
+        at += a.consumed
+        if a.status == .StreamEnd { break }
+        assert a.status == .NeedOutput && a.progressed()
+    }
+    assert slices.finish()? == .StreamEnd
+    assert at == wire.len() - 1 && slices.total_out() == data.len()
+    assert out[0] == 7 && out.slice(1, out.len()) == data
+}
+
+test "switching destinations preserves history and trailer validation" {
+    let wire = encode(.Gzip, b"abcabcabc", FAST)?
+    let d = Decoder.new(.Gzip, Limits {})
+    let dst = [0u8; 3]
+    let out: Vec<u8> = [42]
+    let first = d.push_into(wire, mut dst)?
+    assert first.written == 3 && first.status == .NeedOutput
+    let next = d.push_bounded(wire.view_of()[first.consumed..wire.len()], 3, mut out)?
+    assert next.written == 3 && out.slice(1, 4) == std.bytes.of_str("abc")
+    let at = first.consumed + next.consumed
+    let end = [0u8; 8]
+    let last = d.push_into(wire.view_of()[at..wire.len()], mut end)?
+    assert last.status == .StreamEnd && last.written == 3
+    assert end[0] == 97 && end[1] == 98 && end[2] == 99
+    assert d.total_in() == wire.len() && d.total_out() == 9
+}
+
+test "slice member boundaries share one output cap and preserve the suffix" {
+    let one = encode(.Gzip, b"sun", 0)?
+    let two = encode(.Gzip, b"set", FAST)?
+    let wire = one.clone()
+    wire.push_bytes(two)
+    let extent = wire.len()
+    wire.push(33)
+    let dst = [0u8; 8]
+    let single = Decoder.new(.Gzip, Limits {})
+    let first = single.push_into(wire, mut dst)?
+    assert first.status == .StreamEnd && first.consumed == one.len()
+    let multi = Decoder.multi_gzip(Limits { output: 6 })
+    let both = multi.push_into(wire.view_of()[0..extent], mut dst)?
+    assert both.status == .MemberEnd && both.written == 6
+    assert both.consumed == extent && wire[both.consumed] == 33
+    assert dst[0] == 115 && dst[2] == 110 && dst[3] == 115 && dst[5] == 116
+    assert multi.member_count() == 2 && multi.finish()? == .StreamEnd
+    let limited = Decoder.multi_gzip(Limits { output: 5 })
+    assert limited.push_into(one, mut dst)?.status == .MemberEnd
+    let over = try limited.push_into(two, mut dst)
+    assert over.err() == .Some(.OutputLimit)
+}
+
+test "slice dictionary request resumes at the first payload byte" {
+    let wire: Vec<u8> = [120, 32, 2, 77, 1, 39, 3, 34, 0, 2, 77, 1, 39, 33]
+    let d = Decoder.new(.Zlib, Limits {})
+    let dst = [77u8; 4]
+    let request = d.push_into(wire, mut dst)?
+    assert request.status == .NeedDictionary && request.consumed == 6
+    assert request.written == 0 && dst[0] == 77
+    let wrong = try d.set_dictionary(b"xyz")
+    assert wrong.err() == .Some(.DictionaryMismatch)
+    d.set_dictionary(b"abc")?
+    let step = d.push_into(wire.view_of()[6..wire.len()], mut dst)?
+    assert step.status == .StreamEnd && step.consumed == 7 && step.written == 3
+    assert dst[0] == 97 && dst[1] == 98 && dst[2] == 99 && dst[3] == 77
+    assert d.total_in() == 13 && d.total_out() == 3
+}
+
+test "late slice checksum failure closes the decoder until reset" {
+    let wire = encode(.Gzip, b"reed", 0)?
+    let at = wire.len() - 8
+    let d = Decoder.new(.Gzip, Limits {})
+    let dst = [0u8; 8]
+    let partial = d.push_into(wire.view_of()[0..at], mut dst)?
+    assert partial.written == 4 && partial.status == .NeedInput
+    wire[at] = wire[at] ^ 1
+    let corrupt = try d.push_into(wire.view_of()[at..wire.len()], mut dst)
+    assert corrupt.err() == .Some(.ChecksumMismatch)
+    let closed = try d.push_into(b"", mut dst)
+    assert closed.err() == .Some(.Closed)
+    d.reset()
+    wire[at] = wire[at] ^ 1
+    assert d.push_into(wire, mut dst)?.status == .StreamEnd
+    assert d.total_out() == 4 && d.total_in() == wire.len()
+}

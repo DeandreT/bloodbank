@@ -1,0 +1,160 @@
+namespace hematocrit
+
+test "CRC concatenation and bytewise updates give the same nine digit record" {
+    let first = Crc.new()
+    first.update(b"1234")
+    assert first.sum() == 0x9be3_e0a3 && first.amount() == 4
+    let second = Crc.new()
+    second.update(b"56789")
+    first.combine(second)
+    assert first.sum() == 0xcbf4_3926 && first.amount() == 9
+    let bytes = std.bytes.of_str("123456789")
+    let single = Crc.new()
+    for i in 0..bytes.len() { single.update(bytes.view_of()[i..i + 1]) }
+    single.combine(Crc.new())
+    assert single == first
+    single.reset()
+    assert single.sum() == 0 && single.amount() == 0
+    single.combine(second)
+    assert single == second
+}
+
+test "CRC amount wraps while combination retains the suffix length" {
+    let chunk = Crc.new()
+    chunk.update(b"x")
+    for _ in 0u64..31 {
+        let same = chunk
+        chunk.combine(same)
+    }
+    assert chunk.amount() == 0x8000_0000
+    let both = chunk
+    both.combine(chunk)
+    assert both.amount() == 0
+    let direct = Crc.new()
+    direct.update(b"head")
+    let split = direct
+    direct.combine(both)
+    split.combine(chunk)
+    split.combine(chunk)
+    assert direct == split && direct.amount() == 4
+}
+
+test "peek and rejected consume preserve count and the unread suffix" {
+    let r = CrcSource.new(ByteSource.new(std.bytes.of_str("123456789!")))
+    assert r.fill()?.len() == 10
+    assert r.fill()?.len() == 10
+    assert r.checksum() == Crc.new()
+    let bad = try r.consume(11)
+    assert bad.err() == .Some(.InvalidProgress)
+    assert r.checksum().amount() == 0
+    r.consume(4)?
+    assert r.checksum().sum() == 0x9be3_e0a3
+    assert r.fill()?.len() == 6 && r.checksum().amount() == 4
+    let dst = [0u8; 5]
+    assert Source.read_some(mut r, mut dst)? == 5
+    assert dst[0] == 53 && dst[4] == 57
+    assert r.checksum().sum() == 0xcbf4_3926 && r.checksum().amount() == 9
+    r.reset()
+    assert r.checksum() == Crc.new()
+    let tail = r.into_buffered()
+    let (_, suffix) = tail.into_parts()
+    assert suffix.len() == 1 && suffix[0] == 33
+}
+
+priv struct PausingSource {
+    priv bytes: Vec<u8>,
+    priv pos: u64 = 0,
+    priv paused: bool = false,
+}
+
+impl Source for PausingSource {
+    fn read_some(mut s: PausingSource, mut dst: [u8]) -> u64 fails { std.sys.IoError } {
+        if s.pos == 4 && !s.paused {
+            s.paused = true
+            fail std.sys.IoError { kind: .WouldBlock, path: "input" }
+        }
+        let n = std.num.min(4, std.num.min(dst.len(), s.bytes.len() - s.pos))
+        for i in 0..n { dst[i] = s.bytes[s.pos + i] }
+        s.pos += n
+        n
+    }
+}
+
+test "short reads count only delivered bytes across interruption and EOF" {
+    let source = PausingSource { bytes: std.bytes.of_str("123456789") }
+    let r = CrcSource.buffered(Buffered.new(move source))
+    let dst = [0u8; 16]
+    assert r.read(mut dst)? == 4
+    let paused = try r.read(mut dst)
+    assert paused.is_err()
+    assert r.checksum().amount() == 4 && r.checksum().sum() == 0x9be3_e0a3
+    assert r.read(mut dst)? == 4
+    assert r.read(mut dst)? == 1
+    assert r.read(mut dst)? == 0
+    assert r.checksum().amount() == 9 && r.checksum().sum() == 0xcbf4_3926
+}
+
+priv struct PausingSink {
+    priv bytes: Vec<u8> = [],
+    priv paused: bool = false,
+    priv zero: bool = true,
+    priv block_flush: bool = true,
+}
+
+impl Sink for PausingSink {
+    fn write_some(mut s: PausingSink, src: [u8]) -> u64 fails { std.sys.IoError } {
+        if s.zero {
+            s.zero = false
+            return 0
+        }
+        if s.bytes.len() == 4 && !s.paused {
+            s.paused = true
+            fail std.sys.IoError { kind: .WouldBlock, path: "output" }
+        }
+        let n = std.num.min(4, src.len())
+        s.bytes.push_bytes(src[0..n])
+        n
+    }
+
+    fn flush_sink(mut s: PausingSink) fails { std.sys.IoError } {
+        if s.block_flush {
+            s.block_flush = false
+            fail std.sys.IoError { kind: .WouldBlock, path: "flush" }
+        }
+    }
+}
+
+test "zero writes and failed retries never count unaccepted bytes" {
+    let w = CrcSink.new(PausingSink {})
+    assert w.write(b"123456789")? == 0
+    assert w.checksum() == Crc.new()
+    assert Sink.write_some(mut w, b"123456789")? == 4
+    let interrupted = try w.write(b"56789")
+    assert interrupted.is_err()
+    assert w.checksum().amount() == 4 && w.checksum().sum() == 0x9be3_e0a3
+    assert w.write(b"56789")? == 4
+    assert w.write(b"9")? == 1
+    let failed = try w.flush()
+    assert failed.is_err()
+    assert w.checksum().amount() == 9 && w.checksum().sum() == 0xcbf4_3926
+    w.flush()?
+    assert w.checksum().amount() == 9 && w.checksum().sum() == 0xcbf4_3926
+    w.reset()
+    assert w.checksum() == Crc.new()
+    let sink = w.into_inner()
+    assert sink.bytes == std.bytes.of_str("123456789")
+}
+
+test "counted sink tracks exactly the validated record delivered by a decoder" {
+    let wire = encode(.Gzip, b"123456789", FAST)?
+    let end = wire.len()
+    wire.push(33)
+    let sink: Vec<u8> = []
+    let stream = WriteStream.new(Decoder.new(.Gzip, Limits {}), CrcSink.new(move sink))
+    let done = stream.write(wire)?
+    assert done.status == .StreamEnd && done.consumed == end
+    stream.finish()?
+    let counted = stream.into_inner()
+    assert counted.checksum().sum() == 0xcbf4_3926 && counted.checksum().amount() == 9
+    assert counted.into_inner() == std.bytes.of_str("123456789")
+}
