@@ -10,6 +10,7 @@ pub extern service OpenSsl {
     priv fn close(ptr: std.ffi.MutPtr<u8>) = "crossmatch_close"
 }
 
+@derive(Copy)
 pub enum Error {
     Unavailable,
     Initialization,
