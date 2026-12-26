@@ -1,0 +1,63 @@
+namespace tetramer
+
+priv struct Recorder {
+    strings: u64,
+    wire: std.bytes.Bytes,
+}
+
+impl StringWriter for Recorder {
+    fn push_string(mut writer: Self, text: str) {
+        writer.strings += 1
+        writer.wire.push_byte(0xd1)
+        writer.wire.push_byte(text.len().to_u8())
+        writer.wire.push_bytes(text)
+    }
+}
+
+test "binary recorder owns framing around one string in each case" {
+    let lower = Recorder { strings: 0, wire: std.bytes.Bytes.new() }
+    write_token(mut lower, b"\x00\xaf", .Lower)
+    assert lower.strings == 1
+    assert std.bytes.eq(lower.wire, b"\xd1\x0400af")
+    let upper = Recorder { strings: 0, wire: std.bytes.Bytes.new() }
+    write_token(mut upper, b"\x00\xaf", .Upper)
+    assert upper.strings == 1
+    assert std.bytes.eq(upper.wire, b"\xd1\x0400AF")
+}
+
+test "string tokens preserve leading zero and report digit offsets" {
+    let code = read_token<[u8; 2]>(Token.Text("00aF"))?
+    assert std.bytes.eq(code, b"\x00\xaf")
+    let odd = try {
+        let _ = read_token<[u8; 2]>(Token.Text("00a"))?
+        false
+    } catch {
+        Error.OddLength => true,
+        _ => ?,
+    }
+    assert odd
+    let bad = try {
+        let _ = read_token<[u8; 2]>(Token.Text("00xF"))?
+        false
+    } catch {
+        Error.InvalidCharacter { byte, at } => byte == 'x' && at == 2,
+        _ => ?,
+    }
+    assert bad
+}
+
+priv fn rejects_non_string(token: Token) fails { Error } {
+    let rejected = try {
+        let _ = read_token<Vec<u8>>(token)?
+        false
+    } catch {
+        ExpectedString {} => true,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "binary digits and other non-string tokens are rejected" {
+    rejects_non_string(Token.Bytes(['0', '0', 'a', 'F']))?
+    rejects_non_string(Token.Other)?
+}
