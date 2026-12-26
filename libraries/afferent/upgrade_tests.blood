@@ -1,0 +1,241 @@
+namespace afferent
+
+priv struct Handoff {
+    priv mode: str = "",
+    priv tail: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv output: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv seen: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv trace: str = "",
+    priv blocked: bool = false,
+    priv refused: bool = false,
+    priv releases: u64 = 0,
+    priv during_release: u64 = 0,
+    priv remaining: u64 = 0,
+}
+
+priv layer DetachedWire(state: std.sync.Mutex<Handoff>, group: std.sync.Shared<std.sync.Mutex<Drain>>):
+    StreamWire needs { std.sys.Clock } {
+    fn begin() -> bool {
+        let live = active_streams(group)
+        std.sync.Mutex.with<Handoff, bool>(state) { mut s =>
+            s.trace.push("B")
+            live == 1 && s.mode != "pending"
+        }
+    }
+
+    fn end() {
+        let live = active_streams(group)
+        std.sync.Mutex.with<Handoff, ()>(state) { mut s =>
+            s.releases += 1
+            s.during_release = live
+        }
+    }
+
+    fn read(mut dst: std.bytes.Bytes, cap: u64) -> u64 fails { std.sys.IoError } {
+        let packet = std.sync.Mutex.with<Handoff, std.bytes.Bytes>(state) { mut s =>
+            s.trace.push("R")
+            std.mem.replace<std.bytes.Bytes>(mut s.tail, std.bytes.Bytes.new())
+        }
+        if packet.len() > cap { fail std.sys.io(.Invalid, "read size") }
+        dst.push_bytes(packet.view_of())
+        packet.len()
+    }
+
+    fn write(tx: std.bytes.Bytes, offset: u64) -> u64 fails { std.sys.IoError } {
+        let wait = std.sync.Mutex.with<Handoff, Option<u64>>(state) { mut s =>
+            if !s.blocked && s.trace == "BMRM" && (s.mode == "grace" || s.mode == "expire") {
+                s.blocked = true
+                if s.mode == "expire" { .Some(1000000) } else { .Some(5000000) }
+            } else { .None }
+        }
+        if wait is .Some(ns) {
+            shutdown(group, ns)
+            let extra = admit_stream(group)
+            if extra { retire(group) }
+            std.sync.Mutex.with<Handoff, ()>(state) { mut s => s.refused = !extra }
+            fail std.sys.io(.WouldBlock, "reply pending")
+        }
+        std.sync.Mutex.with<Handoff, u64>(state) { mut s =>
+            let n = std.num.min(2u64, tx.len() - offset)
+            s.output.push_bytes(tx.view_range(offset, offset + n))
+            n
+        }
+    }
+
+    fn cancelled() -> bool {
+        std.sync.Mutex.with<Handoff, bool>(state) { mut s =>
+            s.mode == "cancel" && !s.output.is_empty()
+        }
+    }
+}
+
+priv layer Mirror(state: std.sync.Mutex<Handoff>): UpgradeHandler {
+    fn message(kind: MessageKind, data: [u8], mut reply: UpgradeReply) fails { UpgradeError } {
+        let mode = std.sync.Mutex.with<Handoff, str>(state) { mut s =>
+            s.trace.push("M")
+            s.seen.push_bytes(data)
+            s.mode.clone()
+        }
+        if mode == "fail" { fail .Handler }
+        reply.send(kind, data)?
+        if mode == "twice" { let _ = try reply.send(kind, data) }
+    }
+}
+
+priv fn run_handoff(state: view std.sync.Mutex<Handoff>, group: std.sync.Shared<std.sync.Mutex<Drain>>,
+    move prefix: std.bytes.Bytes, limits: UpgradeLimits) -> Result<UpgradeEnd, UpgradeError>
+    needs { std.sys.Clock } {
+    provide { DetachedWire(state, group), Mirror(state) } {
+        try with_upgraded_wire(group, move prefix, limits)
+    }
+}
+
+priv fn simulate(move prefix: std.bytes.Bytes, move script: Handoff, limits: UpgradeLimits = UpgradeLimits {})
+    -> (Handoff, Result<UpgradeEnd, UpgradeError>) {
+    let group = Drain.open()
+    let state = std.sync.Mutex.new(move script)
+    let result = provide { std.sys.Clock.Test } {
+        run_handoff(state, group, move prefix, limits)
+    }
+    let remaining = active_streams(group)
+    std.sync.Shared.release_mutex(move group)
+    let s = state.into_inner()
+    s.remaining = remaining
+    (move s, move result)
+}
+
+priv fn released(s: Handoff) -> bool {
+    s.releases == 1 && s.during_release == 1 && s.remaining == 0
+}
+
+priv fn client_frame(mut dst: std.bytes.Bytes, fin: bool, opcode: u8, data: [u8]) {
+    http.ws_encode_frame_into(mut dst, fin, opcode, data, .Some([1u8, 2u8, 3u8, 4u8]))
+}
+
+priv fn split_handoff(mode: str) -> (Handoff, Result<UpgradeEnd, UpgradeError>) {
+    let prefix = std.bytes.Bytes.new()
+    client_frame(mut prefix, true, http.WS_OPCODE_BINARY, b"ab")
+    let second = std.bytes.Bytes.new()
+    client_frame(mut second, true, http.WS_OPCODE_BINARY, b"cd")
+    prefix.push_bytes(second.view_range(0, 4))
+    let script = Handoff { mode: mode.clone() }
+    script.tail.push_bytes(second.view_range(4, 8))
+    client_frame(mut script.tail, true, http.WS_OPCODE_CLOSE, b"")
+    simulate(move prefix, move script)
+}
+
+test "wire handoff gates callbacks and completes the split frame once after prefix delivery" {
+    let (pending, refused) = split_handoff("pending")
+    assert refused is .Err(.Cancelled)
+    assert pending.trace == "B" && pending.output.is_empty()
+    assert pending.releases == 0 && pending.remaining == 0
+    let (s, result) = split_handoff("")
+    assert result is .Ok(.PeerClose)
+    assert released(s) && s.trace == "BMRM"
+    assert std.bytes.eq(s.seen.view_of(), b"abcd")
+    let tx = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, b"ab", .None)
+    http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_BINARY, b"cd", .None)
+    http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_CLOSE, b"", .None)
+    assert std.bytes.eq(s.output.view_of(), tx.view_of())
+}
+
+test "shutdown during a blocked reply refuses admission and drains within grace" {
+    let (s, result) = split_handoff("grace")
+    assert result is .Ok(.Drained)
+    assert released(s) && s.blocked && s.refused && s.trace == "BMRM"
+    let tx = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, b"ab", .None)
+    http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_BINARY, b"cd", .None)
+    assert std.bytes.eq(s.output.view_of(), tx.view_of())
+}
+
+test "the grace deadline cancels a blocked reply without a second write" {
+    let (s, result) = split_handoff("expire")
+    assert result is .Err(.Cancelled)
+    assert released(s) && s.blocked && s.refused && s.trace == "BMRM"
+    let tx = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, b"ab", .None)
+    assert std.bytes.eq(s.output.view_of(), tx.view_of())
+}
+
+priv fn fragments(last: [u8]) -> std.bytes.Bytes {
+    let prefix = std.bytes.Bytes.new()
+    client_frame(mut prefix, false, http.WS_OPCODE_BINARY, b"ab")
+    client_frame(mut prefix, true, http.WS_OPCODE_PING, b"hey")
+    client_frame(mut prefix, true, http.WS_OPCODE_CONTINUATION, last)
+    client_frame(mut prefix, true, http.WS_OPCODE_CLOSE, b"")
+    move prefix
+}
+
+test "a control frame between fragments uses a separate budget" {
+    let limits = UpgradeLimits { message_bytes: 4, reply_bytes: 4 }
+    let (s, result) = simulate(fragments(b"cd"), Handoff {}, limits)
+    assert released(s) && (result is .Ok(.PeerClose))
+    assert s.trace == "BM" && std.bytes.eq(s.seen.view_of(), b"abcd")
+    let tx = http.ws_encode_frame(true, http.WS_OPCODE_PONG, b"hey", .None)
+    http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_BINARY, b"abcd", .None)
+    http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_CLOSE, b"", .None)
+    assert std.bytes.eq(s.output.view_of(), tx.view_of())
+    let (over, rejected) = simulate(fragments(b"cde"), Handoff {}, limits)
+    assert rejected is .Err(.MessageLimit)
+    assert released(over) && over.trace == "B" && over.seen.is_empty()
+    assert std.bytes.eq(over.output.view_of(), tx.view_range(0, 5))
+}
+
+test "EOF inside a mask or payload or between fragments reports truncation" {
+    let packet = std.bytes.Bytes.new()
+    client_frame(mut packet, true, http.WS_OPCODE_BINARY, b"ab")
+    for i in 1..8 {
+        let prefix = std.bytes.Bytes.new()
+        prefix.push_bytes(packet.view_range(0, i))
+        let (s, result) = simulate(move prefix, Handoff {})
+        assert result is .Err(.Truncated)
+        assert released(s) && s.trace == "BR" && s.output.is_empty()
+    }
+    let fragment = std.bytes.Bytes.new()
+    client_frame(mut fragment, false, http.WS_OPCODE_BINARY, b"")
+    let (s, result) = simulate(move fragment, Handoff {})
+    assert result is .Err(.Truncated)
+    assert released(s) && s.trace == "BR"
+}
+
+test "handler failure and cancellation after a short write release the registration" {
+    let (s, result) = split_handoff("fail")
+    assert result is .Err(.Handler)
+    assert released(s) && s.trace == "BM" && s.output.is_empty()
+    let (c, cancelled) = split_handoff("cancel")
+    assert cancelled is .Err(.Cancelled)
+    assert released(c) && c.trace == "BM" && c.output.len() == 2
+}
+
+test "prefix and single reply limits reject before any application frame is written" {
+    let prefix = std.bytes.Bytes.new()
+    client_frame(mut prefix, true, http.WS_OPCODE_BINARY, b"ab")
+    let (s, result) = simulate(move prefix, Handoff {}, UpgradeLimits { prefix_bytes: 7 })
+    assert result is .Err(.PrefixLimit)
+    assert released(s) && s.trace == "B" && s.output.is_empty()
+    let small = std.bytes.Bytes.new()
+    client_frame(mut small, true, http.WS_OPCODE_BINARY, b"ab")
+    let (t, limit) = simulate(move small, Handoff {}, UpgradeLimits { prefix_bytes: 8, reply_bytes: 1 })
+    assert limit is .Err(.ReplyLimit)
+    assert released(t) && t.trace == "BM" && t.output.is_empty()
+    let (u, duplicate) = split_handoff("twice")
+    assert duplicate is .Err(.ReplyLimit)
+    assert released(u) && u.trace == "BM" && u.output.is_empty()
+}
+
+test "unmasked data orphan continuations and invalid fragmented text never reach the handler" {
+    let raw = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, b"x", .None)
+    let (a, unmasked) = simulate(move raw, Handoff {})
+    assert unmasked is .Err(.Protocol)
+    assert released(a) && a.trace == "B"
+    let orphan = std.bytes.Bytes.new()
+    client_frame(mut orphan, true, http.WS_OPCODE_CONTINUATION, b"x")
+    let (b, misplaced) = simulate(move orphan, Handoff {})
+    assert misplaced is .Err(.Protocol)
+    assert released(b) && b.trace == "B"
+    let text = std.bytes.Bytes.new()
+    client_frame(mut text, false, http.WS_OPCODE_TEXT, [195u8])
+    client_frame(mut text, true, http.WS_OPCODE_CONTINUATION, b"x")
+    let (c, invalid) = simulate(move text, Handoff {})
+    assert invalid is .Err(.Protocol)
+    assert released(c) && c.trace == "B"
+}

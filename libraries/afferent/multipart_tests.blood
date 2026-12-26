@@ -1,0 +1,339 @@
+namespace afferent
+
+priv const FORM_TYPE: str = "multipart/form-data; boundary=\"b7\""
+priv const FIRST_PART: str = "--b7\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+priv const NEXT_PART: str = "\r\n--b7\r\nContent-Disposition: form-data; name=file; filename=\"b.bin\"\r\n\r\n"
+
+priv fn sample_form() -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_str(FIRST_PART)
+    body.push_byte(0)
+    body.push_byte(255)
+    body.push_str(NEXT_PART)
+    body.push_str("\r\n\r\n--b7--\r\n")
+    move body
+}
+
+priv struct Upload {
+    priv head: str,
+    priv body: std.bytes.Bytes,
+    priv output: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv sent: bool = false,
+    priv at: u64 = 0,
+    priv gate_at: u64 = std.u64.MAX,
+    priv first_read: u64 = 1,
+    priv width: u64 = 1,
+}
+
+priv layer UploadWire(state: std.sync.Mutex<Upload>): StreamWire {
+    fn read(mut dst: std.bytes.Bytes, cap: u64) -> u64 fails { std.sys.IoError } {
+        let block = std.sync.Mutex.with<Upload, std.bytes.Bytes>(state) { mut s =>
+            let bytes = std.bytes.Bytes.new()
+            if !s.sent {
+                s.sent = true
+                bytes.push_str(s.head)
+            } else if s.at < s.body.len() {
+                let waiting = s.at == s.gate_at
+                    && !std.bytes.ends_with(s.output.view_of(), b"2\r\nok\r\n")
+                if !waiting {
+                    let width = if s.at == 0 { s.first_read } else { s.width }
+                    let n = std.num.min(width, s.body.len() - s.at)
+                    bytes.push_bytes(s.body.view_range(s.at, s.at + n))
+                    s.at += n
+                }
+            }
+            move bytes
+        }
+        if block.len() > cap { fail std.sys.io(.Invalid, "read cap") }
+        dst.push_bytes(block.view_of())
+        block.len()
+    }
+
+    fn write(tx: std.bytes.Bytes, offset: u64) -> u64 {
+        std.sync.Mutex.with<Upload, u64>(state) { mut s =>
+            s.output.push_bytes(tx.view_range(offset, tx.len()))
+            tx.len() - offset
+        }
+    }
+}
+
+priv layer InspectUpload(limits: FormLimits, mode: str): StreamHandler needs { StreamWire } {
+    fn run(_name: str, req: http.Request, _ctx: Context, mut flow: Transfer) fails { StreamError } {
+        let chunk = std.bytes.Bytes.new()
+        if mode == "raw" || mode == "no-info" || mode == "no-data" {
+            if mode == "raw" {
+                if !flow.read(mut chunk)? { fail .Incomplete }
+                let opened = try flow.multipart(req, limits)
+                if !(opened is .Err(.InvalidState)) { fail .Incomplete }
+            } else if mode == "no-info" {
+                let info = try flow.next_field()
+                if !(info is .Err(.InvalidState)) { fail .Incomplete }
+            } else {
+                let data = try flow.field_chunk(mut chunk)
+                if !(data is .Err(.InvalidState)) { fail .Incomplete }
+            }
+            let after = try flow.read(mut chunk)
+            if !(after is .Err(.InvalidState)) { fail .Incomplete }
+            return
+        }
+        flow.multipart(req, limits)?
+        if mode == "closing" || mode == "early" {
+            let .Some(info) = flow.next_field()? else { fail .InvalidState }
+            if info.name != "file" || !flow.field_chunk(mut chunk)? { fail .InvalidState }
+            if !std.bytes.eq(chunk.view_of(), b"ok") { fail .InvalidState }
+            flow.write(b"ok")?
+            if mode == "early" { return }
+            if flow.field_chunk(mut chunk)? { fail .InvalidState }
+            if flow.next_field()?.is_some() { fail .InvalidState }
+            flow.write(b"done")?
+            return
+        }
+        if mode == "empty" || mode == "large" || mode == "edge" {
+            let .Some(info) = flow.next_field()? else { fail .InvalidState }
+            if info.name != "file" { fail .InvalidState }
+            let total: u64 = 0
+            while flow.field_chunk(mut chunk)? {
+                if chunk.is_empty() || chunk.len() > 8192 { fail .InvalidState }
+                for i in 0..chunk.len() {
+                    let at = total + i
+                    if mode == "edge" && at >= 8185 {
+                        let suffix = "\r\n--b7-"
+                        if at >= 8192 || chunk.byte(i) != suffix.byte(at - 8185) { fail .InvalidState }
+                    } else if chunk.byte(i) != 65 { fail .InvalidState }
+                }
+                total += chunk.len()
+            }
+            let size: u64 = if mode == "empty" { 0 } else if mode == "edge" { 8192 } else { 8193 }
+            if total != size || flow.next_field()?.is_some() { fail .InvalidState }
+            flow.write(b"done")?
+            return
+        }
+        let count: u64 = 0
+        loop {
+            let .Some(info) = flow.next_field()? else { break }
+            if mode == "skip" { let _ = flow.next_field()? }
+            let bytes = std.bytes.Bytes.new()
+            while flow.field_chunk(mut chunk)? {
+                if chunk.is_empty() || chunk.len() > 8192 { fail .InvalidState }
+                if bytes.len() + chunk.len() > 128 { fail .InvalidState }
+                bytes.push_bytes(chunk.view_of())
+                if mode == "gate" && count == 0 && bytes.len() == 2 {
+                    if bytes.byte(0) != 0 || bytes.byte(1) != 255 { fail .InvalidState }
+                    flow.write(b"ok")?
+                }
+            }
+            if mode == "prefix" {
+                if !std.bytes.eq(bytes.view_of(), b"a\r\n--b7X\r\n--b7-b") { fail .InvalidState }
+            } else {
+                if info.name != "file" || bytes.len() != 2 { fail .InvalidState }
+                if count == 0 {
+                    if (info.filename ?? "") != "a.bin" || (info.content_type ?? "") != "application/octet-stream" {
+                        fail .InvalidState
+                    }
+                    if bytes.byte(0) != 0 || bytes.byte(1) != 255 { fail .InvalidState }
+                } else {
+                    if (info.filename ?? "") != "b.bin" || info.content_type.is_some() { fail .InvalidState }
+                    if bytes.byte(0) != 13 || bytes.byte(1) != 10 { fail .InvalidState }
+                }
+            }
+            count += 1
+        }
+        let expected: u64 = if mode == "prefix" { 1 } else { 2 }
+        if count != expected { fail .InvalidState }
+        flow.write(b"done")?
+        if mode == "duplicate" {
+            let opened = try flow.multipart(req, limits)
+            if !(opened is .Err(.InvalidState)) { fail .Incomplete }
+            let again = try flow.next_field()
+            if !(again is .Err(.InvalidState)) { fail .Incomplete }
+            let raw = try flow.read(mut chunk)
+            if !(raw is .Err(.InvalidState)) { fail .Incomplete }
+        }
+    }
+}
+
+priv fn inspect_form(app: Router, state: view std.sync.Mutex<Upload>, limits: FormLimits, mode: str)
+    -> Result<(), StreamError> {
+    provide { UploadWire(state), InspectUpload(limits, mode) } { try app.stream_one(6) }
+}
+
+priv fn upload(move body: std.bytes.Bytes, cap: u64, mode: str, limits: FormLimits = FormLimits {},
+    media_type: str = FORM_TYPE) -> (Upload, Result<(), StreamError>) fails { RouteError } {
+    let app = Router.new()
+    app.limit = cap
+    app.route(.Post, "/forms", "inspect")?
+    let framing = if mode == "chunked" { "Transfer-Encoding: chunked" } else { "Content-Length: ${body.len()}" }
+    let head = "POST /forms HTTP/1.1\r\nHost: inlet.local\r\nContent-Type: $media_type\r\n$framing\r\n\r\n"
+    let script = Upload { head, body: move body }
+    if mode == "gate" { script.gate_at = FIRST_PART.len() + 2 }
+    if mode == "closing" || mode == "early" {
+        script.first_read = FIRST_PART.len() + 2 + 8
+        script.gate_at = script.first_read
+    }
+    if mode == "large" { script.first_read = 8192; script.width = 8192 }
+    if mode == "edge" { script.first_read = FIRST_PART.len(); script.width = 8192 }
+    let state = std.sync.Mutex.new(move script)
+    let result = inspect_form(app, state, limits, mode)
+    (state.into_inner(), move result)
+}
+
+test "one byte reads preserve binary repeats and release data before the next delimiter" {
+    let body = sample_form()
+    let n = body.len()
+    let (s, result) = upload(move body, n, "gate")?
+    assert result.is_ok()
+    assert s.at == n
+    assert s.output.to_str()?.ends_with("2\r\nok\r\n4\r\ndone\r\n0\r\n\r\n")
+}
+
+test "the body budget counts framing once and independent form caps return 413" {
+    let n = sample_form().len()
+    let (s, large) = upload(sample_form(), n - 1, "check")?
+    assert large is .Err(.Refused(413))
+    assert s.at == 0
+    assert s.output.to_str()?.starts_with("HTTP/1.1 413 ")
+    let (_, fields) = upload(sample_form(), n, "check", FormLimits { fields: 1 })?
+    assert fields is .Err(.Refused(413))
+    let (_, headers) = upload(sample_form(), n, "check", FormLimits { header_bytes: 8 })?
+    assert headers is .Err(.Refused(413))
+    let (_, data) = upload(sample_form(), n, "check", FormLimits { field_bytes: 1 })?
+    assert data is .Err(.Refused(413))
+}
+
+test "truncation and extra bytes after the final delimiter reject the form" {
+    let body = sample_form()
+    let n = body.len()
+    body.truncate(n - 3)
+    let (s, short) = upload(move body, n, "check")?
+    assert short is .Err(.Refused(400))
+    assert s.output.to_str()?.starts_with("HTTP/1.1 400 ")
+    let trailing = sample_form()
+    trailing.push_byte(65)
+    let (_, extra) = upload(move trailing, n + 1, "check")?
+    assert extra is .Err(.Refused(400))
+}
+
+test "invalid metadata and missing boundary differ from unsupported media" {
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("--b7\r\nContent-Disposition: form-data; name=x; name=y\r\n\r\nx\r\n--b7--")
+    let (_, duplicate) = upload(move bad, 512, "check")?
+    assert duplicate is .Err(.Refused(400))
+    let (_, boundary) = upload(sample_form(), 512, "check", FormLimits {}, "multipart/form-data")?
+    assert boundary is .Err(.Refused(400))
+    let (_, media) = upload(sample_form(), 512, "check", FormLimits {}, "text/plain")?
+    assert media is .Err(.Refused(415))
+}
+
+test "a second field cannot be opened until the first is drained" {
+    let (s, result) = upload(sample_form(), 512, "skip")?
+    assert result is .Err(.InvalidState)
+    assert s.at == FIRST_PART.len()
+    assert s.output.is_empty()
+}
+
+test "delimiter lookalikes remain binary data and a closing CRLF is optional" {
+    let body = std.bytes.Bytes.new()
+    body.push_str(FIRST_PART)
+    body.push_str("a\r\n--b7X\r\n--b7-b\r\n--b7--")
+    let (_, result) = upload(move body, 512, "prefix")?
+    assert result.is_ok()
+}
+
+priv fn closing_packet(tail: str) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_str(FIRST_PART)
+    body.push_str("ok\r\n--b7--")
+    body.push_str(tail)
+    move body
+}
+
+test "coalesced payload is acknowledged before the split closing CRLF" {
+    let (s, result) = upload(closing_packet("\r\n"), 512, "closing")?
+    assert result.is_ok()
+    assert s.at == s.body.len()
+    assert s.output.to_str()?.ends_with("2\r\nok\r\n4\r\ndone\r\n0\r\n\r\n")
+}
+
+test "malformed closing bytes after acknowledgement cannot finalize the response" {
+    let (s, result) = upload(closing_packet("\rX"), 512, "closing")?
+    assert result is .Err(.Refused(400))
+    assert s.at == s.body.len()
+    let wire = s.output.to_str()?
+    assert wire.starts_with("HTTP/1.1 200 ")
+    assert wire.ends_with("2\r\nok\r\n")
+    assert !wire.contains("HTTP/1.1 400 ")
+}
+
+test "returning with a pending close stays incomplete even at decoded EOF" {
+    let (s, result) = upload(closing_packet(""), 512, "early")?
+    assert s.at == s.body.len()
+    assert result is .Err(.Incomplete)
+    assert s.output.to_str()?.ends_with("2\r\nok\r\n")
+}
+
+test "a caught duplicate open poisons later reads and finalization" {
+    let (s, result) = upload(sample_form(), 512, "duplicate")?
+    assert s.at == s.body.len()
+    assert result is .Err(.InvalidState)
+    assert s.output.to_str()?.ends_with("4\r\ndone\r\n")
+}
+
+test "field operations before open and opening after a raw read stop input" {
+    let (a, info) = upload(sample_form(), 512, "no-info")?
+    assert info is .Err(.InvalidState)
+    assert a.at == 0 && a.output.is_empty()
+    let (b, data) = upload(sample_form(), 512, "no-data")?
+    assert data is .Err(.InvalidState)
+    assert b.at == 0 && b.output.is_empty()
+    let (c, raw) = upload(sample_form(), 512, "raw")?
+    assert raw is .Err(.InvalidState)
+    assert c.at == 1 && c.output.is_empty()
+}
+
+test "an empty field meets zero payload and exact header caps" {
+    let body = std.bytes.Bytes.new()
+    body.push_str(FIRST_PART)
+    body.push_str("\r\n--b7--")
+    let limits = FormLimits { fields: 1, header_bytes: FIRST_PART.len() - 6, field_bytes: 0 }
+    let (_, result) = upload(move body, 512, "empty", limits)?
+    assert result.is_ok()
+}
+
+test "a field exceeding one block streams through the exact payload cap" {
+    let body = std.bytes.Bytes.new()
+    body.push_str(FIRST_PART)
+    for _ in 0..8193 { body.push_byte(65) }
+    body.push_str("\r\n--b7--")
+    let (_, result) = upload(move body, 9000, "large", FormLimits { field_bytes: 8193 })?
+    assert result.is_ok()
+}
+
+test "a false closing prefix at the block edge retains the overlapping delimiter" {
+    let body = std.bytes.Bytes.new()
+    body.push_str(FIRST_PART)
+    for _ in 0..8185 { body.push_byte(65) }
+    body.push_str("\r\n--b7-\r\n--b7--")
+    let (_, result) = upload(move body, 9000, "edge", FormLimits { field_bytes: 8192 })?
+    assert result.is_ok()
+}
+
+priv fn framed_form() -> std.bytes.Bytes {
+    let body = sample_form()
+    let n = body.len()
+    let wire = std.bytes.Bytes.new()
+    http.encode_chunk(mut wire, body.view_range(0, n - 1))
+    http.encode_chunk(mut wire, body.view_range(n - 1, n))
+    http.encode_final_chunk(mut wire)
+    move wire
+}
+
+test "chunk framing is excluded and one excess decoded byte triggers 413" {
+    let n = sample_form().len()
+    let (s, exact) = upload(framed_form(), n, "chunked")?
+    assert exact.is_ok()
+    assert s.at == s.body.len()
+    let (t, over) = upload(framed_form(), n - 1, "chunked")?
+    assert over is .Err(.Refused(413))
+    assert t.at > n - 1
+    assert t.output.to_str()?.starts_with("HTTP/1.1 413 ")
+}

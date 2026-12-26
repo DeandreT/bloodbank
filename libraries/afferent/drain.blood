@@ -1,0 +1,89 @@
+namespace afferent
+
+@derive(Copy)
+pub struct Drain {
+    priv active: u64 = 0,
+    priv until: Option<u64> = .None,
+}
+
+/// Share one handle across connections. Release each handle with release_mutex.
+pub fn Drain.open() -> std.sync.Shared<std.sync.Mutex<Drain>> {
+    std.sync.Shared.new_mutex(Drain {})
+}
+
+/// Close admission immediately. A subsequent call can only shorten the grace period.
+pub fn shutdown(group: view std.sync.Shared<std.sync.Mutex<Drain>>, grace_ns: u64)
+    needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now().saturating_add(grace_ns)
+    std.sync.Shared.with_mutex<Drain, ()>(group) { mut d =>
+        d.until = .Some(std.num.min(d.until ?? deadline, deadline))
+    }
+}
+
+pub fn active_streams(group: view std.sync.Shared<std.sync.Mutex<Drain>>) -> u64 {
+    std.sync.Shared.with_mutex<Drain, u64>(group) { mut d => d.active }
+}
+
+priv fn expired(group: view std.sync.Shared<std.sync.Mutex<Drain>>) -> bool needs { std.sys.Clock } {
+    let until = std.sync.Shared.with_mutex<Drain, Option<u64>>(group) { mut d => d.until }
+    let .Some(deadline) = until else { return false }
+    std.sys.Clock.now() >= deadline
+}
+
+priv fn retire(group: view std.sync.Shared<std.sync.Mutex<Drain>>) {
+    std.sync.Shared.with_mutex<Drain, ()>(group) { mut d => d.active -= 1 }
+}
+
+priv fn admit_stream(group: view std.sync.Shared<std.sync.Mutex<Drain>>) -> bool {
+    std.sync.Shared.with_mutex<Drain, bool>(group) { mut d =>
+        if d.until.is_some() { false } else { d.active += 1; true }
+    }
+}
+
+/// Wrap a nonblocking wire. Retry only WouldBlock, which must consume no bytes.
+pub layer Supervised(group: std.sync.Shared<std.sync.Mutex<Drain>>, idle_ns: u64): StreamWire
+    needs { StreamWire, std.sys.Clock } {
+    fn begin() -> bool {
+        if !admit_stream(group) { return false }
+        if StreamWire.begin() { return true }
+        retire(group)
+        false
+    }
+
+    fn end() {
+        StreamWire.end()
+        retire(group)
+    }
+
+    fn cancelled() -> bool { StreamWire.cancelled() || expired(group) }
+
+    fn read(mut dst: std.bytes.Bytes, cap: u64) -> u64 fails { std.sys.IoError } {
+        let deadline = std.sys.Clock.now().saturating_add(idle_ns)
+        loop {
+            if expired(group) || StreamWire.cancelled() || std.sys.Clock.now() >= deadline {
+                fail std.sys.io(.TimedOut, "stream read")
+            }
+            let result = try StreamWire.read(mut dst, cap)
+            match move result {
+                .Ok(n) => return n,
+                .Err(err) => if !(err.kind is .WouldBlock) { fail move err },
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+
+    fn write(tx: std.bytes.Bytes, offset: u64) -> u64 fails { std.sys.IoError } {
+        let deadline = std.sys.Clock.now().saturating_add(idle_ns)
+        loop {
+            if expired(group) || StreamWire.cancelled() || std.sys.Clock.now() >= deadline {
+                fail std.sys.io(.TimedOut, "stream write")
+            }
+            let result = try StreamWire.write(tx, offset)
+            match move result {
+                .Ok(n) => return n,
+                .Err(err) => if !(err.kind is .WouldBlock) { fail move err },
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+}

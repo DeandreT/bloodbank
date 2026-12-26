@@ -1,0 +1,187 @@
+namespace afferent
+
+priv layer Catalog: Handlers {
+    fn enter(name: str, _req: http.Request, mut ctx: Context) {
+        let seen = ctx.extensions.get("chain") ?? ""
+        seen.push(name)
+        ctx.extensions.insert("chain", move seen)
+        ctx.extensions.insert("entered", ctx.path.clone())
+    }
+
+    fn leave(name: str, ctx: Context, move result: http.Outcome) -> http.Outcome {
+        match move result {
+            .Reply(answer) => {
+                let trace = answer.header("X-Exit") ?? ""
+                trace.push(name)
+                let chain = ctx.extensions.get("chain") ?? ""
+                .Reply(answer.with_header("X-Exit", trace).with_header("X-Entry", chain))
+            },
+            other => move other,
+        }
+    }
+
+    fn handle(name: str, _req: http.Request, ctx: Context) -> http.Outcome {
+        let chain = ctx.extensions.get("chain") ?? ""
+        if name == "denied" {
+            return .Reply(http.Response.empty(405).with_header("Allow", ctx.allow).with_header("X-Chain", chain))
+        }
+        if name == "path" || name == "explicit" {
+            let entered = ctx.extensions.get("entered") ?? ""
+            return .Reply(http.Response.ok(name.clone()).with_header("X-Handler", name)
+                .with_header("X-Path", ctx.path).with_header("X-Entered", entered))
+        }
+        .Reply(http.Response.ok(name.clone()).with_header("X-Chain", chain))
+    }
+}
+
+test "merged methods keep their own wrappers and share one path fallback" {
+    let app = Router.new()
+    app.route(.Get, "/items", "list")?
+    app.wrap_routes("G")
+    app.wrap("A")
+    let writes = Router.new()
+    writes.route(.Post, "/items", "create")?
+    writes.wrap_routes("P")
+    writes.wrap("B")
+    writes.limit = 2
+    writes.missing = .Some("missing")
+    app.merge(move writes)?
+    app.wrap("U")
+    provide { Catalog } {
+        let get = app.call(http.TestReq.get("/items"))
+        assert get.body_text()? == "list"
+        assert (get.header("X-Chain") ?? "") == "UAG"
+        let head = app.call(http.TestReq.head("/items"))
+        assert head.status == 200 && head.body.is_empty()
+        assert (head.header("X-Chain") ?? "") == "UAG"
+        let post = app.call(http.TestReq.post("/items").body_text("ok"))
+        assert post.body_text()? == "create"
+        assert (post.header("X-Chain") ?? "") == "UBP"
+        assert app.call(http.TestReq.post("/items").body_text("abc")).status == 413
+        let put = app.call(http.TestReq.put("/items"))
+        assert put.status == 405
+        assert (put.header("Allow") ?? "") == "GET, HEAD, POST"
+        let miss = app.call(http.TestReq.get("/other"))
+        assert miss.body_text()? == "missing"
+        assert (miss.header("X-Chain") ?? "") == "UB"
+    }
+}
+
+test "late duplicate and competing fallbacks leave the destination unchanged" {
+    let app = Router.new()
+    app.route(.Get, "/items", "list")?
+    app.missing = .Some("original")
+    app.wrap("A")
+    let peer = Router.new()
+    peer.route(.Post, "/items", "new")?
+    peer.route(.Get, "/items", "duplicate")?
+    peer.wrap("B")
+    assert (try app.merge(move peer)) is .Err(.Conflict(_))
+    let fallback = Router.new()
+    fallback.route(.Get, "/late", "late")?
+    fallback.missing = .Some("other")
+    assert (try app.merge(move fallback)) is .Err(.Conflict(_))
+    provide { Catalog } {
+        let get = app.call(http.TestReq.get("/items"))
+        assert get.body_text()? == "list"
+        assert (get.header("X-Chain") ?? "") == "A"
+        assert app.call(http.TestReq.post("/items")).status == 405
+        let miss = app.call(http.TestReq.get("/late"))
+        assert miss.body_text()? == "original"
+        assert (miss.header("X-Chain") ?? "") == "A"
+    }
+}
+
+priv fn mixed_depth(reverse: bool, explicit_head: bool) -> Router fails { RouteError } {
+    let direct = Router.new()
+    direct.route(.Get, "/api/items", "path")?
+    direct.wrap("D")
+    let child = Router.new()
+    child.route(.Post, "/items", "path")?
+    if explicit_head { child.route(.Head, "/items", "explicit")? }
+    child.wrap("N")
+    let mounted = Router.new()
+    mounted.nest("/api", child)?
+    if reverse {
+        mounted.merge(move direct)?
+        return move mounted
+    }
+    direct.merge(move mounted)?
+    move direct
+}
+
+test "each method selects its own mount path in either merge order" {
+    for i in 0..4 {
+        let explicit_head = i >= 2
+        let app = mixed_depth(i == 1 || i == 3, explicit_head)?
+        provide { Catalog } {
+            let read = app.call(http.TestReq.get("/api/items"))
+            assert (read.header("X-Path") ?? "") == "/api/items"
+            assert (read.header("X-Entered") ?? "") == "/api/items"
+            assert (read.header("X-Entry") ?? "") == "D"
+            let write = app.call(http.TestReq.post("/api/items"))
+            assert (write.header("X-Path") ?? "") == "/items"
+            assert (write.header("X-Entered") ?? "") == "/items"
+            assert (write.header("X-Entry") ?? "") == "N"
+            let head = app.call(http.TestReq.head("/api/items"))
+            let path = if explicit_head { "/items" } else { "/api/items" }
+            let handler = if explicit_head { "explicit" } else { "path" }
+            assert head.status == 200 && head.body.is_empty()
+            assert (head.header("X-Handler") ?? "") == handler
+            assert (head.header("X-Path") ?? "") == path
+            assert (head.header("X-Entered") ?? "") == path
+        }
+    }
+}
+
+test "nested method misses unwind table union and parent wrappers for both responders" {
+    for i in 0..2 {
+        let items = Router.new()
+        items.route(.Get, "/items", "list")?
+        items.wrap_routes("G")
+        items.wrap("A")
+        let peer = Router.new()
+        peer.route(.Post, "/items", "create")?
+        peer.wrap("B")
+        items.merge(move peer)?
+        if i == 1 { items.disallowed = .Some("denied") }
+        items.wrap("U")
+        let app = Router.new()
+        app.nest("/v", items)?
+        app.wrap("P")
+        provide { Catalog } {
+            let denied = app.call(http.TestReq.put("/v/items"))
+            assert denied.status == 405
+            assert (denied.header("Allow") ?? "") == "GET, HEAD, POST"
+            assert (denied.header("X-Entry") ?? "") == "PUA"
+            assert (denied.header("X-Exit") ?? "") == "AUP"
+            if i == 1 { assert (denied.header("X-Chain") ?? "") == "PUA" }
+            let get = app.call(http.TestReq.get("/v/items"))
+            assert (get.header("X-Entry") ?? "") == "PUAG"
+            assert (get.header("X-Exit") ?? "") == "GAUP"
+        }
+    }
+}
+
+test "method fallback and capture conflicts retain wrappers caps and routes" {
+    let app = Router.new()
+    app.route(.Post, "/items/{id}", "original")?
+    app.wrap("A")
+    app.limit = 2
+    app.disallowed = .Some("denied")
+    let peer = Router.new()
+    peer.disallowed = .Some("other")
+    peer.route(.Get, "/added", "late")?
+    assert (try app.merge(move peer)) is .Err(.Conflict(_))
+    let renamed = Router.new()
+    renamed.route(.Get, "/items/{key}", "new")?
+    assert (try app.merge(move renamed)) is .Err(.Conflict(_))
+    provide { Catalog } {
+        assert app.call(http.TestReq.get("/added")).status == 404
+        let miss = app.call(http.TestReq.get("/items/7"))
+        assert miss.status == 405 && (miss.header("X-Chain") ?? "") == "A"
+        assert (miss.header("Allow") ?? "") == "POST"
+        assert app.call(http.TestReq.post("/items/7").body_text("ok")).body_text()? == "original"
+        assert app.call(http.TestReq.post("/items/7").body_text("abc")).status == 413
+    }
+}

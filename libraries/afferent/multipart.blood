@@ -1,0 +1,248 @@
+namespace afferent
+
+@derive(Copy)
+pub struct FormLimits {
+    pub fields: u64 = 128,
+    pub header_bytes: u64 = 8192,
+    pub field_bytes: u64 = std.u64.MAX,
+}
+
+pub struct FieldInfo {
+    pub name: str,
+    pub filename: Option<str> = .None,
+    pub content_type: Option<str> = .None,
+}
+
+priv struct FormCursor {
+    priv limits: FormLimits = FormLimits {},
+    priv opened: bool = false,
+    priv raw: bool = false,
+    priv active: bool = false,
+    priv ended: bool = false,
+    priv final_pending: bool = false,
+    priv complete: bool = false,
+    priv count: u64 = 0,
+    priv remaining: u64 = 0,
+    priv at: u64 = 0,
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv middle: str = "",
+    priv closing: str = "",
+}
+
+priv fn form_parameter(raw: str) -> str fails { StreamError } {
+    let value = raw.trim()
+    if value.is_empty() { fail .Refused(400) }
+    if value.starts_with("\"") {
+        if value.len() < 2 || !value.ends_with("\"") { fail .Refused(400) }
+        let inner = value[1..value.len() - 1].clone()
+        if inner.contains("\"") || inner.contains("\\") { fail .Refused(400) }
+        return move inner
+    }
+    for i in 0..value.len() {
+        if !http.is_tchar(value.byte(i)) { fail .Refused(400) }
+    }
+    value.clone()
+}
+
+priv fn form_boundary(req: http.Request) -> str fails { StreamError } {
+    let .Some(media_type) = req.header("content-type") else { fail .Refused(415) }
+    let parts = media_type.split(";")
+    if !std.text.eq_ignore_ascii_case(parts[0].trim(), "multipart/form-data") { fail .Refused(415) }
+    if parts.len() != 2 { fail .Refused(400) }
+    let pair = parts[1].split_once("=") catch { _ => fail .Refused(400) }
+    if !std.text.eq_ignore_ascii_case(pair.before.trim(), "boundary") { fail .Refused(400) }
+    let boundary = form_parameter(pair.after)?
+    if boundary.is_empty() || boundary.len() > 70 { fail .Refused(400) }
+    for i in 0..boundary.len() {
+        let b = boundary.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 95 && b != 46 { fail .Refused(400) }
+    }
+    move boundary
+}
+
+/// Choose form decoding before the first raw read. The router still owns the total byte cap.
+pub fn Transfer.multipart(mut flow: Transfer, req: http.Request, limits: FormLimits = FormLimits {})
+    fails { StreamError } {
+    if flow.failed { fail .InvalidState }
+    flow.failed = true
+    if flow.form.raw || flow.form.opened { fail .InvalidState }
+    let boundary = form_boundary(req)?
+    flow.form = FormCursor { opened: true, limits,
+        middle: "\r\n--${boundary}\r\n", closing: "\r\n--${boundary}--" }
+    flow.failed = false
+}
+
+// The cursor is detached during a pull. The ordinary reader enforces HTTP framing,
+// cancellation and the decoded request limit exactly once.
+priv fn refill(mut cursor: FormCursor, mut flow: Transfer) -> bool needs { StreamWire } fails { StreamError } {
+    cursor.at = 0
+    flow.read(mut cursor.input) catch {
+        StreamError.Closed => fail .Refused(400),
+        _ => ?,
+    }
+}
+
+priv fn form_byte(mut cursor: FormCursor, mut flow: Transfer) -> u8 needs { StreamWire } fails { StreamError } {
+    if cursor.at == cursor.input.len() {
+        if !refill(mut cursor, mut flow)? { fail .Refused(400) }
+    }
+    let b = cursor.input.byte(cursor.at)
+    cursor.at += 1
+    b
+}
+
+priv fn finish_form(mut cursor: FormCursor, mut flow: Transfer) needs { StreamWire } fails { StreamError } {
+    if cursor.at < cursor.input.len() || refill(mut cursor, mut flow)? {
+        if form_byte(mut cursor, mut flow)? != 13 || form_byte(mut cursor, mut flow)? != 10 {
+            fail .Refused(400)
+        }
+        if cursor.at < cursor.input.len() || refill(mut cursor, mut flow)? { fail .Refused(400) }
+    }
+    cursor.complete = true
+}
+
+priv fn disposition(value: str) -> FieldInfo fails { StreamError } {
+    let parts = value.split(";")
+    if !std.text.eq_ignore_ascii_case(parts[0].trim(), "form-data") { fail .Refused(400) }
+    let info = FieldInfo { name: "" }
+    for i in 1..parts.len() {
+        let pair = parts[i].split_once("=") catch { _ => fail .Refused(400) }
+        let key = std.text.ascii_lower_str(pair.before.trim())
+        let text = form_parameter(pair.after)?
+        if key == "name" && info.name.is_empty() && !text.is_empty() {
+            info.name = move text
+        } else if key == "filename" && info.filename.is_none() {
+            info.filename = .Some(move text)
+        } else {
+            fail .Refused(400)
+        }
+    }
+    if info.name.is_empty() { fail .Refused(400) }
+    move info
+}
+
+priv fn field_headers(mut cursor: FormCursor, mut flow: Transfer) -> FieldInfo
+    needs { StreamWire } fails { StreamError } {
+    let budget = cursor.limits.header_bytes
+    let line = std.bytes.Bytes.new()
+    let info = FieldInfo { name: "" }
+    let kind: Option<str> = .None
+    loop {
+        if budget == 0 { fail .Refused(413) }
+        budget -= 1
+        let b = form_byte(mut cursor, mut flow)?
+        if b == 13 {
+            if budget == 0 { fail .Refused(413) }
+            budget -= 1
+            if form_byte(mut cursor, mut flow)? != 10 { fail .Refused(400) }
+            if line.is_empty() { break }
+            let text = line.to_str() catch { _ => fail .Refused(400) }
+            let pair = text.split_once(":") catch { _ => fail .Refused(400) }
+            let key = std.text.ascii_lower_str(pair.before)
+            let value = pair.after.trim()
+            if key == "content-disposition" && info.name.is_empty() {
+                info = disposition(value)?
+            } else if key == "content-type" && kind.is_none() && !value.is_empty() {
+                kind = .Some(value.clone())
+            } else {
+                fail .Refused(400)
+            }
+            line.clear()
+        } else {
+            if b < 32 || b == 127 { fail .Refused(400) }
+            line.push_byte(b)
+        }
+    }
+    if info.name.is_empty() { fail .Refused(400) }
+    info.content_type = move kind
+    move info
+}
+
+priv fn next_info(mut cursor: FormCursor, mut flow: Transfer) -> Option<FieldInfo>
+    needs { StreamWire } fails { StreamError } {
+    if cursor.active { fail .InvalidState }
+    if cursor.complete { return .None }
+    if cursor.count == 0 {
+        let n = cursor.middle.len()
+        for i in 2..(n - 2) {
+            let b = form_byte(mut cursor, mut flow)?
+            if b != cursor.middle.byte(i) { fail .Refused(400) }
+        }
+        let a = form_byte(mut cursor, mut flow)?
+        let b = form_byte(mut cursor, mut flow)?
+        if a == 45 && b == 45 {
+            finish_form(mut cursor, mut flow)?
+            return .None
+        }
+        if a != 13 || b != 10 { fail .Refused(400) }
+    }
+    if cursor.count >= cursor.limits.fields { fail .Refused(413) }
+    let info = field_headers(mut cursor, mut flow)?
+    cursor.count += 1
+    cursor.remaining = cursor.limits.field_bytes
+    cursor.active = true
+    .Some(move info)
+}
+
+/// Return owned metadata. Finish the active field before requesting another.
+pub fn Transfer.next_field(mut flow: Transfer) -> Option<FieldInfo> needs { StreamWire } fails { StreamError } {
+    if flow.failed || !flow.form.opened {
+        flow.failed = true
+        fail .InvalidState
+    }
+    let cursor = std.mem.replace<FormCursor>(mut flow.form, FormCursor {})
+    let result = try next_info(mut cursor, mut flow)
+    flow.form = move cursor
+    if !result.is_ok() { flow.failed = true }
+    result?
+}
+
+// Retain only a possible delimiter prefix across input packets. A false match
+// becomes payload, including any CR that starts a second candidate.
+priv fn field_data(mut cursor: FormCursor, mut flow: Transfer, mut dst: std.bytes.Bytes) -> bool
+    needs { StreamWire } fails { StreamError } {
+    if !cursor.active { fail .InvalidState }
+    dst.clear()
+    while !cursor.ended {
+        if !dst.is_empty() && cursor.at == cursor.input.len() { return true }
+        let b = form_byte(mut cursor, mut flow)?
+        cursor.pending.push_byte(b)
+        while !std.bytes.starts_with(cursor.middle, cursor.pending.view_of())
+            && !std.bytes.starts_with(cursor.closing, cursor.pending.view_of()) {
+            if cursor.remaining == 0 { fail .Refused(413) }
+            cursor.remaining -= 1
+            dst.push_byte(cursor.pending.byte(0))
+            cursor.pending.consume(1)
+        }
+        if cursor.pending.len() == cursor.middle.len() {
+            cursor.final_pending = std.bytes.eq(cursor.pending.view_of(), cursor.closing)
+            cursor.pending.clear()
+            cursor.ended = true
+        }
+        if dst.len() + cursor.middle.len() >= BLOCK { return true }
+    }
+    if !dst.is_empty() { return true }
+    // Deliver the last payload before asking the peer for the closing CRLF or EOF.
+    if cursor.final_pending {
+        finish_form(mut cursor, mut flow)?
+        cursor.final_pending = false
+    }
+    cursor.active = false
+    cursor.ended = false
+    false
+}
+
+/// Replace dst with binary data. False marks this field's end, including an empty field.
+pub fn Transfer.field_chunk(mut flow: Transfer, mut dst: std.bytes.Bytes) -> bool
+    needs { StreamWire } fails { StreamError } {
+    if flow.failed || !flow.form.opened {
+        flow.failed = true
+        fail .InvalidState
+    }
+    let cursor = std.mem.replace<FormCursor>(mut flow.form, FormCursor {})
+    let result = try field_data(mut cursor, mut flow, mut dst)
+    flow.form = move cursor
+    if !result.is_ok() { flow.failed = true }
+    result?
+}
