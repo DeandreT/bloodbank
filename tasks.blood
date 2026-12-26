@@ -15,11 +15,19 @@ pub fn first_success<T: std.Portable>(count: u64, limit: u64,
     std.tasks.race_n_ok(count, limit, work)?
 }
 
-/// Pair two independent operations, retaining both outcomes even on failure.
+/// Start both operations before joining either. Return failures as Result values
+/// so one operation cannot short-circuit the other.
+@inline
 pub fn join<A: std.Portable, B: std.Portable>(
     left: () -> A from {}, right: () -> B from {}
 ) -> (A, B) needs { std.tasks.Tasks } {
-    all { left(), right() }
+    scope {
+        let first: std.tasks.Task<A, std.tasks.NoError> = fork { left() }
+        let second: std.tasks.Task<B, std.tasks.NoError> = fork { right() }
+        let a = std.tasks.Task.join_ok(move first)
+        let b = std.tasks.Task.join_ok(move second)
+        (a, b)
+    }
 }
 
 /// A sticky signal lets a producer finish before a consumer starts waiting.

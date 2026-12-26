@@ -92,7 +92,9 @@ pub fn labels() -> Vec<u64> fails { graft.Error } {
 }
 ```
 
-`try_join` runs bounded indexed work, cancels siblings on the first failure and returns successful results in index order. `first_success` cancels on success and reports the lowest-index error if every job fails. `join` runs two operations in a shared scope. Workers obey Blood's sharing rules. Deterministic fixtures supply `std.tasks.Tasks.Deterministic`.
+`try_join` runs bounded indexed work, cancels siblings on the first failure and returns successful results in index order. `first_success` cancels on success and reports the lowest-index error if every job fails.
+
+`join` forks both closures in one scope before waiting for either. Their output types can differ. The returned pair follows argument order. For fallible operations, return `Result` values from the closures; even if both fail, the pair retains both errors. Workers obey Blood's sharing rules. Deterministic fixtures supply `std.tasks.Tasks.Deterministic`.
 
 Pass a live `std.tasks.CancelSource` to `poll_until` on every poll of an abortable stream or future. Cancellation is cooperative: the next poll reports `.Aborted`, then `.End`. Close every owning handle, including shares. `abort_and_wake` publishes cancellation before waking a registered `std.sys.Waker`. `Signal` is a sticky, one-shot notification that also works when wake precedes wait.
 

@@ -14,6 +14,12 @@ test "scoped joins keep input order and support empty batches" {
         let pair = join<u64, bool>({ => 21 }, { => true })
         assert pair.0 == 21
         assert pair.1
+        let outcomes = join<Result<u64, Error>, Result<bool, Error>>(
+            { => reject_all(7) },
+            { => Result<bool, Error>.Err(.Closed) }
+        )
+        assert outcomes.0 == .Err(.Rejected(7))
+        assert outcomes.1 == .Err(.Closed)
         assert try_join(5, 2, indexed)? == [10, 11, 12, 13, 14]
         assert try_join(0, 1, indexed)?.is_empty()
         let invalid = try try_join(1, 0, indexed)
