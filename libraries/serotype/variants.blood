@@ -83,6 +83,30 @@ pub fn Variant.decode<T: Deserialize>(variant: Variant) -> T from {} fails { Err
     from_value<T>(body) catch { e => fail e.at(".${variant.name}") }
 }
 
+/// A named payload case. Strict mode rejects extra envelope members independently
+/// of the payload's own field policy.
+pub struct AdjacentCase {
+    pub tag: str
+    pub content: str
+    pub name: str
+    pub strict: bool = false
+}
+
+pub fn AdjacentCase.encode<T: Serialize>(c: AdjacentCase, payload: T) -> Value fails { Error } {
+    let body = to_value(payload) catch { e => fail e.at(".${c.content}") }
+    tagged(.Adjacent(c.tag.clone(), c.content.clone()), Variant {
+        name: c.name.clone(), payload: .Some(move body)
+    })?
+}
+
+pub fn AdjacentCase.decode<T: Deserialize>(c: AdjacentCase, v: Value) -> T from {} fails { Error } {
+    if c.tag == c.content { fail invalid("tag and content names must differ") }
+    if c.strict { deny_unknown(v, [c.tag.clone(), c.content.clone()])? }
+    let name = required<str>(v, c.tag, "")?
+    if name != c.name { fail invalid("unexpected variant: $name").at(".${c.tag}") }
+    required<T>(v, c.content, "")?
+}
+
 /// Alternatives are tried in declaration order. Nest Choice for more than two.
 @derive(Copy)
 pub enum Choice<A, B> {

@@ -1,0 +1,184 @@
+namespace serotype
+
+priv struct Samples {
+    pub values: Vec<u8>
+    pub take: u64
+}
+
+impl ElementVisitor for Samples {
+    fn element(mut s: Samples, index: u64, v: Value) fails { Error } {
+        if index < s.take { s.values.push(from_value<u8>(v)?) }
+    }
+}
+
+impl EntryVisitor for Samples {
+    fn entry(mut s: Samples, index: u64, key: Value, v: Value) fails { Error } {
+        let _ = index
+        let .Text(name) = key else { fail invalid("expected text key") }
+        if name == "read" { visit_elements(mut s, v)? }
+    }
+}
+
+impl Seed<u64> for Samples {
+    fn decode_seed(mut s: Samples, v: Value) -> u64 fails { Error } {
+        if v is .Map(_) { visit_entries(mut s, v)? }
+        else { visit_elements(mut s, v)? }
+        s.values.len()
+    }
+}
+
+test "one seed appends selected children across documents and repeated entries" {
+    let s = Samples { values: [9], take: 2 }
+    let body = r#"{"read":[1,2,1e9999],"unused":{"x":1e9999},"r\u0065ad":[3]}"#
+    assert decode_json_seed<u64, Samples>(mut s, body)? == 4
+    assert decode_json_seed<u64, Samples>(mut s, "[4,5,null]")? == 6
+    let expected: Vec<u8> = [9, 1, 2, 3, 4, 5]
+    assert s.values == expected
+}
+
+test "syntax is checked before mutation and callbacks retain completed writes" {
+    let s = Samples { values: [], take: 2 }
+    let malformed = try decode_json_seed<u64, Samples>(mut s, r#"{"read":[1],"unused":[1e+]}"#)
+    assert malformed is .Err(e) && e.kind == .Syntax
+    assert s.values.is_empty()
+    let bad = try decode_json_seed<u64, Samples>(mut s, r#"{"read":[2,256],"read":[3]}"#)
+    assert bad is .Err(e) && e.kind == .Data && e.detail.path == ".read[1]"
+    assert s.values.len() == 1 && s.values[0] == 2
+    let wide = try decode_json_seed<u64, Samples>(mut s, r#"{"read":[1e9999]}"#)
+    assert wide is .Err(e) && e.kind == .Range && e.detail.path == ".read[0]"
+    assert s.values.len() == 1 && s.values[0] == 2
+}
+
+test "borrowed visits can retry the same tree with a different selection" {
+    let tree: Value = .Sequence([.Unsigned(6), .Bool(false)])
+    let s = Samples { values: [], take: 2 }
+    assert (try seeded<u64, Samples>(mut s, tree)) is .Err(e) && e.path == "[1]"
+    s.take = 1
+    assert seeded<u64, Samples>(mut s, tree)? == 2
+    assert s.values.len() == 2 && s.values[0] == 6 && s.values[1] == 6
+    assert (try visit_entries(mut s, tree)).is_err()
+    let numeric: Value = .Map([Entry { key: .Signed(-1), value: .Null }])
+    assert (try visit_entries(mut s, numeric)) is .Err(e) && e.path == "[0]"
+    assert (try visit_elements(mut s, numeric)).is_err()
+}
+
+@derive(Copy)
+priv struct Calls { pub count: u64 = 0 }
+
+impl Seed<Option<u8>> for Calls {
+    fn decode_seed(mut state: Calls, v: Value) -> Option<u8> fails { Error } {
+        state.count += 1
+        from_value<Option<u8>>(v)?
+    }
+}
+
+test "absence bypasses the seed while null and zero reach it" {
+    let state = Calls {}
+    let key = FieldName { name: "itemId", alias: "id" }
+    let missing = FieldName.seed<Option<u8>, Calls>(key, mut state, .Map([]))?
+    assert missing.is_none() && state.count == 0
+    let cleared = FieldName.seed<Option<u8>, Calls>(key, mut state, .Map([field("id", .Null)]))?
+    assert cleared is .Some(n) && n.is_none() && state.count == 1
+    let zero = FieldName.seed<Option<u8>, Calls>(key, mut state, .Map([field("itemId", .Unsigned(0))]))?
+    assert zero is .Some(n) && n is .Some(z) && z == 0 && state.count == 2
+}
+
+priv struct Packet {
+    pub key: FieldName
+    pub samples: Samples
+}
+
+impl EntryVisitor for Packet {
+    fn entry(mut p: Packet, index: u64, key: Value, v: Value) fails { Error } {
+        let _ = index
+        let _ = v
+        let .Text(name) = key else { fail invalid("expected text key") }
+        if name != p.key.name && name != p.key.alias { fail invalid("unknown field") }
+    }
+}
+
+impl Seed<u64> for Packet {
+    fn decode_seed(mut p: Packet, v: Value) -> u64 fails { Error } {
+        visit_entries(mut p, v)?
+        let result = FieldName.seed<u64, Samples>(p.key, mut p.samples, v)?
+        let .Some(n) = result else { fail invalid("missing field").at(".sampleList") }
+        n
+    }
+}
+
+priv struct Inbox { pub packet: Packet }
+
+impl Seed<u64> for Inbox {
+    fn decode_seed(mut inbox: Inbox, v: Value) -> u64 fails { Error } {
+        let c = AdjacentCase { tag: "kind", content: "data", name: "batch", strict: true }
+        AdjacentCase.seed<u64, Packet>(c, mut inbox.packet, v)?
+    }
+}
+
+priv fn inbox_new() -> Inbox {
+    let key = FieldName { name: "sampleList", alias: "samples" }
+    Inbox { packet: Packet { key: move key, samples: Samples { values: [], take: 3 } } }
+}
+
+test "strict adjacent payload rejects escaped duplicates and aliases before writes" {
+    let inbox = inbox_new()
+    for body in [
+        r#"{"kind":"batch","data":{"sampleList":[1],"sample\u004cist":[2]}}"#,
+        r#"{"kind":"batch","data":{"samples":[1],"sampleList":[2]}}"#,
+        r#"{"kind":"batch","data":{"samples":[1],"sam\u0070les":[2]}}"#,
+    ] {
+        let result = try decode_json_seed<u64, Inbox>(mut inbox, body)
+        assert result is .Err(e) && e.detail.path == ".data.sampleList" && e.detail.message == "duplicate field"
+    }
+    assert inbox.packet.samples.values.is_empty()
+    let valid = r#"{"data":{"samples":[7]},"kind":"batch"}"#
+    assert decode_json_seed<u64, Inbox>(mut inbox, valid)? == 1
+    let bad = r#"{"kind":"batch","data":{"samples":[8,null]}}"#
+    let result = try decode_json_seed<u64, Inbox>(mut inbox, bad)
+    assert result is .Err(e) && e.detail.path == ".data.sampleList[1]"
+    let expected: Vec<u8> = [7, 8]
+    assert inbox.packet.samples.values == expected
+}
+
+test "strict tag and payload policies reject malformed envelopes independently" {
+    let inbox = inbox_new()
+    let outer = r#"{"kind":"batch","data":{"samples":[1]},"extra":0}"#
+    assert (try decode_json_seed<u64, Inbox>(mut inbox, outer)) is .Err(e) && e.detail.path == ".extra"
+    let inner = r#"{"kind":"batch","data":{"samples":[1],"extra":0}}"#
+    assert (try decode_json_seed<u64, Inbox>(mut inbox, inner)) is .Err(e) && e.detail.path == ".data.extra"
+    let repeated = r#"{"kind":"batch","data":{"samples":[1]},"d\u0061ta":null}"#
+    assert (try decode_json_seed<u64, Inbox>(mut inbox, repeated)) is .Err(e) && e.detail.path == ".data"
+    let wrong = r#"{"kind":"other","data":{"samples":[1]}}"#
+    assert (try decode_json_seed<u64, Inbox>(mut inbox, wrong)) is .Err(e) && e.detail.path == ".kind"
+    let tags = r#"{"kind":"batch","k\u0069nd":"batch","data":{"samples":[1]}}"#
+    assert (try decode_json_seed<u64, Inbox>(mut inbox, tags)) is .Err(e) && e.detail.path == ".kind"
+    let missing = r#"{"kind":"batch","data":{}}"#
+    assert (try decode_json_seed<u64, Inbox>(mut inbox, missing)) is .Err(e) && e.detail.path == ".data.sampleList"
+    let cleared = r#"{"kind":"batch","data":{"samples":null}}"#
+    assert (try decode_json_seed<u64, Inbox>(mut inbox, cleared)) is .Err(e) && e.detail.message == "expected sequence"
+    assert inbox.packet.samples.values.is_empty()
+}
+
+@derive(Copy)
+priv struct ReadingCount {
+    pub numbers: u64 = 0
+    pub labels: u64 = 0
+}
+
+impl ElementVisitor for ReadingCount {
+    fn element(mut state: ReadingCount, index: u64, v: Value) fails { Error } {
+        let _ = index
+        match from_value<Choice<u8, str>>(v)? {
+            .First(_) => { state.numbers += 1 },
+            .Second(_) => { state.labels += 1 },
+        }
+    }
+}
+
+test "untagged recovery updates state only after a successful alternative" {
+    let state = ReadingCount {}
+    let input = decode_json<Value>(r#"[1,"backup",false,2]"#)?
+    let result = try visit_elements(mut state, input)
+    assert result is .Err(e) && e.path == "[2]" && e.message == "no matching variant"
+    assert state.numbers == 1 && state.labels == 1
+}

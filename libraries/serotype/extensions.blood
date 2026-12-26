@@ -1,0 +1,174 @@
+namespace serotype
+
+priv enum Slot {
+    Known(str)
+    Extra(str, str)
+}
+
+/// Typed fields and the original positions of validated JSON members.
+pub struct OpenRecord<T> {
+    pub fields: T
+    priv names: Map<str, str>
+    priv slots: Vec<Slot>
+}
+
+/// Snapshot unknown members without exposing mutable raw JSON storage.
+pub fn raw_extras<T>(item: OpenRecord<T>) -> Vec<(str, str)> {
+    let result: Vec<(str, str)> = []
+    for slot in item.slots {
+        if slot is .Extra(key, raw) {
+            result.push((key.clone(), raw.clone()))
+        }
+    }
+    result
+}
+
+priv fn declared_names(keys: Vec<FieldName>) -> Map<str, str> fails { JsonError } {
+    let names: Map<str, str> = Map.new()
+    for key in keys {
+        if names.contains(key.name) { fail json_failure(.Data, "overlapping field name") }
+        names.insert(key.name.clone(), key.name.clone())
+        if key.alias != "" {
+            if names.contains(key.alias) { fail json_failure(.Data, "overlapping field alias") }
+            names.insert(key.alias.clone(), key.name.clone())
+        }
+    }
+    names
+}
+
+priv fn field_error(e: Error) -> JsonError {
+    let kind: JsonKind = if e.numeric_range { .Range } else { .Data }
+    JsonError { kind, detail: e.clone() }
+}
+
+/// Select declared fields while retaining each other value as an owned token.
+pub fn decode_open<T: Deserialize>(bytes: [u8], keys: Vec<FieldName>) -> OpenRecord<T> from {} fails { JsonError } {
+    let blocked: Map<str, bool> = Map.new()
+    let doc = json_document(bytes)?
+    read_members<T>(doc.root(), keys, blocked, false)?
+}
+
+priv fn read_members<T: Deserialize>(
+    root: std.json.DocNode, keys: Vec<FieldName>, blocked: Map<str, bool>, strict: bool
+) -> OpenRecord<T> from {} fails { JsonError } {
+    if !root.is_object() { fail json_failure(.Data, "expected object") }
+    let names = declared_names(keys)?
+    let slots: Vec<Slot> = []
+    let selected: Vec<Entry> = []
+    let seen: Map<str, bool> = Map.new()
+    let iter = root.fields()
+    while iter.next(root) is .Some(pair) {
+        let key = pair.key_str()
+        if names.lookup(key) is .Some(name) {
+            if blocked.contains(name) { fail field_error(invalid("output-only field").at(".$name")) }
+            if seen.contains(name) { fail field_error(invalid("duplicate field").at(".$name")) }
+            seen.insert(name.clone(), true)
+            let value = json_tree(pair.value) catch { e => fail json_at(e, ".$name") }
+            selected.push(field(name, move value))
+            slots.push(.Known(name.clone()))
+        } else {
+            if strict { fail field_error(invalid("unknown field").at(".$key")) }
+            let raw = std.text.from_utf8_slice(pair.value.raw_bytes()) catch {
+                std.Malformed { .. } => fail json_failure(.Syntax, "invalid extension value")
+            }
+            slots.push(.Extra(key.clone(), move raw))
+        }
+    }
+    let fields = from_value<T>(.Map(move selected)) catch { e => fail field_error(e) }
+    OpenRecord { fields: move fields, names: move names, slots: move slots }
+}
+
+priv fn begin_member(mut out: std.bytes.Bytes, name: str) fails { JsonError } {
+    if out.len() > 1 { out.push_byte(',') }
+    json_string(mut out, name)?
+    out.push_byte(':')
+}
+
+priv fn emit_known(mut out: std.bytes.Bytes, name: str, value: Value) fails { JsonError } {
+    begin_member(mut out, name)?
+    json_emit(mut out, value, 1) catch { e => fail json_at(e, ".$name") }
+}
+
+/// Keep the original slots, then append newly present fields in codec order.
+pub fn encode_open<T: Serialize>(record: OpenRecord<T>) -> str fails { JsonError } {
+    let value = to_value(record.fields) catch { e => fail field_error(e) }
+    let .Map(pairs) = value else { fail json_failure(.Data, "expected record") }
+    let positions: Map<str, u64> = Map.new()
+    for i in 0..pairs.len() {
+        let .Text(name) = pairs[i].key else { fail json_failure(.Data, "expected field name") }
+        let .Some(canonical) = record.names.lookup(name) else {
+            fail field_error(invalid("undeclared field").at(".$name"))
+        }
+        if canonical != name || positions.contains(name) {
+            fail field_error(invalid("expected unique canonical name").at(".$name"))
+        }
+        positions.insert(name.clone(), i)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for slot in record.slots {
+        match slot {
+            .Extra(key, raw) => {
+                begin_member(mut out, key)?
+                json_space(out, raw.len())?
+                out.push_str(raw)
+            },
+            .Known(name) => {
+                if positions.lookup(name) is .Some(i) {
+                    emit_known(mut out, name, pairs[i].value)?
+                    let _ = positions.remove(name)
+                }
+            },
+        }
+    }
+    for pair in pairs {
+        let .Text(name) = pair.key else { fail json_failure(.Data, "expected field name") }
+        if positions.contains(name) { emit_known(mut out, name, pair.value)? }
+    }
+    json_space(out, 1)?
+    out.push_byte('}')
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch {
+        std.Malformed { .. } => fail json_failure(.Data, "invalid UTF-8 output")
+    }
+}
+
+/// A JSON object with canonical decimal i64 keys and typed values.
+pub struct SignedMap<T> { pub entries: Map<i64, T> }
+
+priv fn signed_key(text: str) -> i64 fails { Error } {
+    let key = std.num.parse_i64(text) catch {
+        std.Overflow { .. } => fail number_range().at(".$text"),
+        std.Malformed { .. } => fail invalid("expected signed key").at(".$text"),
+    }
+    if "$key" != text { fail invalid("noncanonical signed key").at(".$text") }
+    key
+}
+
+impl<T: Deserialize> Deserialize for SignedMap<T> {
+    fn deserialize(v: Value) -> SignedMap<T> fails { Error } {
+        let .Map(pairs) = v else { fail invalid("expected object") }
+        let entries: Map<i64, T> = Map.new()
+        for pair in pairs {
+            let .Text(text) = pair.key else { fail invalid("expected text object key") }
+            let key = signed_key(text)?
+            if entries.contains(key) { fail invalid("duplicate signed key").at(".$text") }
+            let item = from_value<T>(pair.value) catch { e => fail e.at(".$text") }
+            entries.insert(key, move item)
+        }
+        SignedMap { entries: move entries }
+    }
+}
+
+impl<T: Serialize> Serialize for SignedMap<T> {
+    fn serialize(x: Self) -> Value fails { Error } {
+        let keys = x.entries.keys_view()
+        let values = x.entries.values_view()
+        let pairs: Vec<Entry> = []
+        for i in 0..x.entries.len() {
+            let name = "${keys[i]}"
+            let item = to_value(values[i]) catch { e => fail e.at(".$name") }
+            pairs.push(field(name, move item))
+        }
+        .Map(move pairs)
+    }
+}

@@ -1,0 +1,196 @@
+namespace serotype
+
+@derive(Copy, Eq)
+pub enum JsonKind { Syntax, Data, Range, Limit }
+
+pub struct JsonError {
+    pub kind: JsonKind
+    pub detail: Error
+}
+
+pub const MAX_JSON_BYTES: u64 = 1048576
+
+priv fn json_failure(kind: JsonKind, message: str) -> JsonError {
+    JsonError { kind, detail: invalid(message) }
+}
+
+priv fn json_at(e: JsonError, prefix: str) -> JsonError {
+    JsonError { kind: e.kind, detail: e.detail.at(prefix) }
+}
+
+/// Only a validated numeric document node can supply a wide token.
+pub struct WideNumber { priv token: str }
+
+pub fn WideNumber.text(n: WideNumber) -> view str from { n } { n.token }
+
+priv fn wide_number(node: std.json.DocNode) -> Value from {} fails { JsonError } {
+    let token = std.text.from_utf8_slice(node.raw_bytes()) catch {
+        std.Malformed { at } => fail JsonError {
+            kind: .Syntax, detail: Error { message: "invalid numeric token", offset: .Some(at) }
+        }
+    }
+    .Wide(WideNumber { token: move token })
+}
+
+/// Integer syntax never falls back to a rounded floating-point approximation.
+priv fn json_number(node: std.json.DocNode) -> Value from {} fails { JsonError } {
+    if node.as_u64() is .Some(n) { return .Unsigned(n) }
+    if node.as_i64() is .Some(n) { return .Signed(n) }
+    let decimal = false
+    let nonzero = false
+    for b in node.raw_bytes() {
+        if b == 'e' || b == 'E' {
+            decimal = true
+            break
+        }
+        if b == '.' { decimal = true }
+        if b >= '1' && b <= '9' { nonzero = true }
+    }
+    if !decimal { return wide_number(node)? }
+    let .Some(n) = node.as_f64() else { return wide_number(node)? }
+    if !n.is_finite() || (n == 0.0 && nonzero) {
+        return wide_number(node)?
+    }
+    .Float(n)
+}
+
+priv fn json_tree(node: std.json.DocNode) -> Value from {} fails { JsonError } {
+    let counts = ConversionCount {}
+    convert_node(node, mut counts)?
+}
+
+@derive(Copy)
+pub struct ConversionCount {
+    pub nodes: u64 = 0
+    pub scalars: u64 = 0
+}
+
+priv fn convert_node(node: std.json.DocNode, mut counts: ConversionCount) -> Value from {} fails { JsonError } {
+    counts.nodes += 1
+    if !node.is_array() && !node.is_object() { counts.scalars += 1 }
+    if node.is_null() { return .Null }
+    if node.is_number() { return json_number(node)? }
+    if node.as_bool() is .Some(flag) { return .Bool(flag) }
+    if node.as_str() is .Some(text) { return .Text(text.clone()) }
+    if node.is_array() {
+        let values: Vec<Value> = []
+        let iter = node.elems()
+        while iter.next(node) is .Some(child) {
+            let value = convert_node(child, mut counts) catch { e => fail json_at(e, "[${values.len()}]") }
+            values.push(move value)
+        }
+        return .Sequence(move values)
+    }
+    // Lookup by name would discard earlier occurrences of the same decoded key.
+    let entries: Vec<Entry> = []
+    let iter = node.fields()
+    while iter.next(node) is .Some(member) {
+        let name = member.key_str()
+        let value = convert_node(member.value, mut counts) catch { e => fail json_at(e, ".$name") }
+        entries.push(field(name, move value))
+    }
+    .Map(move entries)
+}
+
+priv fn json_document(bytes: [u8]) -> std.json.Doc from { bytes } fails { JsonError } {
+    if bytes.len() > MAX_JSON_BYTES { fail json_failure(.Limit, "JSON input too large") }
+    let options = std.json.ParseOptions { max_depth: MAX_DEPTH, surrogates: .Reject }
+    std.json.Doc.parse_bytes_with(bytes, options) catch {
+        e => {
+            let kind: JsonKind = if e.expected.ends_with("levels of nesting") { .Limit } else { .Syntax }
+            fail JsonError { kind, detail: Error { message: e.expected.clone(), offset: .Some(e.at) } }
+        }
+    }
+}
+
+priv fn json_input(bytes: [u8]) -> Value from {} fails { JsonError } {
+    let doc = json_document(bytes)?
+    json_tree(doc.root())?
+}
+
+/// Decode one complete UTF-8 document. T may be Value to retain all members.
+pub fn decode_json_bytes<T: Deserialize>(bytes: [u8]) -> T from {} fails { JsonError } {
+    let tree = json_input(bytes)?
+    from_value<T>(tree) catch { e => {
+        let kind: JsonKind = if e.numeric_range { .Range } else { .Data }
+        fail JsonError { kind, detail: e }
+    } }
+}
+
+pub fn decode_json<T: Deserialize>(text: str) -> T from {} fails { JsonError } {
+    decode_json_bytes<T>(text)?
+}
+
+priv fn json_space(out: std.bytes.Bytes, needed: u64) fails { JsonError } {
+    if out.len() > MAX_JSON_BYTES || needed > MAX_JSON_BYTES - out.len() {
+        fail json_failure(.Limit, "JSON output too large")
+    }
+}
+
+priv fn json_string(mut out: std.bytes.Bytes, text: str) fails { JsonError } {
+    json_space(out, text.len())?
+    std.json.push_str(mut out, text)
+    json_space(out, 0)?
+}
+
+priv fn json_emit(mut out: std.bytes.Bytes, v: Value, depth: u64) fails { JsonError } {
+    json_space(out, 1)?
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(flag) => out.push_str(if flag { "true" } else { "false" }),
+        .Unsigned(n) => out.push_u64(n),
+        .Signed(n) => out.push_i64(n),
+        .Wide(n) => {
+            json_space(out, n.token.len())?
+            let encoded = std.json.encode(std.json.Number { text: n.token.clone() })
+            if encoded == "null" { fail json_failure(.Data, "invalid numeric token") }
+            out.push_str(encoded)
+        },
+        .Float(n) => {
+            if !n.is_finite() { fail json_failure(.Range, "expected finite number") }
+            out.push_str(std.json.encode(n))
+        },
+        .Text(s) => json_string(mut out, s)?,
+        .Bytes(_) => fail json_failure(.Data, "raw bytes require an explicit JSON representation"),
+        .Present(_) => fail json_failure(.Data, "explicit presence cannot be represented in JSON"),
+        .Sequence(items) => {
+            if depth >= MAX_DEPTH { fail json_failure(.Limit, "JSON nesting limit exceeded") }
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                json_emit(mut out, items[i], depth + 1) catch { e => fail json_at(e, "[$i]") }
+            }
+            out.push_byte(']')
+        },
+        .Map(pairs) => {
+            if depth >= MAX_DEPTH { fail json_failure(.Limit, "JSON nesting limit exceeded") }
+            out.push_byte('{')
+            for i in 0..pairs.len() {
+                let .Text(key) = pairs[i].key else { fail json_failure(.Data, "expected text object key") }
+                if i > 0 { out.push_byte(',') }
+                json_string(mut out, key)?
+                out.push_byte(':')
+                json_emit(mut out, pairs[i].value, depth + 1) catch { e => fail json_at(e, ".$key") }
+            }
+            out.push_byte('}')
+        },
+    }
+    json_space(out, 0)?
+}
+
+/// Encode compact JSON without reordering object members.
+pub fn encode_json_bytes<T: Serialize>(item: T) -> Vec<u8> fails { JsonError } {
+    let tree = to_value(item) catch { e => fail JsonError { kind: .Data, detail: e } }
+    let out = std.bytes.Bytes.new()
+    json_emit(mut out, tree, 0)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_json<T: Serialize>(item: T) -> str fails { JsonError } {
+    let bytes = encode_json_bytes(item)?
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { at } => fail JsonError {
+            kind: .Data, detail: Error { message: "invalid UTF-8 output", offset: .Some(at) }
+        }
+    }
+}

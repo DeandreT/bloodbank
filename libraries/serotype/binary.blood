@@ -26,6 +26,7 @@ priv fn put_value(mut w: std.bytes.Writer, v: Value, depth: u64) fails { Error }
     if depth > MAX_DEPTH { fail invalid("nesting limit exceeded") }
     match v {
         .Null => w.push_u8(0),
+        .Wide(_) => fail number_range(),
         .Bool(flag) => w.push_u8(if flag { 2 } else { 1 }),
         .Signed(n) => {
             w.push_u8(3)
