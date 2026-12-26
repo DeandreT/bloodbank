@@ -1,6 +1,7 @@
 namespace tetramer.demo
 
 // Package-local field type for a rack label: aisle, bay, shelf, bin.
+@derive(Copy)
 priv struct RackLabel { address: [u8; 4] }
 
 impl tetramer.ToHex for RackLabel {
