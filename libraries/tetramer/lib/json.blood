@@ -1,0 +1,24 @@
+namespace tetramer
+
+/// Append one quoted JSON value. The caller supplies the key and punctuation.
+/// Hex digits need no JSON escaping, so write directly into the final buffer.
+pub fn push_json<T: ToHex>(mut out: std.bytes.Bytes, value: T, case: std.enc.Case) fails { Error } {
+    let bytes = ToHex.hex_bytes(value)
+    let start = out.len()
+    let size = try {
+        let digits = bytes.len().checked_mul(2)?
+        start.checked_add(digits)?.checked_add(2)?
+    } catch { std.Overflow {} => fail .InvalidLength }
+    out.resize(size, '"')
+    write_digits(bytes, case, mut out.slice_mut(start + 1, size - 1))?
+}
+
+/// Decode the string at a cursor. Digit offsets refer to unescaped UTF-8 bytes.
+pub fn read_json<T: FromHex>(field: std.json.Cursor) -> T fails { std.json.Bad, Error } {
+    let raw = field.as_str_raw()?
+    if std.bytes.find_byte(raw, 0, raw.len(), '\\') == raw.len() {
+        return T.from_hex(raw)?
+    }
+    let text = field.as_str()?
+    T.from_hex(text)?
+}

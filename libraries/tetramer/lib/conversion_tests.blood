@@ -1,0 +1,68 @@
+namespace tetramer
+
+test "two byte station code has exact width in both alphabets" {
+    let code = from_hex<[u8; 2]>("00aF")?
+    assert std.bytes.eq(code, b"\x00\xaf")
+    assert to_hex(code) == "00af"
+    assert to_hex_upper(code) == "00AF"
+    let short = try from_hex<[u8; 2]>("af")
+    assert short.error()? == Error.InvalidLength
+    let long = try from_hex<[u8; 2]>("00af00")
+    assert long.error()? == Error.InvalidLength
+    let odd = try from_hex<[u8; 2]>("z")
+    assert odd.error()? == Error.OddLength
+    let wrong = try from_hex<[u8; 2]>("zz")
+    assert wrong.error()? == Error.InvalidLength
+}
+
+test "fixed conversions report both nibble positions and the first bad byte" {
+    let high = try from_hex<[u8; 3]>("fe!z00")
+    assert high.error()? == Error.InvalidCharacter { byte: '!', at: 2 }
+    let low = try from_hex<[u8; 3]>(b"fE00a\xff")
+    assert low.error()? == Error.InvalidCharacter { byte: 0xff, at: 5 }
+    let text = try from_hex<[u8; 2]>("é00")
+    assert text.error()? == Error.InvalidCharacter { byte: 0xc3, at: 0 }
+}
+
+test "empty field and owned payloads retain their bytes" {
+    let empty = from_hex<[u8; 0]>("")?
+    assert to_hex(empty) == ""
+    let extra = try from_hex<[u8; 0]>("00")
+    assert extra.error()? == Error.InvalidLength
+    let packet = from_hex<Vec<u8>>("00AfFF0080")?
+    assert std.bytes.eq(packet, b"\x00\xaf\xff\x00\x80")
+    assert to_hex_upper(packet) == "00AFFF0080"
+    assert to_hex(packet.view_of()) == "00afff0080"
+    let payload = from_hex<std.bytes.Bytes>("00aFff0080")?
+    assert std.bytes.eq(payload, packet)
+    assert to_hex_upper(payload) == "00AFFF0080"
+}
+
+test "a print queue reads a swatch and emits the expected pixel bytes" {
+    let swatch = from_hex<[u8; 3]>("aB00fE")?
+    let pixels: [u8; 6] = [swatch[0], swatch[1], swatch[2], 0, 0, 0]
+    assert std.bytes.eq(pixels, b"\xab\x00\xfe\x00\x00\x00")
+    assert to_hex(pixels) == "ab00fe000000"
+}
+
+priv fn check_width<T: ToHex + FromHex>(expected: T) fails { Error } {
+    let digits = to_hex_upper(expected)
+    let restored = from_hex<T>(digits)?
+    assert std.bytes.eq(ToHex.hex_bytes(restored), ToHex.hex_bytes(expected))
+}
+
+test "every fixed width accepts its full field" {
+    check_width(b"\x81")?
+    check_width(b"\x00\xaf")?
+    check_width(b"rgb")?
+    check_width(b"rgba")?
+    check_width(b"sensor")?
+    check_width(b"12345678")?
+    check_width(b"123456789abc")?
+    check_width(b"0123456789abcdef")?
+    check_width(b"0123456789abcdefghij")?
+    check_width(b"0123456789abcdefghijklmn")?
+    check_width(b"0123456789abcdef0123456789abcdef")?
+    check_width(b"0123456789abcdef0123456789abcdef0123456789abcdef")?
+    check_width(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")?
+}

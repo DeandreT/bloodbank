@@ -1,0 +1,29 @@
+namespace tetramer.demo
+
+// Package-local field type for a rack label: aisle, bay, shelf, bin.
+@derive(Copy)
+priv struct RackLabel { address: [u8; 4] }
+
+impl tetramer.ToHex for RackLabel {
+    fn hex_bytes(value: Self) -> [u8] {
+        tetramer.ToHex.hex_bytes(value.address)
+    }
+}
+
+impl tetramer.FromHex for RackLabel {
+    fn from_hex(digits: [u8]) -> Self fails { tetramer.Error } {
+        RackLabel { address: tetramer.from_hex<[u8; 4]>(digits)? }
+    }
+}
+
+test "scanner imports a rack label and prints its canonical code" {
+    let scan = std.json.Cursor.new("{\"rack\":\"01aB000e\"}")
+    let rack = tetramer.read_json<RackLabel>(scan.field("rack")?)?
+    assert std.bytes.eq(rack.address, b"\x01\xab\x00\x0e")
+    assert tetramer.to_hex_upper(rack) == "01AB000E"
+    let out = std.bytes.Bytes.new()
+    tetramer.push_json(mut out, rack, .Lower)?
+    assert std.bytes.eq(out, "\"01ab000e\"")
+    let truncated = try tetramer.from_hex<RackLabel>("01ab00")
+    assert truncated.error()? == tetramer.Error.InvalidLength
+}

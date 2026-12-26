@@ -1,0 +1,156 @@
+namespace tetramer
+
+/// Borrow the bytes in field order. The view must live as long as the borrow.
+pub trait ToHex {
+    fn hex_bytes(value: Self) -> [u8] from { value };
+}
+
+/// Construct a complete value or report the first decoding error.
+pub trait FromHex {
+    fn from_hex(digits: [u8]) -> Self fails { Error };
+}
+
+pub fn to_hex<T: ToHex>(value: T) -> str {
+    encode(ToHex.hex_bytes(value))
+}
+
+pub fn to_hex_upper<T: ToHex>(value: T) -> str {
+    encode_upper(ToHex.hex_bytes(value))
+}
+
+pub fn from_hex<T: FromHex>(digits: [u8]) -> T fails { Error } {
+    T.from_hex(digits)?
+}
+
+impl ToHex for [u8] { fn hex_bytes(value: Self) -> [u8] { value } }
+impl ToHex for Vec<u8> { fn hex_bytes(value: Self) -> [u8] { value.view_of() } }
+impl ToHex for std.bytes.Bytes { fn hex_bytes(value: Self) -> [u8] { value.view_of() } }
+
+impl FromHex for Vec<u8> {
+    fn from_hex(digits: [u8]) -> Self fails { Error } { decode(digits)? }
+}
+
+impl FromHex for std.bytes.Bytes {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let bytes = decode(digits)?
+        std.bytes.Bytes.from_vec(move bytes)
+    }
+}
+
+// Coerce fixed arrays at the slice boundary. Keep each destination local until
+// decode_into has checked both the exact width and every pair.
+priv fn field_view(bytes: [u8]) -> [u8] from { bytes } { bytes }
+
+impl ToHex for [u8; 0] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+impl ToHex for [u8; 1] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+impl ToHex for [u8; 2] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+impl ToHex for [u8; 3] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+impl ToHex for [u8; 4] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+impl ToHex for [u8; 6] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+impl ToHex for [u8; 8] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+impl ToHex for [u8; 12] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+impl ToHex for [u8; 16] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+impl ToHex for [u8; 20] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+impl ToHex for [u8; 24] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+impl ToHex for [u8; 32] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+impl ToHex for [u8; 48] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+impl ToHex for [u8; 64] { fn hex_bytes(value: Self) -> [u8] { field_view(value) } }
+
+impl FromHex for [u8; 0] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 0] = []
+        decode_into(digits, mut out)?
+        out
+    }
+}
+impl FromHex for [u8; 1] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 1] = [0; 1]
+        decode_into(digits, mut out)?
+        out
+    }
+}
+impl FromHex for [u8; 2] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 2] = [0; 2]
+        decode_into(digits, mut out)?
+        out
+    }
+}
+impl FromHex for [u8; 3] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 3] = [0; 3]
+        decode_into(digits, mut out)?
+        out
+    }
+}
+impl FromHex for [u8; 4] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 4] = [0; 4]
+        decode_into(digits, mut out)?
+        out
+    }
+}
+impl FromHex for [u8; 6] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 6] = [0; 6]
+        decode_into(digits, mut out)?
+        out
+    }
+}
+impl FromHex for [u8; 8] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 8] = [0; 8]
+        decode_into(digits, mut out)?
+        out
+    }
+}
+impl FromHex for [u8; 12] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 12] = [0; 12]
+        decode_into(digits, mut out)?
+        out
+    }
+}
+impl FromHex for [u8; 16] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 16] = [0; 16]
+        decode_into(digits, mut out)?
+        out
+    }
+}
+impl FromHex for [u8; 20] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 20] = [0; 20]
+        decode_into(digits, mut out)?
+        out
+    }
+}
+impl FromHex for [u8; 24] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 24] = [0; 24]
+        decode_into(digits, mut out)?
+        out
+    }
+}
+impl FromHex for [u8; 32] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 32] = [0; 32]
+        decode_into(digits, mut out)?
+        out
+    }
+}
+impl FromHex for [u8; 48] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 48] = [0; 48]
+        decode_into(digits, mut out)?
+        out
+    }
+}
+impl FromHex for [u8; 64] {
+    fn from_hex(digits: [u8]) -> Self fails { Error } {
+        let out: [u8; 64] = [0; 64]
+        decode_into(digits, mut out)?
+        out
+    }
+}

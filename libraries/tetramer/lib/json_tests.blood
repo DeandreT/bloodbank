@@ -1,0 +1,79 @@
+namespace tetramer
+
+test "station telemetry normalizes two independent JSON fields" {
+    let record = std.json.Cursor.new("{\"station\":\"00aF\",\"reading\":\"Ff008a\"}")
+    let station = read_json<[u8; 2]>(record.field("station")?)?
+    let reading = read_json<Vec<u8>>(record.field("reading")?)?
+    assert std.bytes.eq(station, b"\x00\xaf")
+    assert std.bytes.eq(reading, b"\xff\x00\x8a")
+    let out = std.bytes.Bytes.new()
+    out.push_bytes("{\"station\":")
+    push_json(mut out, station, .Upper)?
+    out.push_bytes(",\"reading\":")
+    push_json(mut out, reading, .Lower)?
+    out.push_byte('}')
+    assert std.bytes.eq(out, "{\"station\":\"00AF\",\"reading\":\"ff008a\"}")
+}
+
+test "quoted values append without disturbing adjacent bytes" {
+    let out = std.bytes.Bytes.new()
+    let empty = from_hex<[u8; 0]>("")?
+    out.push_byte('[')
+    push_json(mut out, empty, .Upper)?
+    out.push_byte(',')
+    push_json(mut out, b"\x00\xaf", .Lower)?
+    out.push_byte(']')
+    assert std.bytes.eq(out, "[\"\",\"00af\"]")
+    let value = read_json<[u8; 0]>(std.json.Cursor.new("\"\""))?
+    assert to_hex(value) == ""
+}
+
+test "escaped digits decode before width and byte validation" {
+    let value = read_json<[u8; 2]>(std.json.Cursor.new("\"00\\u0041f\""))?
+    assert std.bytes.eq(value, b"\x00\xaf")
+    let bad = try {
+        let _ = read_json<[u8; 2]>(std.json.Cursor.new("\"\\u0030aB!\""))?
+        false
+    } catch {
+        Error.InvalidCharacter { byte, at } => byte == '!' && at == 3,
+        _ => ?,
+    }
+    assert bad
+    let non_ascii = try {
+        let _ = read_json<[u8; 2]>(std.json.Cursor.new("\"ff\\u00e9\""))?
+        false
+    } catch {
+        Error.InvalidCharacter { byte, at } => byte == 0xc3 && at == 2,
+        _ => ?,
+    }
+    assert non_ascii
+}
+
+test "JSON distinguishes field width and parity from token errors" {
+    let short = try {
+        let _ = read_json<[u8; 2]>(std.json.Cursor.new("\"af\""))?
+        false
+    } catch {
+        Error.InvalidLength => true,
+        _ => ?,
+    }
+    assert short
+    let odd = try {
+        let _ = read_json<[u8; 2]>(std.json.Cursor.new("\"!ab\""))?
+        false
+    } catch {
+        Error.OddLength => true,
+        _ => ?,
+    }
+    assert odd
+    for text in ["null", "42", "\"\\q\"", "\"00af"] {
+        let rejected = try {
+            let _ = read_json<[u8; 2]>(std.json.Cursor.new(text))?
+            false
+        } catch {
+            std.json.Bad { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+    }
+}
