@@ -59,17 +59,17 @@ pub fn Stream.poll_until<S: Source<T>, T>(mut s: Stream<S, T>, stop: std.tasks.C
 
 pub struct Items<T> { priv reversed: Vec<T> }
 
-impl<T> Source<T> for Items<T> {
+impl<T: std.Clone + std.Storable> Source<T> for Items<T> {
     fn pull(mut s: Self) -> Poll<T> fails { Error } {
-        let item = s.reversed.try_pop()
-        match move item {
-            .Some(x) => .Item(move x),
-            .None => .End,
-        }
+        if s.reversed.is_empty() { return .End }
+        let last = s.reversed.len() - 1
+        let value = s.reversed[last].clone()
+        s.reversed.truncate(last)
+        .Item(value)
     }
 }
 
-pub fn items<T>(move values: Vec<T>) -> Stream<Items<T>, T> {
+pub fn items<T: std.Clone + std.Storable>(move values: Vec<T>) -> Stream<Items<T>, T> {
     values.reverse()
     stream(Items { reversed: values })
 }
@@ -79,14 +79,15 @@ pub struct Steps<S, T> {
     priv next: fn(mut S) -> Result<Poll<T>, Error>,
 }
 
-impl<S, T: std.Storable> Source<T> for Steps<S, T> {
+impl<S, T: std.Clone + std.Storable> Source<T> for Steps<S, T> {
     fn pull(mut s: Self) -> Poll<T> fails { Error } {
         let next = s.next
-        next(mut s.state)?
+        let step = next(mut s.state)?
+        step.clone()
     }
 }
 
-pub fn unfold<S, T: std.Storable>(move state: S, next: fn(mut S) -> Result<Poll<T>, Error>)
+pub fn unfold<S, T: std.Clone + std.Storable>(move state: S, next: fn(mut S) -> Result<Poll<T>, Error>)
     -> Stream<Steps<S, T>, T> {
     stream(Steps { state, next })
 }
@@ -96,18 +97,18 @@ pub struct Mapped<S, T, U> {
     priv apply: fn(T) -> U,
 }
 
-impl<S: Source<T>, T, U: std.Storable> Source<U> for Mapped<S, T, U> {
+impl<S: Source<T>, T, U: std.Clone + std.Storable> Source<U> for Mapped<S, T, U> {
     fn pull(mut s: Self) -> Poll<U> fails { Error } {
         let apply = s.apply
         match s.input.poll()? {
             .Pending => .Pending,
             .End => .End,
-            .Item(x) => .Item(apply(x)),
+            .Item(x) => .Item(apply(x).clone()),
         }
     }
 }
 
-pub fn Stream.map<S: Source<T>, T, U: std.Storable>(move s: Stream<S, T>, apply: fn(T) -> U)
+pub fn Stream.map<S: Source<T>, T, U: std.Clone + std.Storable>(move s: Stream<S, T>, apply: fn(T) -> U)
     -> Stream<Mapped<S, T, U>, U> {
     stream(Mapped { input: s, apply })
 }
@@ -117,18 +118,21 @@ pub struct Checked<S, T, U> {
     priv apply: fn(T) -> Result<U, Error>,
 }
 
-impl<S: Source<T>, T, U: std.Storable> Source<U> for Checked<S, T, U> {
+impl<S: Source<T>, T, U: std.Clone + std.Storable> Source<U> for Checked<S, T, U> {
     fn pull(mut s: Self) -> Poll<U> fails { Error } {
         let apply = s.apply
         match s.input.poll()? {
             .Pending => .Pending,
             .End => .End,
-            .Item(x) => .Item(apply(x)?),
+            .Item(x) => {
+                let value = apply(x)?
+                .Item(value.clone())
+            },
         }
     }
 }
 
-pub fn Stream.try_map<S: Source<T>, T, U: std.Storable>(move s: Stream<S, T>, apply: fn(T) -> Result<U, Error>)
+pub fn Stream.try_map<S: Source<T>, T, U: std.Clone + std.Storable>(move s: Stream<S, T>, apply: fn(T) -> Result<U, Error>)
     -> Stream<Checked<S, T, U>, U> {
     stream(Checked { input: s, apply })
 }

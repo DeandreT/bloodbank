@@ -98,9 +98,26 @@ test "filter and collection both yield after bounded work" {
     assert out.len() == 65
 }
 
+priv fn label(x: str) -> str { "fruit: $x" }
+
+priv fn annotate(x: str) -> Result<str, Error> { .Ok("[$x]") }
+
+priv fn emit_text(mut position: u64) -> Result<Poll<str>, Error> {
+    position += 1
+    if position == 1 { return .Ok(.Pending) }
+    .Ok(.Item("a ripe pineapple picked today"))
+}
+
 test "owned values survive pull and chained collection" {
     let a = items<str>(["lime", "mint"]).chain(items<str>(["lemon"]))
     let out: Vec<str> = []
     assert a.collect(mut out)?
     assert out == ["lime", "mint", "lemon"]
+    let work: Vec<Future<Steps<u64, str>, str>> = [lazy(0u64, emit_text), lazy(1u64, emit_text)]
+    let labels = buffered_jobs(move work, 2, .Input)?.map(label).try_map(annotate)
+    let printed: Vec<str> = []
+    assert !labels.collect(mut printed)?
+    assert printed.is_empty()
+    assert labels.collect(mut printed)?
+    assert printed == ["[fruit: a ripe pineapple picked today]", "[fruit: a ripe pineapple picked today]"]
 }

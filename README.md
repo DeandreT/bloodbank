@@ -24,7 +24,7 @@ This finite input yields `[24, 27]`. `collect` appends to the caller's vector. `
 
 For external inputs, arrange notification before checking readiness and yield to the event loop on pending. Avoid spinning on an idle source. Reschedule promptly when an adapter yields for its work budget, including after 64 consecutive filter misses. Implement `graft.Source<T>` for custom state or pass `unfold` a state and a noncapturing step function. The trait declares `from {}` on `pull`; implementations inherit that promise.
 
-`lazy`, `unfold`, `map`, `try_map` and buffered polling require `std.Storable` output values. Strings and owned vectors qualify. Keep function pointers in the job state. To queue jobs, pass a vector of futures to `items`. A `then` callback takes ownership of its input (`move`) so its child can keep that value across polls.
+`items`, `ready`, `lazy`, `unfold`, `map`, `try_map` and buffered polling require `std.Clone + std.Storable` output values. Strings and owned vectors qualify. The adapters clone result data at the boundary where it leaves borrowed state. Job state can hold a function pointer and never needs cloning. `then` takes a `Continuation<T, R, U>` whose `start` method consumes the input and builds an independent `Future<R, U>`. A pending child remains in place until it produces a value or fails.
 
 ## Drive several futures
 
@@ -42,14 +42,14 @@ pub fn harvest() -> Vec<str> fails { graft.Error } {
         graft.lazy(2u64, countdown),
         graft.lazy(0u64, countdown),
     ]
-    let stream = graft.buffered(graft.items(move jobs), 2, .Completion)?
+    let stream = graft.buffered_jobs(move jobs, 2, .Completion)?
     let out: Vec<str> = []
     while !stream.collect(mut out)? {}
     out
 }
 ```
 
-The first poll starts the work. `.Completion` yields the first observed result. `.Input` preserves submission order, including errors. Completed results waiting behind an earlier job count toward the limit. Zero capacity fails with `.InvalidLimit`. Use `Window.new` and `offer` for dynamic admission; `offer` returns a refused job intact. An empty window reports `.End` and accepts new work later.
+The first poll starts the work. `buffered_jobs` owns a finite vector and polls only the active range. For a stream that produces jobs on demand, use `buffered`; it pulls only while slots remain. `.Completion` yields the first observed result. `.Input` preserves submission order, including errors. Completed results waiting behind an earlier job count toward the limit. Zero capacity fails with `.InvalidLimit`. Use `Window.new` and `offer` for dynamic admission; `offer` returns a refused job intact. An empty window reports `.End` and accepts new work later.
 
 `ready` wraps a value. `first` takes one result from a stream and fails with `.MissingValue` on empty input. A future retires after either success or failure. `select` checks the left future first and leaves the other available. `boxed` places the concrete future in owned heap storage. Its state type remains visible; callbacks must not keep pointers into mutable state across polls.
 

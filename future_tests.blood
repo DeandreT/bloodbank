@@ -18,7 +18,26 @@ priv fn delayed(value: u64, wait: u64) -> Future<Steps<Delay, u64>, u64> {
     lazy(Delay { value, wait }, tick)
 }
 
-priv fn later(move x: u64) -> Future<Steps<Delay, u64>, u64> { delayed(x + 1, 1) }
+priv struct Later {}
+
+impl Continuation<u64, Steps<Delay, u64>, u64> for Later {
+    fn start(c: Self, move value: u64) -> Future<Steps<Delay, u64>, u64> {
+        delayed(value + 1, 1)
+    }
+}
+
+priv struct Schedule { priv index: u64 }
+
+impl Source<Future<Steps<Delay, u64>, u64>> for Schedule {
+    fn pull(mut s: Self) -> Poll<Future<Steps<Delay, u64>, u64>> fails { Error } {
+        s.index += 1
+        if s.index == 1 { return .Pending }
+        if s.index == 2 { return .Item(delayed(1, 1)) }
+        if s.index == 3 { return .Item(delayed(2, 1)) }
+        if s.index == 4 { return .Item(delayed(3, 0)) }
+        .End
+    }
+}
 
 priv fn two_jobs(order: Order) -> Window<Steps<Delay, u64>, u64> fails { Error } {
     let w: Window<Steps<Delay, u64>, u64> = Window.new(2, order)?
@@ -49,17 +68,25 @@ test "completion order releases the second job first" {
 
 test "buffer bounds exclude an immediately ready third task" {
     let jobs: Vec<Future<Steps<Delay, u64>, u64>> = [delayed(1, 1), delayed(2, 1), delayed(3, 0)]
-    let s = buffered(items(move jobs), 2, .Completion)?
+    let s = buffered_jobs(move jobs, 2, .Completion)?
     assert s.poll()? is .Pending
     assert s.poll()? == .Item(1)
     assert s.poll()? == .Item(2)
     assert s.poll()? == .Item(3)
     assert s.poll()? is .End
+    let source: Stream<Schedule, Future<Steps<Delay, u64>, u64>> = stream(Schedule { index: 0 })
+    let live = buffered(move source, 2, .Completion)?
+    assert live.poll()? is .Pending
+    assert live.poll()? is .Pending
+    assert live.poll()? == .Item(1)
+    assert live.poll()? == .Item(2)
+    assert live.poll()? == .Item(3)
+    assert live.poll()? is .End
 }
 
 test "input order defers a completed failure without polling it twice" {
     let jobs: Vec<Future<Steps<Delay, u64>, u64>> = [delayed(1, 1), delayed(0, 0), delayed(3, 0)]
-    let s = buffered(items(move jobs), 2, .Input)?
+    let s = buffered_jobs(move jobs, 2, .Input)?
     assert s.poll()? is .Pending
     assert s.poll()? == .Item(1)
     let bad = try s.poll()
@@ -77,11 +104,13 @@ test "select keeps the loser and reports end after both retire" {
 }
 
 test "boxed future and serial then preserve pending state" {
-    let f = ready(4u64).map(double).then(later).boxed()
+    let mapped = ready(4u64).map(double)
+    let chained = Future.then<Mapped<Future<Items<u64>, u64>, u64, u64>, u64, Later, Steps<Delay, u64>, u64>(move mapped, Later {})
+    let f = chained.boxed()
     assert f.poll()? is .Pending
     assert f.poll()? == .Item(9)
     assert f.poll()? is .End
-    let s = items<u64>([5, 7]).then(later)
+    let s = Stream.then<Items<u64>, u64, Later, Steps<Delay, u64>, u64>(items<u64>([5, 7]), Later {})
     assert s.poll()? is .Pending
     assert s.poll()? == .Item(6)
     assert s.poll()? is .Pending
