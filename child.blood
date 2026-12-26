@@ -36,7 +36,7 @@ priv fn record_exit(mut reported: bool, result: Option<std.sys.Exit>) -> WaitSta
     wait_status(exit)
 }
 
-/// Nonblocking. No output is drained; use wait_within or close for a writing child.
+/// Nonblocking. No output is drained; use wait_within, collect or close for a writing child.
 pub fn Child.try_wait(mut c: Child) -> WaitStatus fails { std.sys.IoError } {
     if c.reported { return .Reaped }
     let result = c.inner.try_wait()?
@@ -50,6 +50,26 @@ pub fn Child.wait_within(mut c: Child, timeout_ns: u64) -> WaitStatus fails { st
     record_exit(mut c.reported, result)
 }
 
+/// Text from captured streams, including bytes buffered during timed waits.
+pub struct ChildOutput {
+    pub status: WaitStatus
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Drain both streams and consume the handle even on failure. Invalid UTF-8
+/// becomes replacement characters. Each stream is capped at std.sys.MAX_CAPTURE_BYTES.
+pub fn Child.collect(move c: Child) -> ChildOutput needs { std.sys.Process } fails { std.sys.IoError } {
+    let Child { inner, reported } = move c
+    let output = std.sys.IoChild.close(move inner)?
+    let std.sys.Output { status, stdout, stderr, .. } = move output
+    ChildOutput {
+        status: if reported { WaitStatus.Reaped } else { wait_status(status) },
+        stdout: move stdout,
+        stderr: move stderr,
+    }
+}
+
 /// Consume the handle, discard output, wait for completion and release pipes.
 pub fn Child.close(move c: Child) -> WaitStatus needs { std.sys.Process } fails { std.sys.IoError } {
     let Child { inner, reported } = move c
@@ -57,7 +77,7 @@ pub fn Child.close(move c: Child) -> WaitStatus needs { std.sys.Process } fails 
     if reported { .Reaped } else { wait_status(exit) }
 }
 
-/// Failure cleanup for the owned child. Use close for normal completion.
+/// Failure cleanup for the owned child. Use close or collect for normal completion.
 pub fn Child.abort(move c: Child) needs { std.sys.Process } {
     let Child { inner, .. } = move c
     std.sys.IoChild.abort(move inner)

@@ -98,11 +98,38 @@ probe alone cannot drain a full pipe.
 
 The first completed wait reports `Exited(code)`, `Signaled(number)` or
 `Unknown`. Later probes report `Reaped`. Always consume the handle: `close`
-discards output, waits and returns any unreported status, or `Reaped` after an
-earlier report. Set a command timeout to bound this wait. Probe errors leave
-the handle owned; use `Child.abort(move child)` for failure cleanup. Aborting
-can terminate the owned process group. A consuming close handles its own
-cleanup on error. No operation accepts a PID.
+discards output, while `collect` returns text from both captured streams.
+Both return any unreported status, or `Reaped` after an earlier report.
+
+```blood
+pub fn diagnostics(cmd: std.sys.Command) -> cannula.ChildOutput
+    needs { std.sys.Process } fails { std.sys.IoError }
+{
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture,
+        own_group: true, reset_sigpipe: false,
+    }
+    let raw = std.sys.spawn_io(cmd, options)?
+    let child = cannula.Child.take(move raw)
+    cannula.Child.collect(move child)?
+}
+```
+
+Read `output.status`, `output.stdout` and `output.stderr` even on a nonzero
+exit. Collection drains both streams together and includes bytes buffered by
+`wait_within`. It preserves each stream's order; it cannot reconstruct the
+order between streams. Invalid UTF-8 becomes replacement characters.
+Blood 0.0.23 caps each captured stream at `std.sys.MAX_CAPTURE_BYTES`
+(128 MiB of raw data). Exceeding the limit fails with an I/O error. Decoded
+strings and temporary buffers can require additional memory.
+
+Set `cmd.timeout_ns` before spawning to bound the whole command. Exceeding
+that budget during collection raises `IoKind.TimedOut`. A short probe that
+returns `Pending` cannot distinguish cancellation from an unfinished wait.
+Probe errors leave the handle owned; use `Child.abort(move child)` for
+failure cleanup. Aborting can terminate the owned process group. Both
+consuming operations handle their own cleanup on error. No operation accepts
+a PID.
 
 ## Read filesystem capacity
 
@@ -158,4 +185,6 @@ signal installation, limit changes and writable raw mappings.
 
 Run `blood test --engine native` on the supported target. Fixtures use a
 private temporary directory, anonymous descriptors, local socket pairs and
-short-lived `/bin/sh` children with empty environments and null streams.
+short-lived `/bin/sh` children with empty environments and null input.
+The output fixtures capture both streams and use `/bin/sleep` for the
+command deadline case.
