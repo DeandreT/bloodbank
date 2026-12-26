@@ -107,7 +107,6 @@ pub fn open_at(parent: std.os.DirFd, name: [u8], options: Open) -> std.os.Fd
 @derive(Copy)
 pub enum Kind { Regular, Directory, Symlink, Fifo, Socket, Block, Character, Unknown }
 
-@derive(Copy)
 pub struct Metadata {
     pub kind: Kind
     pub len: i64
