@@ -76,7 +76,8 @@ priv fn cancel_h2(mut socket: http.H2Socket, id: u32, total: u64)
     let now = std.sys.Clock.now()
     if now < total {
         let deadline = std.num.min(total, http.read_deadline(now, 50))
-        let _ = try socket.flush(deadline)
+        // The socket closes next. A failed reset flush must preserve the original result.
+        let .Ok(_) = try socket.flush(deadline) else { return }
     }
 }
 

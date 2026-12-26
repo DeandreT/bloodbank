@@ -1,6 +1,6 @@
 namespace efferent
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 priv struct Parcel {
     pub count: u64,
 }
