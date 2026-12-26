@@ -673,3 +673,211 @@ test "observed deltas preserve scalar types and coalesce repeated and unchanged 
         assert Records.drain().is_empty()
     }
 }
+
+priv layer CountEvents(registry: Registry, counter: Extension<u64>): Observer {
+    fn observe(_channel: str, event: Event) {
+        if event.context is .Some(ctx) {
+            let result = try registry.increment(counter, ctx, 1)
+            assert result.is_ok()
+        }
+    }
+}
+
+priv layer CountUnits(registry: Registry, counter: Extension<u64>): Formatter {
+    fn render(_destination: Destination, _format: Format, event: Event) -> Option<str> {
+        if event.context is .Some(ctx) {
+            let result = try registry.increment(counter, ctx, 7)
+            assert result.is_ok()
+        }
+        .None
+    }
+}
+
+test "two layers retain independent counters through parent close and final reclamation" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = single(Format { style: .Json, timestamp: false, target: false, ancestors: false })
+    config.max_spans = 2
+    reg.install(config)?
+    let events = Extension.new<u64>(reg)
+    let units = Extension.new<u64>(reg)
+    provide { std.sys.Clock.Fixed, Capture(4), CountEvents(reg, events), CountUnits(reg, units), Formatted(reg, .Ambient) } {
+        let parent = std.Log.span("parent")
+        std.Log.info("one")
+        std.Log.info("two")
+        let child = std.Log.span("child")
+        std.log.Span.end(move parent)
+        let retained = reg.scope()
+        assert retained.len() == 2
+        let ctx = retained[0].context
+        {
+            defer std.log.Span.end(move child)
+            let path = reg.scope(.Some(retained[1].context))
+            assert path[0].context == ctx
+            assert path[0].fields.is_empty()
+            assert (events.get(reg, path[0].context)? ?? 0) == 2
+            assert (units.get(reg, path[0].context)? ?? 0) == 14
+            assert events.get(reg, path[1].context)?.is_none()
+            assert !events.put(reg, ctx, 30)?
+            assert reg.increment(units, ctx, 1)?.is_none()
+            let lines = Records.drain()
+            assert lines.len() == 2
+            assert lines[0].text == r#"{"level":"INFO","fields":{"message":"one"},"span":{"name":"parent"}}"#
+        }
+        assert reg.lookup(ctx).is_none()
+        assert events.get(reg, ctx)?.is_none()
+        assert units.get(reg, ctx)?.is_none()
+        let next = std.Log.span("parent")
+        defer std.log.Span.end(move next)
+        let fresh = reg.scope()
+        assert fresh.len() == 1
+        assert fresh[0].context != ctx
+        assert events.get(reg, fresh[0].context)?.is_none()
+        assert units.get(reg, fresh[0].context)?.is_none()
+        assert !events.put(reg, ctx, 99)?
+        assert reg.dropped_spans() == 0
+    }
+}
+
+test "extension handles reject foreign registries and snapshots survive policy reload" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let other = Registry.new()
+    defer Registry.close(move other)
+    let config = single(Format {})
+    reg.install(config)?
+    other.install(config)?
+    let names = Extension.new<Vec<str>>(reg)
+    let foreign = Extension.new<Vec<str>>(other)
+    provide { std.sys.Clock.Fixed, Capture(1), Subscriber(reg) } {
+        let span = std.Log.span("work")
+        defer std.log.Span.end(move span)
+        let path = reg.scope()
+        let ctx = path[0].context
+        let labels: Vec<str> = ["east", "west"]
+        assert names.put(reg, ctx, labels)?
+        assert !foreign.put(reg, ctx, labels)?
+        assert foreign.get(reg, ctx)?.is_none()
+        assert names.get(other, ctx)?.is_none()
+        labels.clear()
+        reg.reload(config)?
+        let first = names.get(reg, ctx)? ?? []
+        assert first.len() == 2
+        assert first[0] == "east"
+        first.clear()
+        let second = names.get(reg, ctx)? ?? []
+        assert second.len() == 2
+        assert second[1] == "west"
+        assert names.put(reg, ctx, labels)?
+        let empty = names.get(reg, ctx)?
+        assert empty.is_some()
+        assert (empty ?? ["missing"]).is_empty()
+    }
+    provide { std.sys.Clock.Fixed, Capture(1), Subscriber(other) } {
+        let span = std.Log.span("work")
+        defer std.log.Span.end(move span)
+        let path = other.scope()
+        assert !names.put(other, path[0].context, ["no"])?
+        assert foreign.get(other, path[0].context)?.is_none()
+    }
+}
+
+test "extension counter overflow leaves the last committed value" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    reg.install(single(Format {}))?
+    let key = Extension.new<u64>(reg)
+    provide { std.sys.Clock.Fixed, Capture(1), Subscriber(reg) } {
+        let span = std.Log.span("work")
+        defer std.log.Span.end(move span)
+        let path = reg.scope()
+        let ctx = path[0].context
+        assert (reg.increment(key, ctx, 0)? ?? 1) == 0
+        assert key.put(reg, ctx, std.u64.MAX)?
+        let overflow = try reg.increment(key, ctx, 1)
+        assert overflow.is_err()
+        assert (key.get(reg, ctx)? ?? 0) == std.u64.MAX
+    }
+}
+
+priv layer AuditRender: Observer needs { std.sys.Stdio } {
+    fn observe(channel: str, event: Event) {
+        std.sys.Stdio.eprintln("observe $channel ${event.scope.len()}")
+    }
+}
+
+priv layer SwitchRender(registry: Registry): Formatter needs { std.sys.Stdio } {
+    fn render(destination: Destination, format: Format, event: Event) -> Option<str> {
+        std.sys.Stdio.eprintln("render ${destination.index} ${destination.channel} ${event.scope.len()}")
+        if destination.channel != "short" { return .None }
+        let next = Config.new()
+        next.add("flat", Filter.at(.Info), Format { style: .Json, flatten: true, timestamp: false })
+        let result = try registry.reload(next)
+        if result.is_err() { return .Some("reload failed") }
+        if event.context is .Some(ctx) {
+            if !registry.record(ctx, [.Uint("revision", 2)]) { return .Some("update failed") }
+        }
+        if format.timestamp || !event.scope.is_empty() { return .Some("unexpected policy") }
+        .Some("notice: ${event.message}")
+    }
+}
+
+test "custom text reload leaves the second destination on the original filtered snapshot" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = Config.new()
+    config.add("short", Filter.at(.Warn), Format { timestamp: false })
+    config.add("archive", Filter.at(.Debug), Format { style: .Json, timestamp: false })
+    reg.install(config)?
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, Capture(8), AuditRender, SwitchRender(reg), Formatted(reg, .Ambient) } {
+        let span = std.Log.span_at(.Info, "probe", .None, "survey", [.Uint("revision", 1)])
+        defer std.log.Span.end(move span)
+        std.Log.trace("denied")
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        std.Log.warn("sample", [.Str("message", "observed")])
+        let first = Records.drain()
+        assert first.len() == 2
+        assert first[0].channel == "short"
+        assert first[0].text == "notice: sample"
+        assert first[1].channel == "archive"
+        let nested = std.json.Cursor.new(first[1].text)
+        assert nested.field("fields")?.field("~message")?.as_str()? == "observed"
+        assert nested.field("span")?.field("revision")?.as_u64()? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "observe short 0\nrender 0 short 0\nobserve archive 1\nrender 1 archive 1\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        std.Log.debug("denied by next policy")
+        std.Log.info("after", [.Str("message", "next")])
+        let second = Records.drain()
+        assert second.len() == 1
+        assert second[0].channel == "flat"
+        let flat = std.json.Cursor.new(second[0].text)
+        assert flat.field("message")?.as_str()? == "after"
+        assert flat.field("~message")?.as_str()? == "next"
+        assert flat.field("span")?.field("revision")?.as_u64()? == 2
+        assert std.sys.Stdio.Capture.stderr_text()? == "observe flat 1\nrender 0 flat 1\n"
+    }
+}
+
+priv layer PhaseRender: Formatter {
+    fn render(destination: Destination, _format: Format, event: Event) -> Option<str> {
+        if destination.index != 1 { return .None }
+        .Some("${event.message}:${event.scope.len()}")
+    }
+}
+
+test "formatted lifecycle preserves writer framing and configured output indices" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = Config.new()
+    config.add("stdout", Filter.off(), Format { lifecycle: true })
+    config.add("stdout", Filter.at(.Info), Format { lifecycle: true })
+    reg.install(config)?
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, Console, Ignore, PhaseRender, Formatted(reg, .Root) } {
+        let span = std.Log.span("root")
+        std.Log.info("outside")
+        std.Log.log(.Info, "jobs", "inside", [], span.context())
+        std.log.Span.end(move span)
+        assert std.sys.Stdio.Capture.stdout_text()? == "enter:1\noutside:0\ninside:1\nclose:1\n"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
