@@ -1,0 +1,133 @@
+namespace graft
+
+priv struct Recorder {
+    priv open: bool = false,
+    priv reject: bool = false,
+    priv draining: bool = false,
+    priv finishing: bool = false,
+    priv values: Vec<u64>,
+    priv flushes: u64 = 0,
+    priv finishes: u64 = 0,
+}
+
+impl Destination<u64> for Recorder {
+    fn writable(d: Self) -> bool fails { Error } { d.open }
+
+    fn accept(mut d: Self, item: u64) fails { Error } {
+        if !d.open { fail .Closed }
+        if d.reject { fail .Rejected(item) }
+        d.values.push(item)
+    }
+
+    fn flush_output(mut d: Self) -> bool fails { Error } {
+        d.flushes += 1
+        !d.draining
+    }
+
+    fn finish_output(mut d: Self) -> bool fails { Error } {
+        d.finishes += 1
+        !d.finishing
+    }
+}
+
+test "a pending destination receives nothing and a full queue returns ownership" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let d = Recorder { values: [] }
+    let s: Sink<u64> = Sink.new(1)?
+    assert s.feed(7).is_none()
+    assert s.feed(8) == .Some(8)
+    assert !s.flush(mut d, stop)?
+    assert d.values.is_empty()
+    assert d.flushes == 0
+    assert !s.is_ready()
+    d.open = true
+    assert s.flush(mut d, stop)?
+    assert d.values == [7]
+    assert s.is_ready()
+    assert s.flush(mut d, stop)?
+    assert d.values == [7]
+}
+
+test "an acceptance error preserves the whole unsent prefix" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let d = Recorder { open: true, reject: true, values: [] }
+    let s: Sink<u64> = Sink.new(2)?
+    let _ = s.feed(9)
+    let _ = s.feed(10)
+    let error = try s.flush(mut d, stop)
+    assert error == .Err(.Rejected(9))
+    assert s.len() == 2
+    d.reject = false
+    assert s.flush(mut d, stop)?
+    assert d.values == [9, 10]
+}
+
+test "cancellation during flush never resends accepted items or finishes early" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let d = Recorder { open: true, draining: true, finishing: true, values: [] }
+    let s: Sink<u64> = Sink.new(1)?
+    let _ = s.feed(5)
+    assert !s.close(mut d, stop)?
+    assert s.feed(6) == .Some(6)
+    stop.cancel()
+    let interrupted = try s.close(mut d, stop)
+    assert interrupted == .Err(.Aborted)
+    assert d.values == [5]
+    assert d.flushes == 1
+    assert d.finishes == 0
+    let resume = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move resume)
+    d.draining = false
+    assert !s.close(mut d, resume)?
+    d.finishing = false
+    assert s.close(mut d, resume)?
+    assert s.close(mut d, resume)?
+    assert s.is_closed()
+    assert d.flushes == 2
+    assert d.finishes == 2
+    assert d.values == [5]
+}
+
+test "forward pauses reads at capacity and closes on end" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let d = Recorder { values: [] }
+    let s: Sink<u64> = Sink.new(2)?
+    let input = items<u64>([1, 2, 3])
+    assert !s.forward(mut input, mut d, stop)?
+    assert !s.forward(mut input, mut d, stop)?
+    assert s.len() == 2
+    d.open = true
+    assert !s.forward(mut input, mut d, stop)?
+    assert d.values == [1, 2]
+    assert s.forward(mut input, mut d, stop)?
+    assert d.values == [1, 2, 3]
+    assert d.finishes == 1
+}
+
+test "channel backpressure retains the rejected value and closure drains" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let ch = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.release(move ch)
+    let s: Sink<str> = Sink.new(2)?
+    assert receive(ch) is .Pending
+    let _ = s.feed("first")
+    let _ = s.feed("second")
+    assert !s.flush_channel(ch, stop)?
+    assert s.len() == 1
+    ch.close()
+    let closed = try s.flush_channel(ch, stop)
+    assert closed == .Err(.Closed)
+    assert s.recover() == .Some("second")
+    assert receive(ch) == .Item("first")
+    assert receive(ch) is .End
+}
+
+test "zero capacity cannot silently produce an unbounded queue" {
+    let invalid = try Sink.new<u64>(0)
+    assert invalid.err() == .Some(.InvalidLimit)
+}

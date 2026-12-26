@@ -1,0 +1,76 @@
+namespace graft
+
+priv struct Printer {
+    priv paused: bool = true,
+    priv bytes: Vec<u8>,
+    priv limit: u64 = 2,
+}
+
+impl ByteOutput for Printer {
+    fn write_some(mut d: Self, bytes: [u8]) -> Poll<u64> fails { Error } {
+        if d.paused { return .Pending }
+        let n = std.num.min(d.limit, bytes.len())
+        for i in 0..n { d.bytes.push(bytes[i]) }
+        .Item(n)
+    }
+}
+
+test "a bounded read skips empty chunks and keeps a short suffix" {
+    let r = reader(items<Vec<u8>>([[], [1, 2, 3], [], [4]]))
+    let out: Vec<u8> = []
+    assert r.read(mut out, 0)? == .Item(0)
+    assert r.read(mut out, 2)? == .Item(2)
+    assert out == [1, 2]
+    assert r.read(mut out, 8)? == .Item(1)
+    assert r.read(mut out, 8)? == .Item(1)
+    assert out == [1, 2, 3, 4]
+    assert r.read(mut out, 8)? is .End
+}
+
+test "partial writes retain the suffix across pending and cancellation" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let w = write_all([1, 2, 3])
+    let d = Printer { bytes: [] }
+    assert !w.poll(mut d, stop)?
+    assert w.remaining() == 3
+    d.paused = false
+    assert !w.poll(mut d, stop)?
+    assert w.remaining() == 1
+    stop.cancel()
+    let aborted = try w.poll(mut d, stop)
+    assert aborted == .Err(.Aborted)
+    assert d.bytes == [1, 2]
+    let resume = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move resume)
+    assert w.poll(mut d, resume)?
+    assert w.poll(mut d, resume)?
+    assert d.bytes == [1, 2, 3]
+}
+
+test "zero progress on nonempty output fails without looping" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let w = write_all([7])
+    let d = Printer { bytes: [], paused: false, limit: 0 }
+    let result = try w.poll(mut d, stop)
+    assert result == .Err(.InvalidLimit)
+    assert w.remaining() == 1
+}
+
+test "transfer waits for output before pulling the next chunk" {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let t = transfer(reader(items<Vec<u8>>([[1, 2, 3], [], [4]])), 2)?
+    let d = Printer { bytes: [], limit: 1 }
+    assert !t.poll(mut d, stop)?
+    assert t.count() == 0
+    d.paused = false
+    for i in 0..4 {
+        assert !t.poll(mut d, stop)?
+        assert t.count() == i + 1
+    }
+    assert t.poll(mut d, stop)?
+    assert t.poll(mut d, stop)?
+    assert d.bytes == [1, 2, 3, 4]
+}
