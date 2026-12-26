@@ -129,7 +129,7 @@ test "fragment mode keeps sibling scopes independent and requires matching ends"
     w.cdata("!")?
     w.empty("b")?
     assert Writer.finish(move w)? == "<a xmlns=\"urn:a\"/>text&sky;<![CDATA[!]]><b/>"
-    assert fault_of(s, opts).fault == Fault.InvalidEvent
+    assert fault_of(s, opts) == Error { at: 0, fault: .InvalidEvent }
     for bad in ["<a></b>", "<a>", "<a xmlns:p='u'/><p:b/>", "<?xml version='1.0'?>", "<!DOCTYPE r>"] {
         let f = Reader.from_str(bad, Options { fragment: true, allow_doctype: true })?
         let failed = false
