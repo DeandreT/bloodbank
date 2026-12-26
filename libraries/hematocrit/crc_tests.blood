@@ -86,7 +86,7 @@ test "short reads count only delivered bytes across interruption and EOF" {
     let dst = [0u8; 16]
     assert r.read(mut dst)? == 4
     let paused = try r.read(mut dst)
-    assert paused.is_err()
+    assert paused is .Err(e) && e.kind == .WouldBlock
     assert r.checksum().amount() == 4 && r.checksum().sum() == 0x9be3_e0a3
     assert r.read(mut dst)? == 4
     assert r.read(mut dst)? == 1
@@ -130,12 +130,12 @@ test "zero writes and failed retries never count unaccepted bytes" {
     assert w.checksum() == Crc.new()
     assert Sink.write_some(mut w, b"123456789")? == 4
     let interrupted = try w.write(b"56789")
-    assert interrupted.is_err()
+    assert interrupted is .Err(e) && e.kind == .WouldBlock
     assert w.checksum().amount() == 4 && w.checksum().sum() == 0x9be3_e0a3
     assert w.write(b"56789")? == 4
     assert w.write(b"9")? == 1
     let failed = try w.flush()
-    assert failed.is_err()
+    assert failed is .Err(e) && e.kind == .WouldBlock
     assert w.checksum().amount() == 9 && w.checksum().sum() == 0xcbf4_3926
     w.flush()?
     assert w.checksum().amount() == 9 && w.checksum().sum() == 0xcbf4_3926
