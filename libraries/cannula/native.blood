@@ -1,6 +1,6 @@
 namespace cannula
 
-/// The bridge has no process-mutating or arbitrary-pointer entry points.
+/// Includes a process-wide soft descriptor limit update for startup.
 pub shareable extern service Native {
     @target(os: "linux")
     priv fn volume(fd: i32, mut out: StatVfs) -> i32 fails { std.os.Errno } = "cannula_volume";
@@ -21,6 +21,8 @@ pub shareable extern service Native {
     @target(os: "linux")
     priv fn limit(resource: i32, mut out: Rlimit) -> i32 fails { std.os.Errno } = "cannula_limit";
     @target(os: "linux")
+    priv fn nofile_soft(value: u64) -> i32 fails { std.os.Errno } = "cannula_nofile_soft";
+    @target(os: "linux")
     priv fn clock(id: i32, mut out: Timespec) -> i32 fails { std.os.Errno } = "cannula_clock";
     @target(os: "linux")
     priv fn pending(mut out: SigSet) -> i32 fails { std.os.Errno } = "cannula_pending";
@@ -40,6 +42,29 @@ pub shareable extern service Native {
     priv fn gid() -> u32 = "cannula_gid";
     @target(os: "linux")
     priv fn egid() -> u32 = "cannula_egid";
+    @target(os: "linux")
+    priv fn range_lock(fd: i32, operation: i32, start: i64, length: i64) -> i32 fails { std.os.Errno } = "cannula_range_lock";
+}
+
+@derive(Copy)
+pub enum RangeLock { Shared, Exclusive, Unlock }
+
+/// Change an advisory lock without waiting. Length zero covers future growth.
+pub fn set_range_lock(fd: std.os.BorrowedFd, operation: RangeLock, start: i64, length: i64)
+    needs { Native } fails { std.os.Errno }
+{
+    require_linux()?
+    if start < 0 || length < 0 { fail std.os.Errno { code: EINVAL } }
+    if length > 0 && length - 1 > std.i64.MAX - start {
+        fail std.os.Errno { code: EOVERFLOW }
+    }
+    let tag: i32 = match operation {
+        .Shared => 0,
+        .Exclusive => 1,
+        .Unlock => 2,
+    }
+    Native.range_lock(fd.raw_fd(), tag, start, length)?
+    ()
 }
 
 priv fn require_linux() fails { std.os.Errno } {
@@ -119,6 +144,14 @@ pub fn getrlimit(resource: i32) -> Rlimit needs { Native } fails { std.os.Errno 
     let r = Rlimit {}
     Native.limit(resource, mut r)?
     r
+}
+
+/// Set the calling process's soft descriptor limit under exclusive limit control.
+/// Values above the current hard limit fail with EINVAL.
+pub fn set_nofile_soft(value: u64) needs { Native } fails { std.os.Errno } {
+    require_linux()?
+    Native.nofile_soft(value)?
+    ()
 }
 
 pub fn clock_gettime(id: i32) -> Timespec needs { Native } fails { std.os.Errno } {

@@ -82,3 +82,50 @@ pub fn Child.abort(move c: Child) needs { std.sys.Process } {
     let Child { inner, .. } = move c
     std.sys.IoChild.abort(move inner)
 }
+
+pub struct BinaryOutput {
+    pub status: WaitStatus
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+}
+
+@derive(Copy)
+pub enum CaptureStream { Stdout, Stderr }
+
+@derive(Copy)
+pub struct CaptureLimit {
+    pub stream: CaptureStream
+    pub limit: u64
+}
+
+/// Raw reads flush buffered data first and service the other pipe while waiting.
+priv fn read_capture(mut child: std.sys.IoChild, stream: CaptureStream, limit: u64)
+    -> Vec<u8> fails { std.sys.IoError, CaptureLimit }
+{
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let count = match stream {
+            .Stdout => child.read_stdout_some(mut bytes)?,
+            .Stderr => child.read_stderr_some(mut bytes)?,
+        }
+        if bytes.len() > limit { fail CaptureLimit { stream, limit } }
+        if count == 0 { break }
+        continue
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Consume a child and return separate byte streams without decoding either one.
+pub fn Child.collect_bytes(move c: Child, per_stream: u64) -> BinaryOutput
+    needs { std.sys.Process } fails { std.sys.IoError, CaptureLimit }
+{
+    let limit = std.num.min(per_stream, std.sys.MAX_CAPTURE_BYTES)
+    let (stdout, stderr) = {
+        errdefer Child.abort(move c)
+        let out = read_capture(mut c.inner, .Stdout, limit)?
+        let err = read_capture(mut c.inner, .Stderr, limit)?
+        (move out, move err)
+    }
+    let status = Child.close(move c)?
+    BinaryOutput { status, stdout: move stdout, stderr: move stderr }
+}

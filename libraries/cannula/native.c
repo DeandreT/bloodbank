@@ -151,6 +151,18 @@ int cannula_limit(int resource, void *out) {
     return 0;
 }
 
+int cannula_nofile_soft(uint64_t value) {
+    struct rlimit files;
+    if (getrlimit(RLIMIT_NOFILE, &files) < 0) return -1;
+    if (value > files.rlim_max) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (value == files.rlim_cur) return 0;
+    files.rlim_cur = value;
+    return setrlimit(RLIMIT_NOFILE, &files);
+}
+
 int cannula_clock(int id, void *out) {
     struct timespec t;
     if (clock_gettime(id, &t) < 0) return -1;
@@ -181,3 +193,30 @@ unsigned cannula_uid(void) { return getuid(); }
 unsigned cannula_euid(void) { return geteuid(); }
 unsigned cannula_gid(void) { return getgid(); }
 unsigned cannula_egid(void) { return getegid(); }
+
+int cannula_range_lock(int fd, int operation, int64_t start, int64_t length) {
+#ifdef F_OFD_SETLK
+    struct flock request = {
+        .l_whence = SEEK_SET,
+        .l_start = start,
+        .l_len = length,
+        .l_pid = 0,
+    };
+    switch (operation) {
+    case 0: request.l_type = F_RDLCK; break;
+    case 1: request.l_type = F_WRLCK; break;
+    case 2: request.l_type = F_UNLCK; break;
+    default:
+        errno = EINVAL;
+        return -1;
+    }
+    return fcntl(fd, F_OFD_SETLK, &request);
+#else
+    (void)fd;
+    (void)operation;
+    (void)start;
+    (void)length;
+    errno = ENOSYS;
+    return -1;
+#endif
+}

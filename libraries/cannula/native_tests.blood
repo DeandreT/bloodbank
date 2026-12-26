@@ -1,0 +1,79 @@
+namespace cannula
+
+priv fn lock_error(fd: std.os.Fd, operation: RangeLock, start: i64, length: i64) -> i32 needs { Native } {
+    try {
+        set_range_lock(fd.borrow(), operation, start, length)?
+        0i32
+    } catch { std.os.Errno { code } => code }
+}
+
+priv fn conflicts(fd: std.os.Fd, start: i64, length: i64) -> bool needs { Native } {
+    let code = lock_error(fd, .Exclusive, start, length)
+    code == EAGAIN || code == EACCES
+}
+
+@target(os: "linux")
+test "an independent open conflicts until the final duplicate closes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, Native } {
+        let dir = std.r#test.TempDir.with_prefix("ofdlife")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("records")?
+        let b = open(path, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW, 384)?
+        defer std.os.close_quiet(move b)
+        let a = open(path, O_RDWR | O_NOFOLLOW, 0)?
+        let retained = {
+            errdefer std.os.close_quiet(move a)
+            set_range_lock(a.borrow(), .Exclusive, 0, 4)?
+            set_range_lock(b.borrow(), .Exclusive, 4, 4)?
+            assert conflicts(b, 3, 2)
+            duplicate(a, 0)?
+        }
+        {
+            errdefer std.os.close_quiet(move retained)
+            std.os.close(move a)?
+            assert conflicts(b, 0, 4)
+        }
+        std.os.close(move retained)?
+        set_range_lock(b.borrow(), .Exclusive, 0, 4)?
+        set_range_lock(b.borrow(), .Unlock, 0, 8)?
+    }
+}
+
+@target(os: "linux")
+test "shared locks coexist and a duplicate can unlock a subrange" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, Native } {
+        let dir = std.r#test.TempDir.with_prefix("ofdshare")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("records")?
+        let a = open(path, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW, 384)?
+        defer std.os.close_quiet(move a)
+        let b = open(path, O_RDWR | O_NOFOLLOW, 0)?
+        defer std.os.close_quiet(move b)
+        let alias = duplicate(a, 0)?
+        defer std.os.close_quiet(move alias)
+        set_range_lock(a.borrow(), .Shared, 0, 0)?
+        set_range_lock(b.borrow(), .Shared, 0, 4)?
+        assert conflicts(b, 1, 2)
+        set_range_lock(alias.borrow(), .Unlock, 1, 2)?
+        set_range_lock(b.borrow(), .Exclusive, 1, 2)?
+        assert conflicts(b, 0, 1)
+        assert conflicts(b, 3, 1)
+        set_range_lock(alias.borrow(), .Unlock, 0, 1)?
+        set_range_lock(b.borrow(), .Exclusive, 0, 1)?
+        assert conflicts(b, 4294967296, 1)
+    }
+}
+
+@target(os: "linux")
+test "range validation rejects negative offsets and last byte overflow" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, Native } {
+        let dir = std.r#test.TempDir.with_prefix("ofdbounds")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("records")?
+        let fd = open(path, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW, 384)?
+        defer std.os.close_quiet(move fd)
+        assert lock_error(fd, .Shared, -1, 1) == EINVAL
+        assert lock_error(fd, .Unlock, 1, -1) == EINVAL
+        assert lock_error(fd, .Exclusive, std.i64.MAX, 2) == EOVERFLOW
+    }
+}

@@ -77,6 +77,27 @@ and flags without installing a handler. `sigpending` takes a snapshot.
 `SigSet` edits affect local storage only, with bit numbers 1 through 64.
 The wrappers are for ordinary execution outside signal handlers.
 
+### Set a descriptor budget
+
+`set_nofile_soft` changes the calling process's soft `RLIMIT_NOFILE` for
+all its threads. Use it during single-threaded startup with exclusive control
+of the limit. Reading and updating the pair take separate system calls.
+The bridge carries the current hard limit forward and rejects a request
+above it with `EINVAL`. Other system errors propagate as `std.os.Errno`.
+
+```blood
+pub fn cap_descriptors() needs { cannula.Native } fails { std.os.Errno } {
+    let files = cannula.getrlimit(cannula.RLIMIT_NOFILE)?
+    if files.rlim_cur > 256 {
+        cannula.set_nofile_soft(256)?
+    }
+}
+```
+
+Existing descriptors stay open. New allocations can fail with `EMFILE`.
+Children inherit the limit. To restore it, save `rlim_cur` before changing it
+and pass the saved value to `set_nofile_soft` while still in exclusive control.
+
 ## Collect an owned child
 
 ```blood
@@ -127,9 +148,64 @@ Set `cmd.timeout_ns` before spawning to bound the whole command. Exceeding
 that budget during collection raises `IoKind.TimedOut`. A short probe that
 returns `Pending` cannot distinguish cancellation from an unfinished wait.
 Probe errors leave the handle owned; use `Child.abort(move child)` for
-failure cleanup. Aborting can terminate the owned process group. Both
+failure cleanup. Aborting can terminate the owned process group. All
 consuming operations handle their own cleanup on error. No operation accepts
 a PID.
+
+### Collect binary output
+
+```blood
+pub fn read_payload(move raw: std.sys.IoChild) -> cannula.BinaryOutput
+    needs { std.sys.Process } fails { std.sys.IoError, cannula.CaptureLimit }
+{
+    let child = cannula.Child.take(move raw)
+    cannula.Child.collect_bytes(move child, 1048576)?
+}
+```
+
+Spawn with `stdout: .Capture` and `stderr: .Capture` for separate `Vec<u8>`
+values. `collect_bytes` retains NULs and invalid UTF-8, including data buffered
+by `wait_within`. A stream redirected elsewhere yields an empty vector.
+The result's `status` is `Reaped` if a probe already returned the exit.
+
+The argument limits each returned stream independently, up to
+`std.sys.MAX_CAPTURE_BYTES`. Zero accepts empty output. An oversized read
+fails with `CaptureLimit { stream, limit }` and discards the partial result.
+The provider may buffer up to 128 MiB on a sibling stream before the caller's
+limit is checked. Provider failures, including its own capture ceiling, remain
+`std.sys.IoError`. The return limit does not bound peak memory.
+
+Use a finite command timeout: collection reads through EOF, which can be
+delayed by a descendant holding a pipe open. A read failure aborts the owned
+child. The handle is consumed on success and failure.
+
+## Coordinate file updates
+
+`set_range_lock` borrows an open file description through `fd.borrow()`.
+Use `.Shared` on a readable file, `.Exclusive` on a writable file, and
+`.Unlock` to release the selected bytes. All three operations need `Native`.
+
+```blood
+pub fn write_header(path: str) needs { cannula.Native, std.os.Libc } fails { std.os.Errno } {
+    let fd = cannula.open(path, cannula.O_RDWR | cannula.O_NOFOLLOW, 0)?
+    defer std.os.close_quiet(move fd)
+    cannula.set_range_lock(fd.borrow(), .Exclusive, 0, 4)?
+    std.os.write_all(fd, "DATA")?
+    cannula.set_range_lock(fd.borrow(), .Unlock, 0, 4)?
+}
+```
+
+The start is an absolute byte offset. A positive length selects exactly that
+many bytes; zero extends through EOF and future growth. Negative arguments
+fail with `EINVAL`, and an unrepresentable last byte fails with `EOVERFLOW`.
+Locks are advisory. A conflicting independent open receives `EAGAIN` or
+`EACCES` immediately. Duplicates share one lock owner: any duplicate can
+change or unlock its ranges. Closing the last reference releases its locks.
+
+The bridge uses Linux `F_OFD_SETLK` only. Missing header support returns
+`ENOSYS`. Kernel and filesystem errors, including `EINVAL` for an unknown
+command or `EOPNOTSUPP` for unsupported locking, propagate as `std.os.Errno`.
+The package requires Linux x86-64 LP64.
 
 ## Read filesystem capacity
 
@@ -181,7 +257,7 @@ and `std.os.LinuxSigaction` for the corresponding native layouts.
 Linux builds with another architecture or data model are rejected by the
 bridge. The constants describe this target only. The API limits variadic
 operations to specific argument shapes and omits arbitrary device requests,
-signal installation, limit changes and writable raw mappings.
+signal installation, hard limit changes and writable raw mappings.
 
 Run `blood test --engine native` on the supported target. Fixtures use a
 private temporary directory, anonymous descriptors, local socket pairs and
