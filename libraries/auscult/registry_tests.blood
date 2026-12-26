@@ -881,3 +881,420 @@ test "formatted lifecycle preserves writer framing and configured output indices
         assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
     }
 }
+
+priv layer Visits(registry: Registry, count: Extension<u64>, switch_policy: bool): ScopeObserver needs { std.sys.Stdio } {
+    fn on_enter(destination: Destination, frame: Frame) {
+        let path = registry.scope()
+        assert path[path.len() - 1].context == frame.context
+        let result = try registry.increment(count, frame.context, 1)
+        assert result.is_ok()
+        std.sys.Stdio.eprintln("+${destination.index} ${destination.channel} ${frame.name}")
+        if switch_policy && destination.index == 0 {
+            let next = Config.new()
+            next.add("later", Filter.at(.Info), Format { style: .Json })
+            let changed = try registry.reload(next)
+            assert changed.is_ok()
+            assert registry.record(frame.context, [.Uint("step", 2)])
+        }
+    }
+    fn on_exit(destination: Destination, frame: Frame) {
+        let path = registry.scope()
+        let current = if path.is_empty() { "root" } else { path[path.len() - 1].name.clone() }
+        std.sys.Stdio.eprintln("-${destination.index} ${destination.channel} ${frame.name} $current")
+    }
+}
+
+priv fn visit_step(stop: bool) -> u64 needs { std.Log } fails { std.Overflow } {
+    std.Log.info("step")
+    if stop { fail std.Overflow {} }
+    17
+}
+
+test "logical visits repeat on one open span and unwind before scheduler output" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    reg.install(single(Format { style: .Json, lifecycle: true, timestamp: false }))?
+    let count = Extension.new<u64>(reg)
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, Capture(8), Subscriber(reg), Visits(reg, count, false) } {
+        let span = std.Log.span("work")
+        let path = reg.scope()
+        let ctx = path[0].context
+        assert reg.park(ctx)
+        assert !reg.park(ctx)
+        {
+            defer std.log.Span.end(move span)
+            let first = reg.in_scope(ctx, || -> u64 {
+                if !reg.scope().is_empty() { return 9 }
+                0
+            })
+            assert (first ?? 0) == 9
+            assert reg.scope().is_empty()
+            let failed = try reg.in_scope(ctx, || -> u64 { visit_step(true)? })
+            assert failed.is_err()
+            assert reg.scope().is_empty()
+            std.Log.info("scheduler")
+            let last = reg.in_scope(ctx, || -> u64 { visit_step(false)? })?
+            assert (last ?? 0) == 17
+            assert (count.get(reg, ctx)? ?? 0) == 3
+        }
+        assert reg.in_scope(ctx, || -> u64 { 1 }).is_none()
+        assert count.get(reg, ctx)?.is_none()
+        let pair = "+0 flight work\n-0 flight work root\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "${pair}${pair}${pair}"
+        let lines = Records.drain()
+        assert lines.len() == 5
+        assert lines[0].text.contains("\"message\":\"enter\"")
+        assert lines[1].text.contains("\"name\":\"work\"")
+        assert lines[2].text.contains("\"message\":\"scheduler\"")
+        assert !lines[2].text.contains("work")
+        assert lines[3].text.contains("\"name\":\"work\"")
+        assert lines[4].text.contains("\"message\":\"close\"")
+        for line in lines { assert !line.text.contains("\n") }
+    }
+}
+
+test "nested visits restore the interrupted child and preserve structural ancestry" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    reg.install(single(Format {}))?
+    let count = Extension.new<u64>(reg)
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, Capture(1), Subscriber(reg), Visits(reg, count, false) } {
+        let parent = std.Log.span("parent")
+        let child = std.Log.span("child")
+        let path = reg.scope()
+        let ctx = path[0].context
+        assert reg.park(ctx)
+        let outer = reg.in_scope(ctx, || -> bool {
+            assert !reg.park(ctx)
+            let inner = reg.in_scope(ctx, || -> bool { reg.scope().len() == 1 })
+            assert inner ?? false
+            let leaf = std.Log.span("leaf")
+            let active = reg.scope()
+            std.log.Span.end(move leaf)
+            assert active.len() == 2
+            assert active[0].context == ctx
+            assert active[1].name == "leaf"
+            reg.scope().len() == 1
+        })
+        assert outer ?? false
+        let restored = reg.scope()
+        assert restored.len() == 2
+        assert restored[1].context == path[1].context
+        std.log.Span.end(move parent)
+        assert reg.lookup(ctx).is_some()
+        assert reg.in_scope(ctx, || -> bool { true }).is_none()
+        std.log.Span.end(move child)
+        assert std.sys.Stdio.Capture.stderr_text()? == "+0 flight parent\n+0 flight parent\n-0 flight parent parent\n-0 flight parent child\n"
+        assert Records.drain().is_empty()
+    }
+}
+
+test "entry selection survives callback reload and later visits use the new filters" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = Config.new()
+    config.add("same", Filter.parse("off,[job{step=1}]=info")?, Format {})
+    config.add("hidden", Filter.off(), Format {})
+    config.add("same", Filter.at(.Info), Format {})
+    reg.install(config)?
+    let count = Extension.new<u64>(reg)
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, Capture(2), Subscriber(reg), Visits(reg, count, true) } {
+        let span = std.Log.span("job", [.Uint("step", 1)])
+        defer std.log.Span.end(move span)
+        let path = reg.scope()
+        let ctx = path[0].context
+        assert reg.park(ctx)
+        let first = reg.in_scope(ctx, || -> bool {
+            std.Log.info("inside")
+            true
+        })
+        assert first ?? false
+        let lines = Records.drain()
+        assert lines.len() == 1
+        assert lines[0].channel == "later"
+        assert lines[0].text.contains("\"step\":2")
+        let second = reg.in_scope(ctx, || -> bool { true })
+        assert second ?? false
+        config.filter = Filter.off()
+        reg.reload(config)?
+        let hidden = reg.in_scope(ctx, || -> u64 { reg.scope().len() })
+        assert (hidden ?? 0) == 1
+        assert (count.get(reg, ctx)? ?? 0) == 3
+        assert std.sys.Stdio.Capture.stderr_text()? == "+0 same job\n+2 same job\n-2 same job root\n-0 same job root\n+0 later job\n-0 later job root\n"
+    }
+}
+
+test "a different job cannot activate or park an owned span" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    reg.install(single(Format {}))?
+    let count = Extension.new<u64>(reg)
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, Capture(1), Subscriber(reg) } {
+        let span = std.Log.span("local")
+        defer std.log.Span.end(move span)
+        let path = reg.scope()
+        let ctx = path[0].context
+        scope {
+            let attempt = fork {
+                let rejected = false
+                provide { std.sys.Stdio.Capture, Visits(reg, count, false) } {
+                    let denied = reg.in_scope(ctx, || -> bool { true })
+                    rejected = denied.is_none() && !reg.park(ctx) && reg.scope().is_empty()
+                }
+                rejected
+            }
+            assert std.tasks.Task.join_ok(move attempt)
+        }
+        assert reg.scope().len() == 1
+        assert count.get(reg, ctx)?.is_none()
+    }
+}
+
+priv fn switch_off(registry: Registry) -> bool {
+    registry.refilter("off") catch {
+        FilterError.Invalid(_) => return false,
+        FilterError.Missing(_) => return false,
+        RegistrationError.AlreadyInstalled => return false,
+        RegistrationError.Uninitialized => return false,
+    }
+    true
+}
+
+priv layer PolicyProbe(registry: Registry): Observer needs { std.sys.Stdio } {
+    fn observe(channel: str, event: Event) {
+        std.sys.Stdio.eprintln("observe $channel ${event.message}")
+        if channel == "first" && event.message == "switch" {
+            assert switch_off(registry)
+        }
+    }
+}
+
+priv fn counted(message: str) -> Payload needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("build $message")
+    Payload.new(message, [.Uint("value", 7)])
+}
+
+test "lazy interest skips denied builders and preserves the selected rows across observer reload" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = Config.new()
+    config.filter = Filter.parse("warn,dock=debug")?
+    let format = Format { style: .Json, timestamp: false }
+    config.add("first", Filter.at(.Debug), format)
+    config.add("second", Filter.at(.Warn), format)
+    reg.install(config)?
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, Capture(5), PolicyProbe(reg), Builtin } {
+        assert reg.interest(.Debug, "yard") == .Denied
+        assert reg.interest(.Debug, "dock") == .Enabled
+        assert reg.emit_lazy(.Debug, "yard", .Root, .None, || -> Payload { counted("skip") }) == 0
+        assert reg.emit_lazy(.Debug, "dock", .Root, .None, || -> Payload { counted("one") }) == 1
+        assert reg.emit_lazy(.Warn, "yard", .Root, .None, || -> Payload { counted("switch") }) == 2
+        assert reg.interest(.Warn, "yard") == .Denied
+        assert reg.emit_lazy(.Warn, "yard", .Root, .None, || -> Payload { counted("late") }) == 0
+        let lines = Records.drain()
+        assert lines.len() == 3
+        assert lines[0].channel == "first"
+        assert lines[0].text.contains("\"value\":7")
+        assert lines[1].channel == "first"
+        assert lines[2].channel == "second"
+        assert lines[1].text == lines[2].text
+        assert lines[2].text.contains("switch")
+        assert std.sys.Stdio.Capture.stderr_text()? == "build one\nobserve first one\nbuild switch\nobserve first switch\nobserve second switch\n"
+    }
+}
+
+test "lazy literal selection snapshots live ancestry before builder changes and strict reload rollback" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = single(Format { style: .Json })
+    config.filter = Filter.off()
+    reg.install(config)?
+    provide { std.sys.Clock.Fixed, Capture(4), Ignore, Builtin } {
+        let key = SourceKey { source: 8, id: 1 }
+        let opened = reg.open_source(key, .None, .Info, "dock", "job", [.Uint("step", 1)])
+        assert opened.is_some()
+        if opened is .Some(ctx) {
+            reg.refilter("off,[job{step=2}]=debug")?
+            assert reg.interest(.Debug, "yard") == .Conditional
+            assert reg.emit_lazy(.Debug, "yard", .Root, opened, || -> Payload { Payload.new("before", []) }) == 0
+            assert reg.record(ctx, [.Uint("step", 2)])
+            let bad = try {
+                reg.refilter("dock=invalid")?
+                false
+            } catch {
+                FilterError.Invalid(text) => text == "dock=invalid",
+                FilterError.Missing(_) => false,
+                RegistrationError.AlreadyInstalled => false,
+                RegistrationError.Uninitialized => false,
+            }
+            assert bad
+            assert reg.interest(.Debug, "yard") == .Conditional
+            let sent = reg.emit_lazy(.Debug, "yard", .Root, opened, || -> Payload {
+                assert reg.record(ctx, [.Uint("step", 3)])
+                assert switch_off(reg)
+                Payload.new("during", [])
+            })
+            assert sent == 1
+            let lines = Records.drain()
+            assert lines.len() == 1
+            assert lines[0].text.contains("\"step\":2")
+            assert reg.interest(.Debug, "yard") == .Denied
+            assert reg.close_source(ctx, .Ok, [])
+        }
+    }
+}
+
+priv fn source_turn(reg: Registry, leaf: std.log.SpanContext, parent: std.log.SpanContext, expected: SourceKey)
+    needs { ScopeObserver, Observer, Formatter, Writer, std.sys.Clock } {
+    let delivered = reg.in_scope(leaf, || -> u64 {
+        let path = reg.scope()
+        assert path.len() == 2
+        assert path[0].context == parent
+        assert path[0].source.is_some()
+        if path[0].source is .Some(key) { assert key.source == expected.source && key.id == 1 }
+        assert path[0].fields[0].value() is .Uint
+        assert path[0].fields[0].encoded() == "7"
+        assert path[1].context == leaf
+        assert path[1].source.is_some()
+        if path[1].source is .Some(key) { assert key == expected }
+        assert !reg.close_source(leaf, .Ok, [])
+        reg.emit_lazy(.Warn, "dock", .Ambient, .None, || -> Payload { Payload.new("tick", []) })
+    })
+    assert (delivered ?? 0) == 2
+    assert reg.scope().is_empty()
+}
+
+test "imported siblings retain final parent state and reuse no extension across lifetimes" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = Config.new()
+    config.max_spans = 3
+    config.add("all", Filter.at(.Debug), Format { style: .Json, lifecycle: true })
+    config.add("quiet", Filter.at(.Warn), Format { style: .Json, lifecycle: true })
+    reg.install(config)?
+    let count = Extension.new<u64>(reg)
+    let root = SourceKey { source: 1, id: 1 }
+    let left = SourceKey { source: 1, id: 2 }
+    let right = SourceKey { source: 1, id: 3 }
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, Capture(16), Ignore, Builtin, Visits(reg, count, false) } {
+        let p = reg.open_source(root, .None, .Info, "dock", "parent", [.Uint("step", 1)])
+        assert p.is_some()
+        let path = reg.scope(p)
+        let parent = path[0].context
+        assert reg.open_source(root, .None, .Info, "dock", "duplicate", []).is_none()
+        let a = reg.open_source(left, p, .Info, "dock", "left", [])
+        let b = reg.open_source(right, p, .Info, "dock", "right", [])
+        assert a.is_some() && b.is_some()
+        let ap = reg.scope(a)
+        let bp = reg.scope(b)
+        let first = ap[1].context
+        let second = bp[1].context
+        assert first != second
+        assert count.put(reg, parent, 41)?
+        assert reg.record(parent, [.Uint("step", 7)])
+        assert reg.close_source(parent, .Ok, [])
+        assert !reg.close_source(parent, .Ok, [])
+        assert reg.source_context(root).is_none()
+        assert reg.lookup(parent).is_none()
+        assert reg.scope(p).is_empty()
+        assert count.get(reg, parent)?.is_none()
+        assert (count.get_through(reg, first, parent)? ?? 0) == 41
+        assert !count.put(reg, parent, 42)?
+        assert !reg.record(parent, [.Uint("step", 9)])
+        assert reg.in_scope(parent, || -> bool { true }).is_none()
+        assert reg.emit_lazy(.Warn, "dock", .Root, p, || -> Payload { counted("stale") }) == 0
+        let opened = Records.drain()
+        assert opened.len() == 4
+        for i in 0..3 { assert opened[i].text.contains("\"message\":\"enter\"") }
+        assert opened[3].text.contains("\"message\":\"close\"")
+        source_turn(reg, first, parent, left)
+        assert reg.emit_lazy(.Warn, "dock", .Root, .None, || -> Payload { Payload.new("scheduler", []) }) == 2
+        source_turn(reg, second, parent, right)
+        source_turn(reg, first, parent, left)
+        assert (count.get(reg, first)? ?? 0) == 2
+        assert (count.get(reg, second)? ?? 0) == 1
+        let rows = Records.drain()
+        assert rows.len() == 8
+        for i in 0..rows.len() {
+            if i == 2 || i == 3 {
+                assert rows[i].text.contains("scheduler")
+                assert !rows[i].text.contains("\"span\":")
+            } else if rows[i].channel == "quiet" {
+                assert !rows[i].text.contains("parent")
+                assert !rows[i].text.contains("\"span\":")
+            } else {
+                assert rows[i].text.contains("\"step\":7")
+            }
+        }
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("stale")
+        assert reg.close_source(second, .Error, [])
+        assert reg.open_source(root, .None, .Info, "dock", "held", []).is_none()
+        assert reg.open_source(right, p, .Info, "dock", "late", []).is_none()
+        assert (count.get_through(reg, first, parent)? ?? 0) == 41
+        assert reg.close_source(first, .Ok, [])
+        let closed = Records.drain()
+        assert closed.len() == 2
+        assert closed[0].text.contains("\"status\":\"error\"")
+        assert closed[1].text.contains("\"status\":\"ok\"")
+        assert count.get_through(reg, first, parent)?.is_none()
+        let next = reg.open_source(root, .None, .Info, "dock", "fresh", [])
+        assert next.is_some()
+        assert reg.emit_lazy(.Warn, "dock", .Root, p, || -> Payload { counted("expired") }) == 0
+        if next is .Some(fresh) {
+            assert fresh != parent
+            assert count.get(reg, fresh)?.is_none()
+            assert !reg.record(parent, [.Uint("step", 100)])
+            assert !reg.close_source(parent, .Error, [])
+            assert !std.sys.Stdio.Capture.stderr_text()?.contains("expired")
+            assert reg.close_source(fresh, .Ok, [])
+        }
+        assert reg.dropped_spans() == 0
+    }
+}
+
+test "source keys isolate producers and visits reject foreign jobs without losing explicit roots" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    reg.install(single(Format { style: .Json }))?
+    let count = Extension.new<u64>(reg)
+    let first = SourceKey { source: 1, id: 5 }
+    let other = SourceKey { source: 2, id: 5 }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.Stdio.Capture, Capture(4), Ignore, Builtin, Visits(reg, count, false) } {
+        let opened = reg.open_source(first, .None, .Info, "dock", "first", [])
+        assert opened.is_some()
+        let path = reg.scope(opened)
+        let ctx = path[0].context
+        assert reg.open_source(other, opened, .Info, "dock", "invalid", []).is_none()
+        scope {
+            let attempt = fork {
+                let rejected = false
+                provide { std.sys.Stdio.Capture, Visits(reg, count, false) } {
+                    let denied = reg.in_scope(ctx, || -> bool { true })
+                    rejected = denied.is_none() && !reg.record(ctx, [.Bool("wrong", true)])
+                }
+                rejected
+            }
+            assert std.tasks.Task.join_ok(move attempt)
+        }
+        let turn = reg.in_scope(ctx, || -> bool {
+            let independent = reg.open_source(other, .None, .Info, "dock", "other", [])
+            assert independent.is_some()
+            let second = reg.scope(independent)
+            assert second.len() == 1
+            assert second[0].context != ctx
+            assert second[0].parent.is_none()
+            assert reg.source_context(first).is_some()
+            assert reg.source_context(other).is_some()
+            assert reg.emit_lazy(.Info, "dock", .Root, .None, || -> Payload { Payload.new("root", []) }) == 1
+            assert reg.emit_lazy(.Info, "dock", .Ambient, .None, || -> Payload { Payload.new("inside", []) }) == 1
+            reg.close_source(second[0].context, .Ok, [])
+        })
+        assert turn ?? false
+        assert reg.close_source(ctx, .Ok, [])
+        let lines = Records.drain()
+        assert lines.len() == 2
+        assert !lines[0].text.contains("\"span\":")
+        assert lines[1].text.contains("\"name\":\"first\"")
+        assert !lines[1].text.contains("wrong")
+    }
+}
