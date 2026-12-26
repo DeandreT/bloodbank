@@ -55,6 +55,13 @@ pub fn json<T: std.Json>(req: http.Request) -> T fails { http.Answered } {
     }
 }
 
+/// Only an absent Content-Type makes the JSON value optional.
+pub fn optional_json<T: std.Json>(req: http.Request) -> Option<T> fails { http.Answered } {
+    // The text accessor also returns None for a present non-UTF-8 value.
+    if (try http.header(req.rx.view_of(), req.head, "content-type")) is .Err(_) { return .None }
+    .Some(json<T>(req)?)
+}
+
 pub fn query<Q: http.Query>(req: http.Request) -> Q fails { http.Answered } {
     let raw = std.text.from_utf8_slice(req.query()) catch { _ => fail reject(400) }
     http.parse_query<Q>(raw) catch { _ => fail reject(400) }

@@ -1,0 +1,130 @@
+namespace afferent
+
+@derive(Copy, std.Json)
+priv struct SampleCount { pub count: u64 }
+
+priv const LAST_EVENT: str = "retry: 25\nevent: tick\nid: a\ndata: red\ndata: blue\ndata: \n\n"
+
+priv fn samples() -> Vec<http.SseEvent> {
+    [
+        http.SseEvent { event: "", id: "9", data: "first" },
+        http.SseEvent { event: "", id: "10", data: "next" },
+        http.SseEvent { event: "tick", id: "a", data: "red\r\nblue\r", retry: .Some(25) },
+    ]
+}
+
+priv layer Snapshot(limit: u64): Handlers {
+    fn handle(name: str, req: http.Request, _ctx: Context) -> http.Outcome fails { http.Answered } {
+        if name == "sample" {
+            let .Some(value) = optional_json<SampleCount>(req)? else { return .Reply(http.Response.empty(204)) }
+            return .Reply(http.Response.json(200, value))
+        }
+        let rows = samples()
+        .Reply(replay_after(rows, req.header("Last-Event-ID"), limit)?)
+    }
+}
+
+test "opaque cursor selects the ordered suffix including retry and multiline framing" {
+    let app = Router.new()
+    app.route(.Get, "/updates", "updates")?
+    provide { Snapshot(1024) } {
+        let all = app.call(http.TestReq.get("/updates"))
+        assert all.status == 200
+        assert all.body_text()? == "id: 9\ndata: first\n\nid: 10\ndata: next\n\n$LAST_EVENT"
+        let suffix = app.call(http.TestReq.get("/updates").header("Last-Event-ID", "10"))
+        assert suffix.status == 200
+        assert suffix.body_text()? == LAST_EVENT
+        assert (suffix.header("Cache-Control") ?? "") == "no-cache"
+        let after = app.call(http.TestReq.get("/updates").header("Last-Event-ID", "9"))
+        assert after.body_text()? == "id: 10\ndata: next\n\n$LAST_EVENT"
+    }
+}
+
+test "newest cursor needs no bytes and unknown cursors request resynchronization" {
+    let app = Router.new()
+    app.route(.Get, "/updates", "updates")?
+    provide { Snapshot(0) } {
+        let empty = app.call(http.TestReq.get("/updates").header("Last-Event-ID", "a"))
+        assert empty.status == 200 && empty.body.is_empty()
+        assert app.call(http.TestReq.get("/updates").header("Last-Event-ID", "A")).status == 409
+        assert app.call(http.TestReq.get("/updates").header("Last-Event-ID", "010")).status == 409
+        assert app.call(http.TestReq.get("/updates").header("Last-Event-ID", "8")).status == 409
+    }
+}
+
+test "encoded replay cap excludes skipped records and never returns a partial body" {
+    let app = Router.new()
+    app.route(.Get, "/updates", "updates")?
+    provide { Snapshot(LAST_EVENT.len()) } {
+        let exact = app.call(http.TestReq.get("/updates").header("Last-Event-ID", "10"))
+        assert exact.status == 200 && exact.body_text()? == LAST_EVENT
+        let over = app.call(http.TestReq.get("/updates"))
+        assert over.status == 413 && over.body.is_empty()
+    }
+    provide { Snapshot(LAST_EVENT.len() - 1) } {
+        let short = app.call(http.TestReq.get("/updates").header("Last-Event-ID", "10"))
+        assert short.status == 413 && short.body.is_empty()
+    }
+}
+
+priv fn snapshot_status(batch: [http.SseEvent], cursor: Option<str>, cap: u64) -> u16 {
+    let response = replay_after(batch, cursor, cap) catch { http.Answered { answer } => return answer.status }
+    response.status
+}
+
+test "snapshot identity is validated even in the skipped prefix" {
+    let rows = samples()
+    rows.push(http.SseEvent { id: "10" })
+    assert snapshot_status(rows, .Some("a"), 0) == 500
+    let missing: Vec<http.SseEvent> = [http.SseEvent {}, http.SseEvent { id: "ok" }]
+    assert snapshot_status(missing, .Some("ok"), 0) == 500
+    let invalid: Vec<http.SseEvent> = [http.SseEvent { id: "x\ny" }, http.SseEvent { id: "ok" }]
+    assert snapshot_status(invalid, .Some("ok"), 0) == 500
+    let empty: Vec<http.SseEvent> = []
+    assert snapshot_status(empty, .None, 0) == 200
+    assert snapshot_status(empty, .Some("a"), 0) == 409
+}
+
+test "replay charges UTF-8 bytes and every empty data line" {
+    let rows: Vec<http.SseEvent> = [http.SseEvent { event: "", id: "b", data: "é\n\n" }]
+    let wire = "id: b\ndata: é\ndata: \ndata: \n\n"
+    assert snapshot_status(rows, .None, wire.len()) == 200
+    assert snapshot_status(rows, .None, wire.len() - 1) == 413
+}
+
+test "optional JSON skips untyped bytes and decodes structured media" {
+    let app = Router.new()
+    app.route(.Post, "/sample", "sample")?
+    provide { Snapshot(0) } {
+        assert app.call(http.TestReq.post("/sample")).status == 204
+        assert app.call(http.TestReq.post("/sample").body_text("{")).status == 204
+        let req = http.TestReq.post("/sample").header("Content-Type", "application/problem+json")
+        let result = app.call(req.body_text(r#"{"count":7}"#))
+        assert result.status == 200
+        assert result.json<SampleCount>()?.count == 7
+    }
+}
+
+test "optional JSON preserves media syntax and schema rejections including an empty body" {
+    let app = Router.new()
+    app.route(.Post, "/sample", "sample")?
+    provide { Snapshot(0) } {
+        let wrong = http.TestReq.post("/sample").header("Content-Type", "text/plain")
+        assert app.call(wrong.body_text(r#"{"count":7}"#)).status == 415
+        assert app.call(http.TestReq.post("/sample").header("Content-Type", "")).status == 415
+        assert app.call(http.TestReq.post("/sample").body_json("")).status == 400
+        assert app.call(http.TestReq.post("/sample").body_json("{")).status == 400
+        assert app.call(http.TestReq.post("/sample").body_json(r#"{"count":"seven"}"#)).status == 422
+    }
+}
+
+test "optional JSON cannot bypass the route body limit" {
+    let app = Router.new()
+    app.limit = 2
+    app.route(.Post, "/sample", "sample")?
+    provide { Snapshot(0) } {
+        assert app.call(http.TestReq.post("/sample").body_text("ab")).status == 204
+        assert app.call(http.TestReq.post("/sample").body_text("abc")).status == 413
+        assert app.call(http.TestReq.post("/sample").body_json("abc")).status == 413
+    }
+}
