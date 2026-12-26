@@ -1,0 +1,267 @@
+namespace efferent
+
+pub struct Head {
+    pub status: u16,
+    pub headers: http.ClientHeaders,
+    pub url: str,
+    pub method: http.Method,
+    pub redirects: u8,
+}
+
+pub struct Response {
+    pub head: Head,
+    pub body: Vec<u8>,
+}
+
+pub fn Head.is_success(h: Head) -> bool {
+    h.status >= 200 && h.status < 300
+}
+
+/// Borrows the head so an error never consumes the response body.
+pub fn Head.error_for_status(h: Head) fails { Error } {
+    if h.status >= 400 && h.status < 600 { fail .Status(h.status) }
+}
+
+priv fn decode_utf16(bytes: [u8], little: bool) -> str fails { Error } {
+    if bytes.len() % 2 != 0 { fail .Decode }
+    let units: Vec<u16> = []
+    for i in 0..(bytes.len() / 2) {
+        let at = i * 2
+        units.push(if little { std.bytes.load_u16_le(bytes, at) } else { std.bytes.load_u16_be(bytes, at) })
+    }
+    std.utf16.utf16_to_utf8_strict(units) catch { std.Malformed { .. } => fail .Decode }
+}
+
+priv fn charset(headers: http.ClientHeaders) -> str {
+    let media = headers.get("Content-Type") ?? ""
+    let params = media.split(";")
+    for i in 1..params.len() {
+        let pair = params[i].split("=")
+        if pair.len() == 2 && std.text.eq_ignore_ascii_case(pair[0].trim(), "charset") {
+            let value = pair[1].trim()
+            if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+                return value[1..value.len() - 1].clone()
+            }
+            return value
+        }
+    }
+    "utf-8"
+}
+
+/// A byte order mark wins over the declared character set.
+pub fn Response.text(r: Response) -> str fails { Error } {
+    let bytes = r.body.view_of()
+    if std.bytes.starts_with(bytes, [255, 254]) { return decode_utf16(bytes[2..bytes.len()], true)? }
+    if std.bytes.starts_with(bytes, [254, 255]) { return decode_utf16(bytes[2..bytes.len()], false)? }
+    if std.bytes.starts_with(bytes, [239, 187, 191]) {
+        return std.text.from_utf8_slice(bytes[3..bytes.len()]) catch { std.Malformed { .. } => fail .Decode }
+    }
+    let label = charset(r.head.headers)
+    if std.text.eq_ignore_ascii_case(label, "utf-16le") { return decode_utf16(bytes, true)? }
+    if std.text.eq_ignore_ascii_case(label, "utf-16be") { return decode_utf16(bytes, false)? }
+    if std.text.eq_ignore_ascii_case(label, "iso-8859-1") || std.text.eq_ignore_ascii_case(label, "latin1") {
+        let out = ""
+        for b in bytes { std.text.push_scalar(mut out, b.to_u32()) }
+        return out
+    }
+    if !std.text.eq_ignore_ascii_case(label, "utf-8") && !std.text.eq_ignore_ascii_case(label, "utf8") {
+        fail .Decode
+    }
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail .Decode }
+}
+
+pub fn Response.json<T: std.Json>(r: Response) -> T fails { Error } {
+    let source = std.text.from_utf8(r.body) catch { std.Malformed { .. } => fail .Decode }
+    std.json.decode<T>(source) catch { err => fail .Decode }
+}
+
+priv fn lossy_utf16(bytes: [u8], little: bool) -> str {
+    let units: Vec<u16> = []
+    for i in 0..(bytes.len() / 2) {
+        let at = i * 2
+        units.push(if little { std.bytes.load_u16_le(bytes, at) } else { std.bytes.load_u16_be(bytes, at) })
+    }
+    if bytes.len() % 2 != 0 { units.push(0xfffd) }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+/// Decode display text with replacement. Unknown labels fall back to UTF-8.
+pub fn Response.text_lossy(r: Response) -> str {
+    let bytes = r.body.view_of()
+    if std.bytes.starts_with(bytes, [255, 254]) { return lossy_utf16(bytes[2..bytes.len()], true) }
+    if std.bytes.starts_with(bytes, [254, 255]) { return lossy_utf16(bytes[2..bytes.len()], false) }
+    if std.bytes.starts_with(bytes, [239, 187, 191]) {
+        return std.text.from_utf8_lossy(bytes[3..bytes.len()])
+    }
+    let label = std.text.ascii_lower_str(charset(r.head.headers).trim())
+    if label == "utf-16" || label == "utf-16le" { return lossy_utf16(bytes, true) }
+    if label == "utf-16be" { return lossy_utf16(bytes, false) }
+    for alias in ["windows-1252", "cp1252", "x-cp1252", "iso-8859-1", "iso8859-1", "iso88591",
+                  "iso_8859-1", "iso_8859-1:1987", "latin1", "l1", "ascii", "us-ascii", "ansi_x3.4-1968",
+                  "cp819", "csisolatin1", "ibm819", "iso-ir-100"] {
+        if label == alias { return std.text.from_windows_1252(bytes) }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn classify(err: http.ClientError) -> Error {
+    match err {
+        .Request { kind, .. } => match kind {
+            .Timeout(phase) => .Timeout(phase),
+            .Cancelled => .Cancelled,
+            .Connect { .. } | .Dns { .. } => .Connect,
+            .Tls { kind: cause, .. } => .Tls(cause),
+            .InvalidUrl { .. } | .Insecure => .Url,
+            .InvalidHeader { .. } => .Header,
+            .BadRedirect { .. } | .Downgrade { .. } | .TooManyRedirects { .. } => .Redirect,
+            .Transport { .. } | .BodyRead { .. } => .Transport,
+        },
+        .Response { status, kind, .. } => match kind {
+            .Status => .Status(status),
+            .BodyTooLarge { .. } => .TooLarge,
+            .Decode { .. } | .Malformed { .. } => .Decode,
+        },
+    }
+}
+
+priv fn follow(mut wire: http.ClientRequest, policy: Policy, status: u16, headers: http.ClientHeaders, hops: u8) -> bool fails { Error } {
+    if policy.redirects == 0 || !(status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+        return false
+    }
+    let locations = headers.get_all("Location")
+    if locations.is_empty() { return false }
+    if locations.len() != 1 || locations[0].is_empty() || hops >= policy.redirects { fail .Redirect }
+    let current = parse_url(wire.url)?
+    let next = current.resolve(locations[0]) catch { std.Malformed { .. } => fail .Redirect }
+    let target = canonical(next) catch { err => fail .Redirect }
+    if status == 303 || (status == 301 || status == 302) && wire.method == .Post {
+        if wire.method != .Head { wire.method = .Get }
+        wire.body = .Empty
+        for field in ["Content-Type", "Content-Encoding", "Content-Language", "Content-Location", "Digest", "Expect"] {
+            wire.headers.remove(field)
+        }
+    }
+    if current.origin() != next.origin() {
+        if !policy.cross_origin || !(wire.method == .Get || wire.method == .Head) || !wire.body.is_empty() {
+            fail .Redirect
+        }
+        // Custom fields can carry secrets too. Never reapply client defaults.
+        wire.headers = http.ClientHeaders.new()
+    }
+    wire.url = move target
+    true
+}
+
+priv fn remaining(started: u64, total: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    if total == 0 { return 0 }
+    let elapsed = std.u64.saturating_sub(std.sys.Clock.now(), started) / 1_000_000
+    if elapsed >= total { fail .Timeout(.Total) }
+    total - elapsed
+}
+
+priv fn transfer(
+    mut wire: http.ClientRequest, policy: Policy, hops: u8, started: u64, total: u64,
+    stopped: () -> bool, consume: (Head, [u8]) -> bool,
+) -> Option<Head> needs { http.Client, std.sys.Clock } fails { Error } {
+    let opened = http.Client.open(wire) catch { err => fail classify(err) }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if stopped() { fail .Cancelled }
+    let _ = remaining(started, total)?
+    if follow(mut wire, policy, status, headers, hops)? { return .None }
+    let head = Head { status, headers, url: wire.url.clone(), method: wire.method, redirects: hops }
+    let seen: u64 = 0
+    loop {
+        if stopped() { fail .Cancelled }
+        let left = policy.max_response_bytes - seen
+        let ask = if left < 16_384 { left + 1 } else { 16_384 }
+        let chunk = http.Client.read_body(mut body, ask) catch { err => fail classify(err) }
+        if stopped() { fail .Cancelled }
+        let _ = remaining(started, total)?
+        if chunk.data.len() > left { fail .TooLarge }
+        if !chunk.data.is_empty() {
+            seen += chunk.data.len()
+            if !consume(head, chunk.data) { fail .Cancelled }
+            if stopped() { fail .Cancelled }
+            let _ = remaining(started, total)?
+        } else if !chunk.done {
+            fail .Transport
+        }
+        if chunk.done { break }
+    }
+    .Some(move head)
+}
+
+/// Deliver final-response chunks in order. Returning false closes the body.
+pub fn Request.stream(move r: Request, consume: (Head, [u8]) -> bool) -> Head
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    stream_checked(move r, { => false }, consume)?
+}
+
+priv fn stream_checked(move r: Request, stopped: () -> bool, consume: (Head, [u8]) -> bool) -> Head
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    let Request { wire, policy } = move r
+    let started = std.sys.Clock.now()
+    let total = wire.timeout.total_ms
+    let hops: u8 = 0
+    loop {
+        if stopped() { fail .Cancelled }
+        let budget = remaining(started, total)?
+        wire.timeout.total_ms = budget
+        let options = policy.retry
+        if !wire.method.is_idempotent() { options.attempts = 1 }
+        if budget > 0 {
+            let requested = options.deadline_ms ?? budget
+            options.deadline_ms = .Some(std.num.min(budget, requested))
+        }
+        let retry = http.RetryConfig.backoff(options)
+        let result = provide { http.Client.Retry(move retry) } {
+            transfer(mut wire, policy, hops, started, total, stopped, consume)?
+        }
+        if result is .Some(head) { return head }
+        hops += 1
+    }
+}
+
+/// Borrow one cancellation source per scoped send. The caller owns the task handle.
+pub fn Request.stream_until(move r: Request, stop: std.tasks.CancelSource, consume: (Head, [u8]) -> bool) -> Head
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    stream_checked(move r, { => stop.is_cancelled() }, consume)?
+}
+
+pub fn Request.send_until(move r: Request, stop: std.tasks.CancelSource) -> Response
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    let body: Vec<u8> = []
+    let head = r.stream_until(stop) { _head, bytes =>
+        body.push_bytes(bytes)
+        true
+    }?
+    Response { head, body }
+}
+
+/// Buffer a bounded response. Status conversion is always explicit.
+pub fn Request.send(move r: Request) -> Response needs { http.Client, std.sys.Clock } fails { Error } {
+    let body: Vec<u8> = []
+    let head = r.stream { _head, bytes =>
+        body.push_bytes(bytes)
+        true
+    }?
+    Response { head, body }
+}
+
+/// One isolated live pool. Provide http.Client.Live around multiple sends to share it.
+pub fn Request.send_live(move r: Request) -> Response
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { Error } {
+    provide { http.Client.Live } { r.send()? }
+}
+
+/// Keep the input order and an independent result for every request.
+pub fn send_all(requests: [Request], concurrency: u64) -> Vec<Result<Response, Error>>
+    needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let width = std.num.max<u64>(1, concurrency)
+    std.tasks.for_n_bounded(requests.len(), width) { i =>
+        let request = requests[i].clone()
+        try request.send()
+    }
+}

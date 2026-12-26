@@ -1,0 +1,77 @@
+namespace efferent
+
+/// Only the selected in-process responder can receive this plain HTTP request.
+pub struct Loopback {
+    priv request: Request,
+}
+
+pub struct LocalReply {
+    pub status: u16,
+    pub headers: http.ClientHeaders = http.ClientHeaders.new(),
+    pub body: Vec<u8> = [],
+}
+
+priv fn local_url(text: str) -> str fails { Error } {
+    let raw = std.url.parse_view(text) catch { std.Malformed { .. } => fail .Url }
+    if raw.scheme != "http" || !(raw.host == "127.0.0.1" || raw.host == "[::1]") { fail .Url }
+    let authority = "http://${raw.host}"
+    if raw.port is .Some(number) {
+        if number == 0 { fail .Url }
+        authority.push(":$number")
+    }
+    if !text.starts_with(authority) { fail .Url }
+    if text.len() > authority.len() {
+        let sep = text.byte(authority.len())
+        if sep != '/' && sep != '?' && sep != '#' { fail .Url }
+    }
+    let parsed = parse_url(text)?
+    if parsed.host != raw.host || !parsed.userinfo.is_empty() { fail .Url }
+    let destination = parsed.origin()
+    destination.push(parsed.path)
+    if parsed.query is .Some(query) { destination.push("?$query") }
+    destination
+}
+
+/// No DNS, client defaults, redirects or retries. Never yields a live Request.
+pub fn Client.loopback(c: Client, method: http.Method, url: str) -> Loopback fails { Error } {
+    let wire = http.ClientRequest {
+        method,
+        url: local_url(url)?,
+        timeout: c.policy.timeout,
+        max_response_bytes: c.policy.max_response_bytes,
+    }
+    Loopback { request: Request { policy: c.policy.clone(), wire } }
+}
+
+pub fn Loopback.with_json<T: std.Json>(move local: Loopback, value: T) -> Loopback fails { Error } {
+    let Loopback { request } = move local
+    Loopback { request: request.with_json(value)? }
+}
+
+pub fn Loopback.with_query(move local: Loopback, name: str, value: str) -> Loopback {
+    let Loopback { request } = move local
+    Loopback { request: request.with_query(name, value) }
+}
+
+pub fn Loopback.send(move local: Loopback, respond: http.ClientRequest -> Result<LocalReply, Error> from {}) -> Response fails { Error } {
+    let Loopback { request } = move local
+    let Request { wire, .. } = move request
+    let reply = match respond(wire) {
+        .Ok(value) => move value,
+        .Err(err) => fail err,
+    }
+    if reply.status < 100 || reply.status > 599 { fail .Transport }
+    if reply.body.len() > wire.max_response_bytes { fail .TooLarge }
+    let LocalReply { status, headers, body } = move reply
+    let head = Head { status, headers, url: wire.url.clone(), method: wire.method, redirects: 0 }
+    Response { head, body }
+}
+
+/// Feed one complete HTTP/1.1 request to a local byte consumer, one write at a time.
+pub fn Loopback.write_h1(
+    move local: Loopback, move upload: Upload, next: u64 -> Result<Chunk, Error>,
+    write: [u8] -> Result<(), Error>,
+) fails { Error } {
+    let Loopback { request } = move local
+    write_request_chunks(move request, move upload, next, write)?
+}
