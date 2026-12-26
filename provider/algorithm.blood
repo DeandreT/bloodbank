@@ -1,0 +1,108 @@
+namespace crossmatch.provider
+
+/// Experimental, unaudited EVP bindings. Do not use in production.
+/// Obtain a selector with `Sha224.algorithm()` or `Algorithm.parse("SHA-224")`.
+/// Opening the digest checks provider availability and can fail with `Error.Unavailable`.
+@derive(Copy, Eq)
+pub enum Algorithm { Sha224, Sha512T224, Sha512T256 }
+
+@derive(Copy)
+pub struct Unsupported {}
+
+@derive(Copy)
+pub struct OutputSize { pub expected: u64, pub actual: u64 }
+
+pub fn Sha224.algorithm() -> Algorithm { .Sha224 }
+pub fn Sha512T224.algorithm() -> Algorithm { .Sha512T224 }
+pub fn Sha512T256.algorithm() -> Algorithm { .Sha512T256 }
+
+pub fn Algorithm.name(a: Algorithm) -> str {
+    match a {
+        .Sha224 => "SHA-224"
+        .Sha512T224 => "SHA-512/224"
+        .Sha512T256 => "SHA-512/256"
+    }
+}
+
+/// Dotted decimal ASN.1 object identifier.
+pub fn Algorithm.oid(a: Algorithm) -> str {
+    match a {
+        .Sha224 => "2.16.840.1.101.3.4.2.4"
+        .Sha512T224 => "2.16.840.1.101.3.4.2.5"
+        .Sha512T256 => "2.16.840.1.101.3.4.2.6"
+    }
+}
+
+/// Accept exactly a canonical algorithm name or dotted decimal OID.
+pub fn Algorithm.parse(id: str) -> Algorithm fails { Unsupported } {
+    for a in [Algorithm.Sha224, Algorithm.Sha512T224, Algorithm.Sha512T256] {
+        if id == a.name() || id == a.oid() { return a }
+    }
+    fail Unsupported {}
+}
+
+/// Input block width in bytes.
+pub fn Algorithm.block_size(a: Algorithm) -> u64 {
+    if a is .Sha224 { 64 } else { 128 }
+}
+
+/// Exact caller buffer width in bytes.
+pub fn Algorithm.output_size(a: Algorithm) -> u64 {
+    match a {
+        .Sha224 => Sha224.output_size()
+        .Sha512T224 => Sha512T224.output_size()
+        .Sha512T256 => Sha512T256.output_size()
+    }
+}
+
+pub fn Algorithm.output_bits(a: Algorithm) -> u64 { a.output_size() * 8 }
+
+/// Check length before acquiring a context; publish bytes only after success.
+pub fn Algorithm.digest_into(a: Algorithm, data: [u8], mut out: [u8]) needs { OpenSsl } fails { OutputSize, Error } {
+    let expected = a.output_size()
+    if out.len != expected { fail OutputSize { expected, actual: out.len } }
+    let _ = match a {
+        .Sha224 => std.slice.copy_bytes(mut out, Sha224.digest(data)?)
+        .Sha512T224 => std.slice.copy_bytes(mut out, Sha512T224.digest(data)?)
+        .Sha512T256 => std.slice.copy_bytes(mut out, Sha512T256.digest(data)?)
+    }
+}
+
+pub fn Sha224.digest_into(data: [u8], mut out: [u8; 28]) needs { OpenSsl } fails { Error } {
+    let _ = std.slice.copy_bytes(mut out, Sha224.digest(data)?)
+}
+
+pub fn Sha224.finalize_into(move h: Sha224, mut out: [u8; 28]) needs { OpenSsl } fails { Error } {
+    let result = Sha224.finalize(move h)?
+    let _ = std.slice.copy_bytes(mut out, result)
+}
+
+pub fn Sha224.finalize_into_reset(mut h: Sha224, mut out: [u8; 28]) needs { OpenSsl } fails { Error } {
+    let _ = std.slice.copy_bytes(mut out, h.finalize_reset()?)
+}
+
+pub fn Sha512T224.digest_into(data: [u8], mut out: [u8; 28]) needs { OpenSsl } fails { Error } {
+    let _ = std.slice.copy_bytes(mut out, Sha512T224.digest(data)?)
+}
+
+pub fn Sha512T224.finalize_into(move h: Sha512T224, mut out: [u8; 28]) needs { OpenSsl } fails { Error } {
+    let result = Sha512T224.finalize(move h)?
+    let _ = std.slice.copy_bytes(mut out, result)
+}
+
+pub fn Sha512T224.finalize_into_reset(mut h: Sha512T224, mut out: [u8; 28]) needs { OpenSsl } fails { Error } {
+    let _ = std.slice.copy_bytes(mut out, h.finalize_reset()?)
+}
+
+pub fn Sha512T256.digest_into(data: [u8], mut out: [u8; 32]) needs { OpenSsl } fails { Error } {
+    let _ = std.slice.copy_bytes(mut out, Sha512T256.digest(data)?)
+}
+
+pub fn Sha512T256.finalize_into(move h: Sha512T256, mut out: [u8; 32]) needs { OpenSsl } fails { Error } {
+    let result = Sha512T256.finalize(move h)?
+    let _ = std.slice.copy_bytes(mut out, result)
+}
+
+pub fn Sha512T256.finalize_into_reset(mut h: Sha512T256, mut out: [u8; 32]) needs { OpenSsl } fails { Error } {
+    let _ = std.slice.copy_bytes(mut out, h.finalize_reset()?)
+}
