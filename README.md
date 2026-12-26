@@ -97,7 +97,9 @@ The first poll starts the work. `buffered_jobs` owns a finite vector and polls o
 
 ## Wake individual jobs
 
-Use `WakeQueue` for sparse completions. One driver owns the jobs and polls at most one ready job per `poll()` call. Admission installs a registration and queues the initial check. Give the producer a `Registration.share()` before checking its readiness, then recheck its state. Publish data before calling `wake()`. A wake that precedes the first check coalesces with admission. A wake during the check schedules another turn if the job remains pending.
+Use `WakeQueue` for sparse completions. One driver owns the jobs and polls at most one ready job per `poll()` call. Admission installs a registration and queues the initial check. Register the producer before checking readiness, then recheck its state. Publish data before calling `wake()`. A wake that precedes the first check coalesces with admission. A wake during the check schedules another turn if the job remains pending.
+
+For a scoped worker, bind `let producer = r.sender()` before `fork { producer.wake() }`. This `WakeRef` borrows the synchronized state and supports `wake()` and `abort()`. Join the worker before closing `r`. The driver keeps the queue and the linear registration. Use `r.share()` when a separate owner needs an independent lifetime; each share is itself linear.
 
 ```blood
 namespace orchard

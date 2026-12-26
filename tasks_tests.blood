@@ -23,8 +23,9 @@ impl Runnable<u64> for Mailbox {
 
 priv fn wake_later(r: Registration, mut q: WakeQueue<Mailbox, u64>)
     -> Turn<u64> needs { std.tasks.Tasks } fails { Error } {
+    let producer = r.sender()
     scope {
-        let sender = fork { r.wake() }
+        let sender = fork { producer.wake() }
         let result = try q.wait(100_000_000)
         let sent = std.tasks.Task.join_ok(move sender)
         if !sent { fail .Closed }

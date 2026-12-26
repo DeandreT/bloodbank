@@ -66,13 +66,25 @@ pub fn Registration.share(r: Registration) -> Registration {
     registration_for(r.hub, r.index, r.generation)
 }
 
+/// Borrow only the synchronized state and slot identity for a scoped worker.
+@derive(Copy)
+pub struct WakeRef {
+    priv hub: view std.sync.Shared<std.sync.Mutex<Dispatch>>,
+    priv index: u64,
+    priv generation: u64,
+}
+
+pub fn Registration.sender(r: Registration) -> WakeRef from { r } {
+    WakeRef { hub: r.hub, index: r.index, generation: r.generation }
+}
+
 priv fn enqueue(mut state: Dispatch, index: u64) {
     let was_empty = state.ready.is_empty()
     state.ready.push_back(index)
     if was_empty { let _ = state.bell.try_send(true) }
 }
 
-priv fn notify(r: Registration, cancel: bool) -> bool {
+priv fn notify(r: WakeRef, cancel: bool) -> bool {
     let index = r.index
     let generation = r.generation
     std.sync.Shared.with_mutex(r.hub, |mut d: Dispatch| -> bool {
@@ -88,10 +100,14 @@ priv fn notify(r: Registration, cancel: bool) -> bool {
 }
 
 /// False for a duplicate, cancelled, retired or closed registration.
-pub fn Registration.wake(r: Registration) -> bool { notify(r, false) }
+pub fn WakeRef.wake(r: WakeRef) -> bool { notify(r, false) }
 
 /// A cancellation accepted before retirement wins over a simultaneous result.
-pub fn Registration.abort(r: Registration) -> bool { notify(r, true) }
+pub fn WakeRef.abort(r: WakeRef) -> bool { notify(r, true) }
+
+pub fn Registration.wake(r: Registration) -> bool { r.sender().wake() }
+
+pub fn Registration.abort(r: Registration) -> bool { r.sender().abort() }
 
 /// Queue state stays with the driver. Only scheduling metadata crosses threads.
 pub linear struct WakeQueue<J, T> {
