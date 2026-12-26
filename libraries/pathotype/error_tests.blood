@@ -84,6 +84,7 @@ test "unit variants have no implicit causes" {
 test "named and positional fields can mix and repeat" {
     let short: DecodeFault = .Short(19, "α")
     assert display(short) == "α: need 19 bytes at α"
+    assert Error.report(short).current.tag == "DecodeFault.Short"
     let version: DecodeFault = .Version { expected: 3, actual: 2 }
     assert display(version) == "expected 3, got 2"
     assert Error.report(version).current.tag == "DecodeFault.Version"
@@ -518,4 +519,238 @@ test "a single source type can be borrowed directly from a struct" {
     let .Some(updated) = WorkerInspection.source(e) else { fail NotFound {} }
     assert updated.id == 8
     assert snapshot.chain(": ") == "dispatch, shift 3: unavailable"
+}
+
+@derive(pathotype.Error, pathotype.TraceView)
+priv enum TraceLeaf {
+    @pathotype.Error(message: "offline")
+    Stored { trace: Backtrace },
+    @pathotype.Error(message: "offline")
+    Bare,
+}
+
+@derive(pathotype.TraceView)
+priv enum TraceOrigin {
+    Stored { trace: Backtrace },
+    Nested { source: Option<TraceLeaf> },
+}
+
+@derive(pathotype.Error)
+@pathotype.Error(computed)
+priv struct CountedFault {
+    priv origin: TraceOrigin,
+    priv formats: std.sync.Atomic<u64>,
+}
+
+priv fn CountedFault.format_count(x: CountedFault) -> u64 {
+    x.formats.load(.Relaxed)
+}
+
+impl pathotype.TraceView for CountedFault {
+    fn trace_view(x: Self) -> Option<view Backtrace> {
+        TraceView.trace_view(x.origin)
+    }
+}
+
+impl pathotype.Message for CountedFault {
+    fn message(x: Self) -> str {
+        let _ = x.formats.fetch_add(1u64, .Relaxed)
+        "retry"
+    }
+}
+
+@derive(pathotype.Error, pathotype.TraceView, pathotype.Convert)
+@pathotype.Error(transparent, convert)
+priv struct TraceRelay {
+    priv inner: CountedFault,
+}
+
+@derive(pathotype.Error, pathotype.TraceView, pathotype.Convert)
+@pathotype.Error(message: "blocked", convert, forward_trace)
+priv struct Blocked {
+    priv source: TraceRelay,
+    priv trace: Backtrace,
+}
+
+test "transparent conversion forwards stored sites without formatting or capturing" {
+    provide { std.sys.Clock.Test, CountingTrace } {
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1 })
+        let cause = CountedFault {
+            origin: .Stored { trace: Backtrace { sites: ["leaf"] } },
+            formats: std.sync.Atomic.new<u64>(0u64),
+        }
+        let relay = TraceRelay.from_source(move cause)
+        let .Some(found) = TraceView.trace_view(relay) else { fail NotFound {} }
+        assert found.sites.len() == 1
+        assert found.sites[0] == "leaf"
+        let outer = Blocked.from_source(move relay)
+        assert outer.trace.sites.len() == 1
+        assert outer.trace.sites[0] == "leaf"
+        assert outer.source.inner.format_count() == 0
+        assert std.sys.Clock.Test.reading() == 0
+        let report = Error.report(outer)
+        assert report.chain(": ") == "blocked: retry"
+        assert outer.source.inner.format_count() == 1
+        outer.trace.sites[0] = "outer"
+        let .Some(nearest) = TraceView.trace_view(outer) else { fail NotFound {} }
+        assert nearest.sites[0] == "outer"
+        let .Some(inner) = TraceView.trace_view(outer.source) else { fail NotFound {} }
+        assert inner.sites[0] == "leaf"
+        assert std.sys.Clock.Test.reading() == 0
+    }
+}
+
+test "a missing trace captures once without rendering a tagged input" {
+    provide { std.sys.Clock.Test, CountingTrace } {
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1 })
+        let bare: TraceLeaf = .Bare
+        assert TraceView.trace_view(bare).is_none()
+        let cause = CountedFault {
+            origin: .Nested { source: .None },
+            formats: std.sync.Atomic.new<u64>(0u64),
+        }
+        let relay = TraceRelay.from_source(move cause)
+        assert TraceView.trace_view(relay).is_none()
+        let outer = Blocked.from_cause(.Source { cause: relay })
+        assert outer.source.inner.format_count() == 0
+        assert outer.trace.sites[0] == "capture 0"
+        assert std.sys.Clock.Test.reading() == 1
+        assert Error.report(outer).chain(": ") == "blocked: retry"
+        assert outer.source.inner.format_count() == 1
+        assert std.sys.Clock.Test.reading() == 1
+    }
+}
+
+test "a present optional cause lends even an empty recorded trace" {
+    let leaf: TraceLeaf = .Stored { trace: Backtrace { sites: [] } }
+    let e = CountedFault {
+        origin: .Nested { source: .Some(leaf) },
+        formats: std.sync.Atomic.new<u64>(0u64),
+    }
+    let .Some(trace) = TraceView.trace_view(e) else { fail NotFound {} }
+    assert trace.sites.is_empty()
+    assert e.format_count() == 0
+}
+
+@derive(Copy)
+priv struct ItemId { priv number: u64 }
+
+impl Show for ItemId {
+    fn show(x: Self, mut s: str) { s.push(std.text.show(x.number)) }
+}
+
+@derive(Copy)
+priv struct Rejected<T: Show + Discard, E: pathotype.Error + Discard> {
+    priv item: T,
+    priv source: E,
+}
+
+impl<T: Show, E: pathotype.Error> pathotype.Error for Rejected<T, E> {
+    fn report(x: Self) -> Report {
+        Report.with_item("Rejected", "item ", x.item, x.source)
+    }
+}
+
+test "a display-only item and error-only cause retain independent bounds" {
+    let fault = Rejected<ItemId, WorkerFault> {
+        item: ItemId { number: 7 },
+        source: WorkerFault { id: 9, station: "desk" },
+    }
+    let r = Error.report(fault)
+    assert r.current.tag == "Rejected"
+    assert r.current.message == "item 7"
+    assert r.chain(": ") == "item 7: unavailable"
+    assert r.root().tag == "WorkerFault"
+    assert fault.source.id == 9
+    assert fault.item.number == 7
+}
+
+@derive(pathotype.Error)
+@pathotype.Error(message: "scanner offline")
+pub struct ScannerFault {
+    pub trace: pathotype.Backtrace,
+    pub acknowledgements: std.sync.Atomic<u64>,
+}
+
+priv fn ScannerFault.acknowledge(x: ScannerFault) -> u64 {
+    x.acknowledgements.fetch_add(1u64, .Relaxed)
+}
+
+priv fn ScannerFault.acknowledgement_count(x: ScannerFault) -> u64 {
+    x.acknowledgements.load(.Relaxed)
+}
+
+@deriver(pathotype.derive_source, attr_owner: pathotype.Error, uses: [std.Option])
+pub trait ScannerInspection {
+    fn source(x: Self) -> Option<view ScannerFault> from { x }
+}
+
+@derive(pathotype.Error, ScannerInspection)
+@pathotype.Error(computed)
+pub struct Hold {
+    pub parcel: u64,
+    pub source: Option<ScannerFault>,
+    pub formats: std.sync.Atomic<u64>,
+}
+
+impl pathotype.Message for Hold {
+    fn message(x: Self) -> str {
+        let _ = x.formats.fetch_add(1u64, .Relaxed)
+        "parcel ${x.parcel} on hold"
+    }
+}
+
+@derive(pathotype.Error, pathotype.Convert, ScannerInspection)
+@pathotype.Error(transparent, convert)
+pub struct DispatchFault {
+    pub hold: Hold,
+}
+
+/// A scanner outage and a missing destination both prevent dispatch.
+priv fn dispatch(parcel: u64, addressed: bool, online: bool) -> u64 fails { Hold } {
+    if addressed && online { return parcel }
+    let source: Option<ScannerFault> = if online {
+        .None
+    } else {
+        .Some(ScannerFault {
+            trace: pathotype.Backtrace { sites: ["leaf", "dock"] },
+            acknowledgements: std.sync.Atomic.new<u64>(0u64),
+        })
+    }
+    fail Hold { parcel, source, formats: std.sync.Atomic.new<u64>(0u64) }
+}
+
+test "a scanner acknowledgement survives transparent dispatch without rendering" {
+    let result: Result<u64, Hold> = try dispatch(73, true, false)
+    let .Err(hold) = result else { fail NotFound {} }
+    assert hold.formats.load(.Relaxed) == 0
+    let .Some(scanner) = ScannerInspection.source(hold) else { fail NotFound {} }
+    let recorded: view pathotype.Backtrace = scanner.trace
+    assert recorded.sites == ["leaf", "dock"]
+    let previous = scanner.acknowledge()
+    assert previous == 0
+    assert hold.formats.load(.Relaxed) == 0
+    let fault = DispatchFault.from_source(move hold)
+    assert fault.hold.formats.load(.Relaxed) == 0
+    let .Some(found) = ScannerInspection.source(fault) else { fail NotFound {} }
+    let forwarded: view pathotype.Backtrace = found.trace
+    assert forwarded.sites == ["leaf", "dock"]
+    assert found.acknowledgement_count() == 1
+    assert fault.hold.formats.load(.Relaxed) == 0
+    assert pathotype.display(fault) == "parcel 73 on hold"
+    assert fault.hold.formats.load(.Relaxed) == 1
+}
+
+test "a missing destination has no scanner trace before or after conversion" {
+    assert dispatch(74, true, true)? == 74
+    let result: Result<u64, Hold> = try dispatch(74, false, true)
+    let .Err(hold) = result else { fail NotFound {} }
+    assert ScannerInspection.source(hold).is_none()
+    assert hold.formats.load(.Relaxed) == 0
+    let fault = DispatchFault.from_source(move hold)
+    assert fault.hold.formats.load(.Relaxed) == 0
+    assert ScannerInspection.source(fault).is_none()
+    assert fault.hold.formats.load(.Relaxed) == 0
+    assert pathotype.display(fault) == "parcel 74 on hold"
+    assert fault.hold.formats.load(.Relaxed) == 1
 }

@@ -179,3 +179,12 @@ test "computed formatting cannot hide another requested message or transparency"
     assert invalid_shape([flag("transparent"), flag("computed")], [string_field("x", [])]).contains("computed cannot be combined")
     assert invalid_shape([], [string_field("x", [flag("computed")])]).starts_with("x: put computed")
 }
+
+test "trace forwarding requires a converting boundary and a trace slot" {
+    let missing = invalid_shape([flag("convert"), flag("forward_trace")], [string_field("source", [])])
+    assert missing.contains("forward_trace requires a trace field")
+    let misplaced = string_field("source", [flag("forward_trace")])
+    assert invalid_shape([], [misplaced]).contains("put forward_trace on the struct or variant")
+    let slot = string_field("slot", [flag("trace")])
+    assert invalid_shape([flag("forward_trace")], [slot]).contains("requires conversion")
+}

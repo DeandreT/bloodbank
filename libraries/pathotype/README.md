@@ -298,6 +298,42 @@ test "capture at the boundary" {
 outer frame has none. Each frame retains its own trace. Rendering never
 invokes the capture service.
 
+### Borrowing a trace
+
+Derive `pathotype.TraceView` alongside `pathotype.Error` to inspect a trace
+without building a report. A local `Backtrace` wins, even with empty sites.
+Otherwise the lookup follows the source, including transparent wrappers,
+and stops at an absent optional source or a leaf. Each source reached this
+way needs `TraceView`. Keep the error alive while using the borrowed trace.
+
+```blood
+@derive(pathotype.Error, pathotype.TraceView)
+@pathotype.Error(message: "offline")
+pub struct Offline {
+    pub trace: pathotype.Backtrace,
+}
+
+@derive(pathotype.Error, pathotype.TraceView, pathotype.Convert)
+@pathotype.Error(message: "queue stopped", convert, forward_trace)
+pub struct Stopped {
+    pub source: Offline,
+    pub trace: pathotype.Backtrace,
+}
+
+test "read the stored site" {
+    let fault = Offline { trace: pathotype.Backtrace { sites: ["relay"] } }
+    let .Some(trace) = pathotype.TraceView.trace_view(fault) else { fail NotFound {} }
+    assert trace.sites[0] == "relay"
+}
+```
+
+`forward_trace` belongs on a converting struct or variant with a required
+trace. The constructor needs `Trace`, copies the nearest source sites before
+moving the cause, and captures once on a miss. The cause must implement
+`TraceView`. Custom named constructor markers must also list
+`pathotype.forward_or_capture` in `uses` for these cases. Unmarked conversions
+keep their report-based lookup. Keep chains finite and bounded in depth.
+
 ## Generic fields
 
 Blood 0.0.23 adds an `Error` bound to the type parameters of a generic
@@ -319,6 +355,27 @@ impl<T: Show> pathotype.Error for OutOfRange<T> {
 
 This accepts `OutOfRange<str>` and `OutOfRange<u64>`. A concrete struct
 can use `@derive(pathotype.Error)` directly with these display fields.
+
+For an item and a cause, call `Report.with_item` from an explicit `Error`
+implementation. The prefix is literal text. The adapter displays the item
+and adds one outer frame to the cause's report.
+
+```blood
+@derive(Copy)
+pub struct Rejected<T: Show + Discard, E: pathotype.Error + Discard> {
+    pub item: T,
+    pub source: E,
+}
+
+impl<T: Show, E: pathotype.Error> pathotype.Error for Rejected<T, E> {
+    fn report(x: Self) -> pathotype.Report {
+        pathotype.Report.with_item("Rejected", "item ", x.item, x.source)
+    }
+}
+```
+
+Only the item needs `Show`. Only the cause needs `Error`. The outer tag
+comes from the caller. This adapter does not change generic derive bounds.
 
 ## Scope
 
