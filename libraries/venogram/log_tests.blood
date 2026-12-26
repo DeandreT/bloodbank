@@ -1,0 +1,433 @@
+namespace venogram;
+
+priv struct Observed {
+    priv rows: Vec<Record> = [],
+    priv live: u64 = 0,
+    priv ends: u64 = 0,
+}
+
+priv struct Probe {
+    priv data: std.sync.Shared<std.sync.Mutex<Observed>>,
+}
+
+priv fn Probe.new() -> Probe {
+    Probe { data: std.sync.Shared.new_mutex<Observed>(Observed {}) }
+}
+
+priv fn Probe.close(move probe: Probe) {
+    let Probe { data } = move probe
+    std.sync.Shared.release_mutex<Observed>(move data)
+}
+
+priv fn Probe.snapshot(probe: Probe) -> Observed {
+    std.sync.Shared.with_mutex<Observed, Observed>(probe.data) { state => state.clone() }
+}
+
+priv fn copy_attribute(f: std.log.Field) -> Field {
+    match f {
+        .Str(k, s) => Field { key: k.to_owned(), value: .Text(s.to_owned()) },
+        .Int(k, n) => Field { key: k.to_owned(), value: .Signed(n) },
+        .Uint(k, n) => Field { key: k.to_owned(), value: .Unsigned(n) },
+        .Bool(k, b) => Field { key: k.to_owned(), value: .Bool(b) },
+        .Float(k, x) => Field { key: k.to_owned(), value: .Float(x) },
+    }
+}
+
+priv fn observe_delivery(probe: Probe, action: Action, meta: Metadata,
+    parent: Option<std.log.SpanContext>, fields: [std.log.Field]) {
+    std.sync.Shared.with_mutex<Observed, ()>(probe.data) { state =>
+        let values: Vec<Field> = []
+        for i in 0..fields.len() { values.push(copy_attribute(fields[i])) }
+        if parent is .Some(ctx) {
+            values.push(field("downstream.parent", .Unsigned(ctx.span_id.as_u64())))
+        }
+        values.push(field("downstream.depth", .Unsigned(state.live)))
+        if action == .Open { state.live += 1 }
+        state.rows.push(Record {
+            action, metadata: meta.clone(), id: .None, parent: .None, fields: move values,
+        })
+    }
+}
+
+priv layer Capture(probe: Probe, verbose: Switch): std.Log {
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        level == .Warn || level == .Error || (target == "press" && verbose.is_enabled())
+    }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        observe_delivery(probe, .Event, site(level, target, msg), ctx, fields)
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>,
+        name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        if name == "reject" { return .None }
+        let trace = std.log.TraceId.from_u64s(0, 1)?
+        let id = std.log.SpanId.from_u64(probe.snapshot().live + 1)?
+        let ctx = std.log.SpanContext { trace_id: trace, span_id: id, flags: 1 }
+        let parent_id: Option<std.log.SpanId> = match parent {
+            .Some(p) => .Some(p.span_id),
+            .None => .None,
+        }
+        observe_delivery(probe, .Open, site(level, target, name), parent, fields)
+        .Some(std.log.SpanOpen.new(ctx, parent_id, 0))
+    }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+        std.sync.Shared.with_mutex<Observed, ()>(probe.data) { state =>
+            state.live -= 1
+            state.ends += 1
+        }
+    }
+}
+
+priv fn next_sheet(mut step: u64) -> Option<u64> needs { Context, Subscriber } {
+    step += 1
+    event(site(.Debug, "press", "sheet"), [field("index", .Unsigned(step))])
+    if step == 2 { .Some(step) } else { .None }
+}
+
+test "log delivery restores scheduler context across updates and cancellation" {
+    let probe = Probe.new()
+    defer probe.close()
+    let verbose = Switch.new(true)
+    defer verbose.close()
+    let adapter = LogAdapter.new(2)
+    defer adapter.close()
+    provide { Context.Local, Capture(probe, verbose), Subscriber.Log(adapter) } {
+        let a = instrument(span(site(.Info, "press", "left"), [field("ink", .Unsigned(8))]), 0u64)
+        let b = instrument(span(site(.Info, "press", "right"), []), 0u64)
+        let first = a.poll { step => next_sheet(mut step) }
+        let second = b.poll { step => next_sheet(mut step) }
+        assert first.is_none() && second.is_none()
+        assert Context.current().is_none()
+        assert probe.snapshot().live == 0
+        assert adapter.counts().live == 2
+        event(site(.Warn, "scheduler", "idle"), [])
+        verbose.set(false)
+        event_lazy(site(.Debug, "press", "hidden"), .Current) {
+            assert false
+            []
+        }
+        let changed = try a.record("ink", .Unsigned(15))
+        assert changed.is_ok()
+        verbose.set(true)
+        let resumed = a.poll { step => next_sheet(mut step) }
+        assert resumed == .Some(2)
+        let done = a.close()
+        let cancelled = b.close()
+        assert done == 2 && cancelled == 1
+    }
+    let seen = probe.snapshot()
+    assert seen.live == 0 && seen.ends == 3
+    assert seen.rows.len() == 7
+    assert seen.rows[0].metadata.name == "left"
+    assert seen.rows[0].find("ink") is .Some(.Unsigned(8))
+    assert seen.rows[1].find("downstream.parent") is .Some(.Unsigned(1))
+    assert seen.rows[2].metadata.name == "right"
+    assert seen.rows[3].find("downstream.parent") is .Some(.Unsigned(1))
+    assert seen.rows[4].metadata.name == "idle"
+    assert seen.rows[4].find("downstream.parent").is_none()
+    assert seen.rows[4].find("downstream.depth") is .Some(.Unsigned(0))
+    assert seen.rows[5].metadata.name == "left"
+    assert seen.rows[5].find("ink") is .Some(.Unsigned(15))
+    assert seen.rows[6].find("index") is .Some(.Unsigned(2))
+    let counts = adapter.counts()
+    assert counts.live == 0 && counts.opened == 2 && counts.closed == 2
+    assert counts.entered == 3 && counts.exited == 3
+    assert counts.updated == 1 && counts.emitted == 4
+}
+
+test "log delivery preserves structured values and explicit ancestry in a fresh context" {
+    let probe = Probe.new()
+    defer probe.close()
+    let verbose = Switch.new(true)
+    defer verbose.close()
+    let adapter = LogAdapter.new(2)
+    defer adapter.close()
+    provide { Context.Local, Capture(probe, verbose), Subscriber.Log(adapter) } {
+        let root = span(site(.Info, "press", "run"), [])
+        root.in_scope() {
+            let child = span(site(.Info, "press", "tray"), [
+                field("serial", .Text("east")), field("name", .Text("second")),
+            ])
+            event(site(.Warn, "scheduler", "detached"), [], .Root)
+            if child.id() is .Some(id) {
+                provide { Context.Local } {
+                    assert Context.current().is_none()
+                    event(Metadata {
+                        name: "reading", level: .Debug, target: "press",
+                        module_path: "supply", file: "meter.blood", line: 18,
+                    }, [
+                        field("delta", .Signed(-6)), field("valid", .Bool(true)),
+                        field("ratio", .Float(0.25)), field("raw", .Bytes([0, 255])),
+                        field("failure", .Error("low")), field("pending", .Empty),
+                        field("venogram.line", .Unsigned(0)), message("inspect"),
+                    ], .Explicit(id))
+                }
+            }
+            child.close()
+        }
+        root.close()
+    }
+    let seen = probe.snapshot()
+    assert seen.live == 0 && seen.ends == 2
+    assert seen.rows.len() == 4
+    assert seen.rows[0].find("downstream.parent").is_none()
+    assert seen.rows[1].metadata.name == "run"
+    assert seen.rows[2].find("serial") is .Some(.Text("east"))
+    assert seen.rows[2].find("name") is .Some(.Text("second"))
+    assert seen.rows[2].find("downstream.parent") is .Some(.Unsigned(1))
+    if seen.rows[2].find("venogram.id") is .Some(.Unsigned(child_id)) {
+        if seen.rows[3].find("venogram.parent") is .Some(.Unsigned(parent_id)) {
+            assert child_id == parent_id
+        } else { assert false }
+    } else { assert false }
+    let reading = seen.rows[3].clone()
+    assert reading.metadata.target == "press" && reading.metadata.level == .Debug
+    assert reading.metadata.name == "reading"
+    assert reading.find("downstream.parent") is .Some(.Unsigned(2))
+    assert reading.find("venogram.line") is .Some(.Unsigned(18))
+    assert reading.find("venogram.file") is .Some(.Text("meter.blood"))
+    assert reading.find("venogram.module") is .Some(.Text("supply"))
+    assert reading.find("venogram.user.venogram.line") is .Some(.Unsigned(0))
+    assert reading.find("message") is .Some(.Text("inspect"))
+    assert reading.find("valid") is .Some(.Bool(true))
+    assert reading.find("raw") is .Some(.Text("00ff"))
+    assert reading.find("failure") is .Some(.Text("low"))
+    assert reading.find("pending").is_none()
+    if reading.find("delta") is .Some(.Signed(n)) { assert n == -6 } else { assert false }
+    if reading.find("ratio") is .Some(.Float(x)) { assert x == 0.25 } else { assert false }
+}
+
+test "log capacity, stale parents and downstream refusal cannot leak scopes" {
+    let probe = Probe.new()
+    defer probe.close()
+    let verbose = Switch.new(true)
+    defer verbose.close()
+    let adapter = LogAdapter.new(2)
+    defer adapter.close()
+    provide { Context.Local, Capture(probe, verbose), Subscriber.Log(adapter) } {
+        let outer = span(site(.Info, "press", "outer"), [])
+        outer.in_scope() {
+            let inner = span(site(.Info, "press", "reject"), [])
+            inner.in_scope() {
+                event(site(.Warn, "press", "refused"), [])
+                let extra = span(site(.Info, "press", "over"), [])
+                extra.in_scope() { event(site(.Warn, "press", "missing"), []) }
+                extra.close()
+            }
+            let stale = inner.id()
+            inner.close()
+            if stale is .Some(id) { event(site(.Warn, "press", "late"), [], .Explicit(id)) }
+            verbose.set(false)
+            event(site(.Warn, "press", "warning"), [])
+        }
+        outer.close()
+    }
+    let counts = adapter.counts()
+    assert counts.refused == 1 && counts.missing == 2
+    assert counts.rejected == 1 && counts.filtered_parents == 1
+    assert counts.emitted == 1 && counts.live == 0
+    let seen = probe.snapshot()
+    assert seen.live == 0 && seen.ends == 1
+    assert seen.rows.len() == 2
+    assert seen.rows[1].metadata.name == "warning"
+    assert seen.rows[1].find("downstream.depth") is .Some(.Unsigned(0))
+}
+
+priv fn explicit_parent(s: Span) -> Parent {
+    let .Some(id) = s.id() else {
+        assert false
+        return .Root
+    }
+    .Explicit(id)
+}
+
+test "both children retain the final parent snapshot until the last close" {
+    let probe = Probe.new()
+    defer probe.close()
+    let verbose = Switch.new(true)
+    defer verbose.close()
+    let adapter = LogAdapter.new(3)
+    defer adapter.close()
+    provide { Context.Local, Capture(probe, verbose), Subscriber.Log(adapter) } {
+        let batch = span(Metadata {
+            level: .Info, target: "press", name: "batch", file: "line.blood", line: 41,
+        }, [field("revision", .Unsigned(1)), field("label", .Text("night"))])
+        let parent = explicit_parent(batch)
+        let left = span(site(.Info, "press", "left"), [], parent)
+        let right = span(site(.Info, "press", "right"), [], parent)
+        let changed = try batch.record("revision", .Unsigned(2))
+        assert changed.is_ok()
+        batch.close()
+        let pending = adapter.counts()
+        assert pending.live == 2 && pending.retained == 1 && pending.closed == 1
+        let excess = span(site(.Warn, "press", "full"), [], .Root)
+        excess.close()
+        assert adapter.counts().refused == 1
+        left.in_scope() { event(site(.Info, "press", "first"), []) }
+        left.close()
+        assert adapter.counts().retained == 1
+        event(site(.Info, "press", "second"), [], explicit_parent(right))
+        right.close()
+        let finished = adapter.counts()
+        assert finished.live == 0 && finished.retained == 0
+        assert finished.closed == 3 && finished.missing == 0 && finished.emitted == 2
+        let seen = probe.snapshot()
+        assert seen.live == 0 && seen.ends == 4 && seen.rows.len() == 6
+        assert seen.rows[1].metadata.name == "left" && seen.rows[2].metadata.name == "first"
+        assert seen.rows[4].metadata.name == "right" && seen.rows[5].metadata.name == "second"
+        for i in 0..2 {
+            let index = i * 3
+            assert seen.rows[index].metadata.name == "batch"
+            assert seen.rows[index].find("revision") is .Some(.Unsigned(2))
+            assert seen.rows[index].find("label") is .Some(.Text("night"))
+            assert seen.rows[index].find("venogram.file") is .Some(.Text("line.blood"))
+            assert seen.rows[index].find("venogram.line") is .Some(.Unsigned(41))
+            if seen.rows[index].find("venogram.id") is .Some(.Unsigned(raw)) {
+                if parent is .Explicit(id) { assert id.number() == raw } else { assert false }
+            } else { assert false }
+        }
+        descend(.Root, 3)
+        let reused = adapter.counts()
+        assert reused.opened == 6 && reused.closed == 6 && reused.refused == 1
+        assert reused.emitted == 3 && reused.missing == 0
+    }
+}
+
+test "closed ancestors reject new attachments and unwind through multiple levels" {
+    let probe = Probe.new()
+    defer probe.close()
+    let verbose = Switch.new(true)
+    defer verbose.close()
+    let adapter = LogAdapter.new(4)
+    defer adapter.close()
+    provide { Context.Local, Capture(probe, verbose), Subscriber.Log(adapter) } {
+        let root = span(site(.Info, "press", "root"), [])
+        let root_id = explicit_parent(root)
+        let branch = span(site(.Info, "press", "branch"), [], root_id)
+        let branch_id = explicit_parent(branch)
+        let leaf = span(site(.Info, "press", "leaf"), [], branch_id)
+        branch.close()
+        root.close()
+        assert adapter.counts().retained == 2
+        let late = span(site(.Info, "press", "late"), [], branch_id)
+        late.close()
+        assert adapter.counts().refused == 1
+        event(site(.Warn, "press", "stale root"), [], root_id)
+        event(site(.Warn, "press", "stale branch"), [], branch_id)
+        assert adapter.counts().missing == 2
+        leaf.in_scope() { event(site(.Info, "press", "delivered"), []) }
+        leaf.close()
+        let released = adapter.counts()
+        assert released.live == 0 && released.retained == 0 && released.closed == 3
+        assert released.emitted == 1 && released.missing == 2
+        let stale = span(site(.Info, "press", "stale"), [], root_id)
+        stale.close()
+        assert adapter.counts().refused == 2
+        descend(.Root, 4)
+    }
+    let seen = probe.snapshot()
+    assert seen.rows.len() == 9 && seen.ends == 7 && seen.live == 0
+    assert seen.rows[0].metadata.name == "root"
+    assert seen.rows[1].metadata.name == "branch"
+    assert seen.rows[2].metadata.name == "leaf"
+    assert seen.rows[3].metadata.name == "delivered"
+    let counts = adapter.counts()
+    assert counts.opened == 7 && counts.closed == 7 && counts.retained == 0
+    assert counts.emitted == 2 && counts.refused == 2 && counts.missing == 2
+}
+
+priv fn descend(parent: Parent, remaining: u64) needs { Context, Subscriber } {
+    let branch = span(site(.Warn, "press", "branch"), [], parent)
+    defer branch.close()
+    if branch.id() is .Some(id) {
+        if remaining == 1 {
+            event(site(.Warn, "press", "deep"), [], .Explicit(id))
+            return
+        }
+        descend(.Explicit(id), remaining - 1)
+    }
+}
+
+test "log delivery accepts exactly thirty two ancestors and unwinds every scope" {
+    let probe = Probe.new()
+    defer probe.close()
+    let verbose = Switch.new(false)
+    defer verbose.close()
+    let adapter = LogAdapter.new(32)
+    defer adapter.close()
+    provide { Context.Local, Capture(probe, verbose), Subscriber.Log(adapter) } {
+        descend(.Root, 32)
+        assert Context.current().is_none()
+    }
+    let counts = adapter.counts()
+    assert counts.too_deep == 0 && counts.emitted == 1
+    assert counts.opened == 32 && counts.closed == 32 && counts.live == 0
+    let seen = probe.snapshot()
+    assert seen.rows.len() == 33 && seen.ends == 32 && seen.live == 0
+    assert seen.rows[32].metadata.name == "deep"
+    assert seen.rows[32].find("downstream.parent") is .Some(.Unsigned(32))
+    assert seen.rows[32].find("downstream.depth") is .Some(.Unsigned(32))
+}
+
+test "log path depth is bounded before any downstream scopes open" {
+    let probe = Probe.new()
+    defer probe.close()
+    let verbose = Switch.new(false)
+    defer verbose.close()
+    let adapter = LogAdapter.new(33)
+    defer adapter.close()
+    provide { Context.Local, Capture(probe, verbose), Subscriber.Log(adapter) } {
+        descend(.Root, 33)
+        assert adapter.counts().live == 0
+        event(site(.Warn, "scheduler", "recovered"), [])
+    }
+    let counts = adapter.counts()
+    assert counts.too_deep == 1 && counts.closed == 33
+    let seen = probe.snapshot()
+    assert seen.rows.len() == 1 && seen.ends == 0
+    assert seen.rows[0].metadata.name == "recovered"
+}
+
+@derive(Copy)
+priv struct Jam {}
+
+priv fn stop_press() -> u64 needs { Context, Subscriber } fails { Jam } {
+    event(site(.Warn, "press", "jam"), [])
+    fail Jam {}
+}
+
+test "a failed scope unwinds before the next destination receives a root event" {
+    let first = Probe.new()
+    defer first.close()
+    let second = Probe.new()
+    defer second.close()
+    let verbose = Switch.new(true)
+    defer verbose.close()
+    let adapter = LogAdapter.new(1)
+    defer adapter.close()
+    provide { Context.Local, Capture(first, verbose), Subscriber.Log(adapter) } {
+        let job = span(site(.Info, "press", "feed"), [])
+        defer job.close()
+        let result = job.in_scope() { stop_press()? } ?? 7
+        assert result == 7
+        assert Context.current().is_none()
+        assert first.snapshot().live == 0
+    }
+    verbose.set(false)
+    provide { Context.Local, Capture(second, verbose), Subscriber.Log(adapter) } {
+        event_lazy(site(.Debug, "press", "ignored"), .Current) {
+            assert false
+            []
+        }
+        event(site(.Warn, "press", "reset"), [])
+    }
+    let before = first.snapshot()
+    let after = second.snapshot()
+    assert before.rows.len() == 2 && before.ends == 1
+    assert before.rows[1].metadata.name == "jam"
+    assert after.rows.len() == 1 && after.ends == 0
+    assert after.rows[0].metadata.name == "reset"
+    assert after.rows[0].find("downstream.parent").is_none()
+    let counts = adapter.counts()
+    assert counts.live == 0 && counts.exited == 1 && counts.closed == 1
+}
