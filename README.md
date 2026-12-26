@@ -1,15 +1,27 @@
 # Carmine
 
-Carmine hosts one application model with a root view and an optional desktop
-child window. A creator restores the
-model, an update function handles typed events, and a draw function declares
+Carmine hosts one application model with a root view and an optional child
+window. A creator restores the model, an update function handles typed events,
+and a draw function declares
 the view. The same model can run in a desktop window, on a browser surface,
 or under an explicit clock in a test.
 
-Use Blood 0.0.23. From the package root, resolve the official UI packages with
-`blood pkg lock`. Run `blood run carmine.counter.main` in a desktop session or
-`blood test` for the fixtures. The [counter](examples/counter.blood) uses the
-default fonts and keeps its snapshot in memory.
+Use Blood 0.0.23 with the checked-in package lock. The portable runner needs
+no display, OS window handle, or graphics device. Select these tests from
+the package root:
+
+```sh
+blood test host_tests.blood storage_tests.blood windowless_tests.blood --engine native
+```
+
+The distinct native integration selection below needs a working desktop UI
+backend even for offscreen windows. Check the [platform limits](#platform-boundaries)
+before running it or the [desktop counter](examples/counter.blood):
+
+```sh
+blood test native_integration_tests.blood --engine native
+blood run carmine.counter.main
+```
 
 ## Lifecycle
 
@@ -56,6 +68,43 @@ message handler to confirm an exit. `finish()` always shuts down and is safe
 to repeat. With persistence enabled, the final `Save` precedes `Exit`.
 Treat both as lifecycle notifications; change stored values in `Save`.
 
+## Windowless sessions
+
+Create a `.Headless` host and pass it to `Windowless.open`. Each logical
+window gets its own `ui.Session` with fixed `ui.OutlineText` metrics and a
+`ui.FakeShell` that records presentations. The official scene engine lays
+out both views and routes `ui.Input` to controls. No OS event queue is
+involved. The child declaration function is only used while the child is
+visible. Use the [details view below](#embed-a-child-window) with the
+counter model:
+
+```blood
+let opts = carmine.Options { title: "Counter", platform: .Headless }
+let h = carmine.start<Counter, Action>(move opts, carmine.Storage.new(), 0, create)?
+let r = carmine.Windowless.open(move h, details)?
+let _ = r.step(0, .Tick)
+let _ = r.host.frame.child.show("Details", 320.0, 180.0)
+let _ = r.step(1, .Focus(.Child))
+let _ = r.step(2, .Input(.Key { key: .Tab }))
+let _ = r.step(3, .Close(.Child))
+r.host.frame.request_repaint(5)
+let _ = r.step(8, .Tick)
+let _ = r.step(9, .Close(.Parent))
+```
+
+Start with a tick to declare widgets before delivering input. `step` takes
+monotonic nanoseconds and returns false once the application shuts down.
+Use `Turn.Tick` for time; each turn advances the visible scenes from its
+timestamp. Send `Turn.Focus` to switch logical windows. A hidden child
+retains its scene and yields focus to the parent. A close can be vetoed;
+an accepted child close drops only that scene. `output(id)` reports
+presentation counts, and `declaration(id)` returns decoded declaration
+bytes for inspection. These outputs contain no raster image.
+
+`start_file<S, M>(path, move opts, now_ns, create)` restores settings with
+only `std.sys.Fs`. Call `r.host.frame.storage.flush(path)?` when
+`r.host.frame.saves` changes, including after the final turn.
+
 ## Desktop and storage
 
 `run` takes a mutable host and leaves the model available after shutdown.
@@ -66,8 +115,8 @@ For custom fonts or platform access, open a
 `ui.app.Runner<ui.app.Main, carmine.Event<M>>`, defer `runner.close()`,
 configure `runner.font(...)`, then call `carmine.next(mut runner, mut h)?`
 until it returns false. After changing state between turns, invalidate the
-runner or request a repaint. Use `Runner.open_headless` for a display-free
-turn. The runner owns native input routing and presentation.
+runner or request a repaint. `Runner.open_headless` still opens native
+offscreen handles. The runner owns native input routing and presentation.
 
 For file persistence, provide `ui.WindowHost` and `std.sys.Fs` in the
 executable and grant filesystem access. In the counter, replace startup and
@@ -125,8 +174,9 @@ cancelable request from the embedding loop, call
 skips the veto. Parent repaint deadlines, storage and save hooks continue
 after child disposal. `OpenChild` leaves the parent alive; callers can
 handle this error and continue the loop. Closing the parent ends both
-windows. See [the headless runner fixture](host_tests.blood) for direct
-window events, temporary hiding, veto and parent-only updates.
+windows. See [native integration](native_integration_tests.blood) for OS
+events and [windowless tests](windowless_tests.blood) for logical input,
+focus, veto and parent-only updates.
 
 ## Browser embedding
 
@@ -149,8 +199,13 @@ clock, rendering and local storage. Serialize `Storage` with `std.json`.
 
 ## Platform boundaries
 
-Desktop rendering and display selection follow the installed UI host,
-including Wayland and X11 where available. Explicit `.OpenGl` selection fails
+The Blood 0.0.23 Linux desktop path has a known link constraint: the external
+UI dependency emits `.deplibs` inline assembly while the compiler disables
+GNU assembly. Native offscreen handles also require a working wgpu backend.
+Use `Windowless` on this configuration. `run`, `run_file`, `next`,
+`next_pair`, and the desktop counter require a platform where the native
+backend builds and initializes. A failed native open remains an error.
+Explicit `.OpenGl` selection fails
 with `.UnsupportedRenderer`. There is no direct graphics context, screenshot
 API, arbitrary window hierarchy, automatic system-theme listener, native
 raw-event filter, or widget-memory snapshot. The browser surface uses its

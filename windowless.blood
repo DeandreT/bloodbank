@@ -1,0 +1,184 @@
+namespace carmine
+
+/// A turn has one clock and at most one external input.
+pub enum Turn {
+    Tick
+    Focus(WindowId)
+    Input(ui.Input)
+    Close(WindowId)
+}
+
+priv struct Pane<M> {
+    session: ui.Session<Event<M>>
+    shell: ui.FakeShell = ui.FakeShell {}
+}
+
+/// Owns two independent UI scenes at most. No native window service is required.
+pub struct Windowless<S, M> {
+    pub host: Host<S, M>
+    priv panes: Vec<Pane<M>> = []
+    priv focused: WindowId = .Parent
+    priv serial: u64 = 1
+    priv presented_updates: u64 = 0
+    priv draw_child: fn(S, Frame, mut ui.View<Event<M>>) -> ()
+}
+
+priv fn add_pane<S, M>(mut r: Windowless<S, M>, info: ui.WindowInfo) {
+    let spec = r.host.frame.options.viewport
+    let session = ui.Session.open_in<Event<M>>(r.serial, spec.capacity, info.w, info.h)
+    session.set_motion(spec.motion)
+    r.panes.push(Pane<M> { session: move session })
+    r.serial += 1
+}
+
+/// Supply the child declaration function even if the first turn has only a parent.
+pub fn Windowless.open<S, M>(
+    move host: Host<S, M>, draw_child: fn(S, Frame, mut ui.View<Event<M>>) -> (),
+) -> Windowless<S, M> fails { Error } {
+    if host.frame.is_closed() { fail .Closed }
+    if host.frame.options.platform != .Headless { fail .WrongPlatform }
+    let info = host.frame.window
+    let r = Windowless<S, M> { host: move host, draw_child }
+    add_pane(mut r, info)
+    r
+}
+
+priv fn pane_index(id: WindowId) -> u64 {
+    if id == .Parent { 0 } else { 1 }
+}
+
+pub fn Windowless.count<S, M>(r: Windowless<S, M>) -> u64 { r.panes.len() }
+pub fn Windowless.focused<S, M>(r: Windowless<S, M>) -> WindowId { r.focused }
+
+/// Counts produced by actual layout and presentation to the in-memory backend.
+pub fn Windowless.output<S, M>(r: Windowless<S, M>, id: WindowId) -> Option<ui.FakeShell> {
+    let ix = pane_index(id)
+    if ix >= r.panes.len() { return .None }
+    .Some(r.panes[ix].shell)
+}
+
+/// The committed declaration's text and key bytes, decoded for inspection.
+pub fn Windowless.declaration<S, M>(r: Windowless<S, M>, id: WindowId) -> str fails { NotFound } {
+    let ix = pane_index(id)
+    if ix >= r.panes.len() { fail NotFound {} }
+    std.text.from_utf8_lossy(r.panes[ix].session.scene.slab.v.decl.bytes.view_of())
+}
+
+priv fn reconcile<S: App<M>, M>(mut r: Windowless<S, M>) {
+    if r.host.frame.is_closed() {
+        r.panes.clear()
+        return
+    }
+    if r.host.frame.child.is_open() {
+        if r.panes.len() == 1 {
+            let info = r.host.frame.child.window
+            add_pane(mut r, info)
+        }
+    } else {
+        r.panes.truncate(1)
+    }
+    if !r.host.frame.child.is_visible() { r.focused = .Parent }
+    let now = r.host.frame.now_ns
+    let parent = r.host.frame.window
+    if parent.focused != (r.focused == .Parent) {
+        parent.focused = r.focused == .Parent
+        let _ = r.host.dispatch(now, .Window(parent))
+    }
+    let child = r.host.frame.child.window
+    if r.host.frame.child.is_open() && child.focused != (r.focused == .Child) {
+        child.focused = r.focused == .Child
+        let _ = r.host.dispatch(now, .ChildWindow(child))
+    }
+    if r.host.frame.is_closed() { r.panes.clear() }
+}
+
+priv fn route<S: App<M>, M: std.Clone + std.Storable>(
+    mut pane: Pane<M>, mut h: Host<S, M>, ev: ui.Input, child: bool,
+    details: fn(S, Frame, mut ui.View<Event<M>>) -> (),
+) {
+    pane.session.scene.input_with(
+        mut h, ev,
+        { host, mut v =>
+            if child { details(host.state, host.frame, mut v) } else { host.paint(mut v) }
+        },
+        { mut host, move msg, move cmds =>
+            let now = host.frame.now_ns
+            let _ = host.dispatch(now, msg)
+            move cmds
+        },
+    )
+}
+
+priv fn present<S: App<M>, M: std.Storable>(
+    mut pane: Pane<M>, h: Host<S, M>, child: bool, rebuild: bool,
+    details: fn(S, Frame, mut ui.View<Event<M>>) -> (),
+) {
+    if rebuild { pane.session.invalidate() }
+    let _ = pane.session.scene.step_with(h, mut pane.shell, ui.OutlineText {}) { host, mut v =>
+        if child { details(host.state, host.frame, mut v) } else { host.paint(mut v) }
+    }
+    pane.session.dirty = false
+}
+
+/// Drive the focused scene through the official input router. Returns false on shutdown.
+pub fn Windowless.step<S: App<M>, M: std.Clone + std.Storable>(
+    mut r: Windowless<S, M>, now_ns: u64, turn: Turn,
+) -> bool {
+    let _ = r.host.tick(now_ns)
+    reconcile(mut r)
+    if r.host.frame.is_closed() { return false }
+    let now = r.host.frame.now_ns
+    let details = r.draw_child
+    match turn {
+        .Tick => {}
+        .Focus(id) => {
+            if id == .Parent || r.host.frame.child.is_visible() { r.focused = id }
+        }
+        .Close(id) => {
+            if id == .Parent {
+                let _ = r.host.dispatch(now, .Close)
+            } else {
+                let _ = r.host.dispatch(now, .ChildClose)
+            }
+        }
+        .Input(ev) => {
+            let ix = pane_index(r.focused)
+            let child = r.focused == .Child
+            let accept = !(ev is .Tick { .. })
+            if ev is .Resize { width, height } {
+                accept = valid_dimension(width) && valid_dimension(height)
+                if accept {
+                    let info = if child { r.host.frame.child.window } else { r.host.frame.window }
+                    info.w = width
+                    info.h = height
+                    if child {
+                        let _ = r.host.dispatch(now, .ChildWindow(info))
+                    } else {
+                        let _ = r.host.dispatch(now, .Window(info))
+                    }
+                }
+            }
+            if accept && ix < r.panes.len() && !r.host.frame.is_closed() {
+                route(mut r.panes[ix], mut r.host, ev, child, details)
+            }
+        }
+    }
+    reconcile(mut r)
+    if r.host.frame.is_closed() { return false }
+    for ix in 0..r.panes.len() {
+        if ix == 0 || r.host.frame.child.is_visible() {
+            route(mut r.panes[ix], mut r.host, .Tick { now_ns: now }, ix != 0, details)
+        }
+    }
+    reconcile(mut r)
+    let rebuild = r.presented_updates != r.host.frame.updates
+    for ix in 0..r.panes.len() {
+        if ix == 0 || r.host.frame.child.is_visible() {
+            present(mut r.panes[ix], r.host, ix != 0, rebuild, details)
+        } else if rebuild {
+            r.panes[ix].session.invalidate()
+        }
+    }
+    r.presented_updates = r.host.frame.updates
+    !r.host.frame.is_closed()
+}

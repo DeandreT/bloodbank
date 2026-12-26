@@ -168,9 +168,9 @@ test "factory failure propagates before first update" {
 }
 
 test "file startup propagates rejection without opening a window or writing state" {
-    provide { ui.WindowHost, std.sys.MemFs } {
+    provide { std.sys.MemFs } {
         let failed = try {
-            let _ = run_file<Probe, u64>("never.json", Options { title: "Rejected" }, reject)?
+            let _ = start_file<Probe, u64>("never.json", Options { title: "Rejected" }, 0, reject)?
             false
         } catch {
             Error.Initialization(_) => true
@@ -213,113 +213,6 @@ test "browser surface declares text, updates it, tracks resize and honors close 
     assert r.host.frame.is_closed()
     let after = try r.step(16, ui.engine.EV_TICK)
     assert after is .Err(.Closed)
-}
-
-test "headless desktop runner opens, redraws and cleans up" {
-    provide { ui.WindowHost } {
-        let opts = fixture()
-        opts.save_interval_ns = 0
-        let h = start<Probe, u64>(move opts, Storage.new(), ui.WindowHost.now_ns(), restore)?
-        let runner = ui.app.Runner.open_headless<ui.app.Main, Event<u64>>()
-        defer runner.close()
-        assert next(mut runner, mut h)?
-        assert runner.is_open(ui.app.MAIN)
-        let _ = h.dispatch(ui.WindowHost.now_ns(), .Message(6))
-        h.frame.request_repaint()
-        assert next(mut runner, mut h)?
-        assert h.state.count == 6
-        assert h.state.paints == 2
-        h.finish()
-        assert !next(mut runner, mut h)?
-    }
-}
-
-priv fn detail(p: Probe, _f: Frame, mut v: ui.View<Event<u64>>) {
-    v.text("shared", "Total: ${p.count}", ui.StyleId.none())
-    v.button("add", "Add", .Message(4))
-}
-
-priv fn post_child(mut runner: ui.app.Runner<WindowId, Event<u64>>, kind: u32) -> bool needs { ui.WindowHost } {
-    let posted = false
-    let found = runner.with_window(.Child) { mut window =>
-        posted = window.post_event(kind, 0, 0, 0)
-    }
-    found && posted
-}
-
-priv fn rendered(mut runner: ui.app.Runner<WindowId, Event<u64>>, id: WindowId, text: str) -> bool {
-    let .Some(ix) = runner.find_slot(id) else { return false }
-    let leased = runner.take_slot(ix)
-    if move leased is .Some(slot) {
-        defer runner.restore_slot(ix, move slot)
-        let declared = std.text.from_utf8_lossy(slot.session.scene.slab.v.decl.bytes.view_of())
-        return declared.contains(text)
-    }
-    false
-}
-
-test "child inbox routes focus and close independently while parent repaints and saves" {
-    provide { ui.WindowHost } {
-        let opts = fixture()
-        opts.save_interval_ns = 0
-        let h = start<Probe, u64>(move opts, Storage.new(), ui.WindowHost.now_ns(), restore)?
-        let runner = ui.app.Runner.open_headless<WindowId, Event<u64>>()
-        defer runner.close()
-        runner.set_idle_wait_ms(0)
-        assert next_pair(mut runner, mut h, detail)?
-        assert runner.open_count() == 1
-        let parent = runner.window_handle(.Parent)
-        assert h.frame.child.show("Details", 320.0, 180.0)
-        assert next_pair(mut runner, mut h, detail)?
-        assert runner.open_count() == 2
-        let child = runner.window_handle(.Child)
-        assert child != parent
-        h.frame.child.hide()
-        assert next_pair(mut runner, mut h, detail)?
-        assert h.frame.child.show("Restored", 500.0, 500.0)
-        assert next_pair(mut runner, mut h, detail)?
-        assert runner.window_handle(.Child) == child
-        assert post_child(mut runner, ui.engine.EV_FOCUS)
-        assert next_pair(mut runner, mut h, detail)?
-        assert next_pair(mut runner, mut h, detail)?
-        assert h.frame.child.window.focused
-        let sent = runner.send(mut h, .Child, .Message(4)) { mut host, move event, mut _cmds =>
-            let _ = host.dispatch(ui.WindowHost.now_ns(), event)
-        }
-        assert sent
-        assert h.state.count == 4
-        h.frame.request_repaint()
-        assert next_pair(mut runner, mut h, detail)?
-        assert rendered(mut runner, .Parent, "Count: 4")
-        assert rendered(mut runner, .Child, "Total: 4")
-        h.state.veto = true
-        assert post_child(mut runner, ui.engine.EV_QUIT)
-        assert next_pair(mut runner, mut h, detail)?
-        assert next_pair(mut runner, mut h, detail)?
-        assert h.state.child_closes == 1
-        assert runner.window_handle(.Child) == child
-        assert !h.frame.child.close_requested()
-        h.state.veto = false
-        assert post_child(mut runner, ui.engine.EV_QUIT)
-        assert next_pair(mut runner, mut h, detail)?
-        assert next_pair(mut runner, mut h, detail)?
-        assert h.state.child_closes == 2
-        assert !runner.is_open(.Child)
-        assert !h.frame.child.is_open()
-        assert runner.open_count() == 1
-        assert runner.window_handle(.Parent) == parent
-        assert h.frame.saves == 0
-        let before = h.state.paints
-        h.frame.request_repaint()
-        assert next_pair(mut runner, mut h, detail)?
-        assert h.state.paints == before + 1
-        assert rendered(mut runner, .Parent, "Count: 4")
-        h.save()
-        assert h.frame.storage.value<u64>("count")? == 4
-        assert !h.frame.is_closed()
-        h.finish()
-        assert h.frame.saves == 2
-    }
 }
 
 test "closed child ignores late events and can be created again" {

@@ -1,6 +1,6 @@
 namespace carmine
 
-/// Supply an open runner for embedding, font registration or display-free turns.
+/// Supply an open native runner for embedding, font registration or offscreen turns.
 /// Caller owns the runner and closes it even if opening the window fails.
 pub fn next<S: App<M> + std.Storable, M: std.Clone + std.Storable>(
     mut runner: ui.app.Runner<ui.app.Main, Event<M>>, mut h: Host<S, M>,
@@ -50,8 +50,7 @@ pub fn run_file<S: App<M> + std.Storable, M: std.Clone + std.Storable>(
     path: str, move options: Options, create: Frame -> Result<S, Error> from {},
 ) -> Host<S, M> needs { ui.WindowHost, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
     if options.platform != .Desktop { fail .WrongPlatform }
-    let data = if options.persist { load(path)? } else { Storage.new() }
-    let h = start<S, M>(move options, move data, ui.WindowHost.now_ns(), create)?
+    let h = start_file<S, M>(path, move options, ui.WindowHost.now_ns(), create)?
     let runner = ui.app.Runner.open<ui.app.Main, Event<M>>()
     defer runner.close()
     errdefer h.finish()
