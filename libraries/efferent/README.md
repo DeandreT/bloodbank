@@ -7,6 +7,35 @@ The same code runs against a live connection pool or an isolated responder.
 **Experimental:** Blood's TLS implementation is unaudited. Use synthetic data
 and keep this client out of production.
 
+## Install in a new standalone application
+
+In your application’s `package.blood`, pin `toolchain` to `0.0.23` and
+add just two direct dependencies:
+
+- `efferent` from `https://github.com/DeandreT/bloodbank.git` using `.Git`,
+  with `path` set to `libraries/efferent` and `rev` set to
+  `6d2fe9cc51dd788b17568d9e7352cb7c44bf5e18`.
+- `http` from `.Blood`, which selects the official `v0.0.23` release.
+
+Set `caps` separately on the application, the `efferent` dependency and
+the `http` dependency. Give each the same six permissions: `.Clock`,
+`.Fs`, `.Net`, `.Process`, `.Random` and `.Scheduler`.
+
+Blood ignores grants in downloaded packages. Add these three grants to
+your application’s `grants`, each with a `via` path starting at `http`:
+
+- `http` → `schedule`: `.Clock`
+- `http` → `tls`: `.Fs`
+- `http` → `tls.io`: `.Fs` and `.Net`
+
+Efferent depends directly on `tls`, but your application reaches it
+indirectly. Keep the `http` → `tls` grant. Your application supplies
+`http.Client` and `std.sys.Clock` when sending requests.
+
+Run `blood pkg lock` in the application directory. Review and commit
+the application’s `package.lock`. Populate the cache with `blood pkg fetch`
+before running `blood check --frozen`, which cannot download missing packages.
+
 ## Make an offline request
 
 ```blood

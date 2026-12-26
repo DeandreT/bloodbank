@@ -7,6 +7,34 @@ so its state, network access and other effects stay explicit.
 Use `afferent` and the official `http` package in the calling package.
 This checkout pins its dependencies in `package.lock`.
 
+## Install in a new standalone application
+
+In your application’s `package.blood`, pin `toolchain` to `0.0.23` and
+add just two direct dependencies:
+
+- `afferent` from `https://github.com/DeandreT/bloodbank.git` using `.Git`,
+  with `path` set to `libraries/afferent` and `rev` set to
+  `ce2d220b36122ce5d2f73e6d020672a4f565b293`.
+- `http` from `.Blood`, which selects the official `v0.0.23` release.
+
+Set `caps` separately on the application, the `afferent` dependency and
+the `http` dependency. Give each the same six permissions: `.Clock`,
+`.Fs`, `.Net`, `.Process`, `.Random` and `.Scheduler`.
+
+Blood ignores grants in downloaded packages. Add these three grants to
+your application’s `grants`, each with a `via` path starting at `http`:
+
+- `http` → `schedule`: `.Clock`
+- `http` → `tls`: `.Fs`
+- `http` → `tls.io`: `.Fs` and `.Net`
+
+Your application supplies the `Handlers` layer for routing and the HTTP
+services needed to serve requests.
+
+Run `blood pkg lock` in the application directory. Review and commit
+the application’s `package.lock`. Populate the cache with `blood pkg fetch`
+before running `blood check --frozen`, which cannot download missing packages.
+
 ## A small application
 
 ```blood
