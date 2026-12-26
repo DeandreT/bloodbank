@@ -295,3 +295,134 @@ test "two unrelated sources finish once after moving a sleeping queue" {
     assert moved.poll()? == .Item(7)
     assert moved.poll()? is .End
 }
+
+test "a boxed winner frees one place and group cancellation drains only the old batch" {
+    let q: WakeQueue<Future<Boxed<Delay, u64>, u64>, u64> = WakeQueue.new(2)?
+    defer WakeQueue.close(move q)
+    assert q.abort_all() == 0
+    let a = admit(mut q, delayed(11, 1).boxed())?
+    defer Registration.close(move a)
+    let b = admit(mut q, delayed(22, 0).boxed())?
+    defer Registration.close(move b)
+    assert q.poll()? is .Yield
+    assert q.poll()? == .Item(22)
+    assert q.wait(0)? is .Idle
+    assert q.polls() == 2 && q.len() == 1
+    let c = admit(mut q, delayed(33, 1).boxed())?
+    Registration.close(move c)
+    assert !b.wake()
+    assert q.poll()? is .Idle
+    assert q.receiver.len() == 0
+    assert q.abort_all() == 2
+    assert q.abort_all() == 0
+    assert q.receiver.len() == 1
+    assert !a.wake() && !a.abort()
+    assert q.len() == 2 && q.polls() == 3
+    let offered = q.offer(delayed(44, 0).boxed())
+    let saved = expect_refusal(move offered)?
+    let first = try q.wait(0)
+    assert first == .Err(.Aborted)
+    assert q.len() == 1
+    let fresh = admit(mut q, move saved)?
+    defer Registration.close(move fresh)
+    assert !a.wake()
+    let second = try q.poll()
+    assert second == .Err(.Aborted)
+    assert q.len() == 1 && q.polls() == 3
+    assert q.poll()? == .Item(44)
+    assert q.poll()? is .End
+    assert q.receiver.len() == 0 && q.polls() == 4
+}
+
+test "a queued wake and a prior abort each keep one place in the cancellation drain" {
+    let q: WakeQueue<Future<Delay, u64>, u64> = WakeQueue.new(3)?
+    defer WakeQueue.close(move q)
+    let a = admit(mut q, delayed(1, 1))?
+    defer Registration.close(move a)
+    let b = admit(mut q, delayed(2, 1))?
+    defer Registration.close(move b)
+    let c = admit(mut q, delayed(3, 1))?
+    defer Registration.close(move c)
+    assert q.poll()? is .Yield
+    assert q.poll()? is .Yield
+    assert q.poll()? is .Idle
+    let producer = c.sender()
+    assert producer.wake()
+    assert !producer.wake()
+    assert b.abort()
+    assert q.abort_all() == 2
+    assert !producer.wake()
+    assert q.receiver.len() == 1
+    for i in 0..3 {
+        let cancelled = try q.poll()
+        assert cancelled == .Err(.Aborted)
+        assert q.len() == 2u64 - i
+    }
+    assert q.receiver.len() == 0
+    assert q.polls() == 3
+    assert q.poll()? is .End
+}
+
+test "ordered cancellation delivers a held success and failure between two aborts" {
+    let q: OrderedWake<Parcel, str> = OrderedWake.new(4)?
+    defer OrderedWake.close(move q)
+    let a = submit_parcel(mut q, Parcel { label: "first" })?
+    defer Registration.close(move a)
+    let b = submit_parcel(mut q, Parcel { label: "retained parcel" })?
+    defer Registration.close(move b)
+    let c = submit_parcel(mut q, Parcel { label: "reject", reject: true })?
+    defer Registration.close(move c)
+    let d = submit_parcel(mut q, Parcel { label: "last" })?
+    defer Registration.close(move d)
+    for i in 0..3 { assert q.poll()? is .Yield }
+    assert q.poll()? is .Idle
+    assert c.wake()
+    assert b.wake()
+    assert q.poll()? is .Yield
+    assert q.poll()? is .Idle
+    assert d.wake()
+    assert q.abort_all() == 2
+    assert q.len() == 4 && q.polls() == 6
+    assert q.poll()? is .Yield
+    assert q.abort_all() == 0 && q.len() == 4
+    let head = try q.poll()
+    assert head == .Err(.Aborted)
+    assert q.len() == 3
+    assert q.wait(0)? == .Item("retained parcel")
+    assert q.len() == 2
+    let rejected = try q.poll()
+    assert rejected == .Err(.Rejected(22))
+    assert q.len() == 1
+    let tail = try q.poll()
+    assert tail == .Err(.Aborted)
+    assert q.poll()? is .End
+    assert q.len() == 0 && q.polls() == 6
+}
+
+priv fn discard_cancelled_batch() -> Registration fails { Error } {
+    let q: WakeQueue<Future<Boxed<Delay, u64>, u64>, u64> = WakeQueue.new(1)?
+    defer WakeQueue.close(move q)
+    let owner = admit(mut q, delayed(9, 1).boxed())?
+    errdefer Registration.close(move owner)
+    assert q.poll()? is .Idle
+    assert q.abort_all() == 1
+    assert q.len() == 1
+    owner
+}
+
+test "closing before the cancellation drain leaves no live producer" {
+    let owner = discard_cancelled_batch()?
+    defer Registration.close(move owner)
+    assert !owner.wake()
+    assert !owner.abort()
+}
+
+priv fn expect_refusal<J>(move offered: Result<Registration, J>) -> J fails { Error } {
+    match move offered {
+        .Err(job) => job,
+        .Ok(r) => {
+            Registration.close(move r)
+            fail .InvalidLimit
+        },
+    }
+}

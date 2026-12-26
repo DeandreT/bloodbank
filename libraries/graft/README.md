@@ -152,6 +152,31 @@ defer graft.OrderedWake.close(move q)
 
 If B fails before A finishes, its registration retires immediately. At capacity two, `offer` still returns C intact in `.Err`. After A wakes, delivering A frees one place. You can resubmit C then. The next poll reports B's error once and frees the second place before running C. Cancellation follows the same ordering. Keep draining after an error to receive later results. `.Yield` requests another turn and `.Idle` waits for a wake; neither restores capacity. Close the driver to discard remaining work.
 
+### Cancel a batch and reuse its slots
+
+When one lookup succeeds, the driver can stop the remaining lookups even if their producers have released every registration. For example, after taking the first usable answer from a completion queue, drain its outstanding jobs before starting another search:
+
+```blood
+namespace orchard
+
+pub fn retire_lookups<J: graft.Runnable<str>>(mut lookups: graft.WakeQueue<J, str>)
+    -> u64 fails { graft.Error } {
+    let newly_cancelled = lookups.abort_all()
+    while lookups.len() > 0 {
+        let outcome = try lookups.poll()
+        match move outcome {
+            .Err(e) => { if !(e is .Aborted) { fail e } },
+            .Ok(_) => fail .MissingValue,
+        }
+    }
+    newly_cancelled
+}
+```
+
+`abort_all()` marks every still active job and returns the number newly cancelled. It scans allocated slots under the scheduler lock. Already queued jobs keep their positions. Sleeping jobs become ready for cancellation without a producer wake. The driver releases a job when it processes the cancellation, skips its next resume and reports `.Aborted` once. Capacity returns on delivery. A later admission is independent of that cancellation request. Close each registration you own and eventually close the queue, even after draining. Closing early discards undelivered outcomes. Separately started work needs its own stop and join.
+
+`OrderedWake.abort_all()` preserves completed values and errors waiting behind earlier admissions. Drain in input order, handling those outcomes as well as `.Aborted`. Schedule the next turn on `.Yield`. No external notification is needed to finish draining if you admit no more jobs.
+
 ## Stop a group on its first error
 
 `graft.consume(move input, limit)?` takes a stream of `Runnable<()>` jobs. The driver interleaves them on the caller's thread. It requires a positive limit and holds at most that many jobs. Each `poll` tries at most one input pull when there is room and resumes at most one notified job. A successful admission returns `.Item(registration)` before the first resume. Transfer that owning registration to the producer or close it if the job schedules itself.
