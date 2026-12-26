@@ -116,6 +116,7 @@ pub fn display<E: Error>(x: E) -> str {
 }
 
 /// Keep the original payload while computing its text on each interpolation.
+@derive(Copy)
 pub struct Formatted<T: Discard> {
     pub value: T,
     pub format: fn(T) -> str,
