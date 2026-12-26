@@ -25,6 +25,22 @@ pub enum Update<T> {
 @derive(Copy, std.Eq)
 pub struct UnknownReader {}
 
+/// A scoped subscription borrows only its wake channel and the synchronized
+/// history. Keep a single waiting consumer for each reader ID.
+@derive(Copy)
+pub struct TopicReader<T> {
+    priv history: view std.sync.Mutex<History<T>>,
+    priv wake: view std.sync.Channel<()>,
+    priv index: u64,
+}
+
+pub fn Topic.reader<T: std.Portable>(topic: Topic<T>, reader: u64) -> TopicReader<T>
+    from { topic } fails { UnknownReader } {
+    if reader >= topic.wakes.len() { fail UnknownReader {} }
+    let wakes: [std.sync.Channel<()>] = topic.wakes.view_linear()
+    TopicReader { history: topic.history, wake: wakes[reader], index: reader }
+}
+
 /// Reader IDs are fixed for the scope, in 0..readers. Use retention one
 /// and snapshot() for a watch where only the newest version matters.
 pub fn Topic.new<T: std.Portable>(readers: u64, retention: u64) -> Topic<T> fails { EmptyCapacity } {
@@ -81,13 +97,19 @@ pub fn Topic.latest<T: std.Portable + std.Clone + std.Storable>(topic: Topic<T>)
 /// until snapshot or a broadcast read. False means closed with nothing left.
 pub fn Topic.changed<T: std.Portable>(topic: Topic<T>, reader: u64) -> bool
     fails { UnknownReader, std.tasks.Cancelled } {
-    if reader >= topic.wakes.len() { fail UnknownReader {} }
+    let subscription = topic.reader(reader)?
+    subscription.changed()?
+}
+
+pub fn TopicReader.changed<T: std.Portable>(subscription: TopicReader<T>) -> bool
+    fails { std.tasks.Cancelled } {
+    let reader = subscription.index
     loop {
-        let (unseen, closed) = topic.history.with { mut state =>
+        let (unseen, closed) = subscription.history.with { mut state =>
             (state.cursors[reader] < state.written, state.closed)
         }
         if unseen || closed { return unseen }
-        let wake = try topic.wakes[reader].recv()
+        let wake = try subscription.wake.recv()
         if wake.is_err() && std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
     }
 }
@@ -96,8 +118,13 @@ pub fn Topic.changed<T: std.Portable>(topic: Topic<T>, reader: u64) -> bool
 /// section. Watch readers never report lag, even after ring wraparound.
 pub fn Topic.snapshot<T: std.Portable + std.Clone + std.Storable>(topic: Topic<T>, reader: u64) -> Update<T>
     fails { UnknownReader } {
-    if reader >= topic.wakes.len() { fail UnknownReader {} }
-    topic.history.with { mut state =>
+    let subscription = topic.reader(reader)?
+    subscription.snapshot()
+}
+
+pub fn TopicReader.snapshot<T: std.Portable + std.Clone + std.Storable>(subscription: TopicReader<T>) -> Update<T> {
+    let reader = subscription.index
+    subscription.history.with { mut state =>
         if state.cursors[reader] < state.written {
             let newest = (state.written - 1) % state.limit
             let value = state.ring[newest].clone()
@@ -113,8 +140,13 @@ pub fn Topic.snapshot<T: std.Portable + std.Clone + std.Storable>(topic: Topic<T
 
 pub fn Topic.try_read<T: std.Portable + std.Clone + std.Storable>(topic: Topic<T>, reader: u64) -> Update<T>
     fails { UnknownReader } {
-    if reader >= topic.wakes.len() { fail UnknownReader {} }
-    topic.history.with { mut state =>
+    let subscription = topic.reader(reader)?
+    subscription.try_read()
+}
+
+pub fn TopicReader.try_read<T: std.Portable + std.Clone + std.Storable>(subscription: TopicReader<T>) -> Update<T> {
+    let reader = subscription.index
+    subscription.history.with { mut state =>
         let index = state.cursors[reader]
         let first = state.written - state.ring.len()
         if index < first {
@@ -134,10 +166,16 @@ pub fn Topic.try_read<T: std.Portable + std.Clone + std.Storable>(topic: Topic<T
 /// Have a single waiting consumer per reader ID. A stale wake is harmless.
 pub fn Topic.read<T: std.Portable + std.Clone + std.Storable>(topic: Topic<T>, reader: u64) -> Update<T>
     fails { UnknownReader, std.tasks.Cancelled } {
+    let subscription = topic.reader(reader)?
+    subscription.read()?
+}
+
+pub fn TopicReader.read<T: std.Portable + std.Clone + std.Storable>(subscription: TopicReader<T>) -> Update<T>
+    fails { std.tasks.Cancelled } {
     loop {
-        let update = topic.try_read(reader)?
+        let update = subscription.try_read()
         if !(update is .Pending) { return update }
-        let wake = try topic.wakes[reader].recv()
+        let wake = try subscription.wake.recv()
         if wake.is_err() && std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
     }
 }

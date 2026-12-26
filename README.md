@@ -112,6 +112,14 @@ pub fn send_sample() -> u64 needs { std.tasks.Tasks }
   closed and caught up. An unseen final update remains readable after close.
   Use separate reader IDs for broadcast and watch consumers.
 
+For a scoped worker, create `let waiter = n.waiter()` or
+`let reader = feed.reader(id)?` **before** `fork`. Capture that handle in the
+worker and keep the owner in the parent. `waiter.wait()` registers a new wait
+on each call. `reader.changed()`, `reader.snapshot()`, `reader.try_read()` and
+`reader.read()` use the ID checked at construction. Copies of a reader share
+one cursor. The handles borrow their owner and need no release. Close the
+owner to wake pending workers, join them, then release the owner once.
+
 ```blood
 namespace example
 

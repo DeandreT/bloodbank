@@ -1,6 +1,6 @@
 namespace perfusion
 
-priv fn notified(n: Notify) -> bool {
+priv fn notified(n: NotifyWaiter) -> bool {
     try {
         n.wait()?
         true
@@ -15,12 +15,13 @@ test "broadcast releases both parked waiters and a later waiter stays parked" (s
     provide { std.tasks.Tasks.Deterministic } {
         let n = Notify.new()
         defer Notify.release(move n)
+        let waiter = n.waiter()
         scope {
-            let first = fork { notified(n) }
-            let second = fork { notified(n) }
+            let first = fork { notified(waiter) }
+            let second = fork { notified(waiter) }
             let parked = try std.tasks.sleep(std.time.Duration { ns: 1000 })
             let count = n.notify_all()
-            let third = fork { notified(n) }
+            let third = fork { notified(waiter) }
             let again = try std.tasks.sleep(std.time.Duration { ns: 1000 })
             n.close()
             let a = std.tasks.Task.join_ok(move first)
@@ -41,12 +42,12 @@ test "watch ignores stale wake hints until a newer publication arrives" (seed: u
         feed.publish(1)?
         assert feed.snapshot(0)? is .Value { value: 1 }
         let woke = std.sync.WaitFlag.new()
+        let reader = feed.reader(0)?
         scope {
             let task = fork {
                 let ready = try {
-                    feed.changed(0)?
+                    reader.changed()?
                 } catch {
-                    UnknownReader {} => false,
                     std.tasks.Cancelled {} => false,
                 }
                 woke.notify_all()
@@ -64,8 +65,8 @@ test "watch ignores stale wake hints until a newer publication arrives" (seed: u
             let ready = std.tasks.Task.join_ok(move task)
             assert !early && published
             assert ready
-            assert feed.snapshot(0)? is .Value { value: 2 }
-            assert feed.snapshot(0)? is .Closed
+            assert reader.snapshot() is .Value { value: 2 }
+            assert reader.snapshot() is .Closed
         }
     }
 }
