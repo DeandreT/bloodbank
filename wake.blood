@@ -30,29 +30,25 @@ priv struct WakeSlot {
     priv cancelled: bool = false,
 }
 
-priv struct Dispatch {
+// Only scheduling state crosses threads. The driver alone owns the receiver.
+priv linear struct Dispatch {
     priv slots: Vec<WakeSlot>,
     priv ready: std.VecDeque<u64>,
+    priv bell: std.sync.Sink<bool>,
     priv closed: bool = false,
-}
-
-priv linear struct Hub {
-    priv state: std.sync.Mutex<Dispatch>,
-    priv bell: std.sync.Channel<bool>,
 }
 
 /// Share a registration with the producer. Each owning handle must be closed.
 pub linear struct Registration {
-    priv hub: std.sync.Shared<Hub>,
+    priv hub: std.sync.Shared<std.sync.Mutex<Dispatch>>,
     priv index: u64,
     priv generation: u64,
 }
 
-priv fn release_hub(move hub: std.sync.Shared<Hub>) {
-    std.sync.Shared.release_with(move hub, |move h| {
-        let Hub { state, bell } = move h
-        let _ = std.sync.Mutex.into_inner(move state)
-        std.sync.Channel.release(move bell)
+priv fn release_hub(move hub: std.sync.Shared<std.sync.Mutex<Dispatch>>) {
+    std.sync.Shared.release_mutex_with<Dispatch>(move hub, |move state| {
+        let Dispatch { bell, .. } = move state
+        std.sync.Sink.release(move bell)
     })
 }
 
@@ -61,30 +57,33 @@ pub fn Registration.close(move r: Registration) {
     release_hub(move hub)
 }
 
-pub fn Registration.share(r: Registration) -> Registration {
-    Registration { hub: r.hub.share(), index: r.index, generation: r.generation }
+priv fn registration_for(hub: std.sync.Shared<std.sync.Mutex<Dispatch>>, index: u64, generation: u64)
+    -> Registration from {} {
+    Registration { hub: std.sync.Shared.share<std.sync.Mutex<Dispatch>>(hub), index, generation }
 }
 
-priv fn enqueue(mut state: Dispatch, bell: std.sync.Channel<bool>, index: u64) {
+pub fn Registration.share(r: Registration) -> Registration {
+    registration_for(r.hub, r.index, r.generation)
+}
+
+priv fn enqueue(mut state: Dispatch, index: u64) {
     let was_empty = state.ready.is_empty()
     state.ready.push_back(index)
-    if was_empty { let _ = bell.try_send(true) }
+    if was_empty { let _ = state.bell.try_send(true) }
 }
 
 priv fn notify(r: Registration, cancel: bool) -> bool {
     let index = r.index
     let generation = r.generation
-    r.hub.with(|h: Hub| {
-        h.state.with(|mut d: Dispatch| -> bool {
-            if d.closed { return false }
-            let slot = d.slots[index]
-            if !slot.active || slot.generation != generation || slot.cancelled { return false }
-            if cancel { d.slots[index].cancelled = true }
-            if slot.notified { return cancel }
-            d.slots[index].notified = true
-            if !slot.polling { enqueue(mut d, h.bell, index) }
-            true
-        })
+    std.sync.Shared.with_mutex(r.hub, |mut d: Dispatch| -> bool {
+        if d.closed { return false }
+        let slot = d.slots[index]
+        if !slot.active || slot.generation != generation || slot.cancelled { return false }
+        if cancel { d.slots[index].cancelled = true }
+        if slot.notified { return cancel }
+        d.slots[index].notified = true
+        if !slot.polling { enqueue(mut d, index) }
+        true
     })
 }
 
@@ -96,7 +95,8 @@ pub fn Registration.abort(r: Registration) -> bool { notify(r, true) }
 
 /// Queue state stays with the driver. Only scheduling metadata crosses threads.
 pub linear struct WakeQueue<J, T> {
-    priv hub: std.sync.Shared<Hub>,
+    priv hub: std.sync.Shared<std.sync.Mutex<Dispatch>>,
+    priv receiver: std.sync.Channel<bool>,
     priv jobs: Vec<Vec<J>>,
     priv free: Vec<u64>,
     priv limit: u64,
@@ -106,9 +106,10 @@ pub linear struct WakeQueue<J, T> {
 
 pub fn WakeQueue.new<J: Runnable<T>, T>(limit: u64) -> WakeQueue<J, T> fails { Error } {
     if limit == 0 { fail .InvalidLimit }
-    let state = Dispatch { slots: [], ready: std.VecDeque.new<u64>() }
-    let hub = Hub { state: std.sync.Mutex.new(move state), bell: std.sync.Channel.new<bool>(1) }
-    WakeQueue { hub: std.sync.Shared.new(move hub), jobs: [], free: [], limit }
+    let receiver = std.sync.Channel.new<bool>(1)
+    let state = Dispatch { slots: [], ready: std.VecDeque.new<u64>(), bell: receiver.sink() }
+    let hub = std.sync.Shared.new_mutex<Dispatch>(move state)
+    WakeQueue { hub, receiver, jobs: [], free: [], limit }
 }
 
 pub fn WakeQueue.len<J, T>(q: WakeQueue<J, T>) -> u64 { q.jobs.len() - q.free.len() }
@@ -116,15 +117,13 @@ pub fn WakeQueue.len<J, T>(q: WakeQueue<J, T>) -> u64 { q.jobs.len() - q.free.le
 pub fn WakeQueue.polls<J, T>(q: WakeQueue<J, T>) -> u64 { q.polls }
 
 pub fn WakeQueue.close<J, T>(move q: WakeQueue<J, T>) {
-    let WakeQueue { hub, .. } = move q
-    hub.with(|h: Hub| {
-        h.state.with(|mut d: Dispatch| {
-            d.closed = true
-            d.slots = []
-            d.ready = std.VecDeque.new<u64>()
-        })
-        h.bell.close()
+    let WakeQueue { hub, receiver, .. } = move q
+    std.sync.Shared.with_mutex(hub, |mut d: Dispatch| {
+        d.closed = true
+        d.slots = []
+        d.ready = std.VecDeque.new<u64>()
     })
+    std.sync.Channel.release(move receiver)
     release_hub(move hub)
 }
 
@@ -144,23 +143,21 @@ pub fn WakeQueue.offer<J: Runnable<T>, T>(mut q: WakeQueue<J, T>, move job: J)
     q.jobs[index].push(move job)
     q.generation += 1
     let generation = q.generation
-    q.hub.with(|h: Hub| {
-        h.state.with(|mut d: Dispatch| {
-            let slot = WakeSlot { generation }
-            if index == d.slots.len() { d.slots.push(slot) } else { d.slots[index] = slot }
-            enqueue(mut d, h.bell, index)
-        })
+    std.sync.Shared.with_mutex(q.hub, |mut d: Dispatch| {
+        let slot = WakeSlot { generation }
+        if index == d.slots.len() { d.slots.push(slot) } else { d.slots[index] = slot }
+        enqueue(mut d, index)
     })
-    .Ok(Registration { hub: q.hub.share(), index, generation })
+    .Ok(registration_for(q.hub, index, generation))
 }
 
 @derive(Copy)
 priv struct Claim { priv index: u64, priv generation: u64, priv cancelled: bool }
 
-priv fn claim(h: Hub) -> Option<Claim> {
-    h.state.with(|mut d: Dispatch| -> Option<Claim> {
+priv fn claim(hub: std.sync.Shared<std.sync.Mutex<Dispatch>>, receiver: std.sync.Channel<bool>) -> Option<Claim> {
+    std.sync.Shared.with_mutex(hub, |mut d: Dispatch| -> Option<Claim> {
         let .Some(index) = d.ready.pop_front() else { return Option<Claim>.None }
-        if d.ready.is_empty() { let _ = h.bell.try_recv() }
+        if d.ready.is_empty() { let _ = receiver.try_recv() }
         d.slots[index].polling = true
         d.slots[index].notified = false
         let slot = d.slots[index]
@@ -171,15 +168,15 @@ priv fn claim(h: Hub) -> Option<Claim> {
 @derive(Copy)
 priv struct Disposition { priv cancelled: bool, priv more: bool }
 
-priv fn finish_turn(h: Hub, index: u64, terminal: bool, again: bool) -> Disposition {
-    h.state.with(|mut d: Dispatch| {
+priv fn finish_turn(hub: std.sync.Shared<std.sync.Mutex<Dispatch>>, index: u64, terminal: bool, again: bool) -> Disposition {
+    std.sync.Shared.with_mutex(hub, |mut d: Dispatch| {
         let slot = d.slots[index]
         d.slots[index].polling = false
         if terminal || slot.cancelled {
             d.slots[index].active = false
         } else if again || slot.notified {
             d.slots[index].notified = true
-            enqueue(mut d, h.bell, index)
+            enqueue(mut d, index)
         }
         Disposition { cancelled: slot.cancelled, more: !d.ready.is_empty() }
     })
@@ -188,10 +185,10 @@ priv fn finish_turn(h: Hub, index: u64, terminal: bool, again: bool) -> Disposit
 /// Try one ready job. Never call user code under the scheduler lock.
 pub fn WakeQueue.poll<J: Runnable<T>, T>(mut q: WakeQueue<J, T>) -> Turn<T> from {} fails { Error } {
     if q.len() == 0 { return .End }
-    let next = q.hub.with(|h: Hub| claim(h))
+    let next = claim(q.hub, q.receiver)
     let .Some(work) = next else { return .Idle }
     let index = work.index
-    let registration = Registration { hub: q.hub.share(), index, generation: work.generation }
+    let registration = registration_for(q.hub, index, work.generation)
     defer Registration.close(move registration)
     let attempt: Result<Turn<T>, Error> = if work.cancelled {
         .Err(.Aborted)
@@ -201,7 +198,7 @@ pub fn WakeQueue.poll<J: Runnable<T>, T>(mut q: WakeQueue<J, T>) -> Turn<T> from
     }
     let again = if attempt is .Ok(v) { v is .Yield } else { false }
     let terminal = if attempt is .Ok(v) { v is .Item | .End } else { true }
-    let status = q.hub.with(|h: Hub| finish_turn(h, index, terminal, again))
+    let status = finish_turn(q.hub, index, terminal, again)
     if terminal || status.cancelled {
         q.jobs[index].clear()
         q.free.push(index)
@@ -223,9 +220,7 @@ pub fn WakeQueue.wait<J: Runnable<T>, T>(mut q: WakeQueue<J, T>, timeout_ns: u64
     -> Turn<T> from {} fails { Error } {
     let step = q.poll()?
     if !(step is .Idle) || timeout_ns == 0 { return step }
-    q.hub.with(|h: Hub| {
-        let ready = h.state.with(|mut d: Dispatch| !d.ready.is_empty())
-        if !ready { let _ = h.bell.recv_timeout(timeout_ns) }
-    })
+    let ready = std.sync.Shared.with_mutex(q.hub, |mut d: Dispatch| !d.ready.is_empty())
+    if !ready { let _ = q.receiver.recv_timeout(timeout_ns) }
     q.poll()?
 }
