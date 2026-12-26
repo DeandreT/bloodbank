@@ -1,0 +1,10 @@
+Package {
+    name: "aliquot"
+    toolchain: "0.0.23"
+    src: "."
+    caps: []
+    batches: [
+        Batch { name: "aliquot", include: ["*.blood"], exclude: ["*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["*_tests.blood"] }
+    ]
+}
