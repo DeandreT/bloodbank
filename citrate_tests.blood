@@ -45,10 +45,12 @@ test "exact raw subtree retains escapes whitespace duplicate names and numeric s
     assert packet.payload == inner
     assert encode(packet) == text
     let selected = {
-        let doc = document(text, 2)?
+        let source = std.bytes.of_str(text)
+        let doc = document(source, 2)?
         select(doc.root(), "/payload")?
     }
     assert std.text.from_utf8_slice(selected.raw())? == inner
+    assert selected.root().get("k").is_some()
 }
 
 test "unicode pair and null byte decode as scalars" {

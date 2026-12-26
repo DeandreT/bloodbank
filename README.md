@@ -85,8 +85,11 @@ pub fn extract(bytes: [u8]) -> str fails { citrate.Error, NotFound, std.Malforme
 `raw(text)` returns one validated value with only outer JSON whitespace
 removed. A raw field in a record preserves internal whitespace, escapes
 and duplicate keys through compact encoding. Pretty output reformats
-the entire document. `document` uses a flat arena and an explicit depth
-budget. Pass the input byte count as the budget for all representable
+the entire document. `document` borrows its input and uses a flat arena
+with an explicit depth budget. Keep the input alive while reading it.
+`select` copies the selected bytes into its own document buffer, so
+the selection can outlive both the original document and its input.
+Pass the input byte count as the budget for all representable
 nesting in that input. `raw` does this automatically. Owned parsing,
 typed decoding and streams use the standard 128-level limit.
 

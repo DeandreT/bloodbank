@@ -105,22 +105,27 @@ pub fn replace(mut root: std.json.Value, path: str, move replacement: std.json.V
     old
 }
 
-// Node handles borrow their parent. Only the final owned bytes leave this walk.
-priv fn selected_bytes(root: std.json.DocNode, parts: [str]) -> Vec<u8> from {} fails { NotFound } {
-    loop (node: std.json.DocNode = root, i: u64 = 0) {
-        if i == parts.len { break node.raw_bytes().to_vec() }
-        let next = if node.is_array() { node.at(index_of(parts[i])?) } else { node.get(parts[i]) }
-        let .Some(child) = next else { fail NotFound {} }
-        continue(child, i + 1)
-    }
+// The reusable parser stores validated input in the document's source buffer.
+priv fn snapshot(bytes: [u8]) -> std.json.Doc from {} fails { Error } {
+    let doc = std.json.Doc.new()
+    let options = std.json.ParseOptions { max_depth: bytes.len, surrogates: .Reject }
+    doc.parse_bytes_into_with(bytes, options) catch { bad => {
+        let kind: Kind = if bytes.len == 0 { .Eof } else { .Syntax }
+        fail diagnostic(bytes, bad, kind)
+    } }
+    doc
 }
 
 /// Walk borrowed nodes, then parse the selected wire span once into an
 /// independent strict document, allowing the full selected depth.
-pub fn select(root: std.json.DocNode, path: str) -> std.json.Doc fails { NotFound, Error } {
+pub fn select(root: std.json.DocNode, path: str) -> std.json.Doc from {} fails { NotFound, Error } {
     let parts = tokens(path)?
-    let bytes = selected_bytes(root, parts)?
-    document(bytes, bytes.len())?
+    loop (node: std.json.DocNode = root, i: u64 = 0) {
+        if i == parts.len() { break snapshot(node.raw_bytes())? }
+        let next = if node.is_array() { node.at(index_of(parts[i])?) } else { node.get(parts[i]) }
+        let .Some(child) = next else { fail NotFound {} }
+        continue(child, i + 1)
+    }
 }
 
 /// Extract an insertion-ordered editable map. Use shift_remove to retain

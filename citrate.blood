@@ -24,7 +24,7 @@ priv fn diagnostic(src: [u8], bad: std.json.Bad, kind: Kind) -> Error {
 
 /// Strict flat document for borrowed access. Set depth to the input length
 /// to allow any nesting that fits in that input.
-pub fn document(src: [u8], depth: u64) -> std.json.Doc fails { Error } {
+pub fn document(src: [u8], depth: u64) -> std.json.Doc from { src } fails { Error } {
     let options = std.json.ParseOptions { max_depth: depth, surrogates: .Reject }
     std.json.Doc.parse_bytes_with(src, options) catch { bad => {
         // Ask the incremental grammar to distinguish an incomplete token
