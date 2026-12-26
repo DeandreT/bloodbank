@@ -15,6 +15,11 @@ priv struct Pane<M> {
 
 priv const ROOT_SESSION: u64 = 1
 
+/// Declare the secondary scene without retaining a borrow of the model or frame.
+pub trait ChildView<M> {
+    fn draw_child(model: Self, frame: Frame, mut v: ui.View<Event<M>>) from {}
+}
+
 /// Owns two independent UI scenes at most. No native window service is required.
 pub struct Windowless<S, M> {
     pub host: Host<S, M>
@@ -22,7 +27,6 @@ pub struct Windowless<S, M> {
     priv focused: WindowId = .Parent
     priv serial: u64 = ROOT_SESSION
     priv presented_updates: u64 = 0
-    priv draw_child: fn(S, Frame, mut ui.View<Event<M>>) -> ()
 }
 
 priv fn add_pane<S, M>(mut r: Windowless<S, M>, info: ui.WindowInfo) {
@@ -33,14 +37,12 @@ priv fn add_pane<S, M>(mut r: Windowless<S, M>, info: ui.WindowInfo) {
     r.serial += 1
 }
 
-/// Supply the child declaration function even if the first turn has only a parent.
-pub fn Windowless.open<S, M>(
-    move host: Host<S, M>, draw_child: fn(S, Frame, mut ui.View<Event<M>>) -> (),
-) -> Windowless<S, M> fails { Error } {
+/// Both scene declarations belong to the same model.
+pub fn Windowless.open<S: App<M> + ChildView<M>, M>(move host: Host<S, M>) -> Windowless<S, M> fails { Error } {
     if host.frame.is_closed() { fail .Closed }
     if host.frame.options.platform != .Headless { fail .WrongPlatform }
     let info = host.frame.window
-    let r = Windowless<S, M> { host: move host, draw_child }
+    let r = Windowless<S, M> { host: move host }
     add_pane(mut r, info)
     r
 }
@@ -94,14 +96,13 @@ priv fn reconcile<S: App<M>, M>(mut r: Windowless<S, M>) {
     if r.host.frame.is_closed() { r.panes.clear() }
 }
 
-impl<S: App<M>, M> ui.App<Event<M>> for Windowless<S, M> {
+impl<S: App<M> + ChildView<M>, M> ui.App<Event<M>> for Windowless<S, M> {
     fn draw(r: Windowless<S, M>, mut v: ui.View<Event<M>>) {
         // The scene sets the same window identity on input drafts and committed views.
         if v.window == ROOT_SESSION {
             r.host.paint(mut v)
         } else if r.host.frame.child.is_visible() && !r.host.frame.is_closed() {
-            let details = r.draw_child
-            details(r.host.state, r.host.frame, mut v)
+            ChildView.draw_child(r.host.state, r.host.frame, mut v)
         }
     }
 
@@ -111,7 +112,7 @@ impl<S: App<M>, M> ui.App<Event<M>> for Windowless<S, M> {
     }
 }
 
-priv fn route<S: App<M>, M: std.Clone + std.Storable>(mut r: Windowless<S, M>, ix: u64, ev: ui.Input) {
+priv fn route<S: App<M> + ChildView<M>, M: std.Clone + std.Storable>(mut r: Windowless<S, M>, ix: u64, ev: ui.Input) {
     // The input driver borrows the app exclusively. Move only the vector header
     // out for that call so the scene and model have independent owners.
     let panes = std.mem.take(mut r.panes)
@@ -119,7 +120,7 @@ priv fn route<S: App<M>, M: std.Clone + std.Storable>(mut r: Windowless<S, M>, i
     r.panes = move panes
 }
 
-priv fn present<S: App<M>, M: std.Storable>(mut r: Windowless<S, M>, rebuild: bool) {
+priv fn present<S: App<M> + ChildView<M>, M: std.Storable>(mut r: Windowless<S, M>, rebuild: bool) {
     let panes = std.mem.take(mut r.panes)
     for pane in mut panes {
         if rebuild { pane.session.invalidate() }
@@ -132,7 +133,7 @@ priv fn present<S: App<M>, M: std.Storable>(mut r: Windowless<S, M>, rebuild: bo
 }
 
 /// Drive the focused scene through the official input router. Returns false on shutdown.
-pub fn Windowless.step<S: App<M>, M: std.Clone + std.Storable>(
+pub fn Windowless.step<S: App<M> + ChildView<M>, M: std.Clone + std.Storable>(
     mut r: Windowless<S, M>, now_ns: u64, turn: Turn,
 ) -> bool {
     let _ = r.host.tick(now_ns)

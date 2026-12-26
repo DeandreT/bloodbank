@@ -1,12 +1,14 @@
 namespace carmine
 
-priv fn inspector(p: Probe, _f: Frame, mut v: ui.View<Event<u64>>) {
-    v.text("subtotal", "Subtotal: ${p.count}", ui.StyleId.none())
-    v.key(.F { n: 6 }, ui.Mods {}, .Message(7))
+impl ChildView<u64> for Probe {
+    fn draw_child(p: Probe, _f: Frame, mut v: ui.View<Event<u64>>) {
+        v.text("subtotal", "Subtotal: ${p.count}", ui.StyleId.none())
+        v.key(.F { n: 6 }, ui.Mods {}, .Message(7))
+    }
 }
 
 test "windowless focus routes shortcuts through an independent child scene" {
-    let r = Windowless.open(fresh()?, inspector)?
+    let r = Windowless.open(fresh()?)?
     assert r.step(10, .Tick)
     assert r.count() == 1
     assert r.declaration(.Parent)?.contains("Count: 0")
@@ -44,7 +46,7 @@ test "windowless focus routes shortcuts through an independent child scene" {
 test "windowless veto retains both scenes and disposal leaves scheduled parent work alive" {
     let h = fresh()?
     assert h.frame.child.show("Inspector", 300.0, 200.0)
-    let r = Windowless.open(move h, inspector)?
+    let r = Windowless.open(move h)?
     assert r.step(10, .Focus(.Child))
     assert r.step(11, .Input(.Key { key: .F { n: 6 } }))
     r.host.state.veto = true
@@ -82,7 +84,7 @@ test "windowless veto retains both scenes and disposal leaves scheduled parent w
 test "windowless file snapshots restore without display or wall clock" {
     provide { std.sys.MemFs } {
         let h = start_file<Probe, u64>("settings.json", fixture(), 20, restore)?
-        let r = Windowless.open(move h, inspector)?
+        let r = Windowless.open(move h)?
         assert r.step(20, .Tick)
         assert r.step(21, .Input(.Resize { width: 612.0, height: 423.0 }))
         assert r.step(22, .Input(.Resize { width: -10.0, height: 1.0 }))

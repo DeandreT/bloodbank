@@ -76,14 +76,28 @@ window gets its own `ui.Session` with fixed `ui.OutlineText` metrics and a
 to controls and `Scene.step` lays out and presents each visible view.
 The session ID selects the painter independently of keyboard focus. Both
 painters read one application model. No OS event queue is involved.
-The child declaration function is only used while the child is
-visible. Use the [details view below](#embed-a-child-window) with the
-counter model:
+Implement `carmine.ChildView<M>` alongside `carmine.App<M>` on the model,
+even if the first turn has no child. `Windowless.open` takes only the host.
+Move any child painter previously passed to `open` into `draw_child`, or
+call it directly there. The child view runs only while visible. Its widgets
+must own any data retained after the call.
+
+For the counter, reuse the [details view below](#embed-a-child-window):
+
+```blood
+impl carmine.ChildView<Action> for Counter {
+    fn draw_child(model: Counter, f: carmine.Frame, mut v: ui.View<carmine.Event<Action>>) {
+        details(model, f, mut v)
+    }
+}
+```
+
+Then drive the host with an explicit clock:
 
 ```blood
 let opts = carmine.Options { title: "Counter", platform: .Headless }
 let h = carmine.start<Counter, Action>(move opts, carmine.Storage.new(), 0, create)?
-let r = carmine.Windowless.open(move h, details)?
+let r = carmine.Windowless.open(move h)?
 let _ = r.step(0, .Tick)
 let _ = r.host.frame.child.show("Details", 320.0, 180.0)
 let _ = r.step(1, .Focus(.Child))
