@@ -82,6 +82,9 @@ SHA-256 message below 2^61 bytes and each SHA-384 or SHA-512 message below
 precondition can trap. SHA-224, SHA-512/224 and SHA-512/256 are unavailable
 in this version of `std.crypto`.
 
+For SHA-224, SHA-512/224 and SHA-512/256, see the optional
+[OpenSSL provider package](provider/README.md).
+
 The tests in `digest_tests.blood` cover published known answers, binary
 input, split points around block and padding boundaries, independent clones,
 and buffer reuse. Run them with `blood test` from the package root.
