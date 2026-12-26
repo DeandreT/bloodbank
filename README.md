@@ -247,8 +247,17 @@ stores and shared HTTP/2 connections are outside this API.
 
 ## Development
 
-Use Blood 0.0.23 and its official `http` and `tls` packages. Resolve dependencies with
-`blood pkg lock`, then run `blood test`. The tests inject deterministic
-services; they need no external hosts or credentials.
+Use Blood 0.0.23 with the locked official `http` and `tls` dependencies.
+Run both selections from the repository root:
+
+```sh
+blood test src/h1_tests.blood src/h2_tests.blood src/request_tests.blood src/response_tests.blood --engine native
+blood test src/fibers_tests.blood --engine vm
+```
+
+The concurrent request fixture uses `std.tasks.Tasks.Deterministic`. The VM
+interleaves its fibers so the fixture can check result order and failure
+isolation. Both selections use synthetic services and need no external hosts
+or credentials.
 
 MIT licensed. See [LICENSE](LICENSE).
