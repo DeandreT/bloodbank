@@ -124,27 +124,52 @@ priv fn classify(err: http.ClientError) -> Error {
     }
 }
 
-priv fn follow(mut wire: http.ClientRequest, policy: Policy, status: u16, headers: http.ClientHeaders, hops: u8) -> bool fails { Error } {
+@derive(Copy, std.Eq, std.Show)
+pub enum RedirectDecision { Follow, Stop }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BodyDecision { Read, Skip }
+
+/// An eligible target was refused by the caller's redirect policy.
+@derive(Copy, std.Eq, std.Show)
+pub struct RedirectRefused {}
+
+priv fn follow(
+    mut wire: http.ClientRequest, policy: Policy, status: u16, headers: http.ClientHeaders, hops: u8,
+    decide: (u16, str, str) -> Result<RedirectDecision, RedirectRefused>,
+) -> bool fails { Error, RedirectRefused } {
     if policy.redirects == 0 || !(status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
         return false
     }
-    let locations = headers.get_all("Location")
-    if locations.is_empty() { return false }
-    if locations.len() != 1 || locations[0].is_empty() || hops >= policy.redirects { fail .Redirect }
+    // Count raw fields so an undecodable duplicate cannot disappear during lookup.
+    let location: Option<str> = .None
+    for field in headers.entries() {
+        if !std.text.eq_ignore_ascii_case(field.name, "Location") { continue }
+        if location.is_some() { fail .Redirect }
+        let text = std.text.from_utf8(field.value) catch { std.Malformed { .. } => fail .Redirect }
+        location = .Some(move text)
+    }
+    let .Some(value) = location else { return false }
+    if value.is_empty() || hops >= policy.redirects { fail .Redirect }
     let current = parse_url(wire.url)?
-    let next = current.resolve(locations[0]) catch { std.Malformed { .. } => fail .Redirect }
+    let next = current.resolve(value) catch { std.Malformed { .. } => fail .Redirect }
     let target = canonical(next) catch { err => fail .Redirect }
-    if status == 303 || (status == 301 || status == 302) && wire.method == .Post {
+    let rewrite = status == 303 || (status == 301 || status == 302) && wire.method == .Post
+    let crossing = current.origin() != next.origin()
+    if crossing {
+        let safe = rewrite || ((wire.method == .Get || wire.method == .Head) && wire.body.is_empty())
+        if !policy.cross_origin || !safe { fail .Redirect }
+    }
+    let decision = decide(status, wire.url, target)?
+    if decision == .Stop { return false }
+    if rewrite {
         if wire.method != .Head { wire.method = .Get }
         wire.body = .Empty
         for field in ["Content-Type", "Content-Encoding", "Content-Language", "Content-Location", "Digest", "Expect"] {
             wire.headers.remove(field)
         }
     }
-    if current.origin() != next.origin() {
-        if !policy.cross_origin || !(wire.method == .Get || wire.method == .Head) || !wire.body.is_empty() {
-            fail .Redirect
-        }
+    if crossing {
         // Custom fields can carry secrets too. Never reapply client defaults.
         wire.headers = http.ClientHeaders.new()
     }
@@ -161,15 +186,22 @@ priv fn remaining(started: u64, total: u64) -> u64 needs { std.sys.Clock } fails
 
 priv fn transfer(
     mut wire: http.ClientRequest, policy: Policy, hops: u8, started: u64, total: u64,
-    stopped: () -> bool, consume: (Head, [u8]) -> bool,
-) -> Option<Head> needs { http.Client, std.sys.Clock } fails { Error } {
+    stopped: () -> bool, decide: (u16, str, str) -> Result<RedirectDecision, RedirectRefused>,
+    inspect: Head -> BodyDecision, consume: (Head, [u8]) -> bool,
+) -> Option<Head> needs { http.Client, std.sys.Clock } fails { Error, RedirectRefused } {
     let opened = http.Client.open(wire) catch { err => fail classify(err) }
     let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
     defer http.Client.close_body_quiet(move body)
     if stopped() { fail .Cancelled }
     let _ = remaining(started, total)?
-    if follow(mut wire, policy, status, headers, hops)? { return .None }
+    if follow(mut wire, policy, status, headers, hops, decide)? { return .None }
+    let _ = remaining(started, total)?
     let head = Head { status, headers, url: wire.url.clone(), method: wire.method, redirects: hops }
+    if stopped() { fail .Cancelled }
+    let action = inspect(head)
+    if stopped() { fail .Cancelled }
+    let _ = remaining(started, total)?
+    if action == .Skip { return .Some(move head) }
     let seen: u64 = 0
     loop {
         if stopped() { fail .Cancelled }
@@ -195,11 +227,34 @@ priv fn transfer(
 /// Deliver final-response chunks in order. Returning false closes the body.
 pub fn Request.stream(move r: Request, consume: (Head, [u8]) -> bool) -> Head
     needs { http.Client, std.sys.Clock } fails { Error } {
-    stream_checked(move r, { => false }, consume)?
+    stream_checked(move r, { => false }, { _status, _url, _target => .Follow }, { _head => .Read }, consume)?
 }
 
-priv fn stream_checked(move r: Request, stopped: () -> bool, consume: (Head, [u8]) -> bool) -> Head
-    needs { http.Client, std.sys.Clock } fails { Error } {
+/// Inspect only the selected head. Skip closes the response without a read.
+pub fn Request.stream_if_until(
+    move r: Request, stop: std.tasks.CancelSource, inspect: Head -> BodyDecision, consume: (Head, [u8]) -> bool,
+) -> Head needs { http.Client, std.sys.Clock } fails { Error } {
+    stream_checked(move r, { => stop.is_cancelled() }, { _status, _url, _target => .Follow }, inspect, consume)?
+}
+
+priv fn stream_checked(
+    move r: Request, stopped: () -> bool, decide: (u16, str, str) -> RedirectDecision,
+    inspect: Head -> BodyDecision, consume: (Head, [u8]) -> bool,
+) -> Head needs { http.Client, std.sys.Clock } fails { Error } {
+    // Infallible policies only construct Ok. Keep their existing failure contract.
+    stream_policy(move r, stopped, { status, url, target =>
+        .Ok(decide(status, url, target))
+    }, inspect, consume) catch {
+        RedirectRefused {} => fail Error.Redirect,
+        _ => ?,
+    }
+}
+
+priv fn stream_policy(
+    move r: Request, stopped: () -> bool, decide: (u16, str, str) -> Result<RedirectDecision, RedirectRefused>,
+    inspect: Head -> BodyDecision, consume: (Head, [u8]) -> bool,
+) -> Head
+    needs { http.Client, std.sys.Clock } fails { Error, RedirectRefused } {
     let Request { wire, policy } = move r
     let started = std.sys.Clock.now()
     let total = wire.timeout.total_ms
@@ -216,7 +271,7 @@ priv fn stream_checked(move r: Request, stopped: () -> bool, consume: (Head, [u8
         }
         let retry = http.RetryConfig.backoff(options)
         let result = provide { http.Client.Retry(move retry) } {
-            transfer(mut wire, policy, hops, started, total, stopped, consume)?
+            transfer(mut wire, policy, hops, started, total, stopped, decide, inspect, consume)?
         }
         if result is .Some(head) { return head }
         hops += 1
@@ -226,7 +281,50 @@ priv fn stream_checked(move r: Request, stopped: () -> bool, consume: (Head, [u8
 /// Borrow one cancellation source per scoped send. The caller owns the task handle.
 pub fn Request.stream_until(move r: Request, stop: std.tasks.CancelSource, consume: (Head, [u8]) -> bool) -> Head
     needs { http.Client, std.sys.Clock } fails { Error } {
-    stream_checked(move r, { => stop.is_cancelled() }, consume)?
+    r.stream_if_until(stop, { _head => .Read }, consume)?
+}
+
+priv fn stream_history(
+    move r: Request, stopped: () -> bool, decide: (u16, [str], str) -> RedirectDecision,
+    consume: (Head, [u8]) -> bool,
+) -> Head needs { http.Client, std.sys.Clock } fails { Error } {
+    let history: Vec<str> = []
+    stream_checked(move r, stopped, { status, url, target =>
+        history.push(url.clone())
+        decide(status, history, target)
+    }, { _head => .Read }, consume)?
+}
+
+/// Refusal closes the current body without selecting it or opening the target.
+pub fn Request.try_stream_redirects_until(
+    move r: Request, stop: std.tasks.CancelSource,
+    decide: (u16, [str], str) -> Result<RedirectDecision, RedirectRefused>,
+    consume: (Head, [u8]) -> bool,
+) -> Head needs { http.Client, std.sys.Clock } fails { Error, RedirectRefused } {
+    let history: Vec<str> = []
+    stream_policy(move r, { => stop.is_cancelled() }, { status, url, target =>
+        history.push(url.clone())
+        decide(status, history, target)
+    }, { _head => .Read }, consume)?
+}
+
+/// Stream the selected hop. Stopping redirect traversal still delivers its body.
+pub fn Request.stream_redirects_until(
+    move r: Request, stop: std.tasks.CancelSource, decide: (u16, [str], str) -> RedirectDecision,
+    consume: (Head, [u8]) -> bool,
+) -> Head needs { http.Client, std.sys.Clock } fails { Error } {
+    stream_history(move r, { => stop.is_cancelled() }, decide, consume)?
+}
+
+/// History includes the current URL. Stop retains the unfollowed response.
+pub fn Request.send_redirects(move r: Request, decide: (u16, [str], str) -> RedirectDecision) -> Response
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    let body: Vec<u8> = []
+    let head = stream_history(move r, { => false }, decide) { _head, bytes =>
+        body.push_bytes(bytes)
+        true
+    }?
+    Response { head, body }
 }
 
 pub fn Request.send_until(move r: Request, stop: std.tasks.CancelSource) -> Response

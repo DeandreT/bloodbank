@@ -153,6 +153,41 @@ Supply a fresh boundary of 1–70 ASCII letters, digits, `_` or `-`. The
 encoder checks for delimiter collisions across chunk boundaries. Its byte
 limit includes MIME headers and framing. Use `with_part` for an existing slice.
 
+### Stream several files in order
+
+Start with `Multipart.files(first)`. Append fixed fields with `with_part`
+and more file sources with `with_file`. Names may repeat. The producer gets
+the zero-based **file** index and the maximum bytes for this pull. Fixed
+fields do not advance the index. Set `done` on each file's last chunk;
+an empty final chunk is valid.
+
+```blood
+namespace example
+
+pub fn pair(boundary: str) -> efferent.Files fails { efferent.Error } {
+    let file = efferent.Part { name: "sample", filename: .Some("reading.bin") }
+    let label = efferent.Part { name: "stage", media: "text/plain" }
+    efferent.Multipart.new(boundary)?.files(file)?.with_part(label, b"after")?.with_file(file)?
+}
+
+pub fn send_pair(move request: efferent.Request, move stream: http.TlsStream, move files: efferent.Files,
+    next: (u64, u64) -> Result<efferent.Chunk, efferent.Error>)
+    -> efferent.Exchange needs { http.Tls, std.sys.Clock } fails { efferent.Error } {
+    request.exchange_files(move stream, move files, true, next) { _head, _bytes => true }?
+}
+```
+
+`exchange_files` consumes the authenticated HTTP/1.1 stream. The boolean
+enables `100-continue`. For in-process exchanges use
+`local.exchange_files(move files, true, next, io, consume)` with a clock.
+For HTTP/2 use `request.upload_files_h2(move files, next, consume)`.
+Each pull waits for the previous HTTP/1.1 write or available HTTP/2 credit
+and requests at most 16 KiB. The encoder buffers fixed fields and framing,
+reserving their space against both the form and request limits. File data
+shares the remaining allowance. Return `.Err(efferent.Error.Cancelled)` to
+stop. Cancellation or failure can leave a partial upload; the sender never
+replays it or opens another file after that point.
+
 ## Write a chunked HTTP/1.1 request
 
 `Request.write_h1` borrows an established `http.TlsStream`. Supply a fresh
@@ -344,6 +379,146 @@ replaces malformed UTF-8 and UTF-16 with U+FFFD and maps web Latin-1 and
 ASCII labels to Windows-1252. Unknown labels use UTF-8. This option leaves
 `text()` and `json()` strict.
 
+## Keep cookies for one origin
+
+`CookieStore` lives in caller-owned memory. Supply a fresh private map key
+at creation and Unix seconds at each observation and lookup. Process each response
+before preparing the next request. Use a separate store for each origin.
+
+```blood
+namespace example
+
+pub fn prepare(key: std.crypto.SipKey, head: efferent.Head, now: i64)
+    -> efferent.Request fails { efferent.Error } {
+    let store = efferent.CookieStore.new("https://pine.invalid", key)?
+    let report = store.observe(head.url, head.headers, now)?
+    if report.rejected != 0 { fail .Header }
+    let request = efferent.Client.new().get("https://pine.invalid/notes")?
+    request.with_cookies(store, now)?
+}
+```
+
+`observe` processes repeated Set-Cookie fields in order. Applied counts
+include replacements and deletions. Rejected fields are skipped individually.
+`header` returns an optional Cookie value, longest path first and then by
+creation order. `clear` removes all entries. Max-Age overrides Expires.
+Access uses the supplied time; use nondecreasing timestamps.
+
+The scheme, canonical host and effective port must match. An explicit
+Domain must equal that hostname, optionally with one leading dot. Parent
+domains, duplicate Domain attributes and Partitioned cookies are rejected.
+Secure cookies require HTTPS. HTTP URLs are accepted only for in-memory
+cookie operations. No browser state, persistence or SameSite request
+context is provided. Use the store only within one trusted site context.
+
+Capacity defaults to 32 entries and accepts 1–64. The HTTP jar handles
+eviction. Use ASCII fields up to 4096 bytes with unquoted cookie values.
+Attribute values and response paths are limited to 1024 bytes. More than
+64 Set-Cookie fields fail before processing. Output over 8192 bytes fails
+without truncation. `with_cookies` rejects an existing Cookie header and
+disables automatic redirects, even when no cookies match. Prepare each
+subsequent URL separately to check its scope and path again.
+
+## Decide whether to follow a redirect
+
+`send_redirects` buffers the selected response. Its callback receives the
+status, borrowed URL history through the current request and the resolved
+target. Returning `.Stop` preserves the current method, Location and body.
+
+```blood
+namespace example
+
+pub fn one_hop(move request: efferent.Request) -> efferent.Response
+    needs { http.Client, std.sys.Clock } fails { efferent.Error } {
+    request.send_redirects { _status, history, _target =>
+        if history.len() == 1 { .Follow } else { .Stop }
+    }?
+}
+```
+
+Only eligible redirects reach the callback. Zero allowed hops disables it.
+An exhausted hop budget or a forbidden destination still fails. Callback
+time counts against the total timeout. Following applies the same method,
+body and credential rules as `send`. One-shot streaming exchanges always
+return redirects directly.
+
+Use `stream_redirects_until` to consume the selected response incrementally.
+The decision callback sees the same history as `send_redirects`. For example,
+follow the first eligible hop and inspect the next response in place:
+
+```blood
+namespace example
+
+pub fn inspect(move request: efferent.Request, stop: std.tasks.CancelSource,
+    consume: (efferent.Head, [u8]) -> bool) -> efferent.Head
+    needs { http.Client, std.sys.Clock } fails { efferent.Error } {
+    request.stream_redirects_until(stop, { _status, history, _target =>
+        if history.len() == 1 { .Follow } else { .Stop }
+    }, consume)?
+}
+```
+
+`.Stop` selects the current response, including its original status and
+Location. Followed bodies are closed without delivery. Each nonempty chunk
+is borrowed for one callback. Return `true` to accept another read or
+`false` to cancel. Signalling `stop` cancels the request even if the
+consumer returns `true`. A pending provider call must return first.
+The total timeout spans decisions, hops and consumption. A size limit or
+read failure can follow partial delivery; already delivered bytes are never
+replayed. Call `head.error_for_status()` to turn an error status into a failure.
+
+### Inspect a response before reading
+
+`stream_if_until` follows eligible redirects and calls `inspect` once for
+the selected head, including an empty response. Return `.Skip` to close
+the body unread and return that head, or `.Read` to receive its chunks.
+
+```blood
+namespace example
+
+pub fn binary(move request: efferent.Request, stop: std.tasks.CancelSource,
+    consume: (efferent.Head, [u8]) -> bool) -> efferent.Head
+    needs { http.Client, std.sys.Clock } fails { efferent.Error } {
+    request.stream_if_until(stop, { head =>
+        if head.headers.get("Content-Type") == .Some("application/octet-stream") {
+            .Read
+        } else { .Skip }
+    }, consume)?
+}
+```
+
+Cancellation and the total deadline are checked again when inspection
+returns, before skipping or reading. The consumer runs only for nonempty
+chunks. Inspection does not automatically convert error statuses.
+
+### Refuse a redirect
+
+`try_stream_redirects_until` lets the policy fail with `RedirectRefused`.
+Return `.Ok(.Stop)` to keep the redirect response, `.Ok(.Follow)` to
+continue, or `.Err(efferent.RedirectRefused {})` to close the current
+body unread and end the request with that separate failure.
+
+```blood
+namespace example
+
+pub fn avoid_cycle(move request: efferent.Request, stop: std.tasks.CancelSource,
+    consume: (efferent.Head, [u8]) -> bool) -> efferent.Head
+    needs { http.Client, std.sys.Clock } fails { efferent.Error, efferent.RedirectRefused } {
+    request.try_stream_redirects_until(stop, { _status, history, target =>
+        let seen = false
+        for url in history {
+            if url == target { seen = true }
+        }
+        if seen { .Err(efferent.RedirectRefused {}) } else { .Ok(.Follow) }
+    }, consume)?
+}
+```
+
+The borrowed history includes the current URL. Redirect validation runs
+first; duplicate or non-UTF-8 Location fields and unsafe targets fail
+with `Error.Redirect` without invoking the policy. Neither inspection nor
+refusal starts a fresh timeout. Cancellation remains cooperative.
+
 ## Policy
 
 - Live requests require HTTPS. The live provider blocks private addresses by default. Supply a
@@ -372,7 +547,7 @@ Use Blood 0.0.23 with the locked official `http` and `tls` dependencies.
 Run both selections from `libraries/efferent/`:
 
 ```sh
-blood test src/h1_tests.blood src/h2_tests.blood src/request_tests.blood src/response_tests.blood src/exchange_tests.blood --engine native
+blood test src/h1_tests.blood src/h2_tests.blood src/request_tests.blood src/response_tests.blood src/exchange_tests.blood src/cookies_tests.blood --engine native
 blood test src/fibers_tests.blood --engine vm
 ```
 

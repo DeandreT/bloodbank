@@ -1,0 +1,111 @@
+namespace efferent
+
+/// Each offset marks a hole in the fixed MIME bytes for one file source.
+pub struct Files {
+    priv form: Multipart,
+    priv offsets: Vec<u64>,
+}
+
+pub fn Multipart.files(move form: Multipart, first: Part) -> Files fails { Error } {
+    let files = Files { form, offsets: [] }
+    files.with_file(first)?
+}
+
+pub fn Files.with_file(move files: Files, part: Part) -> Files fails { Error } {
+    start_part(mut files.form, part)?
+    files.offsets.push(files.form.data.len())
+    append_limited(mut files.form.data, b"\r\n", files.form.limit)?
+    files
+}
+
+pub fn Files.with_part(move files: Files, part: Part, data: [u8]) -> Files fails { Error } {
+    let Files { form, offsets } = move files
+    Files { form: form.with_part(part, data)?, offsets }
+}
+
+priv struct FileCursor {
+    priv fixed: Vec<u8>,
+    priv offsets: Vec<u64>,
+    priv delimiter: str,
+    priv remaining: u64,
+    priv index: u64 = 0,
+    priv at: u64 = 0,
+    priv tail: Vec<u8> = [],
+}
+
+priv fn prepare_files(move files: Files, maximum: u64) -> (Upload, FileCursor) fails { Error } {
+    let Files { form, offsets } = move files
+    let Multipart { boundary, data, limit } = move form
+    let cap = std.num.min(limit, maximum)
+    if data.len() > cap { fail .TooLarge }
+    append_limited(mut data, "--$boundary--\r\n", cap)?
+    let upload = Upload { media: "multipart/form-data; boundary=$boundary", limit: cap }
+    let remaining = cap - data.len()
+    let cursor = FileCursor { fixed: move data, offsets, delimiter: "--$boundary", remaining }
+    (move upload, move cursor)
+}
+
+priv fn file_piece(mut cursor: FileCursor, ask: u64, next: (u64, u64) -> Result<Chunk, Error>)
+    -> Chunk fails { Error } {
+    let last = cursor.index == cursor.offsets.len()
+    let end = if last { cursor.fixed.len() } else { cursor.offsets[cursor.index] }
+    if cursor.at < end {
+        return upload_piece(cursor.fixed[0..end], mut cursor.at, ask, last)
+    }
+    let piece = match next(cursor.index, ask) {
+        .Ok(value) => move value,
+        .Err(err) => fail err,
+    }
+    if piece.data.len() > ask || piece.data.len() > cursor.remaining { fail .TooLarge }
+    if piece.data.is_empty() && !piece.done { fail .Transport }
+    check_boundary(mut cursor.tail, cursor.delimiter, piece.data)?
+    cursor.remaining -= piece.data.len()
+    if piece.done {
+        cursor.index += 1
+        cursor.tail.clear()
+        piece.done = false
+        // An empty file still has a CRLF before the next boundary. Emit
+        // just that separator so the next source waits for another credit.
+        if piece.data.is_empty() {
+            return upload_piece(cursor.fixed, mut cursor.at, std.num.min<u64>(ask, 2), false)
+        }
+    }
+    piece
+}
+
+pub fn Loopback.exchange_files(
+    move local: Loopback, move files: Files, expect_continue: bool,
+    next: (u64, u64) -> Result<Chunk, Error>,
+    io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>, consume: (Head, [u8]) -> bool,
+) -> Exchange needs { std.sys.Clock } fails { Error } {
+    let Loopback { request } = move local
+    let (upload, cursor) = prepare_files(move files, request.policy.max_upload_bytes)?
+    let gate = if expect_continue { continue_gate(std.sys.Clock.now(), request.wire.timeout) } else { ContinueGate {} }
+    paired_h1(move request, move upload, gate, { => std.sys.Clock.now() }, { ask =>
+        try file_piece(mut cursor, ask, next)
+    }, io, consume)?
+}
+
+pub fn Request.exchange_files(
+    move r: Request, move stream: http.TlsStream, move files: Files, expect_continue: bool,
+    next: (u64, u64) -> Result<Chunk, Error>, consume: (Head, [u8]) -> bool,
+) -> Exchange needs { http.Tls, std.sys.Clock } fails { Error } {
+    let (upload, cursor) = prepare_files(move files, r.policy.max_upload_bytes) catch {
+        err => {
+            http.Tls.close(move stream)
+            fail err
+        },
+    }
+    tls_exchange(move r, move stream, move upload, expect_continue, { ask =>
+        try file_piece(mut cursor, ask, next)
+    }, consume)?
+}
+
+pub fn Request.upload_files_h2(
+    move r: Request, move files: Files,
+    next: (u64, u64) -> Result<Chunk, Error>, consume: (Head, [u8]) -> bool,
+) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let (upload, cursor) = prepare_files(move files, r.policy.max_upload_bytes)?
+    r.upload_h2(move upload, { ask => try file_piece(mut cursor, ask, next) }, consume)?
+}
