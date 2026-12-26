@@ -1,0 +1,187 @@
+namespace ligature
+
+priv struct Window {
+    priv received: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv capacity: u64 = std.u64.MAX
+    priv broken: bool = false
+    priv calls: u64 = 0
+}
+
+impl ByteSink for Window {
+    fn write_some(mut sink: Self, bytes: [u8]) -> u64 fails { WriteError } {
+        sink.calls += 1
+        if sink.received.len() == sink.capacity {
+            if sink.broken { fail WriteError { code: 71 } }
+            return 0
+        }
+        sink.received.push_byte(bytes[0])
+        1
+    }
+}
+
+priv fn split_transfer(s: str, inner: str, cut: u64) -> bool fails { Error, ForwardError } {
+    let bytes: [u8] = s
+    let r = Reader.new()
+    let sink = Window {}
+    r.push(bytes[0..cut])?
+    let fed = false
+    let starts: u64 = 0
+    while starts < 2 {
+        match r.next()? {
+            .Item { event } => {
+                if event.kind != Kind.Start { return false }
+                starts += 1
+            }
+            .NeedMore => {
+                if fed { return false }
+                r.push(bytes[cut..bytes.len])?
+                r.finish()
+                fed = true
+            }
+            .Eof => return false
+        }
+    }
+    let step = r.forward_inner(mut sink)?
+    if step is .NeedMore {
+        if fed { return false }
+        if r.forwarded() != sink.received.len() { return false }
+        r.push(bytes[cut..bytes.len])?
+        r.finish()
+        fed = true
+        step = r.forward_inner(mut sink)?
+    }
+    let end = 6 + inner.len()
+    let done = ForwardStep.Done { start: 6, end }
+    if step != done { return false }
+    if !fed {
+        r.push(bytes[cut..bytes.len])?
+        r.finish()
+    }
+    if r.offset() != end + 4 || r.depth() != 1 { return false }
+    if sink.calls != inner.len() || !std.bytes.eq(sink.received.view_of(), inner) { return false }
+    let z = item(mut r)?
+    if z.raw != "<z/>" || z.start != end + 4 || z.kind != Kind.Empty { return false }
+    if item(mut r)?.raw != "</r>" { return false }
+    r.next()? is .Eof
+}
+
+test "forward mixed inner bytes at every split through one-byte writes" {
+    for inner in ["a&amp;<p/>b<![CDATA[c]]>", "<p><p>雪</p><!--p--></p><?n x?>&#x41;", ""] {
+        let s = "<r><p>$inner</p><z/></r>"
+        for cut in 0..=s.len() { assert split_transfer(s, inner, cut)? }
+    }
+}
+
+test "backpressure pauses inside a scalar and leaves the next sibling untouched" {
+    let r = Reader.new(Options { trim_start: true, trim_end: true, expand_empty: true, lexical_references: true })
+    let sink = Window { capacity: 2 }
+    r.push("<p> 雪 &sky;<p a = 'x'/> \r\n</p>")?
+    let _ = item(mut r)?
+    assert r.forward_inner(mut sink)? is .Blocked
+    assert r.forwarded() == 2 && sink.calls == 3
+    let pos = r.offset()
+    assert (try r.next()).is_err()
+    assert r.forward_inner(mut sink)? is .Blocked
+    assert sink.calls == 4 && r.offset() == pos
+    r.push("<!--tail-->")?
+    r.finish()
+    sink.capacity = std.u64.MAX
+    let expected = " 雪 &sky;<p a = 'x'/> \r\n"
+    assert r.forward_inner(mut sink)? == ForwardStep.Done { start: 3, end: 3 + expected.len() }
+    assert std.bytes.eq(sink.received.view_of(), expected)
+    assert item(mut r)?.raw == "<!--tail-->"
+    assert r.next()? is .Eof
+}
+
+test "sink failure reports the accepted prefix and retry continues at the next byte" {
+    let inner = "a&amp;<p/>雪"
+    for n in 0..inner.len() {
+        let r = Reader.from_str("<p>$inner</p>")?
+        let _ = item(mut r)?
+        let sink = Window { capacity: n, broken: true }
+        let failed = try {
+            let _ = r.forward_inner(mut sink)?
+            false
+        } catch {
+            ForwardError { at, code, accepted } => at == 3 + n && accepted == n && code == 71,
+            Error { .. } => false
+        }
+        assert failed && r.forwarded() == n
+        let bytes: [u8] = inner
+        assert std.bytes.eq(sink.received.view_of(), bytes[0..n])
+        sink.capacity = std.u64.MAX
+        assert r.forward_inner(mut sink)? is .Done { .. }
+        assert std.bytes.eq(sink.received.view_of(), inner)
+        assert r.forwarded() == inner.len()
+        assert r.next()? is .Eof
+    }
+}
+
+priv struct Counter {
+    priv count: u64 = 0
+    priv excess: bool = false
+}
+
+impl ByteSink for Counter {
+    fn write_some(mut sink: Self, bytes: [u8]) -> u64 fails { WriteError } {
+        if sink.excess { return bytes.len + 1 }
+        sink.count += bytes.len
+        bytes.len
+    }
+}
+
+test "bounded forwarding resumes over many input windows without collecting the subtree" {
+    let r = Reader.new(Options { token_bytes: 8, buffer_bytes: 12, depth: 2 })
+    r.push("<p>")?
+    let _ = item(mut r)?
+    let sink = Counter {}
+    for i in 0..1024 {
+        r.push("<p/>")?
+        assert r.forward_inner(mut sink)? is .NeedMore
+        assert r.forwarded() == (i + 1) * 4
+    }
+    r.push("</p>")?
+    r.finish()
+    assert r.forward_inner(mut sink)? == ForwardStep.Done { start: 3, end: 4099 }
+    assert sink.count == 4096 && r.offset() == 4103
+    assert r.next()? is .Eof
+}
+
+priv fn forward_fault(mut r: Reader, mut sink: Counter) -> Option<Error> fails { ForwardError } {
+    let _ = r.forward_inner(mut sink) catch {
+        Error { at, fault } => return .Some(Error { at, fault }),
+        _ => ?
+    }
+    .None
+}
+
+test "forwarding validates state, expanded empty elements and sink overcounts" {
+    let sink = Counter {}
+    let r = Reader.from_str("<x/>", Options { expand_empty: true })?
+    assert forward_fault(mut r, mut sink)? == .Some(Error { at: 0, fault: .InvalidEvent })
+    assert item(mut r)?.kind == Kind.Start
+    assert r.forward_inner(mut sink)? == ForwardStep.Done { start: 4, end: 4 }
+    assert sink.count == 0 && r.next()? is .Eof
+    let bad = Reader.from_str("<x>ok</x>")?
+    let _ = item(mut bad)?
+    sink.excess = true
+    assert forward_fault(mut bad, mut sink)? == .Some(Error { at: 3, fault: .InvalidEvent })
+    assert bad.forwarded() == 0 && (try bad.next()).is_err()
+}
+
+test "malformed inner XML and configured limits preserve validation failures" {
+    let sink = Counter {}
+    let r = Reader.from_str("<x>ok<p></x>")?
+    let _ = item(mut r)?
+    assert forward_fault(mut r, mut sink)? == .Some(Error { at: 8, fault: .MismatchedEnd })
+    assert r.forwarded() == 5
+    let truncated = Reader.from_str("<x>ok")?
+    let _ = item(mut truncated)?
+    assert forward_fault(mut truncated, mut sink)? == .Some(Error { at: 5, fault: .Unclosed })
+    let too_big = Reader.from_str("<x><long/></x>", Options { token_bytes: 4 })?
+    let _ = item(mut too_big)?
+    assert forward_fault(mut too_big, mut sink)? == .Some(Error { at: 3, fault: .Limit })
+    let deep = Reader.from_str("<x><x/></x>", Options { depth: 1 })?
+    let _ = item(mut deep)?
+    assert forward_fault(mut deep, mut sink)? == .Some(Error { at: 3, fault: .Limit })
+}

@@ -12,6 +12,8 @@ pub struct Reader {
     priv text: str = ""
     priv cursor: u64 = 0
     priv base: u64 = 0
+    priv can_forward: bool = false
+    priv forwarding: ForwardState = ForwardState {}
 }
 
 pub fn Reader.new(opts: Options = Options {}) -> Reader {
@@ -94,9 +96,9 @@ priv fn next_text(mut r: Reader) -> Option<Event> fails { Error } {
     }
     let stop = if split { r.text.find_from("&", i) ?? r.text.len() } else { r.text.len() }
     r.cursor = stop
-    let lo = if r.opts.trim_start { skip_space(r.text, i) } else { i }
+    let lo = if r.opts.trim_start && !r.forwarding.active { skip_space(r.text, i) } else { i }
     let hi = stop
-    if r.opts.trim_end {
+    if r.opts.trim_end && !r.forwarding.active {
         while hi > lo && space(r.text.byte(hi - 1)) { hi -= 1 }
     }
     if hi == lo { return .None }
@@ -123,6 +125,7 @@ priv fn markup(mut r: Reader, t: xml.Token, start: u64) -> Event fails { Error }
                     let _ = pop_frame(mut r.stack, start)?
                 }
             }
+            r.can_forward = e.kind == Kind.Start && !r.forwarding.active
         }
         .EndTag => {
             e.kind = .End
@@ -201,8 +204,7 @@ priv fn pull(mut r: Reader) -> Step fails { Error } {
     }
 }
 
-/// Pull until NeedMore or Eof. Any pull failure is terminal.
-pub fn Reader.next(mut r: Reader) -> Step fails { Error } {
+priv fn checked_pull(mut r: Reader) -> Step fails { Error } {
     if r.failed { fail Error { at: r.offset(), fault: .Closed } }
     pull(mut r) catch {
         e => {
@@ -210,4 +212,12 @@ pub fn Reader.next(mut r: Reader) -> Step fails { Error } {
             fail e
         }
     }
+}
+
+/// A paused transfer must resume before ordinary pulling can continue.
+pub fn Reader.next(mut r: Reader) -> Step fails { Error } {
+    if r.failed { fail Error { at: r.offset(), fault: .Closed } }
+    if r.forwarding.active { fail Error { at: r.offset(), fault: .InvalidEvent } }
+    r.can_forward = false
+    checked_pull(mut r)?
 }

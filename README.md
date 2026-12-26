@@ -52,6 +52,63 @@ can compact the scanner buffer safely.
   line endings are preserved. `trim_start` and `trim_end` independently trim
   XML spaces from each text event, which can change mixed content.
 
+## Forward one element's inner XML
+
+Call `forward_inner` immediately after pulling a `Start`. It consumes the
+matching end tag, including when descendants have the same name. The sink
+receives only the bytes between the two tags. For
+`<r><p>a&amp;<p/>b<![CDATA[c]]></p><z/></r>`, select the first `p` to
+receive `a&amp;<p/>b<![CDATA[c]]>`. The next pull returns `<z/>`.
+
+This sink accepts up to 4 KiB at a time. The caller can drain and reuse it
+when it fills, even in the middle of a UTF-8 scalar.
+
+```blood
+namespace example
+
+pub struct Page {
+    pub data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+impl ligature.ByteSink for Page {
+    fn write_some(mut sink: Self, bytes: [u8]) -> u64 fails { ligature.WriteError } {
+        if sink.data.len() >= 4096 { return 0 }
+        let n = std.num.min(bytes.len, 4096 - sink.data.len())
+        sink.data.push_bytes(bytes[0..n])
+        n
+    }
+}
+
+pub fn resume(mut reader: ligature.Reader, mut page: Page) -> ligature.ForwardStep fails {
+    ligature.Error, ligature.ForwardError
+} {
+    reader.forward_inner(mut page)?
+}
+```
+
+- `NeedMore`: push more input or mark physical EOF with `finish`, then resume.
+- `Blocked`: the sink returned zero. Deliver `page.data.view_of()` to its
+  destination and clear the page once consumed, then resume. Positive short
+  writes automatically continue with the unwritten suffix.
+- `Done { start, end }`: the half-open source range of the inner bytes.
+  Deliver any remaining page data. `reader.offset()` now follows the closing
+  tag. An expanded empty element has a zero-length range. A plain `Empty`
+  event has no separate end tag and needs no forwarding.
+
+`write_some` may fail with `WriteError { code }` when it accepted **zero**
+bytes in that call. Report any accepted prefix as a positive count first.
+`ForwardError` carries that code, the cumulative `accepted` count and `at`,
+the next undelivered source offset. Retry `forward_inner` to resume there.
+`forwarded()` reports acknowledged bytes even if parsing subsequently fails.
+While paused, `next()` returns `InvalidEvent` and leaves the transfer intact.
+The parser may have consumed a pending token beyond the acknowledged bytes.
+Reporting more bytes than offered closes the reader.
+
+Forwarding preserves whitespace even with trimming enabled. It uses the
+reader's existing validation and limits, retaining at most one additional
+raw event across writes. It never indexes or reparses the subtree. Earlier
+output stays delivered if a later XML error occurs.
+
 ## Inspect an inert document type
 
 ```blood
