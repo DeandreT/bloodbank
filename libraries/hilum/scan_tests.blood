@@ -1,0 +1,136 @@
+namespace hilum
+
+priv fn relay_command() -> Command {
+    let c = Command.new(cli.Header { name: "relay" })
+    c.arg(cli.ROOT_CMD, Arg { id: "label" })
+    c.children(cli.ROOT_CMD, .Required, ChildOptions { external: true })
+    c
+}
+
+test "external byte tails keep every word across a literal delimiter" {
+    let c = relay_command()
+    let high = std.bytes.Bytes.new()
+    high.push_byte(255)
+    let low = std.bytes.Bytes.new()
+    low.push_byte(128)
+    let args: Vec<std.bytes.Bytes> = [bytes_of("plugin"), bytes_of("--x"), high, bytes_of("--"), low]
+    let m = c.parse_bytes(args.view_of())?
+    c.update(mut m, ["--label=blue"])?
+    let .Some(ext) = m.external else { fail cli.refuse("expected a child") }
+    assert ext.parent == cli.ROOT_CMD
+    assert ext.name == "plugin"
+    assert ext.tail.is_empty()
+    assert ext.byte_tail.len() == 4
+    for i in 0..ext.byte_tail.len() {
+        assert std.bytes.eq(ext.byte_tail[i].view_of(), args[i + 1].view_of())
+    }
+    assert m.values(cli.ROOT_CMD, "label") == ["blue"]
+}
+
+test "text and byte dispatch keep empty words and help as external data" {
+    let c = relay_command()
+    let words: Vec<str> = ["plugin", "", "--help", "--", "two words"]
+    let args: Vec<std.bytes.Bytes> = []
+    for word in words { args.push(bytes_of(word)) }
+    let a = c.parse(words)?
+    let b = c.parse_bytes_with(args.view_of(), [])?
+    let .Some(x) = a.external else { fail cli.refuse("expected text dispatch") }
+    let .Some(y) = b.external else { fail cli.refuse("expected byte dispatch") }
+    assert x.tail == ["", "--help", "--", "two words"]
+    assert y.tail == x.tail
+    assert x.byte_tail.len() == 4 && y.byte_tail.len() == 4
+    for i in 0..x.byte_tail.len() {
+        assert std.bytes.eq(x.byte_tail[i].view_of(), args[i + 1].view_of())
+        assert std.bytes.eq(y.byte_tail[i].view_of(), args[i + 1].view_of())
+    }
+}
+
+test "external mode still validates names and preceding options" {
+    let c = relay_command()
+    assert path_error(c, [opaque_path("plugin")])?.code == 2
+    assert path_error(c, [opaque_path("--label"), bytes_of("plugin")])?.code == 2
+    assert path_error(c, [opaque_path("--label="), bytes_of("plugin")])?.code == 2
+    assert path_error(c, [bytes_of("--label"), opaque_path(""), bytes_of("plugin")])?.code == 2
+    assert stop(c, ["--unknown", "plugin"]).kind is .Error { err: .UnknownFlag { .. } }
+}
+
+priv fn argument_batches(min: u8) -> Command {
+    let c = Command.new(cli.Header { name: "batch" })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "args", short: "a", range: .Some(CountRange { min, max: 3 }),
+        action: .Append, terminator: ";",
+    })
+    c.arg(cli.ROOT_CMD, Arg { id: "verbose", action: .SetTrue })
+    c.arg(cli.ROOT_CMD, Arg { id: "output", positional: true })
+    c
+}
+
+test "a standalone terminator resumes options and operands at original positions" {
+    let c = argument_batches(1)
+    let m = c.parse(["--args", "a", "b", ";", "--verbose", "out"])?
+    assert m.values(cli.ROOT_CMD, "args") == ["a", "b"]
+    assert m.indices(cli.ROOT_CMD, "args") == [2]
+    assert m.read<bool>(cli.ROOT_CMD, "verbose")?
+    assert m.indices(cli.ROOT_CMD, "verbose") == [5]
+    assert m.values(cli.ROOT_CMD, "output") == ["out"]
+    assert m.indices(cli.ROOT_CMD, "output") == [6]
+}
+
+test "each occurrence consumes its own marker even at maximum width" {
+    let c = argument_batches(1)
+    let m = c.parse(["--args=a;b", ";", "-a", "x", "y", "z", ";", "--args=;", ";", ";"])?
+    assert m.value_groups(cli.ROOT_CMD, "args") == [["a;b"], ["x", "y", "z"], [";"]]
+    assert m.indices(cli.ROOT_CMD, "args") == [1, 4, 8]
+    assert m.occurrences(cli.ROOT_CMD, "args") == 3
+    assert m.values(cli.ROOT_CMD, "output") == [";"]
+    let n = c.parse(["--args", "a", "--verbose", "--", ";"])?
+    assert n.values(cli.ROOT_CMD, "args") == ["a"]
+    assert n.values(cli.ROOT_CMD, "output") == [";"]
+}
+
+test "two ranges recognize only their own standalone terminators" {
+    let c = Command.new(cli.Header { name: "batch" })
+    c.arg(cli.ROOT_CMD, Arg { id: "left", range: .Some(CountRange { max: 4 }), terminator: ";" })
+    c.arg(cli.ROOT_CMD, Arg { id: "right", range: .Some(CountRange { max: 4 }), terminator: ":" })
+    let m = c.parse(["--left", ":", ";", "--right", ";", ":"])?
+    assert m.values(cli.ROOT_CMD, "left") == [":"]
+    assert m.values(cli.ROOT_CMD, "right") == [";"]
+    let u = update_error(c, mut m, ["--left", "new", ";", "--right", ":"])?
+    assert u.kind is .Error { err: .MissingValue { .. } }
+    assert m.values(cli.ROOT_CMD, "left") == [":"]
+}
+
+test "a short batch fails before a later option is considered" {
+    let c = argument_batches(2)
+    let empty = stop(c, ["--args", ";", "--help"])
+    assert empty.kind is .Error { err: .MissingValue { need: 2, got: 0, .. } }
+    let short = stop(c, ["--args", "a", "b", ";", "--args=x", ";", "--unknown"])
+    assert short.kind is .Error { err: .MissingValue { need: 2, got: 1, .. } }
+    assert stop(c, ["--args", "a", "b", ";", "--unknown"]).kind is .Error { err: .UnknownFlag { .. } }
+}
+
+test "an opaque path prefix cannot end a range or hide a malformed text word" {
+    let c = Command.new(cli.Header { name: "pack" })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "file", parser: .OsPath, range: .Some(CountRange { max: 3 }), terminator: ";",
+    })
+    c.arg(cli.ROOT_CMD, Arg { id: "done", action: .SetTrue })
+    let args: Vec<std.bytes.Bytes> = [
+        bytes_of("--file"), bytes_of("first"), opaque_path(";"), bytes_of(";"), bytes_of("--done"),
+    ]
+    let m = c.parse_bytes(args.view_of())?
+    let paths = m.paths(cli.ROOT_CMD, "file")
+    assert paths.len() == 2
+    assert paths[1].eq_bytes(args[2].view_of())
+    assert m.indices(cli.ROOT_CMD, "done") == [5]
+    assert path_error(argument_batches(1), [bytes_of("--args"), bytes_of("x"), opaque_path(";")])?.code == 2
+}
+
+test "terminator declarations cannot consume option spellings or fixed slots" {
+    let c = Command.new(cli.Header { name: "pack" })
+    c.arg(cli.ROOT_CMD, Arg { id: "files", range: .Some(CountRange { max: 4 }), terminator: "--" })
+    assert stop(c, []).message.contains("terminator")
+    let fixed = Command.new(cli.Header { name: "pack" })
+    fixed.arg(cli.ROOT_CMD, Arg { id: "name", terminator: ";" })
+    assert stop(fixed, []).message.contains("terminator")
+}

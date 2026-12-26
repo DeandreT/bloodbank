@@ -205,6 +205,10 @@ pub fn Command.parse_bytes_with(c: Command, args: [std.bytes.Bytes], env: Vec<cl
 priv fn finish(c: Command, args: Vec<str>, bytes: [std.bytes.Bytes], env: Vec<cli.EnvVal>, move prepared: Prepared, prior: Option<Matches>) -> Matches fails { cli.Usage } {
     for f in c.fields {
         let a = f.arg
+        if !a.terminator.is_empty() && (a.positional || a.range.is_none() || !takes_text(a)
+            || a.terminator.starts_with("-")) {
+            fail cli.refuse("expected a non-option terminator for a named range on '${a.id}'")
+        }
         if a.parser is .OsPath {
             if !takes_text(a) || a.arity == 0 || (a.arity > 1 && a.positional) {
                 fail cli.refuse("invalid path arity for '${a.id}'")

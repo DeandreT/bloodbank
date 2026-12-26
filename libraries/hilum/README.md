@@ -1,8 +1,9 @@
 # Hilum
 
-Hilum parses command lines in Blood 0.0.23. Give it the words **after** the
-executable name, with each argument in its own string. Parsing returns a value
-or raises `cli.Usage`. The caller decides what to print and when to exit.
+Hilum parses command lines in Blood 0.0.23. Pass `parse` and `update` the
+words **after** the executable name. Pass `parse_multicall` the complete
+argument vector, including the executable name. Parsing returns a value or
+raises `cli.Usage`. The caller decides what to print and when to exit.
 
 ## Declare a command
 
@@ -82,8 +83,11 @@ Call `children(parent, policy, options)` once per parent. Choose `.Required`
 or `.Optional`. `hilum.ChildOptions {}` defaults both fields to `false`.
 Set `infer: true` to accept a unique prefix of a canonical name. Exact names
 and aliases win. With `external: true`, the first unknown child word and all following
-tokens become `m.external` (`parent`, `name`, `tail`). This includes `--`
-in the tail. Reserve the child slot for names when using this mode; avoid
+tokens become `m.external`. Read `parent` and `name` for the selected command.
+`byte_tail` holds every following word as an owned `std.bytes.Bytes`, including
+empty words, option spellings and literal `--`. `tail` holds the same words
+as strings when all are UTF-8. Otherwise `tail` is empty; use `byte_tail`
+for the complete sequence. Reserve the child slot for names in this mode; avoid
 mixing it with parent operands. Hilum never executes an external command.
 
 `range` takes inclusive word counts from 1 to 255. It consumes up to the
@@ -93,6 +97,15 @@ to demand an occurrence. For a named range leave `arity` at 1 and omit
 `default_missing`. Use `.Append` for several batches. For a final positional,
 the range applies to its total word count. `allow_hyphens` lets a named
 range take negative values. A long option or `--` ends that range.
+
+Set `terminator: ";"` on a named range to end one occurrence with a
+standalone `;`. For example, `["--args", "a", "b", ";", "--verbose", "out"]`
+gives `args` two values and leaves `--verbose` and `out` for normal parsing.
+The marker is optional and consumes no value slot, even immediately after
+the maximum. Stopping before the minimum raises `MissingValue`. An attached
+`--args=;` or embedded `a;b` is data. Each occurrence starts afresh.
+Choose a word without a leading dash; the empty string disables termination.
+Outside that range the word has its ordinary meaning.
 
 `required_if` matches any listed condition. `defaults` uses the first match
 before `fallback`. Conditions inspect explicit and environment values after
@@ -220,7 +233,7 @@ argument order. `source` reports `.CommandLine`, `.Environment` or `.Default`.
 Use `path_groups` for ordered lists of paths per occurrence. Named path
 options support fixed arity or a word range and `.Append`. A delimiter
 splits the original bytes, including empty pieces. Paths reject embedded NUL. Option
-names, text fields and external command tails require UTF-8. If any selected
+names, text fields and external command names require UTF-8. If any selected
 path contains non-UTF-8 bytes, `values` and `value_groups` return empty
 lists and `read<T>` raises `cli.Usage`; the path accessors retain all bytes.
 
