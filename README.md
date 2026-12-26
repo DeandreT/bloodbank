@@ -148,6 +148,58 @@ The writer retries interruptions. Zero progress and impossible counts raise
 `WriteError.WriteZero` and `WriteError.InvalidCount`. The provider's `flush`
 operation should handle transient interruptions internally.
 
+## Decode consecutive records
+
+When a protocol supplies each record's **encoded byte length**, include its
+padding in that length. `read_extent` owns the input and stops at the declared
+boundary. Use `ByteCursor` when one upstream read already contains several
+records:
+
+```blood
+test "read two records and recover the delimiter" {
+    let input = globin.ByteCursor.new(std.bytes.of_str("aQ==aWM=!"))
+    let e = globin.standard()
+    let dst: [u8; 3] = [0; 3]
+    let first = e.read_extent(move input, 4)
+    assert first.read(mut dst[0..3])? == 1
+    first.finish()?
+    let rest = globin.ExtentReader.into_source(move first)
+    let second = e.read_extent(move rest, 4)
+    assert second.read(mut dst[1..3])? == 2
+    second.finish()?
+    assert std.text.from_utf8_slice(dst[0..3])? == "iic"
+    let tail = globin.ExtentReader.into_source(move second)
+    assert tail.position() == 8
+    assert std.text.from_utf8_slice(tail.unread())? == "!"
+}
+```
+
+For longer records, call `read` repeatedly with a nonempty destination.
+Each call returns up to three bytes. A zero count confirms the validated
+end. An empty destination always returns zero without advancing. The reader
+drains pending output before asking for more input. Stage the result until
+validation succeeds if your application must publish whole records.
+
+`finish()` checks completion without reading the source. On `NeedInput` or
+`NeedOutput`, resume `read` with space for output. Early EOF yields
+`Truncated`. Malformed data yields a record-relative `DecodeError`, also
+observable through `finish`. `into_source` can abandon a failed record:
+it returns the source at the fetched position without draining the record.
+On early extraction, account for any unfetched portion before parsing the
+next record. A successful finish leaves the next byte untouched.
+
+`progress()` counts encoded bytes fetched, encoded bytes accepted by the
+decoder (including padding), and decoded bytes delivered to the caller.
+An invalid symbol can leave the fetched count ahead of the accepted count
+within one group. Final validation can reject an already accepted suffix.
+
+For a streaming source, implement `ByteSource.receive` and fill only the
+provided slice. Its length never exceeds the remaining record or current
+group. Return `Some(n)` for a short or full read, `Some(0)` for EOF, or
+`None` to retry an interruption immediately. Report `std.sys.IoError` with
+`WouldBlock` to pause. Failed attempts must consume nothing; retry the same
+reader after recovery. Overreported lengths raise `InvalidCount`.
+
 ## Own the destination
 
 `with_sink` takes ownership of a `ByteSink`. The built-in `std.bytes.Bytes`
