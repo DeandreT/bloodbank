@@ -1,0 +1,88 @@
+namespace serotype
+
+pub struct Attributes {
+    pub rename: str = ""
+    pub alias: str = ""
+    pub skip: bool = false
+    pub skip_read: bool = false
+    pub skip_write: bool = false
+    pub omit_none: bool = false
+    pub defaulted: bool = false
+}
+
+priv fn reserve_name(mut names: Vec<str>, name: str, field_name: str) fails { std.meta.Refused } {
+    if names.contains(name) {
+        fail std.meta.Refused { field: field_name.clone(), reason: "duplicate wire name or alias" }
+    }
+    names.push(name.clone())
+}
+
+priv fn is_option(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    let .Named { def, .. } = s.types[ty.id] else { return false }
+    let info = std.meta.def_info(s, def)
+    info.path == "std.Option" || info.generic_path == "std.Option"
+}
+
+priv fn plan(s: std.meta.Schema, writing: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Struct { linear: false, fields } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "expected a non-linear record" }
+    }
+    if std.meta.is_positional(fields.view_of()) {
+        fail std.meta.Refused { field: "", reason: "expected named fields" }
+    }
+    let b = std.meta.builder(s)
+    let arg = std.meta.param(mut b, 0)
+    let names: Vec<str> = []
+    let members: Vec<std.meta.Expr> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in fields {
+        let name = std.meta.attr_str(f.attrs, "rename", f.name)?
+        let alias = std.meta.attr_str(f.attrs, "alias", "")?
+        let skip = std.meta.attr_bool(f.attrs, "skip")?
+        let omit = std.meta.attr_bool(f.attrs, "omit_none")?
+        let ignore = skip || std.meta.attr_bool(f.attrs, "skip_read")?
+        if writing && (skip || std.meta.attr_bool(f.attrs, "skip_write")?) { continue }
+        if writing || !ignore {
+            reserve_name(mut names, name, f.name)?
+            if !writing && alias != "" { reserve_name(mut names, alias, f.name)? }
+        }
+        if writing {
+            let helper = if omit { "serotype.omittable" } else { "serotype.member" }
+            let put = std.meta.declared_use(s, helper)?
+            let val = std.meta.field_expr(mut b, arg, f.name)
+            members.push(quote { $put($name, $val)? })
+        } else {
+            let decoded: std.meta.Expr = if ignore {
+                let init = std.meta.declared_use(s, "serotype.skipped")?
+                quote { $init::<$(f.ty)>() }
+            } else {
+                let fallback = omit || is_option(s, f.ty) || std.meta.attr_bool(f.attrs, "defaulted")?
+                let helper = if fallback { "serotype.defaulted" } else { "serotype.required" }
+                let get = std.meta.declared_use(s, helper)?
+                quote { $get::<$(f.ty)>($arg, $name, $alias)? }
+            }
+            inits.push(std.meta.FieldInit { name: f.name.clone(), value: decoded })
+        }
+    }
+    if writing {
+        let build = std.meta.declared_use(s, "serotype.record")?
+        let values = quote { [..$members] }
+        let body = quote { $build($values) }
+        return std.meta.emit_one(b, "serialize", .Default, body)
+    }
+    let check = std.meta.declared_use(s, "serotype.check_record")?
+    let result = std.meta.quote_record(mut b, s.target, inits)
+    let body = quote { $check($arg)?; $result }
+    std.meta.emit_one(b, "deserialize", .Default, body)
+}
+
+@budget(max_steps: 500000)
+pub fn derive_write(s: std.meta.Schema) -> std.meta.DerivePlan {
+    plan(s, true) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+@budget(max_steps: 500000)
+pub fn derive_read(s: std.meta.Schema) -> std.meta.DerivePlan {
+    plan(s, false) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}

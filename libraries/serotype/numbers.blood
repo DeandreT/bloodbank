@@ -1,0 +1,114 @@
+namespace serotype
+
+impl Serialize for u64 {
+    fn serialize(x: u64) -> Value fails { Error } { .Unsigned(x) }
+}
+impl Deserialize for u64 {
+    fn deserialize(v: Value) -> u64 fails { Error } {
+        match v {
+            .Unsigned(n) => n,
+            .Signed(n) => {
+                if n < 0 { fail invalid("expected a nonnegative integer") }
+                n.to_u64()
+            },
+            _ => fail invalid("expected a nonnegative integer"),
+        }
+    }
+}
+impl Serialize for i64 {
+    fn serialize(x: i64) -> Value fails { Error } { .Signed(x) }
+}
+impl Deserialize for i64 {
+    fn deserialize(v: Value) -> i64 fails { Error } {
+        match v {
+            .Signed(n) => n,
+            .Unsigned(n) => {
+                if n > std.i64.MAX.to_u64() { fail invalid("expected a signed 64-bit integer") }
+                n.to_i64()
+            },
+            _ => fail invalid("expected a signed 64-bit integer"),
+        }
+    }
+}
+
+priv fn unsigned_in(v: Value, upper: u64) -> u64 fails { Error } {
+    let n = from_value<u64>(v)?
+    if n > upper { fail invalid("integer exceeds $upper") }
+    n
+}
+
+priv fn signed_in(v: Value, lower: i64, upper: i64) -> i64 fails { Error } {
+    let n = from_value<i64>(v)?
+    if n < lower || n > upper { fail invalid("integer outside $lower..=$upper") }
+    n
+}
+
+impl Serialize for u8 {
+    fn serialize(x: u8) -> Value fails { Error } { .Unsigned(x.to_u64()) }
+}
+impl Deserialize for u8 {
+    fn deserialize(v: Value) -> u8 fails { Error } {
+        unsigned_in(v, std.u8.MAX.to_u64())?.to_u8()
+    }
+}
+impl Serialize for u16 {
+    fn serialize(x: u16) -> Value fails { Error } { .Unsigned(x.to_u64()) }
+}
+impl Deserialize for u16 {
+    fn deserialize(v: Value) -> u16 fails { Error } {
+        unsigned_in(v, std.u16.MAX.to_u64())?.to_u16()
+    }
+}
+impl Serialize for u32 {
+    fn serialize(x: u32) -> Value fails { Error } { .Unsigned(x.to_u64()) }
+}
+impl Deserialize for u32 {
+    fn deserialize(v: Value) -> u32 fails { Error } {
+        unsigned_in(v, std.u32.MAX.to_u64())?.to_u32()
+    }
+}
+impl Serialize for i8 {
+    fn serialize(x: i8) -> Value fails { Error } { .Signed(x.to_i64()) }
+}
+impl Deserialize for i8 {
+    fn deserialize(v: Value) -> i8 fails { Error } {
+        signed_in(v, std.i8.MIN.to_i64(), std.i8.MAX.to_i64())?.to_i8()
+    }
+}
+impl Serialize for i16 {
+    fn serialize(x: i16) -> Value fails { Error } { .Signed(x.to_i64()) }
+}
+impl Deserialize for i16 {
+    fn deserialize(v: Value) -> i16 fails { Error } {
+        signed_in(v, std.i16.MIN.to_i64(), std.i16.MAX.to_i64())?.to_i16()
+    }
+}
+impl Serialize for i32 {
+    fn serialize(x: i32) -> Value fails { Error } { .Signed(x.to_i64()) }
+}
+impl Deserialize for i32 {
+    fn deserialize(v: Value) -> i32 fails { Error } {
+        signed_in(v, std.i32.MIN.to_i64(), std.i32.MAX.to_i64())?.to_i32()
+    }
+}
+impl Serialize for f64 {
+    fn serialize(x: f64) -> Value fails { Error } { .Float(x) }
+}
+impl Deserialize for f64 {
+    fn deserialize(v: Value) -> f64 fails { Error } {
+        match v {
+            .Float(n) => n,
+            .Signed(n) => n.to_f64(),
+            .Unsigned(n) => n.to_f64(),
+            _ => fail invalid("expected number"),
+        }
+    }
+}
+impl Serialize for f32 {
+    fn serialize(x: f32) -> Value fails { Error } { .Float(x.to_f64()) }
+}
+impl Deserialize for f32 {
+    fn deserialize(v: Value) -> f32 fails { Error } {
+        from_value<f64>(v)?.to_f32()
+    }
+}

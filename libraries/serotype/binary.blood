@@ -1,0 +1,187 @@
+namespace serotype
+
+/// Each binary item starts with a one-byte type. Words are little-endian.
+pub const MAX_DEPTH: u64 = 64
+
+pub struct Encoder {
+    priv out: std.bytes.Writer
+}
+
+pub fn Encoder.new() -> Encoder { Encoder { out: std.bytes.Writer.new() } }
+
+pub fn Encoder.finish(move enc: Encoder) -> Vec<u8> {
+    let Encoder { out } = move enc
+    std.bytes.Writer.into_vec(move out)
+}
+
+impl Serializer for Encoder {
+    fn write_value(mut sink: Encoder, v: Value) fails { Error } {
+        put_value(mut sink.out, v, 0)?
+    }
+}
+
+priv fn signed_bits(x: i64) -> u64 { x.to_u64() }
+
+priv fn put_value(mut w: std.bytes.Writer, v: Value, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH { fail invalid("nesting limit exceeded") }
+    match v {
+        .Null => w.push_u8(0),
+        .Bool(flag) => w.push_u8(if flag { 2 } else { 1 }),
+        .Signed(n) => {
+            w.push_u8(3)
+            w.push_u64_le(signed_bits(n))
+        },
+        .Unsigned(n) => {
+            w.push_u8(4)
+            w.push_u64_le(n)
+        },
+        .Float(n) => {
+            w.push_u8(5)
+            w.push_u64_le(n.to_bits())
+        },
+        .Text(s) => {
+            w.push_u8(6)
+            w.push_u64_le(s.len())
+            w.push_bytes(s)
+        },
+        .Bytes(bytes) => {
+            w.push_u8(7)
+            w.push_u64_le(bytes.len())
+            w.push_bytes(bytes)
+        },
+        .Sequence(items) => {
+            w.push_u8(8)
+            w.push_u64_le(items.len())
+            for item in items { put_value(mut w, item, depth + 1)? }
+        },
+        .Map(pairs) => {
+            w.push_u8(9)
+            w.push_u64_le(pairs.len())
+            for pair in pairs {
+                put_value(mut w, pair.key, depth + 1)?
+                put_value(mut w, pair.value, depth + 1)?
+            }
+        },
+        .Present(inner) => {
+            w.push_u8(10)
+            put_value(mut w, inner.view(), depth + 1)?
+        },
+    }
+}
+
+/// Owned input and a committed byte position. A failed parse leaves pos untouched.
+pub struct Decoder {
+    priv input: Vec<u8>
+    priv pos: u64
+}
+
+pub fn Decoder.new(bytes: [u8]) -> Decoder from {} {
+    Decoder.from_vec(bytes.to_vec())
+}
+
+pub fn Decoder.from_vec(move input: Vec<u8>) -> Decoder {
+    Decoder { input: move input, pos: 0 }
+}
+
+pub fn Decoder.remaining(d: Decoder) -> u64 { d.input.len() - d.pos }
+
+priv fn read_at(bytes: [u8], mut pos: u64) -> Value from {} fails { Error } {
+    let cursor = std.bytes.Reader.new(bytes)
+    if cursor.seek(pos).is_none() { fail invalid("invalid byte position") }
+    let v = take_value(mut cursor, 0)?
+    pos = cursor.pos()
+    v
+}
+
+impl Deserializer for Decoder {
+    fn read_value(mut source: Decoder) -> Value fails { Error } {
+        read_at(source.input, mut source.pos)?
+    }
+}
+
+priv fn bad(r: std.bytes.Reader, message: str) -> Error {
+    Error { message: message.clone(), offset: .Some(r.pos()) }
+}
+
+priv fn word(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(n) = r.u64_le() else { fail bad(r, "incomplete word") }
+    n
+}
+
+priv fn chunk(mut r: std.bytes.Reader) -> [u8] from { r } fails { Error } {
+    let n = word(mut r)?
+    let .Some(bytes) = r.take(n) else { fail bad(r, "incomplete byte string") }
+    bytes
+}
+
+/// Borrow the payload of a single complete binary blob.
+pub fn borrow_blob(bytes: [u8]) -> [u8] from { bytes } fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(tag) = r.u8() else { fail bad(r, "expected bytes") }
+    if tag != 7 { fail bad(r, "expected bytes") }
+    let n = word(mut r)?
+    if n != r.remaining() { fail bad(r, "incorrect blob length") }
+    bytes[9..bytes.len()]
+}
+
+priv fn take_value(mut r: std.bytes.Reader, depth: u64) -> Value fails { Error } {
+    if depth > MAX_DEPTH { fail bad(r, "nesting limit exceeded") }
+    let .Some(tag) = r.u8() else { fail bad(r, "expected type byte") }
+    match tag {
+        0 => .Null,
+        1 => .Bool(false),
+        2 => .Bool(true),
+        3 => {
+            let .Some(n) = r.i64_le() else { fail bad(r, "incomplete signed integer") }
+            .Signed(n)
+        },
+        4 => .Unsigned(word(mut r)?),
+        5 => .Float(std.f64.from_bits(word(mut r)?)),
+        6 => {
+            let start = r.pos()
+            let bytes = chunk(mut r)?
+            let text = std.text.from_utf8_slice(bytes) catch {
+                std.Malformed { at } => fail Error { message: "invalid UTF-8", offset: .Some(start + 8 + at) }
+            }
+            .Text(move text)
+        },
+        7 => {
+            let bytes = chunk(mut r)?
+            let owned: Vec<u8> = [b for b in bytes]
+            .Bytes(move owned)
+        },
+        8 => {
+            let n = word(mut r)?
+            if n > r.remaining() { fail bad(r, "impossible element count") }
+            let items: Vec<Value> = []
+            for i in 0..n { items.push(take_value(mut r, depth + 1)?) }
+            .Sequence(move items)
+        },
+        9 => {
+            let n = word(mut r)?
+            if n > r.remaining() / 2 { fail bad(r, "impossible pair count") }
+            let pairs: Vec<Entry> = []
+            for i in 0..n {
+                let key = take_value(mut r, depth + 1)?
+                let value = take_value(mut r, depth + 1)?
+                pairs.push(Entry { key, value })
+            }
+            .Map(move pairs)
+        },
+        10 => .Present(Box.new(take_value(mut r, depth + 1)?)),
+        _ => fail Error { message: "unknown type byte", offset: .Some(r.pos() - 1) },
+    }
+}
+
+pub fn encode<T: Serialize>(x: T) -> Vec<u8> fails { Error } {
+    let enc = Encoder.new()
+    write(mut enc, x)?
+    Encoder.finish(move enc)
+}
+
+pub fn decode<T: Deserialize>(bytes: [u8]) -> T from {} fails { Error } {
+    let pos: u64 = 0
+    let result = from_value<T>(read_at(bytes, mut pos)?)?
+    if pos != bytes.len() { fail Error { message: "trailing bytes", offset: .Some(pos) } }
+    result
+}

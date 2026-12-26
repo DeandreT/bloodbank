@@ -1,0 +1,108 @@
+namespace serotype
+
+/// Use with @derive(std.Name, std.FromName) on fieldless enums.
+@derive(Copy)
+pub struct Named<T> { pub item: T }
+
+impl<T: std.Name> Serialize for Named<T> {
+    fn serialize(x: Self) -> Value fails { Error } { .Text(std.Name.name(x.item)) }
+}
+
+impl<T: std.FromName> Deserialize for Named<T> {
+    fn deserialize(v: Value) -> Named<T> fails { Error } {
+        let name = from_value<str>(v)?
+        let found: Option<T> = std.FromName.from_name(name)
+        let .Some(item) = found else { fail invalid("unknown variant: $name") }
+        Named<T> { item }
+    }
+}
+
+pub enum Tag {
+    External
+    Internal(str)
+    Adjacent(str, str)
+}
+
+pub struct Variant {
+    pub name: str
+    pub payload: Option<Value> = .None
+}
+
+/// Unit cases have no payload. A present Null remains a payload.
+pub fn tagged(layout: Tag, variant: Variant) -> Value fails { Error } {
+    let name = variant.name.clone()
+    match layout {
+        .External => {
+            let .Some(body) = variant.payload else { return .Text(move name) }
+            .Map([field(name, body.clone())])
+        },
+        .Internal(key) => {
+            let pairs: Vec<Entry> = [field(key, .Text(move name))]
+            if variant.payload is .Some(body) {
+                let .Map(fields) = body else { fail invalid("internal tag requires a record") }
+                for pair in fields {
+                    if pair.key is .Text(k) {
+                        if k == key { fail invalid("tag collides with payload").at(".$key") }
+                    }
+                    pairs.push(pair.clone())
+                }
+            }
+            .Map(move pairs)
+        },
+        .Adjacent(key, content) => {
+            if key == content { fail invalid("tag and content names must differ") }
+            let pairs: Vec<Entry> = [field(key, .Text(move name))]
+            if variant.payload is .Some(body) { pairs.push(field(content, body.clone())) }
+            .Map(move pairs)
+        },
+    }
+}
+
+pub fn variant_of(layout: Tag, v: Value) -> Variant fails { Error } {
+    match layout {
+        .External => {
+            if v is .Text(name) { return Variant { name: name.clone() } }
+            let .Map(pairs) = v else { fail invalid("expected externally tagged variant") }
+            if pairs.len() != 1 { fail invalid("expected one variant name") }
+            Variant { name: from_value<str>(pairs[0].key)?, payload: .Some(pairs[0].value.clone()) }
+        },
+        .Internal(key) => {
+            let name = required<str>(v, key, "")?
+            let fields = extras(v, [key.clone()])?
+            Variant { name, payload: .Some(.Map(move fields)) }
+        },
+        .Adjacent(key, content) => {
+            if key == content { fail invalid("tag and content names must differ") }
+            Variant { name: required<str>(v, key, "")?, payload: lookup(v, content, "")? }
+        },
+    }
+}
+
+pub fn Variant.decode<T: Deserialize>(variant: Variant) -> T from {} fails { Error } {
+    let .Some(body) = variant.payload else { fail invalid("missing variant payload").at(".${variant.name}") }
+    from_value<T>(body) catch { e => fail e.at(".${variant.name}") }
+}
+
+/// Alternatives are tried in declaration order. Nest Choice for more than two.
+@derive(Copy)
+pub enum Choice<A, B> {
+    First(A)
+    Second(B)
+}
+
+impl<A: Serialize, B: Serialize> Serialize for Choice<A, B> {
+    fn serialize(x: Self) -> Value fails { Error } {
+        match x {
+            .First(a) => to_value(a)?,
+            .Second(b) => to_value(b)?,
+        }
+    }
+}
+
+impl<A: Deserialize, B: Deserialize> Deserialize for Choice<A, B> {
+    fn deserialize(v: Value) -> Choice<A, B> fails { Error } {
+        if (try from_value<A>(v)) is .Ok(a) { return .First(move a) }
+        if (try from_value<B>(v)) is .Ok(b) { return .Second(move b) }
+        fail invalid("no matching variant")
+    }
+}
