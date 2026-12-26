@@ -4,6 +4,38 @@ Work with absolute URLs in Blood 0.0.23. The library uses `std.url` and has no
 external dependencies. Parsing, editing, serialization and path conversion
 require no host services.
 
+## Add a direct dependency
+
+Blood 0.0.23 checks every function in a downloaded package, even if you only
+call `porta.parse`. Because `Url.socket_addrs` needs `std.sys.Dns`, include
+`.Net` in your package's `caps` and in the `Dep` entry for `porta`. Replace
+the placeholders with the repository URL and a reviewed commit:
+
+```blood
+Package {
+    name: "catalog"
+    toolchain: "0.0.23"
+    caps: [.Net]
+    deps: [
+        Dep {
+            name: "porta"
+            source: .Git { url: "<repository URL>", rev: "<commit>" }
+            caps: [.Net]
+        }
+    ]
+}
+```
+
+This direct dependency requires no other capabilities or `Grant` entries.
+If `porta` is transitive, the root must also approve `.Net` with a `Grant`
+whose `via` lists the dependency path to `porta`.
+
+The declaration allows network access. Parsing and editing never perform DNS
+lookups. For offline address resolution, call `socket_addrs` inside
+`provide { std.sys.Dns.Memory }` and supply records with `std.sys.DnsTable.set`.
+If your package must forbid `.Net` entirely, it cannot use this external
+dependency under Blood 0.0.23.
+
 ## Resolve a reference and edit its query
 
 ```blood
