@@ -206,6 +206,126 @@ test "a scoped subscriber override restores the previous destination" {
     assert second.drain()[0].metadata.name == "two"
 }
 
+test "bound lifecycle stays with the creator across a subscriber override" {
+    let creator = Recorder.new()
+    defer creator.close()
+    let other = Recorder.new()
+    defer other.close()
+    provide { Context.Local, Subscriber.Recording(creator) } {
+        let task = creator.bind(site(.Info, "line", "mill"), [
+            field("bias", .Signed(-8)), field("packet", .Bytes([0, 250])),
+            field("reason", .Empty), field("status", .Error("waiting")),
+        ], 0u64)
+        let id = task.id()
+        provide { Subscriber.Recording(other) } {
+            let current = task.in_scope() { Context.current() }
+            assert current == id
+            let pending: Option<u64> = task.poll { step =>
+                assert Context.current() == id
+                step += 1
+                .None
+            }
+            assert pending.is_none() && Context.current().is_none()
+            let changed = try task.record("reason", .Error("jam"))
+            assert changed.is_ok()
+            let rejected = try task.record_all([
+                field("packet", .Bytes([1])), field("invalid", .Unsigned(5)),
+            ])
+            if rejected is .Err(e) { assert e.key == "invalid" } else { assert false }
+            let state = task.close()
+            assert state == 1
+            event(site(.Warn, "line", "override"), [])
+        }
+        event(site(.Info, "line", "restored"), [])
+    }
+    let rows = creator.drain()
+    assert rows.len() == 8
+    assert rows[0].action == .Open
+    assert rows[0].find("reason") is .Some(.Empty)
+    assert rows[1].action == .Enter && rows[2].action == .Exit
+    assert rows[3].action == .Enter && rows[4].action == .Exit
+    assert rows[5].action == .Update && rows[5].fields.len() == 1
+    assert rows[5].find("reason") is .Some(.Error("jam"))
+    assert rows[6].action == .Close && rows[6].id == rows[0].id
+    assert rows[6].find("status") is .Some(.Error("waiting"))
+    assert rows[6].find("reason") is .Some(.Error("jam"))
+    if rows[6].find("bias") is .Some(.Signed(n)) { assert n == -8 } else { assert false }
+    if rows[6].find("packet") is .Some(.Bytes(bytes)) {
+        assert bytes.len() == 2 && bytes[0] == 0 && bytes[1] == 250
+    } else { assert false }
+    assert rows[7].metadata.name == "restored" && rows[7].parent.is_none()
+    let separate = other.drain()
+    assert separate.len() == 1 && separate[0].metadata.name == "override"
+}
+
+priv fn abort_step() -> Option<u64> fails { Interrupted } {
+    fail Interrupted {}
+}
+
+test "bound task retains its owner and restores a fresh context after failure" {
+    let creator = Recorder.new()
+    let reader = creator.share()
+    defer reader.close()
+    provide { Context.Local, Subscriber.Silent } {
+        let task = creator.bind(site(.Info, "line", "feed"), [], 0u64)
+        creator.close()
+        let id = task.id()
+        let active = task.in_scope() {
+            let outer = Context.current()
+            provide { Context.Local } {
+                assert Context.current().is_none()
+            }
+            assert Context.current() == outer
+            outer
+        }
+        assert active.is_some() && active == id
+        let result: Option<u64> = task.poll { count =>
+            count += 1
+            abort_step()?
+        } ?? .None
+        assert result.is_none() && Context.current().is_none()
+        let state = task.close()
+        assert state == 1
+    }
+    let rows = reader.snapshot()
+    assert rows.len() == 6
+    assert rows[4].action == .Exit && rows[5].action == .Close
+}
+
+test "two local contexts see live interest changes at the same lazy site" {
+    let recorder = Recorder.new()
+    defer recorder.close()
+    let active = Switch.new(true)
+    defer active.close()
+    let filter = Filter {
+        minimum: .Some(.Warn),
+        rules: [Rule { target: "line", minimum: .Some(.Debug) }],
+    }
+    let meta = site(.Debug, "line", "reading")
+    provide { Context.Local, Subscriber.Recording(recorder), Subscriber.Filtered(filter), Subscriber.Switch(active) } {
+        let work = span(site(.Info, "line", "run"), [])
+        work.in_scope() {
+            active.set(false)
+            provide { Context.Local } {
+                assert Context.current().is_none()
+                event_lazy(meta, .Current) {
+                    assert false
+                    []
+                }
+                active.set(true)
+                event_lazy(meta, .Current) { [message("worker")] }
+            }
+            event_lazy(meta, .Current) { [message("owner")] }
+        }
+        work.close()
+    }
+    let rows = recorder.drain()
+    assert rows.len() == 6
+    assert rows[2].parent.is_none() && rows[2].find("message") is .Some(.Text("worker"))
+    assert rows[3].parent == rows[0].id && rows[3].find("message") is .Some(.Text("owner"))
+    assert rows[4].action == .Exit && rows[5].action == .Close
+}
+
 priv fn advance(mut count: u64) -> Option<u64> needs { Subscriber, Context } {
     count += 1
     event(site(.Debug, "queue", "step"), [field("ordinal", .Unsigned(count))])

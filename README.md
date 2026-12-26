@@ -141,6 +141,45 @@ the same span without entering it. Both need only `Subscriber`. An undeclared
 key fails with `Undeclared` and leaves the whole batch unapplied. Successful
 updates appear as `Update` records and in the final `Close` snapshot.
 
+## Keep a task's lifecycle with its recorder
+
+`Recorder.bind` creates a `Bound<S>` with its own handle to the recorder.
+Use it when a different `Subscriber` may be installed before the next poll
+or cancellation. The opening, synchronous and polled entries, exits, updates
+and close go directly to the chosen recorder, including when the ambient
+subscriber is silent. A poll uses the caller's local context and restores it
+on return or failure.
+
+```blood
+let owner = venogram.Recorder.new()
+defer owner.close()
+provide { venogram.Context.Local, venogram.Subscriber.Recording(owner) } {
+    let task = owner.bind(venogram.site(.Info, "press", "run"), [
+        venogram.field("progress", .Empty),
+    ], 0u64)
+    provide { venogram.Subscriber.Silent } {
+        let pending: Option<u64> = task.poll { count =>
+            count += 1
+            .None
+        }
+        assert pending.is_none()
+        let changed = try task.record("progress", .Unsigned(1))
+        assert changed.is_ok()
+        let count = task.close()
+        assert count == 1
+    }
+}
+let lifecycle = owner.drain()
+```
+
+Binding selects a recorder explicitly. It does not capture arbitrary service
+layers or their filters. Filter before binding when needed. Events issued
+separately still use their own scoped `Subscriber`. Use `.Root` or an explicit
+parent when the ambient span belongs to a different destination. Each call to
+`Recorder.share()` creates another handle to the same buffer; close each
+handle once. `Bound.close()` releases the task's handle and returns its state.
+Serialize polls and cancellation through the task's single owner.
+
 ## Send structured events to `std.Log`
 
 Install `Subscriber.Log` under your configured `std.Log` provider. Give each

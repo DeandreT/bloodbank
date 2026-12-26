@@ -25,11 +25,11 @@ priv fn Probe.snapshot(probe: Probe) -> Observed {
 
 priv fn copy_attribute(f: std.log.Field) -> Field {
     match f {
-        .Str(k, s) => field(k, .Text(s.to_owned())),
-        .Int(k, n) => field(k, .Signed(n)),
-        .Uint(k, n) => field(k, .Unsigned(n)),
-        .Bool(k, b) => field(k, .Bool(b)),
-        .Float(k, x) => field(k, .Float(x)),
+        .Str(k, s) => Field { key: k.to_owned(), value: .Text(s.to_owned()) },
+        .Int(k, n) => Field { key: k.to_owned(), value: .Signed(n) },
+        .Uint(k, n) => Field { key: k.to_owned(), value: .Unsigned(n) },
+        .Bool(k, b) => Field { key: k.to_owned(), value: .Bool(b) },
+        .Float(k, x) => Field { key: k.to_owned(), value: .Float(x) },
     }
 }
 
@@ -145,7 +145,9 @@ test "log delivery preserves structured values and explicit ancestry in a fresh 
     provide { Context.Local, Capture(probe, verbose), Subscriber.Log(adapter) } {
         let root = span(site(.Info, "press", "run"), [])
         root.in_scope() {
-            let child = span(site(.Info, "press", "tray"), [field("serial", .Text("east"))])
+            let child = span(site(.Info, "press", "tray"), [
+                field("serial", .Text("east")), field("name", .Text("second")),
+            ])
             event(site(.Warn, "scheduler", "detached"), [], .Root)
             if child.id() is .Some(id) {
                 provide { Context.Local } {
@@ -171,6 +173,7 @@ test "log delivery preserves structured values and explicit ancestry in a fresh 
     assert seen.rows[0].find("downstream.parent").is_none()
     assert seen.rows[1].metadata.name == "run"
     assert seen.rows[2].find("serial") is .Some(.Text("east"))
+    assert seen.rows[2].find("name") is .Some(.Text("second"))
     assert seen.rows[2].find("downstream.parent") is .Some(.Unsigned(1))
     if seen.rows[2].find("venogram.id") is .Some(.Unsigned(child_id)) {
         if seen.rows[3].find("venogram.parent") is .Some(.Unsigned(parent_id)) {
@@ -240,6 +243,27 @@ priv fn descend(parent: Parent, remaining: u64) needs { Context, Subscriber } {
         }
         descend(.Explicit(id), remaining - 1)
     }
+}
+
+test "log delivery accepts exactly thirty two ancestors and unwinds every scope" {
+    let probe = Probe.new()
+    defer probe.close()
+    let verbose = Switch.new(false)
+    defer verbose.close()
+    let adapter = LogAdapter.new(32)
+    defer adapter.close()
+    provide { Context.Local, Capture(probe, verbose), Subscriber.Log(adapter) } {
+        descend(.Root, 32)
+        assert Context.current().is_none()
+    }
+    let counts = adapter.counts()
+    assert counts.too_deep == 0 && counts.emitted == 1
+    assert counts.opened == 32 && counts.closed == 32 && counts.live == 0
+    let seen = probe.snapshot()
+    assert seen.rows.len() == 33 && seen.ends == 32 && seen.live == 0
+    assert seen.rows[32].metadata.name == "deep"
+    assert seen.rows[32].find("downstream.parent") is .Some(.Unsigned(32))
+    assert seen.rows[32].find("downstream.depth") is .Some(.Unsigned(32))
 }
 
 test "log path depth is bounded before any downstream scopes open" {

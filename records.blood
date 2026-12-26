@@ -154,6 +154,11 @@ pub fn Recorder.new() -> Recorder {
     Recorder { buffer: std.sync.Shared.new_mutex<Vec<Record>>([]) }
 }
 
+/// Another independently owned handle to the same recording.
+pub fn Recorder.share(r: Recorder) -> Recorder {
+    Recorder { buffer: std.sync.Shared.share<std.sync.Mutex<Vec<Record>>>(r.buffer) }
+}
+
 pub fn Recorder.snapshot(r: Recorder) -> Vec<Record> {
     std.sync.Shared.with_mutex<Vec<Record>, Vec<Record>>(r.buffer) { rows => rows.clone() }
 }
@@ -329,4 +334,67 @@ pub fn Instrumented.close<S>(move task: Instrumented<S>) -> S needs { Subscriber
     let Instrumented { scope, state } = move task
     scope.close()
     move state
+}
+
+/// A task with a retained recorder for its entire span lifecycle.
+pub linear struct Bound<S> {
+    priv owner: Recorder,
+    priv task: Instrumented<S>,
+}
+
+/// Select the destination explicitly, independently of ambient subscriber layers.
+pub fn Recorder.bind<S>(owner: Recorder, metadata: Metadata, move fields: Vec<Field>,
+    move state: S, parent: Parent = .Current) -> Bound<S> needs { Context } {
+    provide { Subscriber.Recording(owner) } {
+        let work = span(metadata, move fields, parent)
+        Bound<S> { owner: owner.share(), task: instrument(move work, move state) }
+    }
+}
+
+pub fn Bound.id<S>(bound: Bound<S>) -> Option<Id> { bound.task.id() }
+
+priv fn bound_update<S>(owner: Recorder, mut task: Instrumented<S>, move updates: Vec<Field>) fails { Undeclared } {
+    provide { Subscriber.Recording(owner) } {
+        task.record_all(move updates)?
+    }
+}
+
+pub fn Bound.record_all<S>(mut bound: Bound<S>, move updates: Vec<Field>) fails { Undeclared } {
+    bound_update(bound.owner, mut bound.task, move updates)?
+}
+
+pub fn Bound.record<S>(mut bound: Bound<S>, key: str, move value: Value) fails { Undeclared } {
+    bound.record_all([field(key, move value)])?
+}
+
+priv fn bound_poll<S, R>(owner: Recorder, mut task: Instrumented<S>,
+    step: (mut S) -> Option<R> fails E) -> Option<R> needs { Context } fails E {
+    provide { Subscriber.Recording(owner) } {
+        task.poll(step)?
+    }
+}
+
+/// Enter and exit on the creator's recorder. The caller supplies the local context.
+pub fn Bound.poll<S, R>(mut bound: Bound<S>, step: (mut S) -> Option<R> fails E) -> Option<R> needs { Context } fails E {
+    bound_poll(bound.owner, mut bound.task, step)?
+}
+
+priv fn bound_scope<R>(owner: Recorder, work: Span, body: () -> R fails E) -> R needs { Context } fails E {
+    provide { Subscriber.Recording(owner) } {
+        work.in_scope(body)?
+    }
+}
+
+/// Synchronous entry uses the same recorder as polling.
+pub fn Bound.in_scope<S, R>(bound: Bound<S>, body: () -> R fails E) -> R needs { Context } fails E {
+    bound_scope(bound.owner, bound.task.scope, body)?
+}
+
+/// End the original span before releasing the retained handle, including cancellation.
+pub fn Bound.close<S>(move bound: Bound<S>) -> S {
+    let Bound { owner, task } = move bound
+    defer owner.close()
+    provide { Subscriber.Recording(owner) } {
+        task.close()
+    }
 }
