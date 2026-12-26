@@ -10,7 +10,7 @@ library are experimental and unaudited. Do not use them in production.**
 | Package directory | API and authentication | Offline checks |
 | --- | --- | --- |
 | This directory | `tunica`: TLS 1.3 streams with server authentication | `blood test config_tests.blood connection_tests.blood --engine native` |
-| [native/](native/README.md) | `tunica.native`: TLS 1.2, TLS 1.3 or both, with mandatory mutual certificate authentication | [streamlab/](streamlab/README.md) |
+| [native/](native/README.md) | `tunica.native`: TLS 1.2, TLS 1.3 or both, with server-only or mutual certificate authentication | [streamlab/](streamlab/README.md) |
 | [quic/](quic/README.md) | `tunica.quic`: QUIC v1 over TLS 1.3, with server authentication and optional client authentication | [quic/checks/](quic/README.md#stage-the-standalone-native-tests) |
 
 The root package needs no native transport grant. To opt in, select the
@@ -24,11 +24,25 @@ select `path: "native"` or `path: "quic"` at your chosen revision.
 Both optional packages are experimental. They require Linux, C11 and
 matching OpenSSL 4 development and runtime libraries. QUIC targets Linux
 x86-64 with OpenSSL 4.1.1, ngtcp2 1.26.0 and its OpenSSL adapter. Native
-code runs with process privileges. Each connection requires an explicit
-trust policy and one negotiated ALPN value. Stream I/O has 4 KiB queues
-in each direction and a 16 KiB pending write. QUIC retains up to 256 KiB
-of accepted stream bytes per connection. Applications own transport,
-deadlines and cleanup. Neither package supplies a socket driver.
+code runs with process privileges.
+
+For mutual authentication in `tunica.native`, pair `Connection.client` with
+`Connection.server`. Both sides supply a certificate chain and matching key,
+and the server requires a trusted client certificate for the expected name.
+For server authentication alone, pair `Connection.verify_server` without
+client credentials with `Connection.server_only` using the server's chain
+and key. Both client constructors verify the server's chain against explicit
+trust anchors and check the expected DNS name or IP address.
+
+Native streams require one exact ALPN token by default. Set `allow_absent: true`
+on each endpoint that permits no selection. With that flag, an empty `protocol`
+omits the offer or disables selection. Conflicting nonempty tokens still fail.
+QUIC requires one negotiated ALPN value.
+
+Stream I/O has 4 KiB queues in each direction and a 16 KiB pending write.
+QUIC retains up to 256 KiB of accepted stream bytes per connection.
+Applications own transport, deadlines and cleanup. Neither package
+supplies a socket driver.
 
 The check packages use fresh in-memory identities. Follow their staging
 instructions in separate temporary workspaces; do not add their fixture
