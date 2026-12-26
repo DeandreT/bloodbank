@@ -72,9 +72,11 @@ Treat both as lifecycle notifications; change stored values in `Save`.
 
 Create a `.Headless` host and pass it to `Windowless.open`. Each logical
 window gets its own `ui.Session` with fixed `ui.OutlineText` metrics and a
-`ui.FakeShell` that records presentations. The official scene engine lays
-out both views and routes `ui.Input` to controls. No OS event queue is
-involved. The child declaration function is only used while the child is
+`ui.FakeShell` that records presentations. `Scene.input` routes `ui.Input`
+to controls and `Scene.step` lays out and presents each visible view.
+The session ID selects the painter independently of keyboard focus. Both
+painters read one application model. No OS event queue is involved.
+The child declaration function is only used while the child is
 visible. Use the [details view below](#embed-a-child-window) with the
 counter model:
 
