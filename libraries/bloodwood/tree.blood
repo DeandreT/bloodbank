@@ -54,6 +54,7 @@ pub struct Node {
     pub value: str = ""
     pub attributes: Vec<Attribute> = []
     pub declarations: Vec<Binding> = []
+    priv sites: Vec<DeclarationSite> = []
     priv past: u64 = 0
     priv has_pi_data: bool = false
 }
@@ -142,6 +143,19 @@ pub fn Node.attribute_node(n: Node, uri: str, local: str) -> Option<view Attribu
 
 pub fn Node.attribute(n: Node, uri: str, local: str) -> Option<view str> from { n } {
     let .Some(a) = n.attribute_node(uri, local) else { return .None }
+    .Some(a.value)
+}
+
+/// First ordinary attribute with this local name, in source order.
+pub fn Node.attribute_node_local(n: Node, local: str) -> Option<view Attribute> from { n } {
+    for a in n.attributes {
+        if a.name.local == local { return .Some(a) }
+    }
+    .None
+}
+
+pub fn Node.attribute_local(n: Node, local: str) -> Option<view str> from { n } {
+    let .Some(a) = n.attribute_node_local(local) else { return .None }
     .Some(a.value)
 }
 
@@ -279,13 +293,17 @@ pub const XML_URI: str = "http://www.w3.org/XML/1998/namespace"
 priv const XMLNS_URI: str = "http://www.w3.org/2000/xmlns/"
 
 priv fn resolve(nodes: Vec<Node>, id: u64, prefix: str, xml_uri: str) -> Option<view str> from { nodes, xml_uri } {
+    scoped_uri(nodes, id, prefix, xml_uri, false)
+}
+
+priv fn scoped_uri(nodes: Vec<Node>, id: u64, prefix: str, xml_uri: str, keep_reset: bool) -> Option<view str> from { nodes, xml_uri } {
     if id >= nodes.len() { return .None }
     if prefix == "xml" { return .Some(xml_uri[0..xml_uri.len()]) }
     let cursor = id
     while cursor != 0 {
         for binding in nodes[cursor].declarations {
             if binding.prefix == prefix {
-                if binding.uri.is_empty() { return .None }
+                if !keep_reset && binding.uri.is_empty() { return .None }
                 return .Some(binding.uri)
             }
         }
@@ -296,6 +314,11 @@ priv fn resolve(nodes: Vec<Node>, id: u64, prefix: str, xml_uri: str) -> Option<
 
 pub fn Document.namespace_uri(d: Document, id: u64, prefix: str) -> Option<view str> from { d } {
     resolve(d.nodes, id, prefix, d.xml_uri)
+}
+
+/// Preserve a default namespace reset as Some("") throughout its scope.
+pub fn Document.namespace_binding(d: Document, id: u64, prefix: str) -> Option<view str> from { d } {
+    scoped_uri(d.nodes, id, prefix, d.xml_uri, true)
 }
 
 /// Nearest binding wins. An empty default declaration hides earlier defaults.
@@ -319,4 +342,77 @@ pub fn Document.prefix(d: Document, id: u64, uri: str) -> Option<str> {
         if b.uri == uri && !b.prefix.is_empty() { return .Some(b.prefix.clone()) }
     }
     .None
+}
+
+/// Byte ranges for a written namespace declaration on `owner`.
+@derive(Copy, Eq, Show)
+pub struct DeclarationSite {
+    pub owner: u64
+    pub span: Span
+    pub name_span: Span
+    pub value_span: Span
+}
+
+pub fn Document.source_text(d: Document, span: Span) -> Option<view str> from { d } {
+    std.text.get_view(d.source, span.start, span.end)
+}
+
+pub fn Document.attribute_at(d: Document, id: u64, offset: u64) -> Option<view Attribute> from { d } {
+    let .Some(n) = d.node(id) else { return .None }
+    for a in n.attributes {
+        if offset < a.span.start { break }
+        if offset < a.span.end { return .Some(a) }
+    }
+    .None
+}
+
+pub fn Document.declaration_at(d: Document, id: u64, offset: u64) -> Option<DeclarationSite> {
+    let .Some(n) = d.node(id) else { return .None }
+    for site in n.sites {
+        if offset < site.span.start { break }
+        if offset < site.span.end { return .Some(site) }
+    }
+    .None
+}
+
+/// A written declaration can be inherited, shadowed or explicitly empty.
+pub fn Document.namespace_declaration(d: Document, id: u64, prefix: str) -> Option<DeclarationSite> {
+    let cursor = id
+    while cursor != 0 && cursor < d.len() {
+        let n = d.nodes[cursor]
+        for i in 0..n.declarations.len() {
+            if n.declarations[i].prefix == prefix { return .Some(n.sites[i]) }
+        }
+        cursor = n.parent ?? 0
+    }
+    .None
+}
+
+/// Skip the complete subtree and take the next nodes in preorder.
+pub fn Document.following(d: Document, id: u64, limit: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let .Some(n) = d.node(id) else { return ids }
+    let i = n.past
+    while i < d.len() && ids.len() < limit {
+        ids.push(i)
+        i += 1
+    }
+    ids
+}
+
+/// Find the nearest earlier nodes, then emit them in document order.
+/// A previous node is an ancestor exactly when its subtree still contains id.
+pub fn Document.preceding(d: Document, id: u64, limit: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    if id >= d.len() { return ids }
+    let first = id
+    let count: u64 = 0
+    while first > 0 && count < limit {
+        first -= 1
+        if d.nodes[first].past <= id { count += 1 }
+    }
+    for i in first..id {
+        if d.nodes[i].past <= id { ids.push(i) }
+    }
+    ids
 }
