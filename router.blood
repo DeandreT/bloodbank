@@ -49,7 +49,7 @@ priv fn compile_route(method: http.Method, pattern: str, name: str, strip: u64, 
             if part.len() <= start + 1 || (tail && i + 1 != parts.len()) {
                 fail .Invalid(pattern.clone())
             }
-            let key: str = part[start..part.len() - 1]
+            let key = part[start..part.len() - 1].clone()
             if key.contains("{") || key.contains("}") || key.contains("*") {
                 fail .Invalid(pattern.clone())
             }
@@ -195,7 +195,7 @@ priv fn capture(route: Route, parts: Vec<str>, mut ctx: Context) fails { std.Mal
         } else {
             std.enc.push_percent_decode(mut value, parts[i])?
         }
-        let key: str = part[start..part.len() - 1]
+        let key = part[start..part.len() - 1].clone()
         ctx.params.insert(move key, move value)
     }
 }
