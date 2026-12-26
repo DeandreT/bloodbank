@@ -12,7 +12,7 @@
 enum { CONFIG = -1, CREDENTIAL = -2, PEER = -3, ALPN = -4, TLS = -5,
        TRANSPORT = -6, PENDING = -7, LIMIT = -8, TIMEOUT = -9, CLOCK_BACK = -10,
        CLOSED = -11, BLOCKED = -12, STREAM = -13, UNSUPPORTED = -14, PROVIDER = -15,
-       STORAGE_EXHAUSTED = -16 };
+       STORAGE_EXHAUSTED = -16, RETRY_REQUIRED = -17 };
 enum { PACKET = 1200, RX_PACKET = 1500, CHUNK = 16384, EVENTS = 128, STORAGE = 262144 };
 enum { DATA = 1, FIN = 2, DATAGRAM = 3, RESET = 4 };
 
@@ -321,8 +321,12 @@ static int setup(session *s, const uint8_t *packet, size_t n, int datagrams,
     }
     if (rc || s->callback_error) return PROVIDER;
     ngtcp2_conn_set_tls_native_handle(s->conn, s->adapter);
-    if (s->server)
-        return check(s, ngtcp2_conn_read_pkt(s->conn, &s->path.path, NULL, packet, n, s->now));
+    if (s->server) {
+        rc = ngtcp2_conn_read_pkt(s->conn, &s->path.path, NULL, packet, n, s->now);
+        /* tq_create destroys the provisional connection on failed admission. */
+        if (rc == NGTCP2_ERR_RETRY && !s->callback_error) return RETRY_REQUIRED;
+        return check(s, rc);
+    }
     return 0;
 }
 

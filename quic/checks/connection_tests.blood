@@ -285,15 +285,71 @@ test "handshake deadline remains terminal and incomplete sessions can be dispose
     }
 }
 
-priv fn after_loss(mut left: tunica.quic.Connection)
+priv fn admit_once(packet: [u8], keys: SetUp, now: u64)
+    needs { tunica.quic.Native } fails { tunica.quic.Error } {
+    let right = tunica.quic.accept(packet, keys.host, .Require(keys.root.clone()), settings(), now)?
+    tunica.quic.Connection.dispose(move right)
+}
+
+test "admission distinguishes a short packet from a paced Initial continuation" {
+    provide { tunica.quic.Native, Samples } {
+        let keys = samples()?
+        defer SetUp.release(move keys)
+        let left = tunica.quic.client_with_identity(.Dns("unit.test"), keys.root, keys.caller, settings(), 0)?
+        defer tunica.quic.Connection.dispose(move left)
+        let held = left.packet(0)?
+        assert held.len() == 1200
+        let short = try admit_once(held[0..1199], keys, 0)
+        assert short is .Err(.Configuration)
+        // A smaller ClientHello can fit in one datagram. Stop before loss recovery.
+        for i in 1..=16 {
+            let now: u64 = i * 1_000_000
+            left.tick(now)?
+            let later = left.packet(now)?
+            if !later.is_empty() {
+                assert later.len() == 1200
+                let reordered = try admit_once(later, keys, now)
+                assert reordered is .Err(.RetryRequired)
+                break
+            }
+        }
+        assert left.established()?.is_none()
+    }
+}
+
+priv fn after_loss(mut left: tunica.quic.Connection, deadline: u64)
     -> (Vec<u8>, u64) needs { tunica.quic.Native } fails { tunica.quic.Error } {
-    let lost = left.packet(0)?
-    if lost.len() != 1200 { fail tunica.quic.Error.Transport }
+    // Discard the whole flight, including paced output. Wait for eight quiet
+    // milliseconds before following expiry to the loss recovery timer.
+    let total: u64 = 0
+    let quiet: u64 = 0
+    let last: u64 = 0
+    for step in 0..=32 {
+        let now: u64 = step * 1_000_000
+        last = now
+        left.tick(now)?
+        let before = total
+        for _ in 0..16 {
+            let lost = left.packet(now)?
+            if lost.is_empty() { break }
+            if lost.len() != 1200 || total >= 16 { fail tunica.quic.Error.Limit }
+            total += 1
+        }
+        if total == before { quiet += 1 } else { quiet = 0 }
+        if quiet == 8 { break }
+    }
+    if total == 0 || quiet != 8 { fail tunica.quic.Error.Transport }
     for _ in 0..16 {
         let .Some(at) = left.expiry() else { fail tunica.quic.Error.Timeout }
+        if at <= last || at >= deadline { fail tunica.quic.Error.Timeout }
+        last = at
         left.tick(at)?
         let packet = left.packet(at)?
-        if !packet.is_empty() { return (move packet, at) }
+        if !packet.is_empty() {
+            // Reject more pacing output before the provider's initial RTT.
+            if at < 333_000_000 || packet.len() != 1200 { fail tunica.quic.Error.Transport }
+            return (move packet, at)
+        }
     }
     fail tunica.quic.Error.Timeout
 }
@@ -302,11 +358,23 @@ priv fn recovering_pair() -> (tunica.quic.Connection, tunica.quic.Connection, u6
     needs { tunica.quic.Native, Samples } fails { tunica.quic.Error } {
     let keys = samples()?
     defer SetUp.release(move keys)
-    let left = tunica.quic.client_with_identity(.Dns("unit.test"), keys.root, keys.caller, settings(), 0)?
+    let options = settings()
+    let left = tunica.quic.client_with_identity(.Dns("unit.test"), keys.root, keys.caller, options, 0)?
     errdefer tunica.quic.Connection.dispose(move left)
-    let (first, at) = after_loss(mut left)?
-    let right = tunica.quic.accept(first, keys.host, .Require(keys.root.clone()), settings(), at)?
+    let (first, at) = after_loss(mut left, options.deadline_ns)?
+    let right = tunica.quic.accept(first, keys.host, .Require(keys.root.clone()), options, at)?
     (move left, move right, at)
+}
+
+priv fn drain_flight(mut source: tunica.quic.Connection, mut dest: tunica.quic.Connection, at: u64)
+    needs { tunica.quic.Native } fails { tunica.quic.Error } {
+    for _ in 0..16 {
+        let bytes = source.packet(at)?
+        if bytes.is_empty() { return }
+        if bytes.len() > 1200 { fail tunica.quic.Error.Limit }
+        dest.receive(bytes, at)?
+    }
+    fail tunica.quic.Error.Limit
 }
 
 test "recover a lost Initial and release local identities before completing the handshake" {
@@ -314,9 +382,20 @@ test "recover a lost Initial and release local identities before completing the 
         let (left, right, at) = recovering_pair()?
         defer tunica.quic.Connection.dispose(move left)
         defer tunica.quic.Connection.dispose(move right)
-        let _ = pump_from(mut left, mut right, at)?
-        assert left.established()?.is_some()
-        assert right.established()?.is_some()
+        let options = settings()
+        for i in 1..=5000 {
+            let now: u64 = at + i * 1_000_000
+            if now >= options.deadline_ns { fail tunica.quic.Error.Timeout }
+            left.tick(now)?
+            right.tick(now)?
+            drain_flight(mut right, mut left, now)?
+            drain_flight(mut left, mut right, now)?
+            if left.established()?.is_some() && right.established()?.is_some() { break }
+        }
+        let .Some(a) = left.established()? else { fail tunica.quic.Error.Transport }
+        let .Some(b) = right.established()? else { fail tunica.quic.Error.Transport }
+        assert a.peer_authenticated && b.peer_authenticated
+        assert a.protocol == options.protocol && b.protocol == options.protocol
     }
 }
 

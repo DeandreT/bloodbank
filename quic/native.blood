@@ -43,6 +43,7 @@ pub enum Error {
     Unsupported
     Provider
     StorageExhausted
+    RetryRequired
 }
 
 priv fn failure(code: i32) -> Error {
@@ -61,6 +62,7 @@ priv fn failure(code: i32) -> Error {
     if code == -13 { return .Stream }
     if code == -14 { return .Unsupported }
     if code == -16 { return .StorageExhausted }
+    if code == -17 { return .RetryRequired }
     .Provider
 }
 

@@ -20,6 +20,14 @@ Blood 0.0.23, Linux x86-64, C11, ngtcp2 1.26.0 with its `ngtcp2_crypto_ossl` bac
 3. After establishment, `open` a bidirectional or unidirectional stream. A `StreamId` only works on the connection that produced it. Reply using the receiving side's event ID. For `send`, forward even a control-only packet; remove only `accepted` bytes. Retry the suffix with the same finish intent until `complete`, including an empty FIN if needed. A blocked stream needs progress or credit. `datagram` reports whole-message acceptance, never delivery. `Unsupported` means the peer did not enable datagrams.
 4. Drain `next()` for owned stream chunks with offset and FIN, stream resets, or datagrams. When done, send the packet from `close`, then dispose. A received close surfaces as `Closed`. Fatal provider, handshake, transport, queue exhaustion and timeout errors stop the connection; `established()` also reports a terminal failure. Dispose immediately on fatal errors; no error packet is generated automatically.
 
+## Server admission
+
+`accept` can fail with `RetryRequired` when ngtcp2 requests stateless Retry on its first read. For example, a later Initial can arrive before the start of the client's handshake. The provisional connection has already been destroyed. Do not replay the packet, relax client authentication or treat the address as verified.
+
+The caller owns source address validation and anti-amplification policy. This fixed-path API cannot issue Retry packets, mint or validate tokens, or restore the original connection ID after Retry. If validation is required, use a listener that supports the full Retry exchange or discard the datagram. Certificate authentication alone does not validate the network address.
+
+An early timer can release another datagram from the same flight. Keep driving the client's timers and draining output even when the entire flight is lost. The transport schedules retransmission.
+
 ## Bounds
 
 The profile sends up to 1,200 bytes per packet and accepts up to 1,500. Each side initially permits four streams of each direction class. Stream counts are not replenished. Initial byte credit is 16 KiB per stream direction and `Settings.receive_window` per connection (1–262,144 bytes, default 262,144).
