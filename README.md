@@ -5,6 +5,36 @@ It uses the Blood **0.0.23** standard library. Applications choose the service
 providers at their entry points. No external package or background singleton is
 required.
 
+## Install from Git
+
+In the consuming application's `package.blood`, allow these six capabilities
+on both the application and the direct dependency:
+
+```blood
+Package {
+    name: "sample"
+    toolchain: "0.0.23"
+    caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "perfusion"
+            source: .Git { url: "https://github.com/DeandreT/perfusion.git", branch: "main" }
+            caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio]
+        }
+    ]
+}
+```
+
+Run `blood pkg lock` and commit the application's `package.lock` to pin the
+resolved revision. A direct dependency needs no separate `Grant`.
+
+Blood checks the installed package's exported service requirements even if
+the application uses only a channel. `.Clock` covers deadlines and intervals,
+`.Fs` covers file access, `.Net` covers sockets and readiness polling,
+`.Process` covers child processes and signals, `.Scheduler` covers tasks and
+dedicated threads, and `.Stdio` covers standard streams. At the entry point,
+provide only the services the application actually uses.
+
 ## Start and join work
 
 ```blood
