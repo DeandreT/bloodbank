@@ -226,3 +226,47 @@ processing instructions count; attributes and declarations are separate.
 Unknown IDs yield empty results or `.None`. Preceding can scan the earlier
 nodes; following starts directly after the subtree. Neither allocates a
 result larger than the number of available matches.
+
+## Trace decoded text
+
+```blood
+test "find a reference in mixed content" {
+    let d = bloodwood.parse_with_origins("<r>A&amp;<![CDATA[雪]]>B</r>", bloodwood.Options {}, [], 4)?
+    assert d.text(2) is .Some(t) && t == "A&雪B"
+    if d.text_origin(2, 1) is .Some(hit) {
+        assert d.source_text(hit.span) is .Some(raw) && raw == "&amp;"
+    }
+}
+```
+
+Pass a text node ID and a zero-based byte offset within its decoded value.
+Every byte in a scalar points to the same half-open source span. This covers
+the whole reference, a literal scalar inside or outside CDATA, or both bytes
+of a normalized CRLF. For internal entities `span` points into the declaration
+and `invocation` names the outermost use in document content. Catalog text
+has no source bytes in the document, so `span` identifies its reference.
+Missing IDs, other node kinds, end offsets and unindexed documents give `.None`.
+
+The final argument caps records across the document. Each nonempty literal
+segment between references, CDATA boundaries and CRLF pairs takes one record.
+Each CRLF pair, character reference or nonempty catalog replacement takes one
+more. Exceeding the cap fails with `.Limit`; zero permits no text records.
+The other entry points build no index.
+
+## Borrow the input
+
+```blood
+test "inspect a retained input" {
+    let source = "<r a='x'>plain<b/>a&amp;b</r>".clone()
+    let d = bloodwood.parse_view(source)?
+    assert d.text(1) is .Some(v) && v == "plain"
+    assert d.tail(3) is .Some(v) && v == "a&b"
+}
+```
+
+`parse_view` uses default parsing options. Keep the caller's string alive
+and unchanged through the last use of `DocumentView`. `input()` and checked
+`source_text(span)` borrow it directly. `text`, `tail` and `attribute` lend
+the source slice when its bytes equal the value, otherwise the decoded value.
+The view owns its nodes and their decoded strings. The scanner uses temporary
+input storage. Use `parse` for a document that can outlive the input.

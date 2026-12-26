@@ -1,0 +1,35 @@
+namespace bloodwood
+
+test "borrowed input retains source spans and decoded tail in the same tree order" {
+    let s = std.text.join(["<r a=\"x\">plain", "a&amp;b</r>"], "<b/>")
+    let d = parse_view(s)?
+    let owned = parse(s)?
+    assert d.input() == s
+    assert d.len() == owned.len()
+    assert d.root_element().id == 1
+    for n in owned.descendants(0) {
+        assert d.node(n.id) is .Some(v) && v.id == n.id && v.span == n.span && v.kind == n.kind
+        assert d.position(n.span.start) == owned.position(n.span.start)
+        assert d.raw_position(n.span.end) == owned.raw_position(n.span.end)
+    }
+    assert d.attribute(1, "", "a") is .Some(v) && v == "x"
+    assert d.text(1) is .Some(v) && v == "plain"
+    assert d.text(2) is .Some(v) && v == "plain"
+    assert d.tail(3) is .Some(v) && v == "a&b"
+    assert d.source_text(Span { start: 18, end: 25 }) is .Some(v) && v == "a&amp;b"
+    assert d.node(d.len()).is_none()
+}
+
+test "borrowed input preserves normalized values and rejects invalid source bounds" {
+    let s = std.text.join(["<r a='x&amp;y'>雪\r\n", "z</r>"], "<b/>")
+    let d = parse_view(s)?
+    assert d.attribute(1, "", "a") is .Some(v) && v == "x&y"
+    assert d.text(1) is .Some(v) && v == "雪\n"
+    assert d.tail(3) is .Some(v) && v == "z"
+    assert d.source_text(Span { start: 16, end: 18 }).is_none()
+    assert d.source_text(Span { start: 0, end: std.u64.MAX }).is_none()
+    assert d.text(std.u64.MAX).is_none()
+    assert d.tail(4).is_none()
+    let invalid = try parse_view("<r></x>")
+    assert invalid is .Err(e) && e.fault is .MismatchedClose
+}

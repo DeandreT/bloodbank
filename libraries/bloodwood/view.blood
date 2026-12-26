@@ -1,0 +1,60 @@
+namespace bloodwood
+
+/// Retain caller storage for the input and own the decoded tree.
+pub struct DocumentView {
+    priv source: view str
+    priv nodes: Vec<Node>
+    priv element: u64
+}
+
+pub fn parse_view(source: str) -> DocumentView from { source } fails { Error } {
+    let b = build_tree(source, Options {}, [], .None)?
+    let element = b.element
+    DocumentView { source: source[0..source.len()], nodes: move b.nodes, element }
+}
+
+pub fn DocumentView.input(d: DocumentView) -> view str from { d } { d.source }
+pub fn DocumentView.len(d: DocumentView) -> u64 { d.nodes.len() }
+pub fn DocumentView.root_element(d: DocumentView) -> view Node from { d } { d.nodes[d.element] }
+pub fn DocumentView.node(d: DocumentView, id: u64) -> Option<view Node> from { d } { d.nodes.get_view(id) }
+
+pub fn DocumentView.source_text(d: DocumentView, span: Span) -> Option<view str> from { d } {
+    std.text.get_view(d.source, span.start, span.end)
+}
+
+pub fn DocumentView.position(d: DocumentView, offset: u64) -> Position {
+    locate(d.source, offset)
+}
+
+pub fn DocumentView.raw_position(d: DocumentView, offset: u64) -> Position {
+    raw_position(d.source, offset)
+}
+
+pub fn DocumentView.attribute(d: DocumentView, id: u64, uri: str, local: str) -> Option<view str> from { d } {
+    let .Some(n) = d.node(id) else { return .None }
+    let .Some(a) = n.attribute_node(uri, local) else { return .None }
+    let raw = d.source[a.value_span.start..a.value_span.end]
+    if raw == a.value { return std.text.get_view(d.source, a.value_span.start, a.value_span.end) }
+    .Some(a.value)
+}
+
+pub fn DocumentView.text(d: DocumentView, id: u64) -> Option<view str> from { d } {
+    let .Some(n) = d.node(id) else { return .None }
+    if n.kind is .Comment { return .Some(n.value) }
+    let target = id
+    if n.kind is .Element {
+        let .Some(first) = n.first else { return .None }
+        target = first
+    }
+    let text = d.nodes[target]
+    if !(text.kind is .Text) { return .None }
+    let raw = d.source[text.span.start..text.span.end]
+    if raw == text.value { return std.text.get_view(d.source, text.span.start, text.span.end) }
+    .Some(text.value)
+}
+
+pub fn DocumentView.tail(d: DocumentView, id: u64) -> Option<view str> from { d } {
+    let .Some(n) = d.node(id) else { return .None }
+    let .Some(next) = n.next else { return .None }
+    if d.nodes[next].kind is .Text { d.text(next) } else { .None }
+}

@@ -64,10 +64,11 @@ pub struct Document {
     priv nodes: Vec<Node>
     priv element: u64
     priv xml_uri: str
+    priv origins: Vec<OriginRun>
 }
 
-priv fn document(source: str, move nodes: Vec<Node>, element: u64, move xml_uri: str) -> Document {
-    Document { source: source.clone(), nodes: move nodes, element, xml_uri: move xml_uri }
+priv fn document(source: str, move nodes: Vec<Node>, element: u64, move xml_uri: str, move origins: Vec<OriginRun>) -> Document {
+    Document { source: source.clone(), nodes: move nodes, element, xml_uri: move xml_uri, origins: move origins }
 }
 
 priv fn new_node(id: u64, kind: Kind, span: Span) -> Node {
