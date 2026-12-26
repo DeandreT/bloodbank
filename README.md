@@ -85,11 +85,48 @@ pub fn journal(parent: str) -> str
 }
 ```
 
-`append: true` directs `File.write_all` to `File.append_all`. Each call
-opens and checks a separate append-mode descriptor, writes at EOF and
-closes it. The primary descriptor keeps its offset. This requires a stable,
-writable name. Raw handles from `reopen`, `keep`, `into_fd` and `into_parts`
-retain normal read/write behavior. Anonymous creation rejects `append: true`.
+`append: true` gives the named file a **write-only append descriptor**.
+`keep`, `into_parts` and `into_fd` transfer that same descriptor. Each
+sequential write goes to the current end of the file, even after a seek.
+`Fs.write_at` rejects append descriptors. Ordinary files retain positional
+read/write access. Calling `append_all` on an ordinary file uses a separate
+writer and leaves its primary offset alone.
+
+Creation reserves the name exclusively with `file_mode`, opens an append
+writer while the reservation is live and checks that both descriptors refer
+to the same file. The filesystem must permit reopening for writing. If setup
+fails, the owner closes its handles and attempts to remove the original
+entry even with `cleanup: false`. Use a stable private parent. The append
+open can create a name if another process removes it during setup.
+
+`File.write_all` checks the tracked name before appending. For append files,
+`read_exact_at` opens a checked reader and needs a readable name. `reopen`
+still returns an independent read/write descriptor. Anonymous creation
+rejects `append: true`.
+
+For a native caller already authorized to use `std.os.Libc`, this example
+shows the offset behavior on a newly created file. Supply a private parent
+and the host filesystem. With `append` enabled the result is `"AB"`; with
+it disabled the result is `"B"`.
+
+```blood
+pub fn write_after_seek(parent: str, append: bool) -> str
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let options = styptic.Options { append }
+    let file = options.named_in(parent)?
+    {
+        errdefer { let _ = styptic.File.close_quiet(move file) }
+        file.write_all("A")?
+    }
+    let (path, fd) = styptic.File.into_parts(move file)
+    defer { let _ = styptic.Path.close_quiet(move path) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = fd.lseek(0, std.os.SEEK_SET)?
+    std.sys.Fs.write_all(fd, "B")?
+    std.sys.Fs.read_text(path.path())?
+}
+```
 
 `Directory.close` removes descendants, including links without following
 them. `Directory.keep` returns the path and transfers cleanup to the caller.

@@ -7,7 +7,7 @@ pub struct Options {
     pub random_chars: u64 = 6,
     pub file_mode: u32 = 384,
     pub dir_mode: u32 = 448,
-    /// Append each named File.write_all call at the current end of the file.
+    /// Give a named file a write-only append descriptor, including after transfer.
     pub append: bool = false,
     /// Remove unpublished names and directory trees on close.
     pub cleanup: bool = true,

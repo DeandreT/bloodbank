@@ -4,6 +4,14 @@ namespace styptic
 // close so removing the staging name is permitted only after that event.
 priv layer RestrictedDisk: std.sim.Disk needs { std.sim.Disk } {
     fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        if op is .Open { path, how: .Append } {
+            if path == "/lab/stage" { fail std.sys.io(.Denied, path) }
+            if path == "/lab/swapped" {
+                let _ = std.sim.Disk.run(.Rename { from: path.clone(), to: "/lab/original" })?
+                let _ = std.sim.Disk.run(.Write { path: path.clone(), bytes: std.bytes.of_str("foreign") })?
+                fail std.sys.io(.Denied, path)
+            }
+        }
         if op is .Rename { to, .. } {
             if to == "/other/report" { fail std.sys.io_of(std.os.EXDEV, to) }
         }
@@ -89,5 +97,32 @@ test "denied anonymous unlink closes the handle and retries without losing the e
         assert result.err() == .Some(std.sys.io(.Denied, "/lab/stage"))
         assert std.sys.Fs.exists("/closed")?
         assert std.sys.Fs.list("/lab")?.is_empty()
+    }
+}
+
+priv fn attempt_append(name: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let options = Options { prefix: name.clone(), random_chars: 0, append: true, cleanup: false }
+    let f = options.named_in("/lab")?
+    File.close(move f)?
+}
+
+test "append setup failure closes the exclusive handle before rollback even with cleanup disabled" {
+    provide { std.sim.SimDisk, RestrictedDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let result = try attempt_append("stage")
+        assert result.err() == .Some(std.sys.io(.Denied, "/lab/stage"))
+        assert std.sys.Fs.exists("/closed")?
+        assert std.sys.Fs.list("/lab")?.is_empty()
+    }
+}
+
+test "append setup rollback leaves a replacement entry untouched" {
+    provide { std.sim.SimDisk, RestrictedDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let result = try attempt_append("swapped")
+        assert result.err() == .Some(std.sys.io(.Denied, "/lab/swapped"))
+        assert std.sys.Fs.exists("/closed")?
+        assert std.sys.Fs.read_text("/lab/swapped")? == "foreign"
+        assert std.sys.Fs.read_text("/lab/original")? == ""
     }
 }
