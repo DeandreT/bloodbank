@@ -1,0 +1,152 @@
+namespace aliquot
+
+/// Fill a prefix of dst and report the number consumed. Zero means EOF for nonempty dst.
+pub trait ByteSource {
+    fn read_some(mut source: Self, mut dst: [u8]) -> u64 from {}
+}
+
+/// Accept a prefix of src. Failure must leave the offered run unaccepted.
+pub trait ByteSink {
+    fn write_some(mut sink: Self, src: [u8]) -> u64 from {} fails { Error }
+}
+
+pub struct Reader {
+    priv input: Cursor,
+}
+
+pub struct Writer {
+    priv output: Buffer,
+}
+
+pub fn Cursor.into_reader(move input: Cursor) -> Reader {
+    Reader { input: move input }
+}
+
+pub fn Reader.into_cursor(move r: Reader) -> Cursor {
+    let Reader { input } = move r
+    input
+}
+
+pub fn Reader.remaining(r: Reader) -> u64 { r.input.remaining() }
+
+pub fn Reader.read(mut r: Reader, mut dst: [u8]) -> u64 {
+    r.input.read(mut dst)
+}
+
+impl ByteSource for Reader {
+    fn read_some(mut source: Self, mut dst: [u8]) -> u64 {
+        source.read(mut dst)
+    }
+}
+
+impl ByteSource for Cursor {
+    fn read_some(mut source: Self, mut dst: [u8]) -> u64 {
+        source.read(mut dst)
+    }
+}
+
+impl ByteSource for std.bytes.Reader {
+    fn read_some(mut source: Self, mut dst: [u8]) -> u64 {
+        let count = std.num.min(source.remaining(), dst.len())
+        let .Some(run) = source.take(count) else { return 0 }
+        for i in 0..count { dst[i] = run[i] }
+        count
+    }
+}
+
+/// Inspect the current contiguous run without advancing. An empty run means EOF.
+/// Finish using the borrowed slice before consuming or reading from the source.
+pub trait BufferedSource {
+    fn peek_chunk(source: Self) -> [u8] from { source }
+    fn offset(source: Self) -> u64 from {}
+    /// Consume only within the visible run. A short run leaves the offset unchanged.
+    fn consume(mut source: Self, count: u64) fails { Error }
+}
+
+priv fn consume_run(mut input: Cursor, count: u64) fails { Error } {
+    check_read(count, input.chunk().len())?
+    input.advance(count)?
+}
+
+impl BufferedSource for Cursor {
+    fn peek_chunk(source: Cursor) -> [u8] { source.chunk() }
+    fn offset(source: Cursor) -> u64 { source.position() }
+    fn consume(mut source: Cursor, count: u64) fails { Error } {
+        consume_run(mut source, count)?
+    }
+}
+
+impl BufferedSource for Reader {
+    fn peek_chunk(source: Reader) -> [u8] { source.input.chunk() }
+    fn offset(source: Reader) -> u64 { source.input.position() }
+    fn consume(mut source: Reader, count: u64) fails { Error } {
+        consume_run(mut source.input, count)?
+    }
+}
+
+/// Stop on a short write without reading ahead into a temporary buffer.
+pub fn Reader.send_with(mut r: Reader, accept: |[u8]| -> Result<u64, Error>) -> u64 fails { Error } {
+    let before = r.remaining()
+    while r.input.has_remaining() {
+        let run = r.input.chunk()
+        let offered = run.len()
+        let used = accept(run)?
+        if used > offered { fail .InvalidRange }
+        r.input.advance(used)?
+        if used < offered { break }
+    }
+    before - r.remaining()
+}
+
+pub fn Reader.send_to<W: ByteSink>(mut r: Reader, mut sink: W) -> u64 fails { Error } {
+    r.send_with({ src => try ByteSink.write_some(mut sink, src) })?
+}
+
+pub fn Buffer.into_writer(move output: Buffer) -> Writer {
+    Writer { output: move output }
+}
+
+pub fn Writer.into_buffer(move w: Writer) -> Buffer {
+    let Writer { output } = move w
+    output
+}
+
+pub fn Writer.remaining_mut(w: Writer) -> u64 { w.output.remaining_mut() }
+
+pub fn Writer.write(mut w: Writer, src: [u8]) -> u64 fails { Error } {
+    w.output.write(src)?
+}
+
+/// Offer only initialized space already covered by the writer's budget.
+pub fn Writer.pull<S: ByteSource>(mut w: Writer, mut source: S, max_bytes: u64) -> u64 fails { Error } {
+    let allowed = std.num.min(w.remaining_mut(), max_bytes)
+    if allowed == 0 { return 0 }
+    let count = std.num.min(allowed, 4096)
+    w.output.write_spare(count, { mut dst => ByteSource.read_some(mut source, mut dst) })?
+}
+
+impl ByteSink for Writer {
+    fn write_some(mut sink: Self, src: [u8]) -> u64 fails { Error } {
+        sink.write(src)?
+    }
+}
+
+impl ByteSink for Buffer {
+    fn write_some(mut sink: Self, src: [u8]) -> u64 fails { Error } {
+        sink.write(src)?
+    }
+}
+
+impl ByteSink for std.bytes.Writer {
+    fn write_some(mut sink: Self, src: [u8]) -> u64 fails { Error } {
+        sink.push_bytes(src)
+        src.len()
+    }
+}
+
+impl ByteSink for std.bytes.Bytes {
+    fn write_some(mut sink: Self, src: [u8]) -> u64 fails { Error } {
+        sink.push_bytes(src)
+        src.len()
+    }
+}

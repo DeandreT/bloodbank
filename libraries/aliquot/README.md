@@ -242,4 +242,73 @@ Do not swap handles between active scopes. The API returns no borrowed
 byte views. `Cursor.take` still creates an independent
 snapshot. `Buffer.limit` still sets a replacement append budget on the parent.
 
+## Transfer a byte stream
+
+Move a cursor into a `Reader` and a buffer into a `Writer`. Each adapter
+retains its position or budget between calls. Recover the owners with
+`into_cursor()` and `into_buffer()`, including after a failed transfer.
+
+```blood
+namespace sample
+
+pub fn prefix(mut input: aliquot.Reader) -> aliquot.Buffer fails { aliquot.Error } {
+    let out = aliquot.Buffer.new()
+    out.limit(5)
+    let sink = out.into_writer()
+    let _ = input.send_to(mut sink)?
+    sink.into_buffer()
+}
+```
+
+`Reader.read(mut dst)` fills across chunk boundaries, leaves the unused
+tail of `dst` untouched and returns zero for an empty destination or EOF.
+`Writer.write(src)` accepts the prefix that fits. A zero return with nonempty
+input means the writer has no room. It does not discard the rest of the input.
+
+`Reader.send_to` offers one contiguous run at a time to a `ByteSink`.
+It advances only by the accepted count and stops on the first short write.
+A sink must accept nothing on failure and report at most the offered length.
+An error or invalid count leaves that run unread; earlier runs stay consumed.
+The sink is responsible for its own side effects. `Buffer`, `Writer`,
+`std.bytes.Bytes` and `std.bytes.Writer` implement `ByteSink`.
+
+For a scoped destination, call `reader.send_with({ src => try field.write(src) })?`
+inside `with_put_limit`. Each retry starts at the first unsent octet.
+Keep the existing rule against swapping active handles.
+
+`Writer.pull(mut source, max_bytes)` asks a `ByteSource` for one prefix of
+at most 4096 octets, also capped by `max_bytes` and the remaining budget.
+`Reader`, `Cursor` and `std.bytes.Reader` implement this input contract.
+The source must initialize and report only the prefix it consumes. A full
+writer or zero request leaves the source untouched. With room and a nonzero
+request, a zero count means EOF. Overreporting fails with `InvalidRange`
+and commits no bytes or budget. A custom source must manage its own state.
+These adapters perform in-memory transfers.
+
+Run `blood test stream_tests.blood --engine native` for the stream examples.
+
+### Inspect a run before reading
+
+`Cursor` and its owning `Reader` implement `BufferedSource`. `peek_chunk`
+borrows the current run until its last use. `offset` reports the absolute
+position. `consume` accepts zero even at EOF and rejects counts beyond the
+current run with `Error.Short` without advancing. A `ByteSource` read can
+continue across the boundary.
+
+```blood
+namespace sample
+
+pub fn read_tagged<S: aliquot.BufferedSource + aliquot.ByteSource>(
+    mut input: S, tag: u8, mut dst: [u8]
+) -> Option<u64> fails { aliquot.Error } {
+    let run = aliquot.BufferedSource.peek_chunk(input)
+    if run.len() == 0 || run[0] != tag { return .None }
+    aliquot.BufferedSource.consume(mut input, 1)?
+    .Some(aliquot.ByteSource.read_some(mut input, mut dst))
+}
+```
+
+Move a cursor into `into_reader()` to transfer ownership and recover it
+with `into_cursor()` after the last read. Neither operation resets its offset.
+
 MIT licensed.
