@@ -51,6 +51,61 @@ pub fn PendingWrite.finish(mut p: PendingWrite, stream: std.os.Fd)
 @derive(Copy, std.Eq)
 pub struct EarlyEof { pub received: u64 }
 
+@derive(Copy, std.Eq)
+pub struct ReadTooLarge { pub length: u64, pub limit: u64 }
+
+/// One frame on a caller-owned stream. Keep the same stream until completion
+/// and give this cursor exclusive use of its read side between steps.
+pub struct PendingRead {
+    priv bytes: std.bytes.Bytes,
+    priv length: u64,
+    priv eof: bool,
+}
+
+/// Reject an oversized frame before creating its buffer. Zero is complete.
+pub fn PendingRead.new(length: u64, limit: u64) -> PendingRead fails { ReadTooLarge } {
+    if length > limit { fail ReadTooLarge { length, limit } }
+    PendingRead { bytes: std.bytes.Bytes.new(), length, eof: false }
+}
+
+pub fn PendingRead.received(p: PendingRead) -> u64 { p.bytes.len() }
+
+pub fn PendingRead.remaining(p: PendingRead) -> u64 { p.length - p.received() }
+
+/// On a nonblocking stream, append once and return the number added. A complete
+/// frame returns zero. Early EOF is terminal and reports the entire prefix.
+/// For an unfinished frame, expiry wins over cancellation and ready input.
+/// Checks precede the receive; progress racing a stop stays committed.
+/// After WouldBlock wait for readability. Retry the same cursor with a fresh
+/// deadline or live token after interruption. A blocking receive can outlast both.
+pub fn PendingRead.step(mut p: PendingRead, stream: std.os.Fd, end: Deadline, stop: std.tasks.CancelToken)
+    -> u64 needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, EarlyEof, std.tasks.Timeout, std.tasks.Cancelled } {
+    let left = p.remaining()
+    if left == 0 { return 0 }
+    if p.eof { fail EarlyEof { received: p.received() } }
+    if end.remaining() == 0 { fail std.tasks.Timeout {} }
+    if stop.is_cancelled() || std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+    let n = std.sys.Net.recv_upto(stream, mut p.bytes, std.num.min<u64>(left, 16384))?
+    if n == 0 {
+        p.eof = true
+        fail EarlyEof { received: p.received() }
+    }
+    n
+}
+
+/// Take the complete frame or recover the unfinished cursor intact.
+pub fn PendingRead.finish(move p: PendingRead) -> Result<Vec<u8>, PendingRead> {
+    if p.remaining() != 0 { return .Err(move p) }
+    .Ok(PendingRead.into_partial(move p))
+}
+
+/// Take exactly the committed prefix, including after early EOF.
+pub fn PendingRead.into_partial(move p: PendingRead) -> Vec<u8> {
+    let PendingRead { bytes, .. } = move p
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
 /// Append up to `count` bytes, leaving a partial read in the caller's buffer.
 pub fn read_exact(stream: std.os.Fd, mut into: std.bytes.Bytes, count: u64)
     needs { std.sys.Net } fails { std.sys.IoError, EarlyEof } {
