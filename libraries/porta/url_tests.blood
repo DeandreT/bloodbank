@@ -121,8 +121,14 @@ test "resolve domains through the caller and handle address literals locally" {
         assert addresses[0].text() == "192.0.2.8:443"
         assert addresses[1].text() == "[2001:db8::1]:443"
         let custom = parse("demo://[::1]/")?
-        let missing = custom.socket_addrs() ?? []
-        assert missing.is_empty()
+        let missing_port = try {
+            let _ = custom.socket_addrs()?
+            false
+        } catch {
+            Error.MissingPort => true,
+            _ => ?,
+        }
+        assert missing_port
         let local = custom.socket_addrs(.Some(123))?
         assert local[0].text() == "[::1]:123"
     }
