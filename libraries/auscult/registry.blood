@@ -26,6 +26,10 @@ pub enum RegistrationError { AlreadyInstalled, Uninitialized }
 priv struct Attachment { key: u64, data: str }
 priv struct Entry {
     owner: u64,
+    rank: u64,
+    started: u64 = 0,
+    visits: u64 = 0,
+    opening: bool = false,
     active: bool,
     children: u64,
     frame: Frame,
@@ -93,13 +97,18 @@ priv fn owner() -> u64 {
 
 priv fn resolve(state: State, explicit: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> {
     if explicit.is_some() { return explicit }
+    // Entries stay in creation order for ancestry and reclamation. A logical
+    // entry can temporarily make an older frame current without moving it.
     let id = owner()
-    let i = state.entries.len()
-    while i > 0 {
-        i -= 1
-        if state.entries[i].active && state.entries[i].owner == id { return .Some(state.entries[i].frame.context) }
+    let highest: u64 = 0
+    let current: Option<std.log.SpanContext> = .None
+    for entry in state.entries {
+        if entry.active && entry.owner == id && entry.rank > highest {
+            highest = entry.rank
+            current = .Some(entry.frame.context)
+        }
     }
-    .None
+    current
 }
 
 priv fn locate(state: State, ctx: std.log.SpanContext) -> Option<u64> {
@@ -109,6 +118,22 @@ priv fn locate(state: State, ctx: std.log.SpanContext) -> Option<u64> {
         if state.entries[i].frame.context == ctx { return .Some(i) }
     }
     .None
+}
+
+priv fn writable(entry: Entry) -> bool {
+    entry.active && (entry.frame.source.is_none() || entry.owner == owner())
+}
+
+priv fn unavailable_source(state: State, context: Option<std.log.SpanContext>) -> bool {
+    let .Some(ctx) = context else { return false }
+    let .Some(i) = locate(state, ctx) else { return false }
+    state.entries[i].frame.source.is_some() && !writable(state.entries[i])
+}
+
+priv fn retained_source(state: State, context: Option<std.log.SpanContext>) -> bool {
+    let .Some(ctx) = context else { return false }
+    let .Some(i) = locate(state, ctx) else { return false }
+    !state.entries[i].active && state.entries[i].frame.source.is_some()
 }
 
 priv fn ancestry(state: State, context: Option<std.log.SpanContext>) -> Vec<Frame> {
@@ -134,6 +159,7 @@ priv fn ancestry(state: State, context: Option<std.log.SpanContext>) -> Vec<Fram
 
 pub fn Registry.scope(registry: Registry, context: Option<std.log.SpanContext> = .None) -> Vec<Frame> {
     std.sync.Shared.with_mutex<State, Vec<Frame>>(registry.cell, |mut state: State| -> Vec<Frame> {
+        if retained_source(state, context) { return [] }
         ancestry(state, resolve(state, context))
     })
 }
@@ -141,6 +167,7 @@ pub fn Registry.scope(registry: Registry, context: Option<std.log.SpanContext> =
 pub fn Registry.lookup(registry: Registry, ctx: std.log.SpanContext) -> Option<Frame> {
     std.sync.Shared.with_mutex<State, Option<Frame>>(registry.cell, |mut state: State| -> Option<Frame> {
         let .Some(i) = locate(state, ctx) else { return .None }
+        if retained_source(state, .Some(ctx)) { return .None }
         .Some(state.entries[i].frame.clone())
     })
 }
@@ -179,18 +206,35 @@ pub fn Extension.put<T: std.Json>(ext: Extension<T>, registry: Registry, ctx: st
     std.sync.Shared.with_mutex<State, bool>(registry.cell, |mut state: State| -> bool {
         if state.id != ext.registry_id { return false }
         let .Some(i) = locate(state, ctx) else { return false }
-        if !state.entries[i].active { return false }
+        if !writable(state.entries[i]) { return false }
         store_attachment(mut state.entries[i], ext.key, data)
         true
     })
 }
 
-/// Read a snapshot, including a closed parent still retained by a child.
+/// Read a direct snapshot. For a closed imported parent use get_through with a live child.
 pub fn Extension.get<T: std.Json>(ext: Extension<T>, registry: Registry, ctx: std.log.SpanContext)
     -> Option<T> fails { std.json.Bad } {
+    ext.get_through(registry, ctx, ctx)?
+}
+
+/// Read an extension along the path of a live descendant, including retained ancestors.
+pub fn Extension.get_through<T: std.Json>(ext: Extension<T>, registry: Registry,
+    leaf: std.log.SpanContext, ctx: std.log.SpanContext) -> Option<T> fails { std.json.Bad } {
     let snapshot = std.sync.Shared.with_mutex<State, Option<str>>(registry.cell, |mut state: State| -> Option<str> {
         if state.id != ext.registry_id { return .None }
         let .Some(i) = locate(state, ctx) else { return .None }
+        if leaf == ctx {
+            if retained_source(state, .Some(ctx)) { return .None }
+        } else {
+            let .Some(j) = locate(state, leaf) else { return .None }
+            if !state.entries[j].active { return .None }
+            let found = false
+            for frame in ancestry(state, .Some(leaf)) {
+                if frame.context == ctx { found = true }
+            }
+            if !found { return .None }
+        }
         let .Some(slot) = attachment_index(state.entries[i], ext.key) else { return .None }
         .Some(state.entries[i].attachments[slot].data.clone())
     })
@@ -207,7 +251,7 @@ pub fn Registry.increment(registry: Registry, counter: Extension<u64>, ctx: std.
     let result = std.sync.Shared.with_mutex<State, CounterResult>(registry.cell, |mut state: State| -> CounterResult {
         if state.id != counter.registry_id { return .Missing }
         let .Some(i) = locate(state, ctx) else { return .Missing }
-        if !state.entries[i].active { return .Missing }
+        if !writable(state.entries[i]) { return .Missing }
         let current: u64 = 0
         if attachment_index(state.entries[i], counter.key) is .Some(slot) {
             current = std.json.decode<u64>(state.entries[i].attachments[slot].data) catch {
@@ -229,7 +273,7 @@ pub fn Registry.increment(registry: Registry, counter: Extension<u64>, ctx: std.
 pub fn Registry.record(registry: Registry, ctx: std.log.SpanContext, fields: [std.log.Field]) -> bool {
     std.sync.Shared.with_mutex<State, bool>(registry.cell, |mut state: State| -> bool {
         let .Some(i) = locate(state, ctx) else { return false }
-        if !state.entries[i].active { return false }
+        if !writable(state.entries[i]) { return false }
         merge_fields(mut state.entries[i].frame.fields, fields)
         true
     })
@@ -254,21 +298,26 @@ priv fn changed_field(before: Vec<Attribute>, candidate: Attribute) -> bool {
     true
 }
 
-priv fn prepare_update(mut state: State, ctx: std.log.SpanContext, fields: [std.log.Field]) -> Option<Notification> {
-    let i = locate(state, ctx)?
-    if !state.entries[i].active { return .None }
-    // Stage the candidate on its own path, even when another span is current.
-    let path = ancestry(state, .Some(ctx))
-    let last = path.len() - 1
-    merge_fields(mut path[last].fields, fields)
-    let frame = path[last].clone()
-    if !accepts(state.config.filter, frame.level, frame.target, frame.fields, path) { return .None }
+priv fn frame_destinations(state: State, frame: Frame, path: Vec<Frame>) -> Vec<Destination> {
     let destinations: Vec<Destination> = []
     for index in 0..state.config.outputs.len() {
         if accepts(state.config.outputs[index].filter, frame.level, frame.target, frame.fields, path) {
             destinations.push(Destination { index, channel: state.config.outputs[index].channel.clone() })
         }
     }
+    destinations
+}
+
+priv fn prepare_update(mut state: State, ctx: std.log.SpanContext, fields: [std.log.Field]) -> Option<Notification> {
+    let i = locate(state, ctx)?
+    if !writable(state.entries[i]) { return .None }
+    // Stage the candidate on its own path, even when another span is current.
+    let path = ancestry(state, .Some(ctx))
+    let last = path.len() - 1
+    merge_fields(mut path[last].fields, fields)
+    let frame = path[last].clone()
+    if !accepts(state.config.filter, frame.level, frame.target, frame.fields, path) { return .None }
+    let destinations = frame_destinations(state, frame, path)
     if destinations.is_empty() { return .None }
     let changed: Vec<Attribute> = []
     for attr in frame.fields {
@@ -292,6 +341,74 @@ pub fn Registry.record_observed(registry: Registry, ctx: std.log.SpanContext, fi
         }
     }
     true
+}
+
+/// Remove the implicit activation from open, keeping the span alive for later visits.
+pub fn Registry.park(registry: Registry, ctx: std.log.SpanContext) -> bool {
+    std.sync.Shared.with_mutex<State, bool>(registry.cell, |mut state: State| -> bool {
+        let .Some(i) = locate(state, ctx) else { return false }
+        if !state.entries[i].active || state.entries[i].owner != owner() { return false }
+        if state.entries[i].rank != ctx.span_id.as_u64() { return false }
+        state.entries[i].rank = 0
+        true
+    })
+}
+
+/// Paired logical visits use the same frame and destinations at both boundaries.
+pub shareable service ScopeObserver {
+    fn on_enter(destination: Destination, frame: Frame);
+    fn on_exit(destination: Destination, frame: Frame);
+}
+
+priv struct Visit { previous: u64, frame: Frame, destinations: Vec<Destination> }
+
+priv fn start_visit(mut state: State, ctx: std.log.SpanContext) -> Option<Visit> {
+    let i = locate(state, ctx)?
+    if !state.entries[i].active || state.entries[i].owner != owner() { return .None }
+    let frame = state.entries[i].frame.clone()
+    let path = ancestry(state, .Some(ctx))
+    let destinations: Vec<Destination> = []
+    if accepts(state.config.filter, frame.level, frame.target, frame.fields, path) {
+        destinations = frame_destinations(state, frame, path)
+    }
+    if frame.source.is_some() { state.entries[i].visits += 1 }
+    let previous = state.entries[i].rank
+    state.entries[i].rank = std.sync.next_unique_id()
+    .Some(Visit { previous, frame, destinations })
+}
+
+priv fn end_visit(registry: Registry, visit: Visit) needs { ScopeObserver } {
+    std.sync.Shared.with_mutex<State, ()>(registry.cell, |mut state: State| -> () {
+        if locate(state, visit.frame.context) is .Some(i) {
+            state.entries[i].rank = visit.previous
+        }
+    })
+    let i = visit.destinations.len()
+    while i > 0 {
+        i -= 1
+        ScopeObserver.on_exit(visit.destinations[i], visit.frame)
+    }
+    if visit.frame.source.is_some() {
+        std.sync.Shared.with_mutex<State, ()>(registry.cell, |mut state: State| -> () {
+            if locate(state, visit.frame.context) is .Some(index) {
+                state.entries[index].visits -= 1
+            }
+        })
+    }
+}
+
+/// Visit an open span on its owning job. Filters select callbacks, never application work.
+pub fn Registry.in_scope<R: ?Discard>(registry: Registry, ctx: std.log.SpanContext,
+    body: || -> R from { body } fails E) -> Option<R> needs { ScopeObserver } fails E {
+    let selected = std.sync.Shared.with_mutex<State, Option<Visit>>(registry.cell, |mut state: State| -> Option<Visit> {
+        start_visit(mut state, ctx)
+    })
+    let .Some(visit) = selected else { return .None }
+    defer end_visit(registry, visit)
+    for destination in visit.destinations {
+        ScopeObserver.on_enter(destination, visit.frame)
+    }
+    .Some(body()?)
 }
 
 priv fn interested(config: Config, level: std.log.Level, target: str) -> bool {
@@ -349,8 +466,10 @@ priv fn selected_context(state: State, ctx: Option<std.log.SpanContext>, mode: P
 }
 
 priv fn begin(mut state: State, level: std.log.Level, target: str, parent: Option<std.log.SpanContext>,
-    name: str, fields: [std.log.Field], time: std.time.Timestamp, mode: ParentMode) -> Option<Started> {
-    if !interested(state.config, level, target) { return .None }
+    name: str, fields: [std.log.Field], time: std.time.Timestamp, mode: ParentMode,
+    source: Option<SourceKey> = .None, started: u64 = 0) -> Option<Started> {
+    if source.is_none() && !interested(state.config, level, target) { return .None }
+    if unavailable_source(state, parent) { return .None }
     if state.entries.len() >= state.config.max_spans {
         state.dropped += 1
         return .None
@@ -368,9 +487,10 @@ priv fn begin(mut state: State, level: std.log.Level, target: str, parent: Optio
         if locate(state, p) is .Some(i) { state.entries[i].children += 1 }
     }
     let ctx = std.log.SpanContext { trace_id, span_id, flags }
-    let frame = Frame { context: ctx, parent: actual, name: name.clone(), target: target.clone(), level, fields: [] }
+    let frame = Frame { source, context: ctx, parent: actual, name: name.clone(), target: target.clone(), level, fields: [] }
     merge_fields(mut frame.fields, fields)
-    state.entries.push(Entry { owner: owner(), active: true, children: 0, frame, attachments: [] })
+    let rank = if source.is_some() { 0u64 } else { raw }
+    state.entries.push(Entry { owner: owner(), rank, started, opening: source.is_some(), active: true, children: 0, frame, attachments: [] })
     let lines = lifecycle(state, state.entries[state.entries.len() - 1].frame, "enter", time, [])
     .Some(Started { ctx, parent: parent_id, lines })
 }
@@ -417,6 +537,7 @@ priv fn prepare_event(registry: Registry, mode: ParentMode, level: std.log.Level
     ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) -> Vec<Pending> needs { std.sys.Clock } {
     let time = std.sys.Clock.wall()
     std.sync.Shared.with_mutex<State, Vec<Pending>>(registry.cell, |mut state: State| -> Vec<Pending> {
+        if unavailable_source(state, ctx) { return [] }
         let context = selected_context(state, ctx, mode)
         let event = Event {
             level, target: target.clone(), message: msg.clone(), fields: [],
@@ -442,6 +563,9 @@ priv fn prepare_close(registry: Registry, move open: std.log.SpanOpen, status: s
     let now = std.sys.Clock.now()
     let elapsed = if now > start { now - start } else { 0u64 }
     std.sync.Shared.with_mutex<State, Vec<Pending>>(registry.cell, |mut state: State| -> Vec<Pending> {
+        if locate(state, ctx) is .Some(i) {
+            if state.entries[i].frame.source.is_some() { return [] }
+        }
         finish(mut state, ctx, status, fields, time, elapsed)
     })
 }
@@ -528,4 +652,134 @@ pub layer Formatted(registry: Registry, mode: ParentMode): std.Log needs { Obser
     fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
         render_selected(prepare_close(registry, move open, status, fields))
     }
+}
+
+/// A hint for the current policy. Conditional requires a full event or span path.
+@derive(Copy, Eq)
+pub enum Interest { Denied, Conditional, Enabled }
+
+priv fn rule_interest(filter: Filter, level: std.log.Level, target: str) -> Interest {
+    let baseline = filter.enabled(level, target)
+    for rule in filter.rules {
+        if rule.span.is_empty() && rule.checks.is_empty() { continue }
+        if (level.severity() >= rule.threshold) != baseline { return .Conditional }
+    }
+    if baseline { .Enabled } else { .Denied }
+}
+
+priv fn policy_interest(config: Config, level: std.log.Level, target: str) -> Interest {
+    let overall = rule_interest(config.filter, level, target)
+    if overall == .Denied { return .Denied }
+    let answer = Interest.Denied
+    for output in config.outputs {
+        let local = rule_interest(output.filter, level, target)
+        if local == .Enabled { return overall }
+        if local == .Conditional { answer = .Conditional }
+    }
+    answer
+}
+
+pub fn Registry.interest(registry: Registry, level: std.log.Level, target: str) -> Interest {
+    std.sync.Shared.with_mutex<State, Interest>(registry.cell, |mut state: State| -> Interest {
+        policy_interest(state.config, level, target)
+    })
+}
+
+/// Owned lazy payload. Repeated keys keep their last value.
+pub struct Payload { pub message: str, pub fields: Vec<Attribute> }
+
+pub fn Payload.new(message: str, fields: [std.log.Field]) -> Payload {
+    let payload = Payload { message: message.clone(), fields: [] }
+    merge_fields(mut payload.fields, fields)
+    payload
+}
+
+priv struct Plan { config: Config, context: Option<std.log.SpanContext>, path: Vec<Frame> }
+
+/// Snapshot policy and ancestry once. A supplied context must still be open in this registry.
+pub fn Registry.emit_lazy(registry: Registry, level: std.log.Level, target: str, mode: ParentMode,
+    ctx: Option<std.log.SpanContext>, build: || -> Payload) -> u64 needs { std.sys.Clock, Observer, Formatter, Writer } {
+    let selected = std.sync.Shared.with_mutex<State, Option<Plan>>(registry.cell, |mut state: State| -> Option<Plan> {
+        if policy_interest(state.config, level, target) == .Denied { return .None }
+        let context = selected_context(state, ctx, mode)
+        if context is .Some(span) {
+            let .Some(i) = locate(state, span) else { return .None }
+            if !writable(state.entries[i]) { return .None }
+        }
+        .Some(Plan { config: state.config.clone(), context, path: ancestry(state, context) })
+    })
+    let .Some(plan) = selected else { return 0 }
+    let payload = build()
+    let event = Event {
+        level, target: target.clone(), message: payload.message.clone(), fields: payload.fields.clone(),
+        context: plan.context, scope: plan.path.clone(), time: std.sys.Clock.wall(), lifecycle: false,
+    }
+    let lines = select_outputs(plan.config, event)
+    render_selected(lines)
+    lines.len()
+}
+
+/// Keep each destination's built-in rendering.
+pub layer Builtin: Formatter {
+    fn render(_destination: Destination, _format: Format, _event: Event) -> Option<str> { .None }
+}
+
+priv fn source_index(state: State, key: SourceKey) -> Option<u64> {
+    for i in 0..state.entries.len() {
+        if state.entries[i].frame.source is .Some(existing) {
+            if existing == key { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Resolve an open source key. Keep the returned context for all operations on that lifetime.
+pub fn Registry.source_context(registry: Registry, key: SourceKey) -> Option<std.log.SpanContext> {
+    std.sync.Shared.with_mutex<State, Option<std.log.SpanContext>>(registry.cell, |mut state: State| -> Option<std.log.SpanContext> {
+        let .Some(i) = source_index(state, key) else { return .None }
+        if !state.entries[i].active { return .None }
+        .Some(state.entries[i].frame.context)
+    })
+}
+
+/// Open parked, even under a silent policy. None means an explicit root.
+pub fn Registry.open_source(registry: Registry, key: SourceKey, parent: Option<std.log.SpanContext>,
+    level: std.log.Level, target: str, name: str, fields: [std.log.Field]) -> Option<std.log.SpanContext>
+    needs { std.sys.Clock, Observer, Formatter, Writer } {
+    let time = std.sys.Clock.wall()
+    let started = std.sys.Clock.now()
+    let opened = std.sync.Shared.with_mutex<State, Option<Started>>(registry.cell, |mut state: State| -> Option<Started> {
+        if !state.installed || source_index(state, key).is_some() { return .None }
+        if parent is .Some(ctx) {
+            let .Some(i) = locate(state, ctx) else { return .None }
+            if !writable(state.entries[i]) { return .None }
+            let .Some(origin) = state.entries[i].frame.source else { return .None }
+            if origin.source != key.source { return .None }
+        }
+        begin(mut state, level, target, parent, name, fields, time, .Root, .Some(key), started)
+    })
+    let .Some(span) = opened else { return .None }
+    render_selected(span.lines)
+    std.sync.Shared.with_mutex<State, ()>(registry.cell, |mut state: State| -> () {
+        if locate(state, span.ctx) is .Some(i) { state.entries[i].opening = false }
+    })
+    .Some(span.ctx)
+}
+
+/// Close once on the opening job, after the last paired exit. Cancellation can use Error.
+pub fn Registry.close_source(registry: Registry, ctx: std.log.SpanContext, status: std.log.SpanStatus,
+    fields: [std.log.Field]) -> bool needs { std.sys.Clock, Observer, Formatter, Writer } {
+    let time = std.sys.Clock.wall()
+    let now = std.sys.Clock.now()
+    let selected = std.sync.Shared.with_mutex<State, Option<Vec<Pending>>>(registry.cell, |mut state: State| -> Option<Vec<Pending>> {
+        let .Some(i) = locate(state, ctx) else { return .None }
+        if !writable(state.entries[i]) || state.entries[i].frame.source.is_none() { return .None }
+        if state.entries[i].opening || state.entries[i].visits != 0 { return .None }
+        let start = state.entries[i].started
+        let elapsed = if now > start { now - start } else { 0u64 }
+        .Some(finish(mut state, ctx, status, fields, time, elapsed))
+    })
+    let .Some(lines) = selected else { return false }
+    render_selected(lines)
+    true
 }

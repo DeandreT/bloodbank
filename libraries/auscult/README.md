@@ -222,6 +222,63 @@ records. The registry never sends an update to `Writer` or `Observer`.
 Only explicit `record_observed` calls trigger this service; updates made
 outside the registry cannot be inferred from a later event.
 
+## Visit a live span more than once
+
+`Registry.park` removes a span's initial ambient activation while keeping
+its context, parent and layer values alive. Use `in_scope` for each turn of
+work. Both operations run on the job that opened the span. For example,
+with a configured registry and an ambient logging provider:
+
+```blood
+pub layer Turns: auscult.ScopeObserver needs { std.sys.Stdio } {
+    fn on_enter(destination: auscult.Destination, frame: auscult.Frame) {
+        std.sys.Stdio.eprintln("start ${destination.index} ${frame.name}")
+    }
+    fn on_exit(destination: auscult.Destination, frame: auscult.Frame) {
+        std.sys.Stdio.eprintln("stop ${destination.index} ${frame.name}")
+    }
+}
+
+pub fn run(registry: auscult.Registry) needs { std.Log, std.sys.Stdio } {
+    let span = std.Log.span("batch")
+    defer std.log.Span.end(move span)
+    let .Some(ctx) = span.context() else { return }
+    if !registry.park(ctx) { return }
+    provide { Turns } {
+        for turn in 0..2 {
+            let _ = registry.in_scope(ctx, || -> u64 {
+                std.Log.info("working", [.Uint("turn", turn)])
+                turn
+            })
+            std.Log.info("scheduler")
+        }
+    }
+}
+```
+
+A visit makes the span current, calls `on_enter` in output order, runs the
+body, restores the previous activation and calls `on_exit` in reverse order.
+The scheduler record therefore sees the surrounding scope. Nested visits,
+including visits to the same span, each get a pair. Opening a child inside
+a visit uses the visited span as its ambient parent. Existing parent links,
+explicit contexts and `.Root` routing stay unchanged. End children inside
+the body and keep the visited span open through exit.
+
+`park` succeeds once per span, outside its visits. You may visit an unparked
+span too; exit restores its original activation. Missing, foreign-job and
+closed spans reject parking and return `.None` from `in_scope` without
+running the body. A valid visit returns `.Some(result)` or propagates the
+body's failure after cleanup. This covers ordinary return and typed failure;
+there is no recovery guarantee for a process abort.
+
+Global and destination filters select callbacks at entry using the frame and
+its ancestry. Even with no matches the body runs. Each exit receives the same
+frame snapshot and destination index and channel as entry. Callbacks run
+outside the registry lock and can access live extensions or reload policy.
+Events and subsequent visits use the latest policy. Visits themselves write
+nothing. `Format.lifecycle` still controls only the independent open-time
+`enter` and final `close` records.
+
 ## Layer state on spans
 
 Create one `Extension<T>` key per layer and reuse it across the registry's
@@ -325,3 +382,76 @@ test "capture an event" {
 
 `Capture` keeps the first N deliveries between drains. `Records.dropped()`
 reports cumulative overflow. Run the package tests with `blood test`.
+
+## Lazy delivery under one policy
+
+`registry.interest(level, target)` returns `.Denied`, `.Conditional` or
+`.Enabled`. The last means at least one output accepts the level and target
+regardless of fields. Conditional rules can depend on the event or its scope;
+selection may still reject the event. Treat the answer as a hint. Always let
+`emit_lazy` check again: it freezes the policy and actual ancestry before it
+calls the builder. A reload or field update during construction or dispatch
+applies to later events. The builder runs at most once, outside the mutex.
+A denied call skips it. The result counts selected records, including any a
+bounded writer drops. A supplied context must be live in this registry.
+
+```blood
+pub fn report(registry: auscult.Registry, turn: u64) -> u64
+    needs { std.sys.Clock, auscult.Writer } {
+    provide { auscult.Ignore, auscult.Builtin } {
+        return registry.emit_lazy(.Debug, "dock", .Ambient, .None, || -> auscult.Payload {
+            auscult.Payload.new("advance", [.Uint("turn", turn)])
+        })
+    }
+}
+```
+
+Provide a custom `Observer` and `Formatter` instead of `Ignore` and `Builtin`
+when needed. Each selected destination runs observer, formatter and writer
+in that order. Ordinary `std.Log` still has separate enable and emit calls.
+`refilter` parses strictly before changing the installed global filter.
+
+## Import a span across turns
+
+Choose a stable numeric source and a logical ID unique within that source.
+`open_source` starts parked. Its parent is either an open imported context
+of the same source on the opening job or `.None` for an explicit root.
+An installed registry tracks imported spans even when every output is off.
+Capacity, duplicate keys (including retained keys), uninstalled registries
+and invalid parents yield `.None`. Use the returned context for that lifetime.
+
+```blood
+pub fn process(registry: auscult.Registry) -> bool
+    needs { std.sys.Clock, auscult.Observer, auscult.Formatter, auscult.Writer, auscult.ScopeObserver } {
+    let key = auscult.SourceKey { source: 4, id: 12 }
+    let opened = registry.open_source(key, .None, .Info, "dock", "job", [.Uint("step", 1)])
+    let .Some(ctx) = opened else { return false }
+    let updated = registry.record(ctx, [.Uint("step", 2)])
+    let sent = registry.in_scope(ctx, || -> u64 {
+        registry.emit_lazy(.Info, "dock", .Ambient, .None, || -> auscult.Payload {
+            auscult.Payload.new("ready", [])
+        })
+    })
+    let closed = registry.close_source(ctx, .Ok, [])
+    updated && sent.is_some() && closed
+}
+```
+
+`source_context(key)` resolves only a current open lifetime. Reusing a key
+after reclamation assigns a fresh context. Carry the original context with
+queued work; a key by itself cannot distinguish delayed work from a new span.
+`Frame.source` identifies imported frames in structured snapshots. Built-in
+text and JSON keep their existing layout. Use `.Root, .None` to bypass the
+current visit. Use `emit_lazy` for validated delivery: standard logging can
+accept external contexts unknown to this registry.
+
+Use `record` for silent updates, `record_observed` for filtered changes and
+`in_scope` for each turn. Only the opening job can write, activate or close
+an imported span. Finish once with `close_source` (`.Error` for cancellation).
+Closing during open callbacks or visits, including exit callbacks, returns
+`false`. A closed parent cannot receive new children or direct reads. Its
+final frame remains on live descendants' paths. Read its extension with
+`key.get_through(registry, child, parent)` until the final descendant closes.
+The direct retained-parent behavior described earlier applies to ordinary
+spans. Lifecycle rendering uses current policy once at each open and close;
+visits produce no additional lifecycle records. Close each import explicitly.

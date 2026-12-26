@@ -68,7 +68,12 @@ priv fn merge_fields(mut dest: Vec<Attribute>, fields: [std.log.Field]) {
     }
 }
 
+/// Logical identity supplied by a producer. The registry assigns a fresh context per lifetime.
+@derive(Copy, Eq)
+pub struct SourceKey { pub source: u64, pub id: u64 }
+
 pub struct Frame {
+    pub source: Option<SourceKey> = .None,
     pub context: std.log.SpanContext,
     pub parent: Option<std.log.SpanContext>,
     pub name: str,
