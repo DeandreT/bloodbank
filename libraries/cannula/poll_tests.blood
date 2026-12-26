@@ -1,0 +1,50 @@
+namespace cannula
+
+@target(os: "linux")
+test "only entry seventeen of a borrowed poll range is ready" {
+    provide { Native, std.os.Libc } {
+        let (reader, writer) = pipe2(O_NONBLOCK | O_CLOEXEC)?
+        defer std.os.close_quiet(move reader)
+        defer std.os.close_quiet(move writer)
+        let raw = reader.borrow().raw_fd()
+        let items = Vec.filled(19, std.os.PollFd { fd: raw, events: POLLPRI, revents: POLLERR })
+        items[1].fd = -1
+        items[17].events = POLLIN
+        assert poll_range(mut items, 1, 17, 0)? == 0
+        assert write(writer, "v")? == 1
+        assert poll_range(mut items, 1, 17, 0)? == 1
+        assert items[0].revents == POLLERR && items[18].revents == POLLERR
+        assert items[1].fd == -1
+        for i in 1..17 {
+            assert items[i].events == POLLPRI
+            assert items[i].revents == 0
+        }
+        assert items[17].fd == raw && items[17].events == POLLIN
+        assert items[17].revents == POLLIN
+        items[2].events = POLLIN
+        {
+            let selected = items.slice_mut(1, 18)
+            assert poll_slice(mut selected, 0)? == 2
+        }
+        assert items[2].revents == POLLIN && items[17].revents == POLLIN
+        assert available(reader)? == 1
+    }
+}
+
+@target(os: "linux")
+test "empty poll range and invalid lengths preserve surrounding storage" {
+    provide { Native } {
+        let items = Vec.filled(1, std.os.PollFd { fd: -1, events: POLLIN, revents: POLLHUP })
+        assert poll_range(mut items, 1, 0, 0)? == 0
+        let large = try {
+            poll_range(mut items, 1, std.u64.MAX, 0)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        let past = try {
+            poll_range(mut items, std.u64.MAX, 0, 0)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert large == EINVAL && past == EINVAL
+        assert items[0].revents == POLLHUP
+    }
+}

@@ -1,0 +1,109 @@
+namespace cannula
+
+@target(os: "linux")
+test "LP64 record sizes and alignment match the header assertions" {
+    assert std.mem.size_of<Stat>() == 144
+    assert std.mem.align_of<Stat>() == 8
+    assert std.mem.size_of<Timespec>() == 16
+    assert std.mem.align_of<Timespec>() == 8
+    assert std.mem.size_of<Rlimit>() == 16
+    assert std.mem.align_of<Rlimit>() == 8
+    assert std.mem.size_of<SigSet>() == 128
+    assert std.mem.align_of<SigSet>() == 8
+    assert std.mem.size_of<std.os.LinuxSigaction>() == 152
+    assert std.mem.align_of<std.os.LinuxSigaction>() == 8
+    assert std.mem.size_of<std.os.PollFd>() == 8
+    assert std.mem.align_of<std.os.PollFd>() == 4
+    assert std.mem.size_of<std.os.PollBatch>() == 128
+}
+
+@target(os: "linux")
+test "C writes a stat record using header field positions" {
+    provide { Native } {
+        let s = sample_stat()
+        assert s.st_ino == 41
+        assert s.st_nlink == 3
+        assert s.file_type() == S_IFREG
+        assert (s.st_mode & 0xfff) == 416
+        assert s.st_uid == 77
+        assert s.st_gid == 88
+        assert s.st_rdev == 99
+        assert s.st_size == 4294967297
+        assert s.st_blocks == 15
+        assert s.st_atim.tv_sec == -2
+        assert s.st_atim.tv_nsec == 7
+        assert s.st_mtim.tv_sec == 8
+        assert s.st_mtim.tv_nsec == 9
+        assert s.st_ctim.tv_sec == 10
+        assert s.st_ctim.tv_nsec == 11
+    }
+}
+
+test "signal numbers start at one and the highest bit remains independent" {
+    let set = SigSet.empty()
+    set.add(64)?
+    set.add(SIGHUP)?
+    set.add(SIGUSR1)?
+    set.add(SIGUSR1)?
+    assert set.contains(64)?
+    assert set.contains(1)?
+    assert !set.contains(SIGUSR2)?
+    set.remove(SIGUSR1)?
+    set.remove(SIGUSR1)?
+    assert !set.contains(SIGUSR1)?
+    assert set.contains(1)?
+    assert set.contains(64)?
+    let low = try {
+        set.add(0)?
+        0i32
+    } catch { std.os.Errno { code } => code }
+    let high = try {
+        set.remove(65)?
+        0i32
+    } catch { std.os.Errno { code } => code }
+    assert low == EINVAL
+    assert high == EINVAL
+    assert set.contains(64)?
+}
+
+@target(os: "linux")
+test "identity limits and signals use read only queries" {
+    provide { Native } {
+        let ids = identity()?
+        assert ids.pid > 0
+        assert ids.ppid >= 0
+        let limit = getrlimit(RLIMIT_NOFILE)?
+        assert limit.rlim_cur <= limit.rlim_max
+        assert RLIM_INFINITY == std.u64.MAX
+        let code = try {
+            getrlimit(-1)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert code == EINVAL
+        let pending = sigpending()?
+        assert !pending.contains(SIGKILL)?
+        let (kind, _) = signal_action(SIGKILL)?
+        assert kind is .Default
+        let bad = try {
+            signal_action(0)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert bad == EINVAL
+    }
+}
+
+@target(os: "linux")
+test "monotonic samples are ordered without assuming a minimum resolution" {
+    provide { Native } {
+        let a = clock_gettime(CLOCK_MONOTONIC)?
+        let b = clock_gettime(CLOCK_MONOTONIC)?
+        assert a.tv_nsec >= 0 && a.tv_nsec < 1000000000
+        assert b.tv_nsec >= 0 && b.tv_nsec < 1000000000
+        assert b.tv_sec > a.tv_sec || (b.tv_sec == a.tv_sec && b.tv_nsec >= a.tv_nsec)
+        let bad = try {
+            clock_gettime(99999)?
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert bad == EINVAL
+    }
+}

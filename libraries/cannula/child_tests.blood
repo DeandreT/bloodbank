@@ -1,0 +1,49 @@
+namespace cannula
+
+priv fn exit_seven() -> Child needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "exit 7")
+    cmd.env = .Some([])
+    cmd.timeout_ns = 10000000000
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false,
+    }
+    let raw = std.sys.spawn_io(cmd, options)?
+    Child.take(move raw)
+}
+
+@target(os: "linux")
+test "a scoped child reports seven once across nonblocking and timed waits" {
+    provide { std.sys.SystemProcess } {
+        let child = exit_seven()?
+        {
+            errdefer Child.abort(move child)
+            let first = child.try_wait()?
+            let finished = if first is .Pending { child.wait_within(5000000000)? } else { first }
+            assert finished == WaitStatus.Exited(7)
+            assert child.try_wait()? is .Reaped
+            assert child.wait_within(0)? is .Reaped
+        }
+        assert Child.close(move child)? is .Reaped
+    }
+}
+
+@target(os: "linux")
+test "consuming close delivers a previously unobserved exit" {
+    provide { std.sys.SystemProcess } {
+        let child = exit_seven()?
+        assert Child.close(move child)? == WaitStatus.Exited(7)
+    }
+}
+
+test "no status leaves a pending child eligible for a later signal report" {
+    let reported = false
+    assert record_exit(mut reported, .None) is .Pending
+    assert !reported
+    let signal = std.sys.Exit.Signal { number: 15 }
+    assert record_exit(mut reported, .Some(signal)) == WaitStatus.Signaled(15)
+    assert reported
+    assert wait_status(std.sys.Exit.Unknown) is .Unknown
+    assert wait_status(std.sys.Exit.Code { code: 255 }) == WaitStatus.Exited(255)
+}
