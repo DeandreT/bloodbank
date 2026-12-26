@@ -19,15 +19,63 @@ pub struct Decoder {
 
 pub fn Engine.decoder(e: Engine) -> Decoder { Decoder { engine: e.clone() } }
 
-priv fn accept(mut d: Decoder, b: u8) -> bool fails { DecodeError } {
+/// The original last symbol and the low bits omitted from a partial group.
+@derive(Eq, Show, Copy)
+pub struct Tail {
+    pub at: u64
+    pub byte: u8
+    pub discarded: u8
+    pub allow_discarded_bits: bool
+}
+
+pub fn Tail.validate(t: Tail) fails { DecodeError } {
+    if !t.allow_discarded_bits && t.discarded != 0 {
+        fail .InvalidLastSymbol { at: t.at, byte: t.byte }
+    }
+}
+
+/// Map each non-padding byte to a six-bit value and check the partial group.
+/// Positions count encoded bytes from the start of the current record.
+pub trait GroupDecoder {
+    fn digit(mut strategy: Self, e: Engine, byte: u8, at: u64) -> Option<u8>
+    fn validate_tail(mut strategy: Self, tail: Tail) fails { DecodeError }
+}
+
+/// Look up a byte in the configured alphabet without interpreting padding.
+pub fn Engine.digit_value(e: Engine, byte: u8) -> Option<u8> {
+    let v = value(e, byte)
+    if v < 64 { .Some(v) } else { .None }
+}
+
+@derive(Copy)
+pub struct AlphabetDecoder {}
+
+impl GroupDecoder for AlphabetDecoder {
+    fn digit(mut _s: AlphabetDecoder, e: Engine, byte: u8, _at: u64) -> Option<u8> {
+        e.digit_value(byte)
+    }
+    fn validate_tail(mut _s: AlphabetDecoder, tail: Tail) fails { DecodeError } {
+        tail.validate()?
+    }
+}
+
+priv fn checked_digit<D: GroupDecoder>(mut strategy: D, e: Engine, b: u8, at: u64) -> u8 fails { DecodeError } {
+    if b != '=' {
+        if strategy.digit(e, b, at) is .Some(v) {
+            if v < 64 { return v }
+        }
+    }
+    fail .InvalidByte { at: at, byte: b }
+}
+
+priv fn accept_with<D: GroupDecoder>(mut d: Decoder, mut strategy: D, b: u8) -> bool fails { DecodeError } {
     let count = d.symbols % 4
     if b == '=' && count >= 2 && d.pads < 4 - count {
         d.pads += 1
         return false
     }
     if d.pads > 0 { fail .InvalidByte { at: d.symbols, byte: '=' } }
-    let digit = value(d.engine, b)
-    if digit == 255 { fail .InvalidByte { at: d.symbols, byte: b } }
+    let digit = checked_digit(mut strategy, d.engine, b, d.symbols)?
     if count == 0 { d.bits = 0 }
     d.bits = (d.bits << 6) | digit.to_u64()
     d.last = b
@@ -35,7 +83,12 @@ priv fn accept(mut d: Decoder, b: u8) -> bool fails { DecodeError } {
     count == 3
 }
 
-priv fn final_count(d: Decoder) -> u64 fails { DecodeError } {
+priv fn accept(mut d: Decoder, b: u8) -> bool fails { DecodeError } {
+    let strategy = AlphabetDecoder {}
+    accept_with(mut d, mut strategy, b)?
+}
+
+priv fn final_count_with<D: GroupDecoder>(d: Decoder, mut strategy: D) -> u64 fails { DecodeError } {
     let count = d.symbols % 4
     if count == 0 { return 0 }
     if count == 1 { fail .InvalidLength { symbols: d.symbols } }
@@ -43,10 +96,18 @@ priv fn final_count(d: Decoder) -> u64 fails { DecodeError } {
     if policy is .Canonical && count + d.pads != 4 { fail .InvalidPadding }
     if policy is .Forbidden && d.pads != 0 { fail .InvalidPadding }
     let unused: u64 = if count == 2 { 15 } else { 3 }
-    if !d.engine.config.allow_discarded_bits && (d.bits & unused) != 0 {
-        fail .InvalidLastSymbol { at: d.symbols - 1, byte: d.last }
-    }
+    strategy.validate_tail(Tail {
+        at: d.symbols - 1
+        byte: d.last
+        discarded: (d.bits & unused).to_u8()
+        allow_discarded_bits: d.engine.config.allow_discarded_bits
+    })?
     count - 1
+}
+
+priv fn final_count(d: Decoder) -> u64 fails { DecodeError } {
+    let strategy = AlphabetDecoder {}
+    final_count_with(d, mut strategy)?
 }
 
 // Align the leading octet at bit 16, even for a two- or three-symbol suffix.
@@ -87,19 +148,76 @@ pub fn Engine.decode(e: Engine, src: [u8]) -> Vec<u8> fails { DecodeError } {
 
 /// On failure, the destination may contain complete groups from the valid prefix.
 pub fn Engine.decode_into(e: Engine, src: [u8], mut dst: [u8]) -> u64 fails { DecodeError, OutputTooSmall } {
+    e.decode_into_policy(src, mut dst, .Groups)?
+}
+
+@derive(Eq, Show, Copy)
+pub enum BufferPolicy { Groups, BytewiseTail }
+
+pub fn Engine.decode_into_policy(e: Engine, src: [u8], mut dst: [u8], policy: BufferPolicy) -> u64 fails { DecodeError, OutputTooSmall } {
+    let strategy = AlphabetDecoder {}
+    e.decode_into_with(src, mut dst, policy, mut strategy)?
+}
+
+pub fn Engine.decode_into_with<D: GroupDecoder>(e: Engine, src: [u8], mut dst: [u8], policy: BufferPolicy, mut strategy: D) -> u64 fails { DecodeError, OutputTooSmall } {
+    if policy is .BytewiseTail { return decode_bytewise(e, src, mut dst, mut strategy)? }
     let d = e.decoder()
     let pos: u64 = 0
     for b in src {
-        if accept(mut d, b)? {
+        if accept_with(mut d, mut strategy, b)? {
             if dst.len - pos < 3 { fail OutputTooSmall {} }
             unpack(d.bits, 3, mut dst[pos..pos + 3])
             pos += 3
         }
     }
-    let n = final_count(d)?
+    let n = final_count_with(d, mut strategy)?
     if dst.len - pos < n { fail OutputTooSmall {} }
     if n > 0 { unpack(d.bits, n, mut dst[pos..pos + n]) }
     pos + n
+}
+
+// Reserve all complete nonterminal triples before parsing. Every 32-symbol
+// block commits in eight-symbol pairs; the remaining prefix commits by quartet.
+priv fn decode_bytewise<D: GroupDecoder>(e: Engine, src: [u8], mut dst: [u8], mut strategy: D) -> u64 fails { DecodeError, OutputTooSmall } {
+    if src.len == 0 { return 0 }
+    let prefix = (src.len - 1) / 4 * 4
+    let single = src.len - prefix == 1
+    if single && src[prefix] != '=' {
+        let _digit = checked_digit(mut strategy, e, src[prefix], prefix)?
+    }
+    if dst.len < prefix / 4 * 3 { fail OutputTooSmall {} }
+    let wide = prefix / 32 * 32
+    let d = e.decoder()
+    let pos: u64 = 0
+    let scratch: [u8; 6] = [0; 6]
+    while d.symbols < prefix {
+        let width: u64 = if d.symbols < wide { 8 } else { 4 }
+        let end = d.symbols + width
+        let used: u64 = 0
+        while d.symbols < end {
+            let b = src[d.symbols]
+            if b == '=' { fail DecodeError.InvalidByte { at: d.symbols, byte: b } }
+            if accept_with(mut d, mut strategy, b)? {
+                unpack(d.bits, 3, mut scratch[used..used + 3])
+                used += 3
+            }
+        }
+        for i in 0..used { dst[pos + i] = scratch[i] }
+        pos += used
+    }
+    if single && src[prefix] != '=' { fail DecodeError.InvalidLength { symbols: src.len } }
+    let n: u64 = 0
+    for i in prefix..src.len {
+        if accept_with(mut d, mut strategy, src[i])? { n = 3 }
+    }
+    if n == 0 { n = final_count_with(d, mut strategy)? }
+    unpack(d.bits, n, mut scratch[0..n])
+    for i in 0..n {
+        if pos == dst.len { fail OutputTooSmall {} }
+        dst[pos] = scratch[i]
+        pos += 1
+    }
+    pos
 }
 
 /// Append the next chunk, leaving the empty buffer unchanged at EOF.

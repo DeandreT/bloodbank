@@ -1,0 +1,88 @@
+namespace globin
+
+@derive(Eq, Show, Copy)
+priv enum SliceResult {
+    Written { count: u64 }
+    Short
+    Rejected { reason: DecodeError }
+}
+
+priv fn observe(src: str, mut dst: [u8], policy: BufferPolicy) -> SliceResult {
+    let e = standard()
+    try {
+        let n = if policy is .Groups {
+            e.decode_into(src, mut dst)?
+        } else {
+            e.decode_into_policy(src, mut dst, policy)?
+        }
+        SliceResult.Written { count: n }
+    } catch {
+        OutputTooSmall {} => SliceResult.Short,
+        err => SliceResult.Rejected { reason: err }
+    }
+}
+
+priv fn check_buffer(src: str, capacity: u64, policy: BufferPolicy, expected: SliceResult, prefix: str) {
+    for guard in [165u8, 90u8] {
+        let backing: [u8; 36] = [guard; 36]
+        let result = observe(src, mut backing[2..2 + capacity], policy)
+        assert result == expected
+        for i in 0..36 {
+            let byte = if i >= 2 && i < 2 + prefix.len() { prefix.byte(i - 2) } else { guard }
+            assert backing[i] == byte
+        }
+    }
+}
+
+test "an invalid isolated last byte is checked before committing a prefix" {
+    let last = SliceResult.Rejected { reason: DecodeError.InvalidByte { at: 4, byte: '#' } }
+    check_buffer("aWNl#", 6, .BytewiseTail, last, "")
+    check_buffer("aWNl#", 6, .Groups, last, "ice")
+    check_buffer("aWNl#", 0, .BytewiseTail, last, "")
+    check_buffer("aWNlA", 6, .BytewiseTail, .Rejected { reason: DecodeError.InvalidLength { symbols: 5 } }, "ice")
+}
+
+test "a malformed first and last byte follow the selected validation order" {
+    check_buffer("%WNl#", 6, .BytewiseTail, .Rejected { reason: DecodeError.InvalidByte { at: 4, byte: '#' } }, "")
+    check_buffer("%WNl#", 6, .Groups, .Rejected { reason: DecodeError.InvalidByte { at: 0, byte: '%' } }, "")
+}
+
+test "one free byte receives the first byte of a full final triple" {
+    check_buffer("aWNlZml4", 4, .BytewiseTail, .Short, "icef")
+    check_buffer("aWNlZml4", 4, .Groups, .Short, "ice")
+}
+
+test "two free bytes receive the first two bytes of a full final triple" {
+    check_buffer("aWNlZml4", 5, .BytewiseTail, .Short, "icefi")
+    check_buffer("aWNlZml4", 5, .Groups, .Short, "ice")
+    check_buffer("aWNlZml4", 6, .BytewiseTail, .Written { count: 6 }, "icefix")
+}
+
+test "a padded two-byte suffix validates before committing its first byte" {
+    check_buffer("aWM=", 1, .BytewiseTail, .Short, "i")
+    check_buffer("aWM=", 1, .Groups, .Short, "")
+    check_buffer("aWN=", 1, .BytewiseTail, .Rejected { reason: DecodeError.InvalidLastSymbol { at: 2, byte: 'N' } }, "")
+    check_buffer("aWM=", 3, .BytewiseTail, .Written { count: 2 }, "ic")
+}
+
+test "short nonterminal capacity leaves the entire destination intact" {
+    check_buffer("aWNlZml4bWFw", 5, .BytewiseTail, .Short, "")
+    check_buffer("aWNlZml4bWFw", 5, .Groups, .Short, "ice")
+    check_buffer("aWNlZml4bWFw", 6, .BytewiseTail, .Short, "icefix")
+}
+
+test "nonterminal capacity is checked before parsing an invalid first quartet" {
+    check_buffer("%WNlZml4bWFw", 5, .BytewiseTail, .Short, "")
+    check_buffer("%WNlZml4bWFw", 5, .Groups, .Rejected { reason: DecodeError.InvalidByte { at: 0, byte: '%' } }, "")
+}
+
+test "wide blocks validate pairs of quartets before committing either triple" {
+    let text = "aWNl%ml4"
+    for _ in 0..7 { text.push("bWFw") }
+    let error = SliceResult.Rejected { reason: DecodeError.InvalidByte { at: 4, byte: '%' } }
+    check_buffer(text, 27, .BytewiseTail, error, "")
+    check_buffer(text, 27, .Groups, error, "ice")
+    check_buffer(text[0..32], 24, .BytewiseTail, error, "ice")
+    let wide = "aWNlZml4aWNlZml4aWNlZml4aWNlZml4aQ=="
+    check_buffer(wide, 27, .BytewiseTail, .Written { count: 25 }, "icefixicefixicefixicefixi")
+}
