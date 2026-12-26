@@ -115,7 +115,11 @@ pub fn Writer.text(mut w: Writer, s: str) fails { Error } {
 pub fn Writer.reference(mut w: Writer, raw: str) fails { Error } {
     if raw.len() > w.opts.token_bytes { fail Error { at: w.written, fault: .Limit } }
     if !w.opts.fragment && w.reader.depth() == 0 { fail Error { at: w.written, fault: .OutsideRoot } }
-    if !raw.starts_with("&") || reference_end(raw, 0, w.written, w.opts.lexical_references, w.opts.name_bytes)? != raw.len() {
+    let custom = !w.reader.refs.entries.is_empty()
+    if !raw.starts_with("&") || reference_end(raw, 0, w.written, w.opts.lexical_references || custom, w.opts.name_bytes)? != raw.len() {
+        fail Error { at: w.written, fault: .Reference }
+    }
+    if custom && xml.decode(raw) == raw && entry_index(w.reader.refs, raw[1..raw.len() - 1]).is_none() {
         fail Error { at: w.written, fault: .Reference }
     }
     emit(mut w, raw)?
@@ -162,6 +166,49 @@ pub fn Writer.declaration(mut w: Writer, d: Declaration) fails { Error } {
 /// Replay the exact spelling of a lexical snapshot, including whitespace.
 pub fn Writer.write(mut w: Writer, e: Event) fails { Error } {
     emit(mut w, e.raw)?
+}
+
+/// Replay one opening tag with the value of an existing ordinary attribute
+/// replaced. Resolve the raw spelling again in the destination scope.
+pub fn Writer.write_attribute(mut w: Writer, event: Event, uri: str, local: str, value: str) fails { Error } {
+    let invalid = Error { at: w.written, fault: .InvalidEvent }
+    if event.kind != Kind.Start && event.kind != Kind.Empty { fail invalid }
+    if uri == xmlns_uri() { fail Error { at: w.written, fault: .Namespace } }
+    if event.raw.len() > w.opts.token_bytes || value.len() > w.opts.token_bytes {
+        fail Error { at: w.written, fault: .Limit }
+    }
+    let .Some(original) = event.attribute_ns(uri, local) else { fail invalid }
+    if is_binding(original.name) { fail invalid }
+
+    // Use a private reader so a failed lookup cannot advance the writer.
+    // Its offsets are relative to the raw tag, including for nested events.
+    let opts = Options { expand_empty: event.kind == Kind.Start, ..w.opts }
+    let probe = Reader.with_references(w.reader.refs, opts)
+    probe.stack = w.reader.stack.clone()
+    probe.push(event.raw)?
+    probe.finish()
+    let .Item { event: tag } = probe.next()? else { fail invalid }
+    if tag.kind != event.kind || tag.raw != event.raw { fail invalid }
+    let .Some(target) = tag.attribute_ns(uri, local) else { fail invalid }
+    if is_binding(target.name) || target.name.qualified != original.name.qualified ||
+        original.value_start < event.start || original.value_start - event.start != target.value_start ||
+        original.raw != target.raw { fail invalid }
+
+    let escaped = escape_attribute(value)?
+    // Numeric references cannot be overridden by a custom dictionary.
+    if !w.reader.refs.entries.is_empty() {
+        escaped = escaped.replace("&amp;", "&#38;").replace("&lt;", "&#60;").replace("&gt;", "&#62;")
+        escaped = escaped.replace("&quot;", "&#34;").replace("&apos;", "&#39;")
+    }
+    if escaped.len() > w.opts.token_bytes - (tag.raw.len() - target.raw.len()) {
+        fail Error { at: w.written, fault: .Limit }
+    }
+    let lo = target.value_start
+    let hi = lo + target.raw.len()
+    let piece = tag.raw[0..lo].clone()
+    piece.push(escaped)
+    piece.push(tag.raw[hi..tag.raw.len()])
+    emit(mut w, piece)?
 }
 
 /// Flush the last text run, check the root and return any undrained bytes.

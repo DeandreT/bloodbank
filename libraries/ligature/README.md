@@ -109,6 +109,90 @@ reader's existing validation and limits, retaining at most one additional
 raw event across writes. It never indexes or reparses the subtree. Earlier
 output stays delivered if a later XML error occurs.
 
+### Forward decoded text
+
+Call `reader.forward_text(mut page)?` immediately after `Start` to receive
+descendant text, decoded references and CDATA in order. For example,
+`<p>A&amp;<b>雪</b><![CDATA[<]]></p>` yields `A&雪<`. Comments, processing
+instructions and tags produce no bytes. Lexical references keep their
+spelling when unresolved. Trimming stays off during transfer.
+
+Use the same progress loop and resume with the same method and sink.
+A pause can split a UTF-8 character. `forwarded()` counts output bytes;
+`Done` still gives the inner source range. On sink failure `at` points to
+the next source byte in literal content or the opening `&` for a decoded
+reference. Parsing errors retain their source positions. The reader keeps
+one pending value, subject to token and replacement limits, plus its
+usual input buffer and namespace stack.
+
+### Change an existing attribute
+
+For a `Start` or `Empty` event, use `writer.write_attribute(event, "u",
+"id", "A&B")?` in place of `writer.write(event)?`. In
+`<x xmlns:p='u'  p:id='7' id="9" a="&#65;"/>` only `p:id='7'` changes,
+to `p:id='A&amp;B'`. An empty URI selects unqualified attributes.
+
+Pass an unmodified event and the same surrounding namespace context.
+The writer checks the original tag in a separate reader using its current
+limits and reference budget, then validates the edited bytes normally.
+Only the emitted tag spends the writer's budget. Custom dictionaries use
+numeric escapes for inserted special characters. Missing targets,
+namespace declarations and invalid replacements fail before output.
+The original event remains available for exact replay with `write`.
+
+## Resolve QName values and custom references
+
+Use `next_scoped()` for an owned snapshot on a `Start`, `Empty` or `End`
+event. `reader.resolve` still sees only open scopes. A retained snapshot
+includes the closing element's declarations, including synthetic ends.
+
+```blood
+namespace example
+
+pub fn measure() -> str fails { ligature.Error } {
+    let refs = ligature.References.new(64)
+    refs.define("unit", "kg")?
+    let r = ligature.Reader.with_references(refs)
+    r.push("<x xmlns:p='urn:mass' type='p:Weight' label='&unit;'/>")?
+    r.finish()
+    let .Item { event } = r.next_scoped()? else {
+        fail ligature.Error { at: 0, fault: .InvalidEvent }
+    }
+    let .Some(scope) = event.scope else {
+        fail ligature.Error { at: event.start, fault: .InvalidEvent }
+    }
+    let name = scope.resolve_qname(event.attributes[1].value)?
+    return "${name.uri} ${name.local} ${event.attributes[2].value}"
+}
+```
+
+This returns `urn:mass Weight kg`. A bare QName value uses the default
+namespace; pass `false` as the second argument to suppress it. Attribute
+names keep their usual namespace rules. QName errors index the decoded
+value. Each pull allows 128 effective bindings and 16 KiB of prefix and URI
+bytes by default. Pass a byte limit up to 64 KiB to `next_scoped`. A limit
+failure closes the reader. Ordinary `next()` skips snapshots.
+
+`References` holds up to 128 unique XML names, 1,024 bytes per key and
+64 KiB total for keys and values. Each reader and writer copies the table
+and independently charges custom output bytes across the stream (1 MiB
+by default, 64 bytes above). A nonempty table forces split references
+and rejects unknown names at `&`, even in lexical mode. Custom names take
+precedence over predefined names. Numeric references retain their XML
+meaning. Replacements are literal and never rescanned. Only ordinary
+attributes and text use the table. Namespace declarations, CDATA and DTD
+policy are unchanged. No external resources are loaded.
+
+For byte-exact replay, leave `trim_start` and `trim_end` off when reading.
+Use `Writer.with_references(refs, opts)` with the same table and compatible
+limits and policies, including `fragment` or `allow_doctype` when needed.
+Call `write(event)` for every event through EOF, then finish the writer.
+The writer cannot recover whitespace already trimmed by the reader.
+`reference(raw)` checks one spelling immediately. Pending text may exceed
+the expansion budget at the next markup or at `finish`. Use `Writer.new()`
+to generate standard XML from decoded values. Document indexing uses the
+standard reader.
+
 ## Inspect an inert document type
 
 ```blood
@@ -139,7 +223,8 @@ interpret parameter entities or replacement text.
 text and preserves an unknown XML name as `GeneralRef`. For `&sky;`,
 `name.qualified` is `sky`, and `raw`, `value` and `doc.text(doc.root())`
 retain `&sky;`. Numeric references must still be legal. Attribute values
-and namespace bindings always use strict resolution. Pass the same options
+use strict resolution unless a custom table supplies a name. Namespace
+bindings always use strict resolution. Pass the same options
 to `Writer.new` to replay events. `serialize` uses the document's options.
 
 `Options { fragment: true }` lets a `Reader` or `Writer` process empty input,
