@@ -1,0 +1,134 @@
+namespace hematocrit
+
+/// IEEE CRC-32 and transferred bytes. Preserve the full suffix length for
+/// combining independently computed checksums after the public count wraps.
+@derive(Copy, Eq, Show)
+pub struct Crc {
+    priv value: u32 = 0,
+    priv length: u64 = 0,
+}
+
+pub fn Crc.new() -> Crc { Crc {} }
+pub fn Crc.sum(c: Crc) -> u32 { c.value }
+pub fn Crc.amount(c: Crc) -> u32 { (c.length & 0xffff_ffff).to_u32() }
+pub fn Crc.reset(mut c: Crc) { c = Crc {} }
+
+pub fn Crc.update(mut c: Crc, bytes: [u8]) {
+    c.value = std.hash.crc32_from(c.value, bytes)
+    c.length = c.length.wrapping_add(bytes.len())
+}
+
+// Reflected polynomial multiplication: the top bit represents x^0.
+priv fn crc_product(a: u32, b: u32) -> u32 {
+    let mask: u32 = 0x8000_0000
+    let term = b
+    let result: u32 = 0
+    while mask != 0 {
+        if (a & mask) != 0 { result = result ^ term }
+        let odd = (term & 1) != 0
+        term = term >> 1
+        if odd { term = term ^ 0xedb8_8320 }
+        mask = mask >> 1
+    }
+    result
+}
+
+/// Append a checksum without reading the original bytes. Raise x^8 to
+/// the suffix length by squaring, then add the suffix's contribution.
+pub fn Crc.combine(mut c: Crc, suffix: Crc) {
+    let n = suffix.length
+    let factor: u32 = 0x0080_0000
+    while n != 0 {
+        if (n & 1) != 0 { c.value = crc_product(factor, c.value) }
+        n = n >> 1
+        if n != 0 { factor = crc_product(factor, factor) }
+    }
+    c.value = c.value ^ suffix.value
+    c.length = c.length.wrapping_add(suffix.length)
+}
+
+/// Counts only bytes consumed through this adapter. Peeking may refill
+/// its buffer but leaves the checksum and count untouched.
+pub struct CrcSource<S: Source> {
+    priv input: Buffered<S>,
+    priv crc: Crc = Crc {},
+}
+
+pub fn CrcSource.new<S: Source>(move source: S) -> CrcSource<S> {
+    CrcSource<S> { input: Buffered.new(move source) }
+}
+
+pub fn CrcSource.buffered<S: Source>(move input: Buffered<S>) -> CrcSource<S> {
+    CrcSource<S> { input }
+}
+
+pub fn CrcSource.checksum<S: Source>(r: CrcSource<S>) -> Crc { r.crc }
+pub fn CrcSource.reset<S: Source>(mut r: CrcSource<S>) { r.crc.reset() }
+
+pub fn CrcSource.fill<S: Source>(mut r: CrcSource<S>) -> [u8] from { r } fails { Error, std.sys.IoError } {
+    r.input.fill()?
+}
+
+priv fn count_input<S: Source>(mut r: CrcSource<S>, n: u64) {
+    r.crc.update(r.input.available()[0..n])
+    r.input.at += n
+}
+
+pub fn CrcSource.consume<S: Source>(mut r: CrcSource<S>, n: u64) fails { Error } {
+    if n > r.input.available().len() { fail .InvalidProgress }
+    count_input(mut r, n)
+}
+
+pub fn CrcSource.read<S: Source>(mut r: CrcSource<S>, mut dst: [u8]) -> u64 fails { std.sys.IoError } {
+    if dst.len() == 0 { return 0 }
+    if !load_input(mut r.input)? { fail std.sys.IoError { kind: .Invalid, path: "source" } }
+    let n = std.slice.copy_bytes(mut dst, r.input.available())
+    count_input(mut r, n)
+    n
+}
+
+impl<S: Source> Source for CrcSource<S> {
+    fn read_some(mut r: CrcSource<S>, mut dst: [u8]) -> u64 fails { std.sys.IoError } {
+        r.read(mut dst)?
+    }
+}
+
+pub fn CrcSource.into_buffered<S: Source>(move r: CrcSource<S>) -> Buffered<S> {
+    let CrcSource { input, .. } = move r
+    input
+}
+
+/// Count exactly the prefix acknowledged by the underlying sink.
+pub struct CrcSink<S: Sink> {
+    priv sink: S,
+    priv crc: Crc = Crc {},
+}
+
+pub fn CrcSink.new<S: Sink>(move sink: S) -> CrcSink<S> { CrcSink<S> { sink } }
+pub fn CrcSink.checksum<S: Sink>(w: CrcSink<S>) -> Crc { w.crc }
+pub fn CrcSink.reset<S: Sink>(mut w: CrcSink<S>) { w.crc.reset() }
+
+pub fn CrcSink.write<S: Sink>(mut w: CrcSink<S>, src: [u8]) -> u64 fails { std.sys.IoError } {
+    if src.len() == 0 { return 0 }
+    let n = Sink.write_some(mut w.sink, src)?
+    if n > src.len() { fail std.sys.IoError { kind: .Invalid, path: "sink" } }
+    w.crc.update(src[0..n])
+    n
+}
+
+pub fn CrcSink.flush<S: Sink>(mut w: CrcSink<S>) fails { std.sys.IoError } {
+    Sink.flush_sink(mut w.sink)?
+}
+
+impl<S: Sink> Sink for CrcSink<S> {
+    fn write_some(mut w: CrcSink<S>, src: [u8]) -> u64 fails { std.sys.IoError } {
+        w.write(src)?
+    }
+
+    fn flush_sink(mut w: CrcSink<S>) fails { std.sys.IoError } { w.flush()? }
+}
+
+pub fn CrcSink.into_inner<S: Sink>(move w: CrcSink<S>) -> S {
+    let CrcSink { sink, .. } = move w
+    sink
+}

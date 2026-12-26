@@ -59,14 +59,46 @@ whether either count changed. `.NeedInput` with no progress means the
 encoder needs data or a flush. Finish is complete only at `.StreamEnd`.
 
 Each bounded call accepts at most 32 KiB. The encoder holds one input
-block, a 32 KiB history and at most one generated block with framing
+block, the selected history and at most one generated block with framing
 waiting for delivery. `pending_output()` counts unsent whole bytes,
 including the header. Bounded calls reject serialized headers over 256 KiB;
 the constructor serializes caller-provided metadata, so bound it before
 construction. `total_out()` counts only bytes appended to the caller's
 vector. `reset()` discards any pending work, counters and preset history.
-Encoders retain format and level and restore default metadata. Decoders
-retain format, limits and member mode.
+Encoders retain format, level and history size and restore default metadata.
+Decoders retain format, history size, limits and member mode.
+
+## Select a history size
+
+The default is 15 bits (32 KiB). Choose 9 through 15 bits for a maximum
+backward distance of `2^bits` bytes. Constructors reject any other setting
+with `.InvalidWindow`. `window_bits()` reports the configured setting.
+
+```blood
+namespace sample
+
+pub fn small_record(data: [u8]) -> Vec<u8> fails { hematocrit.Error } {
+    let e = hematocrit.Encoder.with_window_bits(.Zlib, 6, 9)?
+    let wire: Vec<u8> = []
+    let _ = e.push(data, .Finish, mut wire)?
+    let d = hematocrit.Decoder.with_window_bits(.Zlib, hematocrit.Limits {}, 9)?
+    let out: Vec<u8> = []
+    let _ = d.push(wire, mut out)?
+    let _ = d.finish()?
+    out
+}
+```
+
+The zlib header advertises the selected size in CINFO. A decoder refuses
+a larger advertised window with `.WindowLimit` and honors smaller advertised
+distances. Raw DEFLATE and gzip carry no size declaration. In every format,
+a reference beyond available history fails with `.InvalidBlock`. For gzip
+metadata use `Encoder.gzip_with_window_bits(level, header, bits)`. For a
+sequence use `Decoder.multi_gzip_with_window_bits(limits, bits)`.
+
+History limits govern matching and the decoder ring. The encoder still
+stages blocks up to 32 KiB and uses separate match tables. A smaller history
+does not set an overall memory limit.
 
 ## Pull, peek and write
 
@@ -103,6 +135,50 @@ following byte. Both adapter directions accept either `Encoder` or `Decoder`.
   After `finish()` succeeds use `into_inner()` to recover the sink.
   Early extraction abandons pending output. Discard provisional output
   on codec integrity or truncation errors.
+
+## Reuse a destination slice
+
+`decoder.push_into(input, mut dst)` writes directly into `dst`. Only
+`dst[0..step.written]` belongs to this call. The decoder retains no view
+of the destination. Reuse the same buffer on every call, advancing input
+by `step.consumed`. A zero-length destination returns `.NeedOutput` with
+zero progress on an open decoder. Supply room before trying again.
+
+```blood
+namespace sample
+
+pub fn count_record(record: [u8]) -> u64 fails { hematocrit.Error } {
+    let decoder = hematocrit.Decoder.new(.Raw, hematocrit.Limits {})
+    let buf = [0u8; 1024]
+    let at: u64 = 0
+    loop {
+        let step = decoder.push_into(record[at..record.len()], mut buf)?
+        at += step.consumed
+        // Process only the first step.written bytes here.
+        if step.status == .StreamEnd { break }
+        if step.status == .NeedInput { break }
+        if !step.progressed() { fail .InvalidProgress }
+    }
+    let _ = decoder.finish()?
+    if at != record.len() { fail .TrailingBytes }
+    decoder.total_out()
+}
+```
+
+This example expects exactly one raw record. To read an embedded stream,
+keep the suffix starting at `at` on `.StreamEnd`. On `.NeedOutput`, call
+again even if the input suffix is empty. On `.NeedInput`, supply more
+input or check `finish()` at EOF. The member and dictionary rules below
+also apply. Earlier output stays provisional until integrity checks pass.
+On failure discard the output and reset the decoder before a new stream.
+
+You can alternate `push_into` with `push_bounded` on the same decoder.
+The vector method appends; the slice method starts at index zero. Both
+use the same history, input staging, tables, limits and counters. Slice
+output needs no temporary payload storage.
+
+Run `blood test slice_tests.blood` for the complete examples, or select
+`blood test slice_tests.blood -k "two byte slices"` for the guarded buffer.
 
 ## Receive concatenated members with a small output buffer
 
@@ -141,7 +217,7 @@ count accepted and emitted bytes across successful calls.
 Always check `finish()` at EOF. It catches incomplete headers, blocks and
 trailers. A later checksum or size failure invalidates earlier output.
 Discard the decoder and provisional bytes on error. Raw streams have no
-checksum. The decoder retains a 32 KiB window, code tables and unfinished
+checksum. The decoder retains its configured window, code tables and unfinished
 input. `Limits` defaults to 64 MiB aggregate output, 1,000,000 blocks,
 4,096 members and 256 KiB per gzip header. Zero is a hard limit. Bound
 compressed input separately when accepting untrusted messages.
@@ -156,14 +232,52 @@ and retains the suffix. Inspect `needed_dictionary()` and call
 `set_dictionary(bytes)` on the same object. A mismatch at this point
 leaves the request open for correction. `dictionary_id`
 reads the optional Adler-32 identifier from a zlib header (up to six bytes).
-The identifier covers the entire dictionary; matches use its final 32 KiB.
+Use `Encoder.with_window_dictionary(format, level, bits, bytes)` to select
+both settings. The identifier covers the entire dictionary; only its final
+window of bytes is available for matches.
 Raw DEFLATE requires both endpoints to agree on history out of band. Gzip
 does not accept a preset.
 
+## Count bytes and compute CRC-32
+
+`Crc` computes the IEEE CRC-32 of bytes supplied to `update`. `combine`
+appends an independently computed suffix in order, without retaining either
+payload. `amount()` wraps modulo 2³². Combination uses the suffix length
+in bytes up to the 64-bit length limit.
+
+```blood
+namespace sample
+
+pub fn joined_checksum() -> u32 {
+    let start = hematocrit.Crc.new()
+    start.update(b"north")
+    let end = hematocrit.Crc.new()
+    end.update(b"bound")
+    start.combine(end)
+    start.sum()
+}
+```
+
+* `CrcSource.new(move source)` implements `Source`. Its `fill()` peeks into
+  an 8 KiB buffer. `consume(n)` counts the selected prefix; `read(mut dst)`
+  counts bytes copied into the destination. `into_buffered()` preserves
+  unread bytes. Wrap an existing buffer with `CrcSource.buffered(move buf)`.
+* `CrcSink.new(move sink)` implements `Sink`. `write(bytes)` updates only
+  the acknowledged prefix. Advance by the returned count and retry the
+  remaining suffix after an interruption. Zero writes, failed writes and
+  `flush()` leave the count unchanged. Recover the sink with `into_inner()`.
+* Both expose a `checksum()` snapshot. `reset()` clears only the checksum
+  and count, preserving the stream position and any unread bytes. The
+  counter measures transfers at the wrapper's own boundary. An outer
+  reader can prefetch bytes beyond a record. To count exactly one record,
+  peek through `CrcSource.fill()` and consume only the decoder's `consumed`
+  count, or wrap the destination to measure delivered output.
+
 ## Implementation and checks
 
-Complete payloads use `std.compress.deflate` for compression. Streaming
-blocks with history use fixed Huffman codes and a bounded match search,
+Complete payloads at the default window use `std.compress.deflate` for
+compression. Smaller windows and streaming blocks with history use fixed
+Huffman codes and a bounded match search,
 with a stored-block fallback. The incremental decoder handles stored,
 fixed and dynamic blocks, validating distances and wrapper checksums.
 The tests include wire vectors, independent standard-library decoding,

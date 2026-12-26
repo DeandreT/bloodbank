@@ -88,14 +88,19 @@ pub fn Buffered.available<S: Source>(b: view Buffered<S>) -> [u8] from { b } {
     b.buf.view_of()[b.at..b.end]
 }
 
-pub fn Buffered.fill<S: Source>(mut b: Buffered<S>) -> [u8] from { b } fails { Error, std.sys.IoError } {
+priv fn load_input<S: Source>(mut b: Buffered<S>) -> bool fails { std.sys.IoError } {
     if b.at == b.end && !b.eof {
         let n = Source.read_some(mut b.source, mut b.buf.slice_mut(0, BUFFER_SIZE))?
-        if n > BUFFER_SIZE { fail .InvalidProgress }
+        if n > BUFFER_SIZE { return false }
         b.at = 0
         b.end = n
         b.eof = n == 0
     }
+    true
+}
+
+pub fn Buffered.fill<S: Source>(mut b: Buffered<S>) -> [u8] from { b } fails { Error, std.sys.IoError } {
+    if !load_input(mut b)? { fail .InvalidProgress }
     b.available()
 }
 

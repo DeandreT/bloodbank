@@ -6,6 +6,8 @@ pub const MAX_STREAM_HEADER: u64 = 262_144
 pub struct Encoder {
     priv format: Format,
     priv level: u8,
+    priv window_bits: u8,
+    priv width: u64,
     priv header: Vec<u8>,
     priv header_at: u64 = 0,
     priv ready: Vec<u8> = [],
@@ -21,29 +23,44 @@ pub struct Encoder {
 }
 
 pub fn Encoder.new(format: Format, level: u8) -> Encoder fails { Error } {
-    Encoder.with_dictionary(format, level, b"")?
+    Encoder.with_window_bits(format, level, DEFAULT_WINDOW_BITS)?
+}
+
+pub fn Encoder.with_window_bits(format: Format, level: u8, window_bits: u8) -> Encoder fails { Error } {
+    Encoder.with_window_dictionary(format, level, window_bits, b"")?
 }
 
 pub fn Encoder.with_dictionary(format: Format, level: u8, dict: [u8]) -> Encoder fails { Error } {
-    let header = header_bytes(format, level, Header {}, dict)?
+    Encoder.with_window_dictionary(format, level, DEFAULT_WINDOW_BITS, dict)?
+}
+
+pub fn Encoder.with_window_dictionary(format: Format, level: u8, window_bits: u8, dict: [u8]) -> Encoder fails { Error } {
+    let width = window_size(window_bits)?
+    let header = header_bytes(format, level, Header {}, dict, window_bits)?
     let history: Vec<u8> = []
-    let n = std.num.min(dict.len(), 32768)
+    let n = std.num.min(dict.len(), width)
     history.push_bytes(dict[dict.len() - n..dict.len()])
-    Encoder { format, level, header, history, sum: initial(format) }
+    Encoder { format, level, header, history, window_bits, width, sum: initial(format) }
 }
 
 pub fn Encoder.gzip(level: u8, metadata: Header) -> Encoder fails { Error } {
-    let header = header_bytes(.Gzip, level, metadata, b"")?
-    Encoder { format: .Gzip, level, header, sum: 0 }
+    Encoder.gzip_with_window_bits(level, metadata, DEFAULT_WINDOW_BITS)?
 }
 
+pub fn Encoder.gzip_with_window_bits(level: u8, metadata: Header, window_bits: u8) -> Encoder fails { Error } {
+    let width = window_size(window_bits)?
+    let header = header_bytes(.Gzip, level, metadata, b"", window_bits)?
+    Encoder { format: .Gzip, level, header, window_bits, width, sum: 0 }
+}
+
+pub fn Encoder.window_bits(e: Encoder) -> u8 { e.window_bits }
 pub fn Encoder.total_in(e: Encoder) -> u64 { e.received }
 pub fn Encoder.total_out(e: Encoder) -> u64 { e.produced }
 
 /// Reset to a fresh stream with the current format and level. Custom
 /// metadata, dictionaries, pending bytes and counters are discarded.
 pub fn Encoder.reset(mut e: Encoder) fails { Error } {
-    let fresh = Encoder.new(e.format, e.level)?
+    let fresh = Encoder.with_window_bits(e.format, e.level, e.window_bits)?
     e = move fresh
 }
 
@@ -91,7 +108,7 @@ priv fn match_code(mut w: Writer, mut out: Vec<u8>, length: u64, distance: u64) 
         std.compress.deflate.DIST_EXTRA[j].to_u64())
 }
 
-priv fn fixed_block(src: [u8], start: u64, level: u8, last: bool, partial: bool, mut out: Vec<u8>) -> u64 {
+priv fn fixed_block(src: [u8], start: u64, level: u8, width: u64, last: bool, partial: bool, mut out: Vec<u8>) -> u64 {
     let w = Writer {}
     put(mut w, mut out, if last { 3 } else { 2 }, 3)
     let heads: Vec<u64> = Vec.filled(8192, 0)
@@ -110,7 +127,7 @@ priv fn fixed_block(src: [u8], start: u64, level: u8, last: bool, partial: bool,
         let limit = std.num.min(258, src.len() - pos)
         let depth = level.to_u64() * level.to_u64()
         for _ in 0..depth {
-            if candidate == 0 || pos + 1 - candidate > 32768 { break }
+            if candidate == 0 || pos + 1 - candidate > width { break }
             let prev = candidate - 1
             let n: u64 = 0
             while n < limit && src[prev + n] == src[pos + n] { n += 1 }
@@ -163,13 +180,13 @@ priv fn block(mut e: Encoder, last: bool, partial: bool, mut out: Vec<u8>) {
     }
     let start = e.history.len()
     let n = e.pending.len()
-    if last && (start == 0 || n == 0) {
+    if last && (n == 0 || (start == 0 && e.window_bits == DEFAULT_WINDOW_BITS)) {
         std.compress.deflate.deflate_level_into(e.pending, e.level, mut out)
     } else {
         e.history.push_bytes(e.pending)
         let base = out.len()
         if e.level > 0 && n > 0 {
-            e.tail_bits = fixed_block(e.history, start, e.level, last, partial, mut out)
+            e.tail_bits = fixed_block(e.history, start, e.level, e.width, last, partial, mut out)
         }
         if out.len() == base || out.len() - base > n + 10 {
             out.truncate(base)
@@ -181,9 +198,11 @@ priv fn block(mut e: Encoder, last: bool, partial: bool, mut out: Vec<u8>) {
                 stored(b"", false, mut out)
             }
         }
-        if !last && e.history.len() > 32768 {
+        if last {
+            e.history.clear()
+        } else if e.history.len() > e.width {
             let end = e.history.len()
-            e.history = e.history.slice(end - 32768, end)
+            e.history = e.history.slice(end - e.width, end)
         }
     }
     e.pending.clear()
@@ -194,7 +213,8 @@ priv fn generate(mut e: Encoder, input: [u8], flush: Flush, mut out: Vec<u8>) ->
     e.sum = checksum(e.format, e.sum, input)
     e.received += input.len()
     let at: u64 = 0
-    if flush == .Finish && e.pending.is_empty() && e.history.is_empty() && e.tail_bits == 0 {
+    if flush == .Finish && e.window_bits == DEFAULT_WINDOW_BITS &&
+        e.pending.is_empty() && e.history.is_empty() && e.tail_bits == 0 {
         std.compress.deflate.deflate_level_into(input, e.level, mut out)
     } else {
         while at < input.len() {

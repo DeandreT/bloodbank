@@ -22,6 +22,7 @@ pub struct Decoder {
     priv lit: Tree = Tree {},
     priv dist: Tree = Tree {},
     priv window: Vec<u8>,
+    priv window_bits: u8 = DEFAULT_WINDOW_BITS,
     priv width: u64 = 32768,
     priv cursor: u64 = 0,
     priv preset: Option<u32> = .None,
@@ -39,6 +40,17 @@ pub fn Decoder.new(format: Format, limits: Limits) -> Decoder {
     Decoder { format, limits, window: Vec.filled(32768, 0) }
 }
 
+pub fn Decoder.with_window_bits(format: Format, limits: Limits, window_bits: u8) -> Decoder fails { Error } {
+    let width = window_size(window_bits)?
+    Decoder { format, limits, window_bits, width, window: Vec.filled(width, 0) }
+}
+
+pub fn Decoder.multi_gzip_with_window_bits(limits: Limits, window_bits: u8) -> Decoder fails { Error } {
+    let d = Decoder.with_window_bits(.Gzip, limits, window_bits)?
+    d.multi = true
+    d
+}
+
 pub fn Decoder.multi_gzip(limits: Limits) -> Decoder {
     let d = Decoder.new(.Gzip, limits)
     d.multi = true
@@ -46,14 +58,18 @@ pub fn Decoder.multi_gzip(limits: Limits) -> Decoder {
 }
 
 pub fn Decoder.total_in(d: Decoder) -> u64 { d.received }
+pub fn Decoder.window_bits(d: Decoder) -> u8 { d.window_bits }
 pub fn Decoder.total_out(d: Decoder) -> u64 { d.produced }
 pub fn Decoder.member_count(d: Decoder) -> u64 { d.members }
 pub fn Decoder.needed_dictionary(d: Decoder) -> Option<u32> { d.requested }
 
 /// Discard unfinished input and history, retaining the limits and member mode.
 pub fn Decoder.reset(mut d: Decoder) {
-    let fresh = Decoder.new(d.format, d.limits)
-    fresh.multi = d.multi
+    let width = d.window.len()
+    let fresh = Decoder {
+        format: d.format, limits: d.limits, multi: d.multi, window_bits: d.window_bits,
+        width, window: std.mem.take(mut d.window),
+    }
     d = move fresh
 }
 
@@ -69,7 +85,7 @@ pub fn Decoder.set_dictionary(mut d: Decoder, bytes: [u8]) fails { Error } {
     }
     d.requested = .None
     d.preset = .Some(id)
-    d.cursor = std.num.min(bytes.len(), 32768)
+    d.cursor = std.num.min(bytes.len(), d.window.len())
     for i in 0..d.cursor { d.window[i] = bytes[bytes.len() - d.cursor + i] }
 }
 
@@ -110,7 +126,8 @@ priv fn begin_member(mut d: Decoder) fails { Error } {
         d.offset = n * 8
         d.cursor = 0
     } else if d.format == .Zlib {
-        let requested = dictionary_id(d.pending)?
+        let (advertised, requested) = zlib_header(d.pending, d.window.len())?
+        d.width = advertised
         if requested is .Some(id) {
             let .Some(given) = d.preset else { fail .DictionaryRequired }
             if given != id { fail .DictionaryMismatch }
@@ -119,7 +136,6 @@ priv fn begin_member(mut d: Decoder) fails { Error } {
             d.cursor = 0
             d.offset = 16
         }
-        d.width = 256u64 << (d.pending[0] >> 4).to_u64()
     }
     d.phase = .Block
     d.start = d.produced
@@ -163,19 +179,29 @@ priv fn end_block(mut d: Decoder) {
     }
 }
 
-priv fn emit(mut d: Decoder, byte: u8, mut out: Vec<u8>) {
-    d.window[d.cursor % 32768] = byte
+// Both output paths share the same call-relative position. An empty
+// slice selects vector appends; zero-budget calls stop before emission.
+@derive(Copy)
+priv struct Target { priv base: u64, priv budget: u64 }
+
+priv fn emit(mut d: Decoder, byte: u8, target: Target, mut out: Vec<u8>, mut dst: [u8]) {
+    let slot = d.cursor % d.window.len()
+    d.window[slot] = byte
     d.cursor += 1
+    if dst.len() == 0 {
+        out.push(byte)
+    } else {
+        dst[d.produced - target.base] = byte
+    }
     d.produced += 1
-    out.push(byte)
 }
 
-priv fn token(mut d: Decoder, mut out: Vec<u8>) fails { Error } {
+priv fn token(mut d: Decoder, target: Target, mut out: Vec<u8>, mut dst: [u8]) fails { Error } {
     let at = d.offset
     let s = symbol(d.lit, d.pending, mut at)?
     if s < 256 {
         if d.produced >= d.limits.output { fail .OutputLimit }
-        emit(mut d, s.to_u8(), mut out)
+        emit(mut d, s.to_u8(), target, mut out, mut dst)
     } else if s == 256 {
         d.offset = at
         end_block(mut d)
@@ -208,40 +234,45 @@ priv fn trailer(mut d: Decoder) fails { Error } {
     d.phase = if d.multi { .Between } else { .Done }
 }
 
-priv fn body(mut d: Decoder, stop: u64, mut out: Vec<u8>) fails { Error } {
+priv fn body(mut d: Decoder, target: Target, mut out: Vec<u8>, mut dst: [u8]) fails { Error } {
     while d.phase != .Trailer {
-        if out.len() == stop { return }
+        if d.produced - target.base == target.budget { return }
         if d.phase == .Block {
             begin_block(mut d)?
         } else if d.phase == .CopyMatch {
             while d.remaining > 0 {
-                if out.len() == stop { return }
-                let byte = d.window[(d.cursor - d.distance) % 32768]
-                emit(mut d, byte, mut out)
+                if d.produced - target.base == target.budget { return }
+                let byte = d.window[(d.cursor - d.distance) % d.window.len()]
+                emit(mut d, byte, target, mut out, mut dst)
                 d.remaining -= 1
             }
             d.phase = .Codes
         } else if d.phase == .Stored {
             while d.stored > 0 {
-                if out.len() == stop { return }
+                if d.produced - target.base == target.budget { return }
                 if d.offset / 8 >= d.pending.len() { fail .Truncated }
                 let byte = d.pending[d.offset / 8]
-                emit(mut d, byte, mut out)
+                emit(mut d, byte, target, mut out, mut dst)
                 d.stored -= 1
                 d.offset += 8
             }
             end_block(mut d)
         } else {
-            token(mut d, mut out)?
+            token(mut d, target, mut out, mut dst)?
         }
     }
 }
 
-priv fn pump(mut d: Decoder, stop: u64, mut out: Vec<u8>) fails { Error } {
+priv fn pump(mut d: Decoder, target: Target, mut out: Vec<u8>, mut dst: [u8]) fails { Error } {
     if d.phase == .Header { begin_member(mut d)? }
+    let before = d.produced - target.base
     let base = out.len()
-    let result: Result<(), Error> = try body(mut d, stop, mut out)
-    d.sum = checksum(d.format, d.sum, out.view_of()[base..out.len()])
+    let result: Result<(), Error> = try body(mut d, target, mut out, mut dst)
+    if dst.len() == 0 {
+        d.sum = checksum(d.format, d.sum, out.view_of()[base..out.len()])
+    } else {
+        d.sum = checksum(d.format, d.sum, dst[before..d.produced - target.base])
+    }
     if result is .Err(e) { fail e }
     if d.phase == .Trailer { trailer(mut d)? }
 }
@@ -256,10 +287,23 @@ pub fn Decoder.push(mut d: Decoder, input: [u8], mut out: Vec<u8>) -> Step fails
 
 /// On NeedOutput, advance input by consumed and call again, even at EOF.
 pub fn Decoder.push_bounded(mut d: Decoder, input: [u8], budget: u64, mut out: Vec<u8>) -> Step fails { Error } {
+    let empty: Vec<u8> = []
+    let room = std.num.min(budget, std.u64.MAX - out.len())
+    drive(mut d, input, room, mut out, mut empty.slice_mut(0, 0))?
+}
+
+/// Fill a caller-owned slice from index zero. Only the written prefix
+/// changes on success. Retry NeedOutput with the unread input suffix.
+pub fn Decoder.push_into(mut d: Decoder, input: [u8], mut dst: [u8]) -> Step fails { Error } {
+    let empty: Vec<u8> = []
+    let room = dst.len()
+    drive(mut d, input, room, mut empty, mut dst)?
+}
+
+priv fn drive(mut d: Decoder, input: [u8], budget: u64, mut out: Vec<u8>, mut dst: [u8]) -> Step fails { Error } {
     if d.phase == .Done || d.phase == .Failed { fail .Closed }
     errdefer { d.phase = .Failed }
-    let base = out.len()
-    let stop = base + std.num.min(budget, std.u64.MAX - base)
+    let target = Target { base: d.produced, budget }
     if budget == 0 { return Step { consumed: 0, written: 0, status: .NeedOutput } }
     if d.requested.is_some() { return Step { consumed: 0, written: 0, status: .NeedDictionary } }
     let used: u64 = 0
@@ -278,7 +322,7 @@ pub fn Decoder.push_bounded(mut d: Decoder, input: [u8], budget: u64, mut out: V
         }
         d.pending.push_bytes(input[used..used + take])
         used += take
-        let result: Result<(), Error> = try pump(mut d, stop, mut out)
+        let result: Result<(), Error> = try pump(mut d, target, mut out, mut dst)
         if result is .Err(e) {
             if e == .DictionaryRequired {
                 d.requested = dictionary_id(d.pending)?
@@ -299,7 +343,7 @@ pub fn Decoder.push_bounded(mut d: Decoder, input: [u8], budget: u64, mut out: V
             used -= d.pending.len()
             d.pending.clear()
             if d.phase == .Done { break }
-        } else if out.len() == stop {
+        } else if d.produced - target.base == budget {
             // Keep the partially consumed byte. The caller owns the rest.
             let keep: u64 = if d.offset == 0 { 0 } else { 1 }
             used -= d.pending.len() - keep
@@ -311,7 +355,7 @@ pub fn Decoder.push_bounded(mut d: Decoder, input: [u8], budget: u64, mut out: V
     d.received += used
     let status: Status = if d.phase == .Done { .StreamEnd } else if full { .NeedOutput }
         else if d.phase == .Between { .MemberEnd } else { .NeedInput }
-    Step { consumed: used, written: out.len() - base, status }
+    Step { consumed: used, written: d.produced - target.base, status }
 }
 
 /// Signal EOF. A partial header, token or trailer is an error.
