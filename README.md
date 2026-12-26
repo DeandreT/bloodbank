@@ -106,6 +106,29 @@ the existing frames into a wider type in linear time. Further wraps nest
 variants. Projection uses explicit type composition without runtime type
 inspection or automatic discovery of source fields.
 
+## Correct a typed context
+
+Use `visit_mut` to correct the first matching slot without consuming the
+report. For example, a ledger import can learn the final sheet number
+after a failure:
+
+```blood
+pub fn correct_sheet(mut r: bloodfilm.Report<bloodfilm.Layer<BadRow, Sheet>>, number: u64) -> bool {
+    r.visit_mut({ item, depth => depth > 0 && (item is .Outer) }) { mut item =>
+        item = .Outer(Sheet { number })
+    }
+}
+```
+
+The selector borrows each typed value from the outermost context down
+to the root. Depth follows the attachment numbering: the root is zero,
+and each context adds one. Plain text contexts count toward depth but
+are skipped during selection. The editor receives exclusive access to
+the first accepted value, including the whole variant for a `Layer`.
+The call returns `true` after that edit. A miss returns `false` without
+calling the editor. The frame order, attachment depths and trace stay
+intact. Use `project` or `recover` to read the updated value.
+
 ## Render at the boundary
 
 ```blood

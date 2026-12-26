@@ -107,6 +107,34 @@ pub fn Report.project<E, T>(r: Report<E>, select: E -> Option<T>) -> Option<T> {
     select(r.root)
 }
 
+/// Edit the first accepted typed slot, outermost first. Depth zero is the root.
+/// Plain text frames contribute to depth but never reach the selector.
+pub fn Report.visit_mut<E: std.Storable>(mut r: Report<E>, accepts: (E, u64) -> bool, edit: (mut E) -> ()) -> bool {
+    for i in 0..r.frames.len() {
+        let index = r.frames.len() - 1 - i
+        let selected = match r.frames[index] {
+            .Text(_) => false,
+            .Typed(value) => accepts(value, index + 1),
+        }
+        if selected {
+            // Move the payload out of its frame so the editor receives the owner.
+            let frame = std.mem.replace(mut r.frames[index], .Text(""))
+            match move frame {
+                .Typed(value) => {
+                    let item = move value
+                    edit(mut item)
+                    r.frames[index] = .Typed(move item)
+                    return true
+                }
+                .Text(text) => r.frames[index] = .Text(move text),
+            }
+        }
+    }
+    if !accepts(r.root, 0) { return false }
+    edit(mut r.root)
+    true
+}
+
 /// Consume only on success; a miss returns the original owner with all metadata.
 pub fn Report.recover<E, T>(move r: Report<E>, select: E -> Option<T>) -> Result<T, Report<E>> {
     if r.project(select) is .Some(found) { return .Ok(move found) }

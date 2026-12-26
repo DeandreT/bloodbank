@@ -173,3 +173,82 @@ test "root boxing removes metadata but retains the declared root variant" {
     let missing: Result<Report<Layer<Layer<Sensor, Station>, Run>>, NotFound> = try from_boxed_root(move empty)
     assert missing.is_err()
 }
+
+priv fn station_id(item: Layer<Layer<Sensor, Station>, Station>) -> Option<u64> {
+    match item {
+        .Outer(site) => .Some(site.number),
+        .Inner(inner) => match inner {
+            .Outer(site) => .Some(site.number),
+            .Inner(_) => .None,
+        },
+    }
+}
+
+test "mutable lookup edits the outer station only and a later miss leaves every slot intact" {
+    let base = Report.new(Sensor { serial: "B7" }).attach("probe", "north")
+    let inner = base.wrap(Station { number: 8 }).attach("site", "local").context("relay")
+    let outer = inner.wrap(Station { number: 12 }).attach("site", "remote").context("offline")
+    let r = outer.capture() { .Some("probe stack") }
+    let before = r.structure()
+    let depths: Vec<u64> = []
+    let edited = r.visit_mut({ item, depth =>
+        depths.push(depth)
+        station_id(item).is_some()
+    }) { mut item =>
+        item = .Outer(Station { number: 17 })
+    }
+    assert edited
+    assert depths == [3]
+    assert r.project(station_id).get()? == 17
+    let ids: Vec<u64> = []
+    let missed = r.visit_mut({ item, depth =>
+        depths.push(depth)
+        if station_id(item) is .Some(id) {
+            ids.push(id)
+            id == 12
+        } else {
+            false
+        }
+    }) { mut item =>
+        item = .Outer(Station { number: 99 })
+    }
+    assert !missed
+    assert depths == [3, 3, 1, 0]
+    assert ids == [17, 8]
+    assert r.structure() == before
+    assert r.attachments()[0].depth == 0
+    assert r.attachments()[1].depth == 1
+    assert r.attachments()[2].depth == 3
+    assert r.diagnostic().ends_with("Stack backtrace:\nprobe stack")
+    if r.root_cause() is .Inner(source) {
+        if source is .Inner(sensor) { assert sensor.serial == "B7" } else { assert false }
+    } else {
+        assert false
+    }
+    assert r.recover(station_id).ok().get()? == 17
+}
+
+test "mutable lookup reaches an owned root after rejecting contexts" {
+    let r = Report.new(Sensor { serial: "root" }).typed_context(Sensor { serial: "inner" }).context("offline")
+    let changed = r.visit_mut({ _item, depth => depth == 0 }) { mut sensor =>
+        sensor.serial.push("-updated")
+    }
+    assert changed
+    assert r.root_cause().serial == "root-updated"
+    let first: Option<str> = r.project { sensor => Option.Some(sensor.serial.clone()) }
+    assert first.get()? == "inner"
+}
+
+test "editing an owned context updates rendering and skips text with the same value" {
+    let r = message("closed").typed_context("relay").context("relay")
+    let changed = r.visit_mut({ _item, depth => depth > 0 }) { mut value =>
+        value.push(" 7")
+    }
+    assert changed
+    assert r.alternate() == "relay: relay 7: closed"
+    let absent = r.visit_mut({ _item, depth => depth == 2 }) { mut value =>
+        value.push(" unexpected")
+    }
+    assert !absent
+    assert r.chain() == ["relay", "relay 7", "closed"]
+}
