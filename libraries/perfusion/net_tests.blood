@@ -76,3 +76,180 @@ test "UDP preserves empty packets and the reply address" {
         assert reply.bytes.to_str()? == "ack"
     }
 }
+
+test "a stopped frame resumes after backpressure without taking the next frame" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.PoolTasks,
+    } {
+        std.sim.Env.seed(7)
+        let (writer, reader) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move writer)
+        defer std.sys.Net.close_quiet(move reader)
+        std.sys.Net.set_nonblocking(reader, true)?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let live = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move live)
+        let end = Deadline.after(1000)?
+        let frame = PendingRead.new(4, 4)?
+        std.sys.Net.send(writer, "AB")?
+        assert frame.step(reader, end, stop.token())? == 2
+        assert frame.received() == 2 && frame.remaining() == 2
+        std.sys.Net.send(writer, "CDxy")?
+        std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 1 })
+        let before = std.sim.Env.draws().len()
+        let blocked = try {
+            let _ = frame.step(reader, end, stop.token())?
+            false
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => true,
+            _ => ?,
+        }
+        assert blocked && std.sim.Env.draws().len() == before + 1
+        assert frame.received() == 2 && frame.remaining() == 2
+        stop.cancel()
+        let interrupted = try {
+            let _ = frame.step(reader, end, stop.token())?
+            false
+        } catch {
+            std.tasks.Cancelled {} => true,
+            _ => ?,
+        }
+        assert interrupted && std.sim.Env.draws().len() == before + 1
+        assert frame.received() == 2 && frame.remaining() == 2
+        assert std.sys.Net.readable(reader)? == 4
+        std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+        assert frame.step(reader, end, live.token())? == 2
+        assert frame.received() == 4 && frame.remaining() == 0
+        assert frame.step(reader, end, live.token())? == 0
+        assert std.sys.Net.readable(reader)? == 2
+        let result = PendingRead.finish(move frame)
+        match move result {
+            .Ok(bytes) => assert bytes.to_str()? == "ABCD",
+            .Err(_) => assert false,
+        }
+        let tail = std.bytes.Bytes.new()
+        read_exact(reader, mut tail, 2)?
+        assert tail.to_str()? == "xy"
+    }
+}
+
+test "an equal deadline leaves the ready suffix untouched until renewal" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.PoolTasks,
+    } {
+        std.sim.Env.seed(8)
+        let (writer, reader) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move writer)
+        defer std.sys.Net.close_quiet(move reader)
+        std.sys.Net.set_nonblocking(reader, true)?
+        let live = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move live)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let frame = PendingRead.new(4, 4)?
+        let end = Deadline.after(10)?
+        std.sys.Net.send(writer, "AB")?
+        assert frame.step(reader, end, live.token())? == 2
+        std.sys.Net.send(writer, "CDxy")?
+        std.sim.Env.advance_ns(10)
+        assert std.sys.Clock.now() == end.ns
+        std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 1 })
+        let before = std.sim.Env.draws().len()
+        for i in 0..2 {
+            if i == 1 { stop.cancel() }
+            let expired = try {
+                let _ = frame.step(reader, end, stop.token())?
+                false
+            } catch {
+                std.tasks.Timeout {} => true,
+                _ => ?,
+            }
+            assert expired && std.sim.Env.draws().len() == before
+            assert frame.received() == 2 && frame.remaining() == 2
+            assert std.sys.Net.readable(reader)? == 4
+        }
+        std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+        let unfinished = PendingRead.finish(move frame)
+        match move unfinished {
+            .Err(cursor) => {
+                assert cursor.step(reader, Deadline.after(10)?, live.token())? == 2
+                assert cursor.remaining() == 0
+                let bytes = PendingRead.into_partial(move cursor)
+                assert bytes.to_str()? == "ABCD"
+            },
+            .Ok(_) => assert false,
+        }
+        let tail = std.bytes.Bytes.new()
+        read_exact(reader, mut tail, 2)?
+        assert tail.to_str()? == "xy"
+    }
+}
+
+test "early EOF stays terminal and returns the cumulative prefix" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.PoolTasks,
+    } {
+        std.sim.Env.seed(9)
+        let (writer, reader) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move writer)
+        defer std.sys.Net.close_quiet(move reader)
+        std.sys.Net.set_nonblocking(reader, true)?
+        let live = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move live)
+        let end = Deadline.after(1000)?
+        let frame = PendingRead.new(4, 4)?
+        std.sys.Net.send(writer, "AB")?
+        std.sys.Net.shutdown_write(writer)?
+        assert frame.step(reader, end, live.token())? == 2
+        let before = std.sim.Env.draws().len()
+        for i in 0..2 {
+            if i == 1 { std.sim.Env.set_net_faults(std.sim.NetFaults { reset_one_in: 1 }) }
+            let count = try {
+                let _ = frame.step(reader, end, live.token())?
+                0u64
+            } catch {
+                EarlyEof { received } => received,
+                _ => ?,
+            }
+            assert count == 2 && frame.received() == 2 && frame.remaining() == 2
+        }
+        assert std.sim.Env.draws().len() == before
+        let bytes = PendingRead.into_partial(move frame)
+        assert bytes.to_str()? == "AB"
+    }
+}
+
+test "empty and oversized frames never read from a ready stream" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.PoolTasks,
+    } {
+        std.sim.Env.seed(10)
+        let (writer, reader) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move writer)
+        defer std.sys.Net.close_quiet(move reader)
+        std.sys.Net.set_nonblocking(reader, true)?
+        std.sys.Net.send(writer, "xy")?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        stop.cancel()
+        std.sim.Env.set_net_faults(std.sim.NetFaults { reset_one_in: 1 })
+        let before = std.sim.Env.draws().len()
+        let rejected = try PendingRead.new(5, 4)
+        assert rejected is .Err(ReadTooLarge { length: 5, limit: 4 })
+        let empty = PendingRead.new(0, 0)?
+        assert empty.received() == 0 && empty.remaining() == 0
+        assert empty.step(reader, Deadline { ns: 0 }, stop.token())? == 0
+        let result = PendingRead.finish(move empty)
+        match move result {
+            .Ok(bytes) => assert bytes.is_empty(),
+            .Err(_) => assert false,
+        }
+        assert std.sim.Env.draws().len() == before
+        assert std.sys.Net.readable(reader)? == 2
+    }
+}
