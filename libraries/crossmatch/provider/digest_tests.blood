@@ -1,0 +1,130 @@
+namespace crossmatch.provider
+
+test "SHA-224 standard empty and abc digests" {
+    provide { OpenSsl } {
+        let empty: [u8; 28] = Sha224.digest("")?
+        let abc: [u8; 28] = Sha224.digest("abc")?
+        assert Sha224.output_size() == 28
+        assert std.enc.hex_str(empty) == "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"
+        assert std.enc.hex_str(abc) == "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+    }
+}
+
+test "SHA-512/224 standard empty and abc digests" {
+    provide { OpenSsl } {
+        let empty: [u8; 28] = Sha512T224.digest("")?
+        let abc: [u8; 28] = Sha512T224.digest("abc")?
+        assert Sha512T224.output_size() == 28
+        assert std.enc.hex_str(empty) == "6ed0dd02806fa89e25de060c19d3ac86cabb87d6a0ddd05c333b84f4"
+        assert std.enc.hex_str(abc) == "4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa"
+    }
+}
+
+test "SHA-512/256 standard empty and abc digests" {
+    provide { OpenSsl } {
+        let empty: [u8; 32] = Sha512T256.digest("")?
+        let abc: [u8; 32] = Sha512T256.digest("abc")?
+        assert Sha512T256.output_size() == 32
+        assert std.enc.hex_str(empty) == "c672b8d1ef56ed28ab87c3622c5114069bdd3ad7b8f9737498d0c01ecef0967a"
+        assert std.enc.hex_str(abc) == "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23"
+    }
+}
+
+test "partial blocks and empty updates survive repeated finalization and reset" {
+    provide { OpenSsl } {
+        let a = Sha224.new()?
+        defer a.close()
+        let b = Sha512T224.new()?
+        defer b.close()
+        let c = Sha512T256.new()?
+        defer c.close()
+        let data: [u8; 387] = [0u8; 387]
+        for i in 0..387 {
+            data[i] = ((i * 113) % 256).to_u8()
+        }
+        for n in [0u64, 1, 55, 56, 57, 63, 64, 65, 111, 112, 113, 127, 128, 129, 256, 387] {
+            let msg = data[0..n]
+            let x = std.enc.hex_str(Sha224.digest(msg)?)
+            let y = std.enc.hex_str(Sha512T224.digest(msg)?)
+            let z = std.enc.hex_str(Sha512T256.digest(msg)?)
+            for cut in [0u64, n / 2, n] {
+                a.update(msg[0..cut])?
+                b.update(msg[0..cut])?
+                c.update(msg[0..cut])?
+                a.update("")?
+                b.update("")?
+                c.update("")?
+                a.update(msg[cut..n])?
+                b.update(msg[cut..n])?
+                c.update(msg[cut..n])?
+                assert std.enc.hex_str(a.finalize_reset()?) == x
+                assert std.enc.hex_str(b.finalize_reset()?) == y
+                assert std.enc.hex_str(c.finalize_reset()?) == z
+            }
+        }
+    }
+}
+
+test "SHA-224 clone persists after the original is reset" {
+    provide { OpenSsl } {
+        let h = Sha224.new()?
+        defer h.close()
+        h.update("ab")?
+        let branch = h.try_clone()?
+        defer branch.close()
+        h.reset()?
+        h.update("west")?
+        branch.update("c")?
+        assert std.enc.hex_str(branch.finalize_reset()?) == std.enc.hex_str(Sha224.digest("abc")?)
+        assert std.enc.hex_str(h.finalize_reset()?) == std.enc.hex_str(Sha224.digest("west")?)
+        let empty = h.try_clone()?
+        assert std.enc.hex_str(empty.finalize()?) == std.enc.hex_str(Sha224.digest("")?)
+    }
+}
+
+test "SHA-512/224 clone persists after the original is reset" {
+    provide { OpenSsl } {
+        let h = Sha512T224.new()?
+        defer h.close()
+        h.update("ab")?
+        let branch = h.try_clone()?
+        defer branch.close()
+        h.reset()?
+        h.update("west")?
+        branch.update("c")?
+        assert std.enc.hex_str(branch.finalize_reset()?) == std.enc.hex_str(Sha512T224.digest("abc")?)
+        assert std.enc.hex_str(h.finalize_reset()?) == std.enc.hex_str(Sha512T224.digest("west")?)
+        let empty = h.try_clone()?
+        assert std.enc.hex_str(empty.finalize()?) == std.enc.hex_str(Sha512T224.digest("")?)
+    }
+}
+
+test "SHA-512/256 clone persists after the original is reset" {
+    provide { OpenSsl } {
+        let h = Sha512T256.new()?
+        defer h.close()
+        h.update("ab")?
+        let branch = h.try_clone()?
+        defer branch.close()
+        h.reset()?
+        h.update("west")?
+        branch.update("c")?
+        assert std.enc.hex_str(branch.finalize_reset()?) == std.enc.hex_str(Sha512T256.digest("abc")?)
+        assert std.enc.hex_str(h.finalize_reset()?) == std.enc.hex_str(Sha512T256.digest("west")?)
+        let empty = h.try_clone()?
+        assert std.enc.hex_str(empty.finalize()?) == std.enc.hex_str(Sha512T256.digest("")?)
+    }
+}
+
+test "an unknown selector reports unavailable" {
+    provide { OpenSsl } {
+        let result = try start(0)
+        match result {
+            .Ok(ptr) => {
+                OpenSsl.close(ptr)
+                assert false
+            }
+            .Err(e) => { assert e is .Unavailable }
+        }
+    }
+}

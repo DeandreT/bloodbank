@@ -1,0 +1,21 @@
+Package {
+    name: "crossmatch.provider"
+    toolchain: "0.0.23"
+    src: "."
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "crossmatch_open",
+            "crossmatch_copy",
+            "crossmatch_update",
+            "crossmatch_finish",
+            "crossmatch_reset",
+            "crossmatch_close",
+        ]
+        linux: Link {
+            c_sources: ["digest.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["crypto"]
+        }
+    }
+}

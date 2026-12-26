@@ -1,0 +1,96 @@
+namespace crossmatch.provider
+
+test "provider OIDs distinguish equal output widths without opening a stream" {
+    let a = Sha224.algorithm()
+    let b = Sha512T224.algorithm()
+    let c = Sha512T256.algorithm()
+    assert Algorithm.parse("2.16.840.1.101.3.4.2.4")? == a
+    assert Algorithm.parse("2.16.840.1.101.3.4.2.5")? == b
+    assert Algorithm.parse("2.16.840.1.101.3.4.2.6")? == c
+    assert Algorithm.parse("SHA-224")? == a
+    assert Algorithm.parse("SHA-512/224")? == b
+    assert Algorithm.parse("SHA-512/256")? == c
+    assert a.block_size() == 64 && a.output_size() == 28 && a.output_bits() == 224
+    assert b.block_size() == 128 && b.output_size() == 28 && b.output_bits() == 224
+    assert c.block_size() == 128 && c.output_size() == 32 && c.output_bits() == 256
+    for bad in ["", "SHA-256", "SHA-512/128", "SHA-224 ", "2.16.840.1.101.3.4.2.05", "2.16.840.1.101.3.4.2.1"] {
+        let parsed = try Algorithm.parse(bad)
+        assert parsed.is_err()
+    }
+}
+
+priv fn rejects_size(a: Algorithm, mut out: [u8]) -> bool needs { OpenSsl } fails { Error } {
+    let n = out.len
+    try {
+        a.digest_into("a", mut out)?
+        false
+    } catch {
+        OutputSize { expected, actual } => expected == a.output_size() && actual == n
+        other => fail other
+    }
+}
+
+test "guarded provider output rejects inexact buffers without writes" {
+    provide { OpenSsl } {
+        for a in [Sha224.algorithm(), Sha512T224.algorithm(), Sha512T256.algorithm()] {
+            let n = a.output_size()
+            let buf_out: [u8; 35] = [173u8; 35]
+            for size in [0u64, n - 1, n + 1] {
+                assert rejects_size(a, mut buf_out[1..1 + size])?
+                for byte in buf_out { assert byte == 173 }
+            }
+            a.digest_into("a", mut buf_out[1..1 + n])?
+            assert buf_out[0] == 173 && buf_out[n + 1] == 173
+            let expected = match a {
+                .Sha224 => "abd37534c7d9a2efb9465de931cd7055ffdb8879563ae98078d6d6d5"
+                .Sha512T224 => "d5cdb9ccc769a5121d4175f2bfdd13d6310e0d3d361ea75d82108327"
+                .Sha512T256 => "455e518824bc0601f9fb858ff5c37d417d67c2f8e0df2babe4808858aea830f8"
+            }
+            assert std.enc.hex_str(buf_out[1..1 + n]) == expected
+        }
+    }
+}
+
+test "fixed provider buffers receive split known answers and reset to empty" {
+    provide { OpenSsl } {
+        let x = [255u8; 28]
+        let y = [255u8; 28]
+        let z = [255u8; 32]
+        Sha224.digest_into("", mut x)?
+        Sha512T224.digest_into("", mut y)?
+        Sha512T256.digest_into("", mut z)?
+        let empty_x = "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"
+        let empty_y = "6ed0dd02806fa89e25de060c19d3ac86cabb87d6a0ddd05c333b84f4"
+        let empty_z = "c672b8d1ef56ed28ab87c3622c5114069bdd3ad7b8f9737498d0c01ecef0967a"
+        assert std.enc.hex_str(x) == empty_x
+        assert std.enc.hex_str(y) == empty_y
+        assert std.enc.hex_str(z) == empty_z
+        let a = Sha224.new()?
+        defer a.close()
+        let b = Sha512T224.new()?
+        defer b.close()
+        let c = Sha512T256.new()?
+        defer c.close()
+        a.update("a")?
+        b.update("a")?
+        c.update("a")?
+        a.update("bc")?
+        b.update("bc")?
+        c.update("bc")?
+        a.finalize_into_reset(mut x)?
+        b.finalize_into_reset(mut y)?
+        c.finalize_into_reset(mut z)?
+        assert std.enc.hex_str(x) == "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+        assert std.enc.hex_str(y) == "4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa"
+        assert std.enc.hex_str(z) == "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23"
+        let left = a.try_clone()?
+        left.finalize_into(mut x)?
+        let middle = b.try_clone()?
+        middle.finalize_into(mut y)?
+        let right = c.try_clone()?
+        right.finalize_into(mut z)?
+        assert std.enc.hex_str(x) == empty_x
+        assert std.enc.hex_str(y) == empty_y
+        assert std.enc.hex_str(z) == empty_z
+    }
+}
