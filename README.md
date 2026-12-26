@@ -63,6 +63,22 @@ test "inspect processing instructions and surrounding text" {
 
 ## Namespaces and duplicate fields
 
+Use `named_local(local)` and `elements_local(id, local)` to match elements
+across namespaces. Supply the case-sensitive local part without a prefix.
+The search includes the starting element and returns matching IDs in
+document order. An unknown ID gives an empty result. Use `named(uri, local)`
+and `elements(id, uri, local)` when the namespace matters. Attribute queries
+always match both the URI and local name.
+
+```blood
+test "collect labels across namespaces" {
+    let d = bloodwood.parse("<r xmlns='urn:shop' xmlns:m='urn:meta'><label/><m:label/><label xmlns=''/></r>")?
+    assert d.root_element().named_local("r")
+    assert d.elements_local(0, "label") == [2, 3, 4]
+    assert d.elements(0, "", "label") == [4]
+}
+```
+
 ```blood
 test "the same local name can have two meanings" {
     let d = bloodwood.parse("<r xmlns:a='urn:left' xmlns:b='urn:right' a:id='1' b:id='2'><a:x xmlns:a='urn:inner'/><a:x/></r>")?

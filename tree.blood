@@ -123,6 +123,11 @@ pub fn Node.named(n: Node, uri: str, local: str) -> bool {
     n.kind is .Element && n.name.uri == uri && n.name.local == local
 }
 
+/// Match an element's local name in any namespace, including no namespace.
+pub fn Node.named_local(n: Node, local: str) -> bool {
+    n.kind is .Element && n.name.local == local
+}
+
 /// A separator with no remaining data denotes an explicitly empty payload.
 pub fn Node.pi_data(n: Node) -> Option<view str> from { n } {
     if n.has_pi_data { .Some(n.value) } else { .None }
@@ -191,6 +196,11 @@ pub fn Document.ancestors(d: Document, id: u64) -> Vec<u64> {
 
 pub fn Document.elements(d: Document, id: u64, uri: str, local: str) -> Vec<u64> {
     [n.id for n in d.descendants(id) if n.named(uri, local)]
+}
+
+/// Match by local name in preorder, including the starting element.
+pub fn Document.elements_local(d: Document, id: u64, local: str) -> Vec<u64> {
+    [n.id for n in d.descendants(id) if n.named_local(local)]
 }
 
 pub fn Document.text_content(d: Document, id: u64) -> str {

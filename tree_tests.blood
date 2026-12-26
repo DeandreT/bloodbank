@@ -150,3 +150,38 @@ test "the same element index resolves a different tail per document" {
     assert a.element_tail(id) is .Some(v) && v == "left"
     assert b.element_tail(id) is .Some(v) && v == "right"
 }
+
+test "local search includes inherited, prefixed and unqualified elements in order" {
+    let d = parse("<r xmlns='u' xmlns:b='v'><x/><b:x/><x xmlns=''/></r>")?
+    assert d.elements_local(0, "x") == [2, 3, 4]
+    assert d.elements(0, "u", "x") == [2]
+    assert d.elements(0, "v", "x") == [3]
+    assert d.elements(0, "", "x") == [4]
+    let nodes = d.descendants(0)
+    assert nodes[3].named_local("x")
+    assert !nodes[3].named_local("b:x")
+    assert !nodes[3].named("", "x")
+    assert d.elements_local(1, "X").is_empty()
+    assert d.elements_local(std.u64.MAX, "x").is_empty()
+}
+
+test "local selection stays inside the subtree across aliases and prefix rebinding" {
+    let d = parse("<r xmlns='u' xmlns:a='v' xmlns:b='v'><a:x x='one' b:x='two'><b:x/><x xmlns=''><a:x xmlns:a='w'/></x></a:x><b:x/></r>")?
+    assert d.elements_local(2, "x") == [2, 3, 4, 5]
+    assert d.elements_local(4, "x") == [4, 5]
+    assert d.elements(1, "v", "x") == [2, 3, 6]
+    assert d.elements(2, "w", "x") == [5]
+    let nodes = d.descendants(0)
+    assert nodes[2].attribute("", "x") is .Some(v) && v == "one"
+    assert nodes[2].attribute("v", "x") is .Some(v) && v == "two"
+    assert nodes[2].attribute("u", "x").is_none()
+}
+
+test "local queries exclude instruction targets, text and comments and require valid prefixes" {
+    let d = parse("<r><?x?>x<!--x--><x/></r>")?
+    assert d.elements_local(0, "x") == [5]
+    assert d.elements_local(0, "").is_empty()
+    assert !d.root().named_local("")
+    let bad = try parse("<r><missing:x/></r>")
+    assert bad is .Err(e) && e.fault is .BadNamespace
+}
