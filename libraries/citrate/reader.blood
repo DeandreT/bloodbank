@@ -1,0 +1,160 @@
+namespace citrate;
+
+/// A short read is ordinary progress. Return zero only at EOF. On failure
+/// report a message without delivering bytes in that call.
+pub trait Source {
+    fn read(mut source: Self, mut dst: [u8]) -> u64 fails { ReadError }
+}
+
+@derive(std.Show)
+pub struct ReadError {
+    pub message: str,
+    pub consumed: u64 = 0,
+}
+
+pub struct Reader {
+    priv framer: std.json.Framer,
+    priv buf: [u8; 4096],
+    priv cursor: u64 = 0,
+    priv end: u64 = 0,
+    priv eof: bool = false,
+    priv pos: Position = Position {},
+    priv start: Position = Position {},
+    priv frames: u64 = 0,
+    priv stopped: bool = false,
+}
+
+pub fn Reader.new(limit: u64, depth: u64) -> Reader {
+    let options = std.json.FramerOptions { max_depth: depth, max_value_bytes: .Some(limit) }
+    Reader { framer: std.json.Framer.with_options(options), buf: [0u8; 4096] }
+}
+
+/// Logical byte offset. Bytes read ahead for a later value do not count.
+pub fn Reader.offset(r: Reader) -> u64 { r.pos.offset }
+
+/// Consume one strict frame. After an error the reader is exhausted.
+pub fn Reader.next_raw<S: Source>(mut r: Reader, mut source: S) -> Option<RawValue> fails { ReadError, Error } {
+    if r.stopped { return .None }
+    r.stopped = true
+    loop {
+        if r.cursor == r.end && !r.eof {
+            let n = source.read(mut r.buf) catch { err => {
+                fail ReadError { message: err.message.clone(), consumed: r.pos.offset }
+            } }
+            if n > 4096 {
+                fail ReadError { message: "invalid read count", consumed: r.pos.offset }
+            }
+            r.cursor = 0
+            r.end = n
+            r.eof = n == 0
+        }
+        let chunk: [u8] = r.buf[r.cursor..r.end]
+        if r.framer.is_idle() {
+            let first = std.json.skip_ws(chunk, 0)
+            r.start = advance(r.pos, chunk[0..first])
+        }
+        match r.framer.feed_eof(chunk, r.eof) {
+            .NeedMore | .Eof => {
+                r.pos = advance(r.pos, chunk)
+                r.cursor = r.end
+                if r.eof { return .None }
+            },
+            .Invalid { at, reason } => {
+                r.pos = advance(r.pos, chunk[0..at - r.pos.offset])
+                let kind: Kind = match reason {
+                    .Syntax => .Syntax,
+                    .Truncated => .Eof,
+                    .MaxDepth | .ValueTooLarge => .Limit,
+                }
+                fail Error { kind, offset: at, line: r.pos.line, column: r.pos.column, message: "$reason" }
+            },
+            .Value { span, consumed } => {
+                r.pos = advance(r.pos, chunk[0..consumed])
+                r.cursor += consumed
+                let frame = r.framer.value(chunk, span)
+                let value = RawValue.new(frame) catch { e => fail at_start(r.start, e) }
+                r.frames += 1
+                r.stopped = false
+                return .Some(move value)
+            },
+        }
+    }
+}
+
+/// Typed decoding sees the original members, including repeated names.
+pub fn read_next<T: std.Json, S: Source>(mut r: Reader, mut source: S) -> Option<T> fails { ReadError, Error } {
+    let frame = r.next_raw(mut source)?
+    let .Some(value) = frame else { return .None }
+    let item = decode<T>(value.text) catch { e => {
+        r.stopped = true
+        fail at_start(r.start, e)
+    } }
+    .Some(move item)
+}
+
+/// A unit tag is a JSON string. A payload tag has exactly one member,
+/// even when that member contains an explicit null.
+pub enum Tagged {
+    Unit(str),
+    Payload(Variant),
+}
+
+@derive(std.Show)
+pub struct TaggedError {
+    pub index: u64,
+    pub path: str,
+    pub detail: Error,
+}
+
+priv fn classify_tag(frame: RawValue) -> Tagged fails { Error } {
+    if frame.text.starts_with("\"") {
+        return .Unit(decode<str>(frame.text)?)
+    }
+    .Payload(variant(frame.text)?)
+}
+
+// The frame has already been checked as a single-member object. Lex its
+// original key so that escapes and indentation count toward the location.
+priv fn payload_start(start: Position, bytes: [u8]) -> Position {
+    let at: u64 = 0
+    for _ in 0..3 { let _ = std.json.lex(bytes, mut at) }
+    let first = std.json.skip_ws(bytes, at)
+    advance(start, bytes[0..first])
+}
+
+/// Pull one external tag and call convert once. Return .None on EOF or
+/// after failure. Callback errors are relative to the payload or unit string.
+pub fn read_tagged<T, S: Source>(
+    mut r: Reader, mut source: S, convert: Tagged -> Result<T, Error>,
+) -> Option<T> fails { ReadError, TaggedError } {
+    let index = r.frames
+    let next = r.next_raw(mut source) catch {
+        Error { kind, offset, line, column, message, field } => {
+            let detail = Error { kind, offset, line, column, message, field }
+            fail TaggedError { index, path: "", detail: move detail }
+        },
+        _ => ?,
+    }
+    let .Some(frame) = next else { return .None }
+    r.stopped = true
+    let tag = classify_tag(frame) catch { e => {
+        fail TaggedError { index, path: "", detail: at_start(r.start, e) }
+    } }
+    let result = convert(tag)
+    match move result {
+        .Ok(item) => {
+            r.stopped = false
+            .Some(move item)
+        },
+        .Err(e) => {
+            let path = ""
+            let start = r.start
+            if tag is .Payload(v) {
+                path.push("/")
+                path.push(v.name.replace("~", "~0").replace("/", "~1"))
+                start = payload_start(r.start, frame.text)
+            }
+            fail TaggedError { index, path: move path, detail: at_start(start, e) }
+        },
+    }
+}

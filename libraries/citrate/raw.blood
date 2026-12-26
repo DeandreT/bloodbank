@@ -1,0 +1,79 @@
+namespace citrate;
+
+/// Exactly one strictly validated JSON value, including its interior whitespace.
+pub struct RawValue {
+    priv text: str,
+}
+
+pub fn RawValue.new(bytes: [u8]) -> RawValue fails { Error } {
+    let doc = document(bytes, bytes.len)?
+    let text = std.text.from_utf8_slice(doc.raw()) catch {
+        std.Malformed { .. } => fail Error {
+            kind: .Syntax, offset: 0, line: 1, column: 1, message: "invalid UTF-8",
+        },
+    }
+    RawValue { text: move text }
+}
+
+pub fn RawValue.get(value: RawValue) -> view str from { value } { value.text }
+
+priv fn read_raw(bytes: [u8], mut at: u64, depth: u64) -> RawValue fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    let end = start
+    let text = std.json.raw_value_at(bytes, mut end, depth)?
+    let options = std.json.ParseOptions { surrogates: .Reject }
+    let _ = std.json.Doc.parse_with(text, options) catch { bad => {
+        fail std.json.Bad {
+            at: start + bad.at, expected: bad.expected.clone(), found: bad.found,
+        }
+    } }
+    at = end
+    RawValue { text: move text }
+}
+
+impl std.Json for RawValue {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, x.text)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> RawValue fails { std.json.Bad } {
+        read_raw(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> RawValue fails { std.json.Bad } {
+        read_raw(bytes, mut at, depth)?
+    }
+
+    fn absent() -> RawValue fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "JSON value", found: .Missing }
+    }
+}
+
+/// Use a checked field when enclosing a raw payload in a formatted object.
+/// Only the envelope is formatted; the payload stays byte-for-byte intact.
+pub fn raw_field(key: str, value: RawValue, layout: Layout) -> str {
+    let out = "{"
+    if layout == .Pretty { out.push("\n  ") }
+    out.push(encode(key))
+    out.push(if layout == .Pretty { ": " } else { ":" })
+    out.push(value.text)
+    if layout == .Pretty { out.push("\n") }
+    out.push("}")
+    out
+}
+
+/// Validate before the first sink call. Invalid input never emits a prefix.
+pub fn write_raw<S: Sink>(mut sink: S, bytes: [u8]) -> u64 fails { Error, WriteError } {
+    let value = RawValue.new(bytes)?
+    let written: u64 = 0
+    emit(mut sink, value.text, mut written)?
+    written
+}
+
+pub fn write_raw_field<S: Sink>(mut sink: S, key: str, bytes: [u8], layout: Layout) -> u64 fails { Error, WriteError } {
+    let value = RawValue.new(bytes)?
+    let text = raw_field(key, value, layout)
+    let written: u64 = 0
+    emit(mut sink, text, mut written)?
+    written
+}

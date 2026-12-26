@@ -1,0 +1,53 @@
+namespace citrate;
+
+pub struct Format {
+    pub indent: str = "  ",
+    pub max_output: u64 = std.u64.MAX,
+}
+
+priv fn piece<S: Sink>(mut sink: S, bytes: [u8], limit: u64, mut written: u64) fails { WriteError } {
+    let room = limit - written
+    if bytes.len > room {
+        emit(mut sink, bytes[0..room], mut written)?
+        fail WriteError { written, message: "formatted byte limit" }
+    }
+    emit(mut sink, bytes, mut written)?
+}
+
+/// Validate the complete input before writing. Reflow only structural
+/// whitespace, retaining source order, repeated keys and scalar spellings.
+pub fn format_to<S: Sink>(mut sink: S, bytes: [u8], options: Format) -> u64 fails { Error, WriteError } {
+    for i in 0..options.indent.len() {
+        let c = options.indent.byte(i)
+        if c != ' ' && c != '\t' { fail WriteError { message: "indent must use spaces or tabs" } }
+    }
+    let doc = document(bytes, bytes.len)?
+    let src = doc.raw()
+    let limit = options.max_output
+    let written: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    let previous: std.json.Token = .End
+    while i < src.len {
+        let start = std.json.skip_ws(src, i)
+        let token = std.json.lex(src, mut i)
+        if i <= start || token == .Other || token == .End {
+            fail WriteError { written, message: "invalid token boundary" }
+        }
+        let closing = token == .Close || token == .CloseList
+        let opened = previous == .Open || previous == .OpenList
+        if closing { depth -= 1 }
+        if previous == .Comma || (closing && !opened) || (opened && !closing) {
+            piece(mut sink, "\n", limit, mut written)?
+            if !options.indent.is_empty() {
+                for _ in 0..depth { piece(mut sink, options.indent, limit, mut written)? }
+            }
+        } else if previous == .Colon {
+            piece(mut sink, " ", limit, mut written)?
+        }
+        piece(mut sink, src[start..i], limit, mut written)?
+        if token == .Open || token == .OpenList { depth += 1 }
+        previous = token
+    }
+    written
+}

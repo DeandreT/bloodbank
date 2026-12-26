@@ -1,0 +1,114 @@
+namespace citrate;
+
+test "concatenated containers strings and delimited scalars" {
+    let values = parse_many("{}12\"east\"[]\nfalse null -2.5", 6)?
+    assert values.len() == 7
+    assert values[0].is_object()
+    assert values[1].as_u64() == .Some(12)
+    assert values[2].as_str() == .Some("east")
+    assert values[3].is_array()
+    assert values[4].as_bool() == .Some(false)
+    assert values[5].is_null()
+    assert values[6].as_f64() == .Some(-2.5)
+    assert parse_many(" \n", 0)?.is_empty()
+    let bad = try parse_many("false1", 12)
+    assert bad.is_err()
+}
+
+test "all byte splits including partial UTF8 and escapes" {
+    let src: [u8] = "[\"☔\",\"\\uD83D\\uDE80\",-7.2e-3]"
+    for split in 0..src.len {
+        let stream = Stream.new(src.len)
+        let first = stream.feed(src[0..split], false)?
+        assert first.consumed == split && first.value.is_none()
+        let last = stream.feed(src[split..src.len], true)?
+        assert last.value == .Some(parse_bytes(src)?)
+        assert stream.offset() == src.len
+    }
+}
+
+test "a scalar delimiter can belong entirely to the next frame" {
+    let stream = Stream.new(3)
+    assert stream.feed("123", false)?.value.is_none()
+    let step = stream.feed("[]", false)?
+    assert step.consumed == 0
+    assert step.value == .Some(parse("123")?)
+    assert stream.feed("[]", true)?.value == .Some(parse("[]")?)
+    assert stream.offset() == 5
+}
+
+test "limit applies across chunks and errors persist" {
+    let stream = Stream.new(4)
+    assert stream.feed("\n  \"ab", false)?.value.is_none()
+    let result = try stream.feed("c\"", true)
+    match result {
+        .Ok(_) => { assert false },
+        .Err(e) => {
+            assert e.kind == .Limit
+            assert e.offset == 7 && e.line == 2 && e.column == 7
+        },
+    }
+    let again = try stream.feed("0", true)
+    assert again.is_err()
+}
+
+test "EOF and strict surrogate errors refer to stream positions" {
+    let incomplete = try parse_many("[]\n[1,", 16)
+    match incomplete {
+        .Ok(_) => { assert false },
+        .Err(err) => {
+            assert err.kind == .Eof && err.line == 2
+            assert err.offset == 6
+        },
+    }
+    let stream = Stream.new(32)
+    assert stream.feed("{}", false)?.consumed == 2
+    assert stream.feed("\n \"\\uD", false)?.value.is_none()
+    let bad = try stream.feed("800\"", true)
+    match bad {
+        .Ok(_) => { assert false },
+        .Err(e) => {
+            assert e.kind == .Syntax && e.line == 2
+            assert e.offset >= 4 && e.column >= 2
+        },
+    }
+}
+
+priv struct Window {
+    priv out: std.bytes.Bytes,
+    priv width: u64,
+    priv budget: u64,
+}
+
+impl Sink for Window {
+    fn write(mut w: Window, bytes: [u8]) -> u64 fails { WriteError } {
+        let wanted = std.num.min(w.width, bytes.len)
+        let n = std.num.min(wanted, w.budget)
+        w.out.push_bytes(bytes[0..n])
+        w.budget -= n
+        if n < wanted { fail WriteError { written: n, message: "full" } }
+        n
+    }
+}
+
+test "a sink can split a unicode scalar and accept pretty output" {
+    let window = Window { out: std.bytes.Bytes.new(), width: 1, budget: 128 }
+    let value = parse("[\"🌊\"]")?
+    assert write(mut window, value, .Pretty)? == pretty(value).len()
+    assert window.out.to_str()? == pretty(value)
+}
+
+test "mid-write failure exposes cumulative accepted prefix" {
+    let window = Window { out: std.bytes.Bytes.new(), width: 3, budget: 5 }
+    let result = try write(mut window, "abcdefgh", .Compact)
+    match result {
+        .Ok(_) => { assert false },
+        .Err(e) => {
+            assert e.written == 5 && e.message == "full"
+            assert window.out.to_str()? == "\"abcd"
+        },
+    }
+    let stalled = Window { out: std.bytes.Bytes.new(), width: 0, budget: 100 }
+    let zero = try write(mut stalled, false, .Compact)
+    assert zero.is_err()
+}

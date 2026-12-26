@@ -1,0 +1,79 @@
+namespace citrate;
+
+/// Externally tagged payloads. Dispatch on name before choosing the payload
+/// type. No dynamic map conversion occurs during decoding.
+pub struct Variant {
+    pub name: str,
+    pub payload: RawValue,
+}
+
+priv fn shape_error(message: str) -> Error {
+    Error { kind: .Data, offset: 0, line: 1, column: 1, message: message.clone() }
+}
+
+pub fn variant(bytes: [u8]) -> Variant fails { Error } {
+    let doc = document(bytes, std.json.MAX_DEPTH)?
+    let root = doc.root()
+    if !root.is_object() || root.len() != 1 {
+        fail shape_error("expected exactly one variant key")
+    }
+    let fields = root.fields()
+    let .Some(field) = fields.next(root) else { fail shape_error("missing variant") }
+    Variant { name: field.key_str(), payload: RawValue.new(field.value.raw_bytes())? }
+}
+
+pub fn newtype<T: std.Json>(name: str, value: T) -> Variant fails { Error } {
+    Variant { name: name.clone(), payload: RawValue.new(encode(value))? }
+}
+
+/// Each item is one checked JSON value. An empty tuple has an empty array.
+pub fn tuple_variant(name: str, items: [RawValue]) -> Variant fails { Error } {
+    let text = "["
+    for i in 0..items.len {
+        if i > 0 { text.push(",") }
+        text.push(items[i].text)
+    }
+    text.push("]")
+    Variant { name: name.clone(), payload: RawValue.new(text)? }
+}
+
+pub fn pair_variant<A: std.Json, B: std.Json>(name: str, first: A, second: B) -> Variant fails { Error } {
+    let items: Vec<RawValue> = [RawValue.new(encode(first))?, RawValue.new(encode(second))?]
+    tuple_variant(name, items)?
+}
+
+pub fn Variant.render(v: Variant, layout: Layout) -> str {
+    raw_field(v.name, v.payload, layout)
+}
+
+pub fn as_newtype<T: std.Json>(v: Variant, expected: str) -> T fails { Error } {
+    if v.name != expected { fail shape_error("unexpected variant name") }
+    decode<T>(v.payload.text)?
+}
+
+pub fn as_tuple(v: Variant, expected: str, arity: u64) -> Vec<RawValue> fails { Error } {
+    if v.name != expected { fail shape_error("unexpected variant name") }
+    let doc = document(v.payload.text, std.json.MAX_DEPTH)?
+    let root = doc.root()
+    if !root.is_array() || root.len() != arity {
+        fail shape_error("expected an array of $arity elements")
+    }
+    let items: Vec<RawValue> = []
+    let it = root.elems()
+    while it.next(root) is .Some(item) {
+        items.push(RawValue.new(item.raw_bytes())?)
+    }
+    items
+}
+
+pub fn as_pair<A: std.Json, B: std.Json>(v: Variant, expected: str) -> (A, B) fails { Error } {
+    let items = as_tuple(v, expected, 2)?
+    // Anchor both errors to the original array, including any whitespace.
+    let src: [u8] = v.payload.text
+    let start = std.json.skip_ws(src, 1)
+    let comma = std.json.skip_ws(src, start + items[0].text.len())
+    let next = std.json.skip_ws(src, comma + 1)
+    let first = decode<A>(items[0].text) catch { e => fail at_start(advance(Position {}, src[0..start]), e) }
+    let second = decode<B>(items[1].text) catch { e => fail at_start(advance(Position {}, src[0..next]), e) }
+    (move first, move second)
+}
