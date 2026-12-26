@@ -47,6 +47,23 @@ impl graft.Payload for Label {
 
 Job state can hold a function pointer and never needs cloning. `then` takes a `Continuation<T, R, U>` whose `start` method consumes the input and builds an independent `Future<R, U>`. A pending child remains in place until it produces a value or fails.
 
+## Retain partial input
+
+```blood
+namespace orchard
+
+pub fn first_batch() -> graft.Poll<Vec<(str, u64)>> fails { graft.Error } {
+    let names = graft.items<str>(["pear", "apple", "plum"]).peekable()
+    let first = names.peek()?
+    if first is .End { return .End }
+    let pairs = names.into_stream().zip(graft.items<u64>([8, 6, 9]))
+    let batches = pairs.chunks(2)?
+    batches.poll()?
+}
+```
+
+The first batch contains `("pear", 8)` and `("apple", 6)`. Keep the cursor between polls to read the tail. `peek` returns an owned copy and `poll` consumes the cached item. `zip` polls only missing sides, retaining at most one item per side across `.Pending` and recoverable errors. It ends when either side ends and discards any unmatched item. `chunks(n)` rejects zero, retains a partial group across pending and errors, and emits a short final group once. Each call pulls at most `n` items. These adapters require `Payload` for retained items.
+
 ## Drive several futures
 
 ```blood
@@ -77,6 +94,48 @@ pub fn harvest() -> Vec<str> fails { graft.Error } {
 The first poll starts the work. `buffered_jobs` owns a finite vector and polls only the active range. For a stream that produces jobs on demand, use `buffered`; it pulls only while slots remain. `.Completion` yields the first observed result. `.Input` preserves submission order, including errors. Completed results waiting behind an earlier job count toward the limit. Zero capacity fails with `.InvalidLimit`. Use `Window.new` and `offer` for dynamic admission; `offer` returns a refused job intact. An empty window reports `.End` and accepts new work later.
 
 `ready` wraps a value. `first` takes one result from a stream and fails with `.MissingValue` on empty input. A future retires after either success or failure. `select` checks the left future first and leaves the other available. `boxed` places the concrete future in owned heap storage. Its state type remains visible; callbacks must not keep pointers into mutable state across polls.
+
+## Wake individual jobs
+
+Use `WakeQueue` for sparse completions. One driver owns the jobs and polls at most one ready job per `poll()` call. Admission installs a registration and queues the initial check. Give the producer a `Registration.share()` before checking its readiness, then recheck its state. Publish data before calling `wake()`. A wake that precedes the first check coalesces with admission. A wake during the check schedules another turn if the job remains pending.
+
+```blood
+namespace orchard
+
+priv struct Delivery { priv text: str, priv started: bool = false }
+
+impl graft.Runnable<str> for Delivery {
+    fn resume(mut job: Self, wake: graft.Registration) -> graft.Turn<str> fails { graft.Error } {
+        if !job.started {
+            job.started = true
+            return .Idle
+        }
+        .Item(job.text.clone())
+    }
+}
+
+pub fn deliver() -> graft.Turn<str> fails { graft.Error } {
+    let q: graft.WakeQueue<Delivery, str> = graft.WakeQueue.new(2)?
+    defer graft.WakeQueue.close(move q)
+    let offered = q.offer(Delivery { text: "picked today" })
+    match move offered {
+        .Err(_) => fail .Closed,
+        .Ok(r) => {
+            defer graft.Registration.close(move r)
+            let initial = q.poll()?
+            if !(initial is .Idle) { return initial }
+            let _ = r.wake()
+            q.wait(1_000_000)?
+        },
+    }
+}
+```
+
+Here the caller supplies the notification. A producer can also borrow the registration passed to `resume` and share it for later use. Close each owning registration and the queue exactly once. Closing a registration only releases that handle. `abort()` schedules `.Aborted` once, even if a result arrives during cancellation. Cancellation takes effect when the driver regains control. Completed, cancelled and closed registrations cannot schedule a reused slot.
+
+`offer` returns the job intact on refusal. Capacity must be positive. The ready FIFO holds one entry per notified job and jobs retire on success, error or cancellation. `.End` means the queue is empty and can accept more work. A job returning `.End` without a value fails with `.MissingValue`. `.Yield` means schedule another turn; `.Idle` means wait for notification. `wait(timeout_ns)` checks, parks on a buffered notification when idle, then rechecks. A timeout can return `.Idle`. Do not loop on `.Idle`.
+
+Ordinary futures treat `.Pending` as idle and require an external wake. For a queued filter search, `input.first_matching(predicate)` requests another turn after 64 misses. Custom jobs can return `.Yield` for cooperative progress. `EitherSource.left<A, B>` and `EitherSource.right<A, B>` let two source types with the same output share a queue via `lazy`. Jobs may own heap data and must be safe to move. The queue provides neither stable addresses for self-references nor a worker pool. Use `Window` for input ordering.
 
 ## Run scoped work
 
@@ -122,7 +181,7 @@ See the sibling `*_tests.blood` files for controlled delays, interrupted flushes
 Run the stream, future, I/O and sink fixtures natively. Run the scoped task fixtures on VM fibers for deterministic scheduling.
 
 ```sh
-blood test future_tests.blood io_tests.blood sink_tests.blood stream_tests.blood --engine native
+blood test adapters_tests.blood future_tests.blood io_tests.blood sink_tests.blood stream_tests.blood wake_tests.blood --engine native
 blood test --engine vm tasks_tests.blood
 ```
 

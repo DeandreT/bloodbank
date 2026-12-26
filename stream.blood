@@ -136,11 +136,13 @@ pub fn Stream.try_map<S: Source<T>, T, F: TryTransform<T, U>, U>(move s: Stream<
 pub struct Filtered<S, T> {
     priv input: Stream<S, T>,
     priv keep: fn(T) -> bool,
+    priv exhausted_budget: bool = false,
 }
 
 impl<S: Source<T>, T> Source<T> for Filtered<S, T> {
     fn pull(mut s: Self) -> Poll<T> fails { Error } {
         let keep = s.keep
+        s.exhausted_budget = false
         // Yield control even when an infinite input rejects every item.
         for i in 0..64 {
             match s.input.poll()? {
@@ -149,6 +151,7 @@ impl<S: Source<T>, T> Source<T> for Filtered<S, T> {
                 .Item(x) => if keep(x) { return .Item(x) },
             }
         }
+        s.exhausted_budget = true
         .Pending
     }
 }
@@ -156,6 +159,23 @@ impl<S: Source<T>, T> Source<T> for Filtered<S, T> {
 pub fn Stream.filter<S: Source<T>, T>(move s: Stream<S, T>, keep: fn(T) -> bool)
     -> Stream<Filtered<S, T>, T> {
     stream(Filtered { input: s, keep })
+}
+
+/// A queued search yields after 64 misses but sleeps on real input stalls.
+pub fn Stream.first_matching<S: Source<T>, T>(move s: Stream<S, T>, keep: fn(T) -> bool)
+    -> Filtered<S, T> {
+    Filtered { input: s, keep }
+}
+
+impl<S: Source<T>, T> Runnable<T> for Filtered<S, T> {
+    fn resume(mut job: Self, wake: Registration) -> Turn<T> fails { Error } {
+        let step: Poll<T> = Source.pull(mut job)?
+        match move step {
+            .Pending => if job.exhausted_budget { .Yield } else { .Idle },
+            .End => .End,
+            .Item(x) => .Item(move x),
+        }
+    }
 }
 
 pub struct Pair<A, B, T> {

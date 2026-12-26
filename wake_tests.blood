@@ -1,0 +1,191 @@
+namespace graft
+
+priv fn admit<J: Runnable<T>, T>(mut q: WakeQueue<J, T>, move job: J) -> Registration fails { Error } {
+    let result = q.offer(move job)
+    match move result {
+        .Ok(r) => r,
+        .Err(_) => fail .Closed,
+    }
+}
+
+test "only the last of many sleeping jobs runs after its wake" {
+    let zero = try WakeQueue.new<Future<Delay, u64>, u64>(0)
+    match move zero {
+        .Err(e) => { assert e == .InvalidLimit },
+        .Ok(unexpected) => {
+            WakeQueue.close(move unexpected)
+            assert false
+        },
+    }
+    let q: WakeQueue<Future<Delay, u64>, u64> = WakeQueue.new(128)?
+    defer WakeQueue.close(move q)
+    for i in 1..128 {
+        let r = admit(mut q, delayed(i, 1))?
+        Registration.close(move r)
+    }
+    let last = admit(mut q, delayed(128, 1))?
+    defer Registration.close(move last)
+    assert !last.wake()
+    for i in 0..127 { assert q.poll()? is .Yield }
+    assert q.poll()? is .Idle
+    assert q.wait(0)? is .Idle
+    assert q.polls() == 128
+    assert last.wake()
+    assert !last.wake()
+    assert q.poll()? == .Item(128)
+    assert q.polls() == 129
+    assert !last.wake()
+    assert q.poll()? is .Idle
+    assert q.len() == 127
+}
+
+priv struct Letter {
+    priv text: str,
+    priv cancel: bool = false,
+    priv started: bool = false,
+}
+
+impl Runnable<str> for Letter {
+    fn resume(mut job: Self, wake: Registration) -> Turn<str> fails { Error } {
+        if job.cancel {
+            let _ = wake.abort()
+            return .Item(job.text.clone())
+        }
+        if !job.started {
+            job.started = true
+            let _ = wake.wake()
+            let _ = wake.wake()
+            return .Idle
+        }
+        .Item(job.text.clone())
+    }
+}
+
+priv fn refused_letter(mut q: WakeQueue<Letter, str>) -> Letter fails { Error } {
+    let refused = q.offer(Letter { text: "a second letter kept by the producer" })
+    match move refused {
+        .Err(job) => job,
+        .Ok(r) => {
+            Registration.close(move r)
+            fail .InvalidLimit
+        },
+    }
+}
+
+test "wake during polling is retained and refused owned jobs can be resubmitted" {
+    let q: WakeQueue<Letter, str> = WakeQueue.new(1)?
+    defer WakeQueue.close(move q)
+    let old = admit(mut q, Letter { text: "the first long letter to deliver" })?
+    defer Registration.close(move old)
+    let saved = refused_letter(mut q)?
+    assert q.poll()? is .Yield
+    assert !old.wake()
+    assert q.poll()? == .Item("the first long letter to deliver")
+    assert q.len() == 0
+    let current = admit(mut q, move saved)?
+    defer Registration.close(move current)
+    assert !old.abort()
+    assert !old.wake()
+    assert q.poll()? is .Yield
+    assert q.poll()? == .Item("a second letter kept by the producer")
+    assert q.poll()? is .End
+    assert q.polls() == 4
+}
+
+test "cancellation wins during a poll and queued cancellation skips user code" {
+    let q: WakeQueue<Letter, str> = WakeQueue.new(1)?
+    defer WakeQueue.close(move q)
+    let r = admit(mut q, Letter { text: "discard", cancel: true })?
+    defer Registration.close(move r)
+    let outcome = try q.poll()
+    assert outcome == .Err(.Aborted)
+    assert !r.abort()
+    assert q.len() == 0
+    let next = admit(mut q, Letter { text: "never entered" })?
+    defer Registration.close(move next)
+    assert next.abort()
+    assert !next.wake()
+    let stopped = try q.poll()
+    assert stopped == .Err(.Aborted)
+    assert q.polls() == 1
+    assert q.poll()? is .End
+}
+
+priv fn orphan_registration() -> Registration fails { Error } {
+    let q: WakeQueue<Future<Delay, u64>, u64> = WakeQueue.new(1)?
+    defer WakeQueue.close(move q)
+    admit(mut q, delayed(2, 1))?
+}
+
+test "a closed driver invalidates shares and failures reclaim a parked slot" {
+    let q: WakeQueue<Future<Delay, u64>, u64> = WakeQueue.new(1)?
+    defer WakeQueue.close(move q)
+    let old = admit(mut q, delayed(0, 0))?
+    defer Registration.close(move old)
+    let failure = try q.poll()
+    assert failure == .Err(.Rejected(0))
+    let r = admit(mut q, delayed(9, 1))?
+    defer Registration.close(move r)
+    let other = r.share()
+    defer Registration.close(move other)
+    assert q.poll()? is .Idle
+    assert !old.wake()
+    assert other.abort()
+    let cancelled = try q.poll()
+    assert cancelled == .Err(.Aborted)
+    assert q.len() == 0
+    let live = orphan_registration()?
+    defer Registration.close(move live)
+    assert !live.wake()
+    assert !live.abort()
+}
+
+test "a search yields on budget exhaustion and parks only on pending input" {
+    let q: WakeQueue<Filtered<Items<u64>, u64>, u64> = WakeQueue.new(1)?
+    defer WakeQueue.close(move q)
+    let values = Vec.filled<u64>(64, 1)
+    values.push(8)
+    let r = admit(mut q, items(move values).first_matching(even))?
+    defer Registration.close(move r)
+    assert q.poll()? is .Yield
+    assert q.poll()? == .Item(8)
+    assert q.polls() == 2
+    let waiting: WakeQueue<Filtered<Intermittent, u64>, u64> = WakeQueue.new(1)?
+    defer WakeQueue.close(move waiting)
+    let input = unfold<Intermittent, u64>(Intermittent {})
+    let token = admit(mut waiting, input.first_matching(even))?
+    defer Registration.close(move token)
+    assert waiting.poll()? is .Idle
+    assert waiting.poll()? is .Idle
+    assert waiting.polls() == 1
+    assert token.wake()
+    assert waiting.poll()? == .Item(2)
+}
+
+priv fn sleeping_pair() -> (WakeQueue<Future<EitherSource<Delay, Intermittent>, u64>, u64>, Registration, Registration)
+    fails { Error } {
+    let q: WakeQueue<Future<EitherSource<Delay, Intermittent>, u64>, u64> = WakeQueue.new(2)?
+    errdefer WakeQueue.close(move q)
+    let left = EitherSource.left<Delay, Intermittent>(Delay { wait: 1, value: 7 })
+    let right = EitherSource.right<Delay, Intermittent>(Intermittent {})
+    let a = admit(mut q, lazy<EitherSource<Delay, Intermittent>, u64>(move left))?
+    errdefer Registration.close(move a)
+    let b = admit(mut q, lazy<EitherSource<Delay, Intermittent>, u64>(move right))?
+    errdefer Registration.close(move b)
+    if !(q.poll()? is .Yield) { fail .MissingValue }
+    if !(q.poll()? is .Idle) { fail .MissingValue }
+    (q, a, b)
+}
+
+test "two unrelated sources finish once after moving a sleeping queue" {
+    let (moved, a, b) = sleeping_pair()?
+    defer WakeQueue.close(move moved)
+    defer Registration.close(move a)
+    defer Registration.close(move b)
+    assert moved.polls() == 2
+    assert b.wake()
+    assert a.wake()
+    assert moved.poll()? == .Item(2)
+    assert moved.poll()? == .Item(7)
+    assert moved.poll()? is .End
+}

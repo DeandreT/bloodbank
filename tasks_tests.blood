@@ -9,6 +9,47 @@ priv fn reject_first(i: u64) -> Result<u64, Error> {
 
 priv fn reject_all(i: u64) -> Result<u64, Error> { .Err(.Rejected(i)) }
 
+priv struct Mailbox { priv messages: Vec<u64> }
+
+impl Runnable<u64> for Mailbox {
+    fn resume(mut job: Self, wake: Registration) -> Turn<u64> fails { Error } {
+        if job.messages.is_empty() {
+            job.messages.push(17)
+            return .Idle
+        }
+        .Item(job.messages[0])
+    }
+}
+
+priv fn wake_later(r: Registration, mut q: WakeQueue<Mailbox, u64>)
+    -> Turn<u64> needs { std.tasks.Tasks } fails { Error } {
+    scope {
+        let sender = fork { r.wake() }
+        let result = try q.wait(100_000_000)
+        let sent = std.tasks.Task.join_ok(move sender)
+        if !sent { fail .Closed }
+        result?
+    }
+}
+
+test "a producer wakes the parked driver without another idle pull" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let q: WakeQueue<Mailbox, u64> = WakeQueue.new(1)?
+        defer WakeQueue.close(move q)
+        let offered = q.offer(Mailbox { messages: [] })
+        match move offered {
+            .Err(_) => { assert false },
+            .Ok(r) => {
+                defer Registration.close(move r)
+                assert q.poll()? is .Idle
+                assert wake_later(r, mut q)? == .Item(17)
+                assert q.polls() == 2
+                assert q.poll()? is .End
+            },
+        }
+    }
+}
+
 test "scoped joins keep input order and support empty batches" {
     provide { std.tasks.Tasks.Deterministic } {
         let pair = join<u64, bool>({ => 21 }, { => true })
