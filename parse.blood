@@ -155,10 +155,12 @@ priv fn scan(mut b: Builder, s: str, fragment: Span, nesting: u64) fails { Error
             },
             .Cdata => {
                 if b.current == 0 { fail problem(s, .UnexpectedText, start, end) }
-                add_text(mut b, s, span, normalize(s[body.start..body.end], false))?
+                let raw = s[body.start..body.end].clone()
+                add_text(mut b, s, span, normalize(raw, false))?
             },
             .Comment => {
-                let _ = append(mut b, s, .Comment, span, normalize(s[body.start..body.end], false))?
+                let raw = s[body.start..body.end].clone()
+                let _ = append(mut b, s, .Comment, span, normalize(raw, false))?
             },
             .Pi => {
                 if std.text.eq_ignore_ascii_case(name, "xml") {
@@ -168,7 +170,8 @@ priv fn scan(mut b: Builder, s: str, fragment: Span, nesting: u64) fails { Error
                 } else {
                     if name.contains(":") { fail problem(s, .BadName, start, end) }
                     let data = skip_space(s, body.start, body.end)
-                    let id = append(mut b, s, .Pi, span, normalize(s[data..body.end], false))?
+                    let raw = s[data..body.end].clone()
+                    let id = append(mut b, s, .Pi, span, normalize(raw, false))?
                     b.nodes[id].name.local = name.clone()
                 }
             },
