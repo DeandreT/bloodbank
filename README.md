@@ -231,6 +231,46 @@ close-delimited bodies require EOF. Malformed framing, a truncated stream
 or a rejected trailer fails the exchange, even after partial delivery.
 The local handler performs no network I/O and controls its own timing.
 
+### Wait for upload consent
+
+For a one-shot producer, use `request.exchange_h1_continue(move stream,
+move upload, next, consume)` or `local.exchange_h1_continue(move upload,
+next, io, consume)`. Both add `Expect: 100-continue` and withhold every body
+frame, including multipart prefixes, until a complete HTTP/1.1 100 arrives.
+Leave `Expect` unset when building the request. A 103 does not release the
+producer. A final reply during the wait ends the upload and returns the
+response normally. Ordinary `exchange_h1` still starts sending immediately.
+
+The wait starts before the request head is written. It uses `headers_ms`
+(30 seconds when zero), capped by the total deadline. Fragments and interim
+responses never restart it. All interim and final heads together may use
+64 KiB. Silence returns `Error.Timeout` and premature EOF returns
+`Error.Transport`; neither sends the body. After consent, normal upload
+and reply timeouts apply.
+
+The local method needs `std.sys.Clock`. On a `.Headers` read during the
+wait, `.Ok(.None)` signals timeout and an empty byte vector signals EOF.
+The clock is checked around callbacks; a callback must return for the
+deadline to take effect.
+
+```blood
+namespace example
+
+test "refusal leaves the producer untouched" {
+    provide { std.sys.Clock.Fixed } {
+        let local = efferent.Client.new().loopback(.Post, "http://127.0.0.1/upload")?
+        let upload = efferent.Upload.raw("text/plain")?
+        let reply = local.exchange_h1_continue(move upload, { _ask =>
+            .Err(efferent.Error.Cancelled)
+        }, { phase, _frame =>
+            if phase == .Write { .Ok(.None) }
+            else { .Ok(.Some(std.bytes.of_str("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))) }
+        }) { _head, _bytes => false }?
+        assert reply.head.status == 403
+    }
+}
+```
+
 ## Require HTTP/2
 
 `request.send_h2()` buffers a response. `request.stream_h2` accepts the same

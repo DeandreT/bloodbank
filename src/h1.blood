@@ -28,7 +28,17 @@ priv fn write_request_chunks(
     move r: Request, move upload: Upload, next: u64 -> Result<Chunk, Error>,
     write: [u8] -> Result<(), Error>,
 ) fails { Error } {
+    write_h1_frames(move r, move upload, false, next, write)?
+}
+
+priv fn write_h1_frames(
+    move r: Request, move upload: Upload, expect_continue: bool, next: u64 -> Result<Chunk, Error>,
+    write: [u8] -> Result<(), Error>,
+) fails { Error } {
     if !(r.wire.body is .Empty) || r.wire.headers.contains("Expect") { fail .Header }
+    if expect_continue {
+        r.wire.headers.set("Expect", "100-continue") catch { err => fail .Header }
+    }
     upload.limit = std.num.min(upload.limit, r.policy.max_upload_bytes)
     if upload.prefix.len() > upload.limit || upload.suffix.len() > upload.limit - upload.prefix.len() { fail .TooLarge }
     r.wire.headers.set("Content-Type", upload.media) catch { err => fail .Header }

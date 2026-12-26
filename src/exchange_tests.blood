@@ -1,5 +1,152 @@
 namespace efferent
 
+test "early hints and split consent release two chunks exactly once" {
+    provide { std.sys.Clock.Test } {
+        let local = Client.new().loopback(.Post, "http://127.0.0.1/upload")?
+        let upload = Upload.raw("text/plain")?
+        let reads = std.sync.Atomic.new<u64>(0)
+        let pulls: u64 = 0
+        let writes: u64 = 0
+        let head = ""
+        let frames: Vec<u8> = []
+        let result = local.exchange_h1_continue(move upload, { _ask =>
+            pulls += 1
+            if reads.load(.Acquire) != 3 { .Err(Error.Transport) }
+            else if pulls == 1 { .Ok(Chunk { data: [65] }) }
+            else if pulls == 2 { .Ok(Chunk { data: [66], done: true }) }
+            else { .Err(Error.Transport) }
+        }, { phase, frame =>
+            if phase == .Write {
+                writes += 1
+                if writes == 1 { head = std.text.from_utf8_slice(frame) ?? "" }
+                else { frames.push_bytes(frame) }
+                if writes == 4 { .Ok(.Some(std.bytes.of_str("HTTP/1.1 204 No Content\r\n\r\n"))) }
+                else { .Ok(.None) }
+            } else {
+                let index = reads.load(.Acquire)
+                reads.store(index + 1, .Release)
+                if index == 0 { .Ok(.Some(std.bytes.of_str("HTTP/1.1 103 Early Hints\r\n\r\n"))) }
+                else if index == 1 { .Ok(.Some(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r"))) }
+                else if index == 2 { .Ok(.Some(std.bytes.of_str("\n"))) }
+                else { .Err(Error.Transport) }
+            }
+        }) { _head, _bytes => false }?
+        assert std.text.ascii_lower_str(head).contains("\r\nexpect: 100-continue\r\n")
+        assert result.head.status == 204
+        assert pulls == 2
+        assert writes == 4
+        assert std.bytes.eq(frames, b"1\r\nA\r\n1\r\nB\r\n0\r\n\r\n")
+    }
+}
+
+test "delayed refusal returns its body without even a multipart prefix" {
+    provide { std.sys.Clock.Test } {
+        let local = Client.new().loopback(.Post, "http://127.0.0.1/upload")?
+        let upload = Multipart.new("sprig")?.stream_part(Part { name: "payload" })?
+        let pulls: u64 = 0
+        let writes: u64 = 0
+        let body: Vec<u8> = []
+        let reply = local.exchange_h1_continue(move upload, { _ask =>
+            pulls += 1
+            .Err(Error.Transport)
+        }, { phase, _bytes =>
+            if phase == .Write {
+                writes += 1
+                .Ok(.None)
+            } else {
+                std.sys.Clock.TestControl.advance(std.time.millis(20))
+                .Ok(.Some(std.bytes.of_str("HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno")))
+            }
+        }) { _head, bytes =>
+            body.push_bytes(bytes)
+            true
+        }?
+        assert reply.head.status == 403
+        assert std.bytes.eq(body, b"no")
+        assert writes == 1
+        assert pulls == 0
+    }
+}
+
+priv fn before_consent(timeout: http.ClientTimeout, read: () -> Result<Option<Vec<u8>>, Error>)
+    -> Result<Exchange, Error> needs { std.sys.Clock } fails { Error } {
+    let local = Client.new(Policy { timeout }).loopback(.Post, "http://127.0.0.1/upload")?
+    let upload = Upload.raw("text/plain")?
+    let pulls: u64 = 0
+    let writes: u64 = 0
+    let result = try local.exchange_h1_continue(move upload, { _ask =>
+        pulls += 1
+        .Err(Error.Cancelled)
+    }, { phase, _frame =>
+        if phase == .Write {
+            writes += 1
+            .Ok(.None)
+        } else { read() }
+    }) { _head, _data => false }
+    if writes != 1 || pulls != 0 { fail .Cancelled }
+    move result
+}
+
+test "silence and premature EOF never authorize the producer" {
+    provide { std.sys.Clock.Test } {
+        let timeout = http.ClientTimeout { headers_ms: 10, total_ms: 100 }
+        let silent = before_consent(timeout) { => .Ok(.None) }?
+        assert silent.err() == .Some(Error.Timeout(.Header))
+        let closed = before_consent(timeout) { => .Ok(.Some([])) }?
+        assert closed.err() == .Some(Error.Transport)
+        let total = before_consent(http.ClientTimeout { headers_ms: 10, total_ms: 3 }) { =>
+            std.sys.Clock.TestControl.advance(std.time.millis(3))
+            .Ok(.Some(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n")))
+        }?
+        assert total.err() == .Some(Error.Timeout(.Total))
+    }
+}
+
+test "hints and partial consent cannot renew the header deadline" {
+    provide { std.sys.Clock.Test } {
+        let reads: u64 = 0
+        let result = before_consent(http.ClientTimeout { headers_ms: 6, total_ms: 100 }) { =>
+            reads += 1
+            std.sys.Clock.TestControl.advance(std.time.millis(2))
+            if reads == 1 { .Ok(.Some(std.bytes.of_str("HTTP/1.1 103 Early Hints\r\n\r\n"))) }
+            else if reads == 2 { .Ok(.Some(std.bytes.of_str("HTTP/1.1 100 Cont"))) }
+            else { .Ok(.Some(std.bytes.of_str("inue\r\n\r\n"))) }
+        }?
+        assert result.err() == .Some(Error.Timeout(.Header))
+        assert reads == 3
+    }
+}
+
+test "a partial refusal coalesced with consent wins before a pull" {
+    provide { std.sys.Clock.Fixed } {
+        let reads: u64 = 0
+        let result = before_consent(http.ClientTimeout.default()) { =>
+            reads += 1
+            if reads == 1 { .Ok(.Some(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 4"))) }
+            else { .Ok(.Some(std.bytes.of_str("17 Rejected\r\nContent-Length: 0\r\n\r\n"))) }
+        }?
+        let .Ok(reply) = result else { fail Error.Transport }
+        assert reply.head.status == 417
+        assert reads == 2
+    }
+}
+
+test "informational fields share a cumulative consent budget" {
+    provide { std.sys.Clock.Fixed } {
+        let reads: u64 = 0
+        let result = before_consent(http.ClientTimeout.default()) { =>
+            reads += 1
+            let hint = std.bytes.of_str("HTTP/1.1 103 Early Hints\r\nX-Hint: ")
+            let padding = Vec.filled<u8>(14_000, 'x')
+            hint.push_bytes(padding)
+            hint.push_bytes(b"\r\n\r\n")
+            .Ok(.Some(move hint))
+        }?
+        assert result.err() == .Some(Error.TooLarge)
+        assert reads == 5
+    }
+}
+
 priv fn read_fixture(raw: [u8], limit: u64, width: u64) -> Exchange fails { Error } {
     let c = Client.new(Policy { max_response_bytes: limit })
     let local = c.loopback(.Post, "http://127.0.0.1/")?

@@ -12,6 +12,8 @@ priv struct ReplyState {
     priv limit: u64,
     priv pending: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv interim: u8 = 0,
+    priv accepted: bool = false,
+    priv header_budget: u64 = std.u64.MAX,
     priv framing: http.BodyFraming = .Empty,
     priv chunks: http.ChunkedDecoder = http.ChunkedDecoder.new(),
     priv tail: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -117,7 +119,8 @@ priv fn receive_reply(mut state: ReplyState, bytes: [u8], consume: (Head, [u8]) 
     let at: u64 = 0
     while state.head.status == 0 {
         if at == bytes.len() { return }
-        if state.pending.len() >= 65_536 { fail .TooLarge }
+        if state.pending.len() >= 65_536 || state.header_budget == 0 { fail .TooLarge }
+        state.header_budget -= 1
         state.pending.push_byte(bytes[at])
         at += 1
         if !std.bytes.ends_with(state.pending.view_of(), b"\r\n\r\n") { continue }
@@ -128,6 +131,7 @@ priv fn receive_reply(mut state: ReplyState, bytes: [u8], consume: (Head, [u8]) 
         if parsed.status < 200 {
             if parsed.status == 101 || state.interim == 8 { fail .Transport }
             state.interim += 1
+            if parsed.status == 100 && parsed.minor == 1 { state.accepted = true }
         } else {
             state.head.headers = read_fields(raw[parsed.head_start..parsed.head_end], false)?
             state.head.status = parsed.status

@@ -4,35 +4,67 @@ namespace efferent
 @derive(Copy, std.Eq, std.Show)
 pub enum Phase { Write, Headers, Body }
 
-priv fn acknowledge(
-    mut state: ReplyState, frame: [u8],
-    io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
-    consume: (Head, [u8]) -> bool,
-) fails { Error } {
-    match io(.Write, frame) {
-        .Err(err) => fail err,
-        .Ok(.None) => return,
-        .Ok(.Some(bytes)) => receive_reply(mut state, bytes, consume)?,
-    }
-    // Finish a partial head before deciding whether the source may advance.
-    while state.head.status == 0 && !state.pending.is_empty() {
-        match io(.Headers, b"") {
-            .Err(err) => fail err,
-            .Ok(.None) => fail .Transport,
-            .Ok(.Some(bytes)) => receive_reply(mut state, bytes, consume)?,
-        }
+@derive(Copy)
+priv struct ContinueGate {
+    priv enabled: bool = false,
+    priv deadline: u64 = std.u64.MAX,
+    priv phase: http.TimeoutPhase = .Header,
+}
+
+priv fn continue_gate(start: u64, timeout: http.ClientTimeout) -> ContinueGate {
+    let total = until(start, timeout.total_ms)
+    // Consent always has a finite budget, even when ordinary header waits are unlimited.
+    let ms = if timeout.headers_ms == 0 { 30_000 } else { timeout.headers_ms }
+    let due = http.read_deadline(start, ms)
+    ContinueGate {
+        enabled: true, deadline: std.num.min(total, due),
+        phase: if total <= due { .Total } else { .Header },
     }
 }
 
+priv fn acknowledge(
+    mut state: ReplyState, frame: [u8],
+    gate: ContinueGate, clock: () -> u64,
+    io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
+    consume: (Head, [u8]) -> bool,
+) fails { Error } {
+    let waiting = gate.enabled && !state.accepted
+    if waiting && clock() >= gate.deadline { fail .Timeout(gate.phase) }
+    let written = io(.Write, frame)
+    if waiting && clock() >= gate.deadline { fail .Timeout(gate.phase) }
+    match move written {
+        .Err(err) => fail err,
+        .Ok(.None) => (),
+        .Ok(.Some(bytes)) => receive_reply(mut state, bytes, consume)?,
+    }
+    // A partial final head following 100 in the same read takes precedence.
+    while state.head.status == 0 && (!state.pending.is_empty() || (waiting && !state.accepted)) {
+        if waiting && clock() >= gate.deadline { fail .Timeout(gate.phase) }
+        let reply = io(.Headers, b"")
+        if waiting && clock() >= gate.deadline { fail .Timeout(gate.phase) }
+        match move reply {
+            .Err(err) => fail err,
+            .Ok(.None) => {
+                if waiting { fail .Timeout(gate.phase) }
+                fail .Transport
+            },
+            .Ok(.Some(bytes)) => receive_reply(mut state, bytes, consume)?,
+        }
+    }
+    if waiting && state.head.status == 0 && clock() >= gate.deadline { fail .Timeout(gate.phase) }
+}
+
 priv fn paired_h1(
-    move r: Request, move upload: Upload, next: u64 -> Result<Chunk, Error>,
+    move r: Request, move upload: Upload, gate: ContinueGate, clock: () -> u64,
+    next: u64 -> Result<Chunk, Error>,
     io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
     consume: (Head, [u8]) -> bool,
 ) -> Exchange fails { Error } {
     let state = reply_state(r.wire)
+    if gate.enabled { state.header_budget = 65_536 }
     let early = false
-    let sent = try write_request_chunks(move r, move upload, next) { frame =>
-        let ack = try acknowledge(mut state, frame, io, consume)
+    let sent = try write_h1_frames(move r, move upload, gate.enabled, next) { frame =>
+        let ack = try acknowledge(mut state, frame, gate, clock, io, consume)
         match ack {
             .Err(err) => .Err(err),
             .Ok(_) => {
@@ -63,7 +95,18 @@ pub fn Loopback.exchange_h1(
     consume: (Head, [u8]) -> bool,
 ) -> Exchange fails { Error } {
     let Loopback { request } = move local
-    paired_h1(move request, move upload, next, io, consume)?
+    paired_h1(move request, move upload, ContinueGate {}, { => 0 }, next, io, consume)?
+}
+
+/// Wait for HTTP/1.1 100 before releasing even the first multipart frame.
+pub fn Loopback.exchange_h1_continue(
+    move local: Loopback, move upload: Upload, next: u64 -> Result<Chunk, Error>,
+    io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
+    consume: (Head, [u8]) -> bool,
+) -> Exchange needs { std.sys.Clock } fails { Error } {
+    let Loopback { request } = move local
+    let gate = continue_gate(std.sys.Clock.now(), request.wire.timeout)
+    paired_h1(move request, move upload, gate, { => std.sys.Clock.now() }, next, io, consume)?
 }
 
 priv fn exchange_step(
@@ -101,13 +144,37 @@ pub fn Request.exchange_h1(
     move r: Request, move stream: http.TlsStream, move upload: Upload,
     next: u64 -> Result<Chunk, Error>, consume: (Head, [u8]) -> bool,
 ) -> Exchange needs { http.Tls, std.sys.Clock } fails { Error } {
+    tls_exchange(move r, move stream, move upload, false, next, consume)?
+}
+
+/// Own the TLS connection and require an explicit 100 before sending the body.
+pub fn Request.exchange_h1_continue(
+    move r: Request, move stream: http.TlsStream, move upload: Upload,
+    next: u64 -> Result<Chunk, Error>, consume: (Head, [u8]) -> bool,
+) -> Exchange needs { http.Tls, std.sys.Clock } fails { Error } {
+    tls_exchange(move r, move stream, move upload, true, next, consume)?
+}
+
+priv fn tls_exchange(
+    move r: Request, move stream: http.TlsStream, move upload: Upload, expect_continue: bool,
+    next: u64 -> Result<Chunk, Error>, consume: (Head, [u8]) -> bool,
+) -> Exchange needs { http.Tls, std.sys.Clock } fails { Error } {
     defer http.Tls.close(move stream)
     verify_h1(r, stream)?
     let timeout = r.wire.timeout
-    let total = until(std.sys.Clock.now(), timeout.total_ms)
+    let start = std.sys.Clock.now()
+    let total = until(start, timeout.total_ms)
+    let gate = if expect_continue { continue_gate(start, timeout) } else { ContinueGate {} }
     let header_deadline: Option<u64> = .None
-    let result = paired_h1(move r, move upload, next, { phase, bytes =>
-        try exchange_step(stream, phase, bytes, total, timeout, mut header_deadline)
+    let first = expect_continue
+    let result = paired_h1(move r, move upload, gate, { => std.sys.Clock.now() }, next, { phase, bytes =>
+        let deadline = if first { gate.deadline } else { total }
+        let step = try exchange_step(stream, phase, bytes, deadline, timeout, mut header_deadline)
+        if first {
+            first = false
+            header_deadline = .Some(gate.deadline)
+        }
+        move step
     }, consume)?
     if std.sys.Clock.now() >= total { fail .Timeout(.Total) }
     result
