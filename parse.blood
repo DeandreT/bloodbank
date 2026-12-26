@@ -320,7 +320,7 @@ priv fn expand(mut b: Builder, s: str, fragment: Span, attr: bool, nesting: u64)
         let start = at
         while at < end && s.byte(at) != '&' { at += 1 }
         if start < at {
-            let raw = s[start..at]
+            let raw = s[start..at].clone()
             if attr && raw.contains("<") { fail problem(s, .BadReference, start, at) }
             let text = normalize(raw, attr)
             if attr { result.push(text) }
@@ -335,7 +335,7 @@ priv fn expand(mut b: Builder, s: str, fragment: Span, attr: bool, nesting: u64)
         at += 1
         if b.references >= b.options.max_references { fail problem(s, .Limit, amp, at) }
         b.references += 1
-        let raw = s[amp..at]
+        let raw = s[amp..at].clone()
         let decoded = xml.decode(raw)
         if decoded != raw {
             if key.contains("&") { fail problem(s, .BadReference, amp, at) }
