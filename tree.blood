@@ -61,10 +61,11 @@ pub struct Document {
     priv source: str
     priv nodes: Vec<Node>
     priv element: u64
+    priv xml_uri: str
 }
 
-priv fn document(source: str, move nodes: Vec<Node>, element: u64) -> Document {
-    Document { source: source.clone(), nodes: move nodes, element }
+priv fn document(source: str, move nodes: Vec<Node>, element: u64, move xml_uri: str) -> Document {
+    Document { source: source.clone(), nodes: move nodes, element, xml_uri: move xml_uri }
 }
 
 priv fn new_node(id: u64, kind: Kind, span: Span) -> Node {
@@ -242,9 +243,9 @@ pub fn Document.walk(d: Document, id: u64, axis: Axis) -> Vec<u64> {
 pub const XML_URI: str = "http://www.w3.org/XML/1998/namespace"
 priv const XMLNS_URI: str = "http://www.w3.org/2000/xmlns/"
 
-priv fn resolve(nodes: Vec<Node>, id: u64, prefix: str) -> Option<view str> from { nodes } {
+priv fn resolve(nodes: Vec<Node>, id: u64, prefix: str, xml_uri: str) -> Option<view str> from { nodes, xml_uri } {
     if id >= nodes.len() { return .None }
-    if prefix == "xml" { return .Some(XML_URI) }
+    if prefix == "xml" { return .Some(xml_uri[0..xml_uri.len()]) }
     let cursor = id
     while cursor != 0 {
         for binding in nodes[cursor].declarations {
@@ -259,7 +260,7 @@ priv fn resolve(nodes: Vec<Node>, id: u64, prefix: str) -> Option<view str> from
 }
 
 pub fn Document.namespace_uri(d: Document, id: u64, prefix: str) -> Option<view str> from { d } {
-    resolve(d.nodes, id, prefix)
+    resolve(d.nodes, id, prefix, d.xml_uri)
 }
 
 /// Nearest binding wins. An empty default declaration hides earlier defaults.

@@ -44,6 +44,7 @@ priv fn problem(s: str, fault: Fault, start: u64, end: u64) -> Error {
 
 priv struct Builder {
     priv options: Options
+    priv xml_uri: str
     priv nodes: Vec<Node> = []
     priv current: u64 = 0
     priv depth: u64 = 0
@@ -64,14 +65,14 @@ pub fn parse_with(source: str, options: Options) -> Document fails { Error } {
     if size > options.max_bytes || options.max_nodes == 0 {
         fail problem(source, .Limit, 0, size)
     }
-    let b = Builder { options: options.clone(), entities: Map.new() }
+    let b = Builder { options: options.clone(), xml_uri: XML_URI.clone(), entities: Map.new() }
     b.nodes.push(new_node(0, .Root, Span { start: 0, end: size }))
     scan(mut b, source, Span { start: 0, end: size }, 0)?
     if b.element == 0 { fail problem(source, .MissingRoot, size, size) }
     let count = b.nodes.len()
     finish_node(mut b.nodes[0], size, count)
     let element = b.element
-    document(source, move b.nodes, element)
+    document(source, move b.nodes, element, move b.xml_uri)
 }
 
 priv fn step(mut scanner: xml.Scanner, s: str, base: u64) -> xml.Step fails { Error } {
@@ -168,7 +169,7 @@ priv fn scan(mut b: Builder, s: str, fragment: Span, nesting: u64) fails { Error
                     if name.contains(":") { fail problem(s, .BadName, start, end) }
                     let data = skip_space(s, body.start, body.end)
                     let id = append(mut b, s, .Pi, span, normalize(s[data..body.end], false))?
-                    b.nodes[id].name.local = name.to_owned()
+                    b.nodes[id].name.local = name.clone()
                 }
             },
             .Declaration => {
@@ -291,7 +292,7 @@ priv fn expanded_name(mut b: Builder, s: str, id: u64, start: u64, local: u64, e
     let prefix = if local == start { "" } else { s[start..local - 1].clone() }
     let uri = ""
     if !attr || !prefix.is_empty() {
-        if resolve(b.nodes, id, prefix) is .Some(found) {
+        if resolve(b.nodes, id, prefix, b.xml_uri) is .Some(found) {
             if found.len() > b.options.max_namespace_bytes - b.uri_bytes {
                 fail problem(s, .Limit, start, end)
             }
