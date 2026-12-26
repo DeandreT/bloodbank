@@ -1,0 +1,93 @@
+namespace cannula
+
+priv const BINARY_SCRIPT: str = r"printf '\000\377'; printf '\200\n' >&2; exit 7"
+
+priv fn exact_payload(output: BinaryOutput) -> bool {
+    output.stdout.len() == 2 && output.stderr.len() == 2 &&
+        output.stdout[0] == 0 && output.stdout[1] == 255 &&
+        output.stderr[0] == 128 && output.stderr[1] == 10
+}
+
+@target(os: "linux")
+test "binary collection preserves NUL and malformed bytes at the exact limit" {
+    provide { std.sys.SystemProcess } {
+        let child = captured_child(BINARY_SCRIPT, 10000000000)?
+        let output = Child.collect_bytes(move child, 2)?
+        assert output.status == WaitStatus.Exited(7)
+        assert exact_payload(output)
+    }
+}
+
+@target(os: "linux")
+test "a reported exit leaves both byte streams available once" {
+    provide { std.sys.SystemProcess } {
+        let child = captured_child(BINARY_SCRIPT, 10000000000)?
+        {
+            errdefer Child.abort(move child)
+            assert child.wait_within(5000000000)? == WaitStatus.Exited(7)
+            assert child.try_wait()? is .Reaped
+        }
+        let output = Child.collect_bytes(move child, 2)?
+        assert output.status is .Reaped
+        assert exact_payload(output)
+    }
+}
+
+@target(os: "linux")
+test "binary limits reject either oversized stream and allow empty output" {
+    provide { std.sys.SystemProcess } {
+        let a = captured_child(BINARY_SCRIPT, 10000000000)?
+        let out_large = try {
+            Child.collect_bytes(move a, 1)?
+            false
+        } catch {
+            CaptureLimit { stream, limit } => (stream is .Stdout) && limit == 1,
+            _ => ?,
+        }
+        assert out_large
+        let b = captured_child("printf x >&2", 10000000000)?
+        let err_large = try {
+            Child.collect_bytes(move b, 0)?
+            false
+        } catch {
+            CaptureLimit { stream, limit } => (stream is .Stderr) && limit == 0,
+            _ => ?,
+        }
+        assert err_large
+        let c = captured_child("exit 0", 10000000000)?
+        let empty = Child.collect_bytes(move c, 0)?
+        assert empty.status == WaitStatus.Exited(0)
+        assert empty.stdout.is_empty() && empty.stderr.is_empty()
+    }
+}
+
+@target(os: "linux")
+test "binary reads drain a full sibling pipe before stdout starts" {
+    provide { std.sys.SystemProcess } {
+        let script = r"i=0; while [ $i -lt 512 ]; do printf '%4096s' E >&2; i=$((i+1)); done; printf '\377'"
+        let child = captured_child(script, 10000000000)?
+        let output = Child.collect_bytes(move child, 2097152)?
+        assert output.status == WaitStatus.Exited(0)
+        assert output.stdout.len() == 1 && output.stdout[0] == 255
+        assert output.stderr.len() == 2097152
+        for i in 0..512 {
+            assert output.stderr[i * 4096] == 32
+            assert output.stderr[i * 4096 + 4095] == 69
+        }
+    }
+}
+
+@target(os: "linux")
+test "binary read timeout consumes the child and preserves the I/O error" {
+    provide { std.sys.SystemProcess } {
+        let child = captured_child("printf first; exec /bin/sleep 2", 100000000)?
+        let timeout = try {
+            Child.collect_bytes(move child, 16)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is .TimedOut,
+            _ => ?,
+        }
+        assert timeout
+    }
+}
