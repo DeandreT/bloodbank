@@ -62,15 +62,19 @@ priv layer Relay: StreamHandler needs { StreamWire } {
     }
 }
 
+priv fn run_script(app: Router, state: view std.sync.Mutex<Script>, output_limit: u64) -> Result<(), StreamError> {
+    provide { ScriptWire(state), Relay } {
+        try app.stream_one(output_limit)
+    }
+}
+
 priv fn pump(move script: Script, limit: u64, output_limit: u64)
     -> (Script, Result<(), StreamError>) fails { RouteError } {
     let app = Router.new()
     app.limit = limit
     app.route(.Post, "/forward/{key}", "relay")?
     let state = std.sync.Mutex.new(move script)
-    let result: Result<(), StreamError> = provide { ScriptWire(state), Relay } {
-        try app.stream_one(output_limit)
-    }
+    let result = run_script(app, state, output_limit)
     (state.into_inner(), move result)
 }
 

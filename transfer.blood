@@ -185,7 +185,7 @@ priv fn serve_transfer(router: Router, max_output: u64)
     let flow = Transfer { conn: http.Conn.open(config, 0), config, remaining: max_output, done: false }
     let ctx = Context { meta: http.RequestMeta {}, path: "" }
     transfer_one(router, mut ctx, mut flow) catch {
-        .Refused(status) => {
+        StreamError.Refused(status) => {
             if !flow.started {
                 let tx = std.bytes.Bytes.new()
                 let writer = http.begin_response(mut tx, status, b"")
