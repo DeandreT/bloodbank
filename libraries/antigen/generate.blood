@@ -1,0 +1,95 @@
+namespace antigen
+
+pub const DNS: Id = Id { hi: 0x6ba7b8109dad11d1, lo: 0x80b400c04fd430c8 }
+pub const URL: Id = Id { hi: 0x6ba7b8119dad11d1, lo: 0x80b400c04fd430c8 }
+pub const OID: Id = Id { hi: 0x6ba7b8129dad11d1, lo: 0x80b400c04fd430c8 }
+pub const X500: Id = Id { hi: 0x6ba7b8149dad11d1, lo: 0x80b400c04fd430c8 }
+
+priv const PAYLOAD: u64 = 0x3fffffffffffffff
+priv const RFC_BITS: u64 = 0x8000000000000000
+priv const LIMIT: u64 = 0xffffffffffff
+
+priv fn tagged(x: Id, tag: u64) -> Id {
+    Id { hi: (x.hi & 0xffffffffffff0fff) | (tag << 12), lo: (x.lo & PAYLOAD) | RFC_BITS }
+}
+
+/// Name bytes are used verbatim, including embedded zeroes.
+pub fn v3(space: Id, name: [u8]) -> Id {
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(space.bytes())
+    input.push_bytes(name)
+    tagged(Id.from_bytes(std.crypto.md5(input)), 3)
+}
+
+pub fn v5(space: Id, name: [u8]) -> Id {
+    let hash = std.crypto.Sha1.new()
+    hash.update(space.bytes())
+    hash.update(name)
+    let digest = hash.finish()
+    let hi = std.bytes.load_u64_be(digest, 0)
+    let lo = std.bytes.load_u64_be(digest, 8)
+    tagged(Id { hi, lo }, 5)
+}
+
+pub fn v4_from(random: [u8; 16]) -> Id { tagged(Id.from_bytes(random), 4) }
+pub fn v8(custom: [u8; 16]) -> Id { tagged(Id.from_bytes(custom), 8) }
+
+pub fn v4() -> Id needs { std.sys.Random } fails { std.os.Errno } {
+    let data = std.sys.Random.bytes(16)?
+    let x = Id.from_slice(data) catch { _err => fail std.os.Errno { code: std.os.EIO } }
+    tagged(x, 4)
+}
+
+/// The low four bits of random[0], random[1] and 62 tail bits form the payload.
+pub fn v7_from(ms: u64, random: [u8; 10]) -> Id fails { Error } {
+    if ms > LIMIT { fail .Timestamp }
+    let a = std.bytes.load_u16_be(random, 0).to_u64() & 0xfff
+    let b = std.bytes.load_u64_be(random, 2)
+    Id { hi: (ms << 16) | 0x7000 | a, lo: RFC_BITS | (b & PAYLOAD) }
+}
+
+pub fn v7() -> Id needs { std.sys.Clock, std.sys.Random } fails { Error, std.os.Errno } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { fail Error.Timestamp }
+    let data = std.sys.Random.bytes(10)?
+    if data.len() != 10 { fail std.os.Errno { code: std.os.EIO } }
+    let random = [0u8; 10]
+    for i in 0..10 { random[i] = data[i] }
+    v7_from((ns / 1000000).to_u64(), random)?
+}
+
+/// Carry across the 62-bit tail, then the 12-bit field, then logical time.
+priv fn successor(x: Id) -> Id fails { Error } {
+    if (x.lo & PAYLOAD) != PAYLOAD { return Id { hi: x.hi, lo: x.lo + 1 } }
+    if (x.hi & 0xfff) != 0xfff { return Id { hi: x.hi + 1, lo: RFC_BITS } }
+    let ms = x.hi >> 16
+    if ms == LIMIT { fail .Exhausted }
+    Id { hi: ((ms + 1) << 16) | 0x7000, lo: RFC_BITS }
+}
+
+/// Own the stream's cursor so transferring a generator cannot implicitly fork it.
+pub struct Generator { priv last: Box<Id> }
+
+pub fn Generator.new() -> Generator { Generator { last: Box.new(Id.nil()) } }
+
+priv fn accept(mut g: Generator, candidate: Id) -> Id fails { Error } {
+    let last = g.last.get()
+    let next = if candidate > last { candidate } else { successor(last)? }
+    g.last.set(next)
+    next
+}
+
+pub fn Generator.next_at(mut g: Generator, ms: u64, random: [u8; 10]) -> Id fails { Error } {
+    let candidate = v7_from(ms, random)?
+    accept(mut g, candidate)?
+}
+
+pub fn Generator.next(mut g: Generator) -> Id needs { std.sys.Clock, std.sys.Random } fails { Error, std.os.Errno } {
+    let candidate = v7()?
+    accept(mut g, candidate)?
+}
+
+pub fn Id.unix_ms(x: Id) -> Option<u64> {
+    if x.version_num() == 7 { return .Some(x.hi >> 16) }
+    .None
+}

@@ -1,0 +1,103 @@
+namespace antigen
+
+priv layer NoEntropy: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+test "entropy failure leaves the generator untouched" {
+    let g = Generator.new()
+    let first = g.next_at(37, [0u8; 10])?
+    provide { NoEntropy, std.sys.Clock.Fixed } {
+        let failed_v4 = try {
+            let _ = v4()?
+            false
+        } catch {
+            std.os.Errno { code } => code == std.os.EIO,
+        }
+        assert failed_v4
+        let failed_seed = try {
+            let _ = Sequence.random(3)?
+            false
+        } catch {
+            std.os.Errno { code } => code == std.os.EIO,
+            _ => ?,
+        }
+        assert failed_seed
+        let failed = try {
+            let _ = g.next()?
+            false
+        } catch {
+            std.os.Errno { code } => code == std.os.EIO,
+            _ => ?,
+        }
+        assert failed
+    }
+    let after = g.next_at(0, [0u8; 10])?
+    assert after.hi == first.hi
+    assert after.lo == first.lo + 1
+}
+
+test "RFC 9562 name vectors and byte sensitive names" {
+    assert v3(DNS, "www.example.com").text() == "5df41881-3aed-3515-88a7-2f4a814cf09e"
+    assert v5(DNS, "www.example.com").text() == "2ed6657d-e927-568b-95e1-2665a8aea6a2"
+    assert v5(DNS, "parcel") != v5(URL, "parcel")
+    assert v5(OID, "") != v5(X500, "")
+    assert v5(DNS, "a") != v5(DNS, [97u8, 0])
+    assert v5(URL, "Plum") != v5(URL, "plum")
+}
+
+test "version and variant overwrite only their own bits" {
+    let source = parse("919108f752d133205bacf847db4148a8")?
+    let x = v4_from(source.bytes())
+    assert x.text() == "919108f7-52d1-4320-9bac-f847db4148a8"
+    assert x.version() == .Some(.Random)
+    assert x.variant() == .Rfc
+    assert v4_from([0u8; 16]).text() == "00000000-0000-4000-8000-000000000000"
+    assert v8([255u8; 16]).text() == "ffffffff-ffff-8fff-bfff-ffffffffffff"
+    assert x.timestamp().is_none()
+}
+
+test "fixed services and a single stream resolve equal readings" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test } {
+        let x = v4()?
+        assert x.version_num() == 4 && x.variant() == .Rfc
+        let g = Generator.new()
+        let a = g.next()?
+        let b = g.next()?
+        assert a == v7()?
+        assert a.unix_ms() == .Some(0)
+        assert a < b
+        assert Gregorian.now(0, 0).ticks == 122192928000000000
+    }
+}
+
+test "RFC 9562 millisecond vector and logical carry" {
+    let random: [u8; 10] = [0x0c, 0xc3, 0x18, 0xc4, 0xdc, 0x0c, 0x0c, 0x07, 0x39, 0x8f]
+    let x = v7_from(1645557742000, random)?
+    assert x.text() == "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+    assert x.unix_ms() == .Some(1645557742000)
+    let g = Generator.new()
+    let a = g.next_at(70, [255u8; 10])?
+    let b = g.next_at(12, [0u8; 10])?
+    assert a < b
+    assert b == v7_from(71, [0u8; 10])?
+    let c = g.next_at(72, [0u8; 10])?
+    assert b < c
+}
+
+test "tail exhaustion carries into the upper payload without changing version" {
+    let g = Generator.new()
+    let data: [u8; 10] = [0, 1, 255, 255, 255, 255, 255, 255, 255, 255]
+    let _ = g.next_at(0, data)?
+    assert g.next_at(0, data)?.text() == "00000000-0000-7002-8000-000000000000"
+}
+
+test "overflow never wraps or resets the generator" {
+    let g = Generator.new()
+    let _ = g.next_at(0xffffffffffff, [255u8; 10])?
+    assert (try g.next_at(0x1000000000000, [0u8; 10])).err() == .Some(.Timestamp)
+    assert (try g.next_at(0, [0u8; 10])).err() == .Some(.Exhausted)
+    assert (try g.next_at(1, [0u8; 10])).err() == .Some(.Exhausted)
+}

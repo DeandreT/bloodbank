@@ -1,0 +1,38 @@
+namespace antigen
+
+test "Gregorian layouts round trip node and sequence" {
+    let t = Gregorian { ticks: 138648505420000000, sequence: 0x33c8, node: 0x9f6bdeced846 }
+    let a = v1(t)?
+    let b = v6(t)?
+    assert a.text() == "c232ab00-9414-11ec-b3c8-9f6bdeced846"
+    assert b.text() == "1ec9414c-232a-6b00-b3c8-9f6bdeced846"
+    assert a.gregorian() == .Some(t)
+    assert b.gregorian() == .Some(t)
+    let instant = Timestamp { seconds: 1645557742, nanos: 0 }
+    assert a.timestamp() == .Some(instant)
+    assert b.timestamp() == a.timestamp()
+    assert v7_from(instant.millis()?, [0u8; 10])?.timestamp() == a.timestamp()
+}
+
+test "timestamps truncate within their actual precision" {
+    let early = Timestamp { seconds: -1, nanos: 999999999 }
+    let expected = Timestamp { seconds: -1, nanos: 999999900 }
+    assert v6(early.gregorian(0, 0)?)?.timestamp() == .Some(expected)
+    assert (try early.millis()).is_err()
+    let high = Timestamp { seconds: 281474976710, nanos: 655999999 }
+    assert high.millis()? == 0xffffffffffff
+    let later = Timestamp { seconds: 281474976710, nanos: 656000000 }
+    assert (try later.millis()).is_err()
+    let invalid = Timestamp { seconds: 0, nanos: 1000000000 }
+    assert (try invalid.gregorian(0, 0)).is_err()
+    assert (try invalid.millis()).is_err()
+}
+
+test "reject values that would spill into adjacent fields" {
+    let t = Gregorian { ticks: 0x0fffffffffffffff, sequence: 0x3fff, node: 0xffffffffffff }
+    assert v1(t)?.gregorian() == .Some(t)
+    assert v6(t)?.gregorian() == .Some(t)
+    assert (try v1(Gregorian { ticks: 0x1000000000000000, ..t })).is_err()
+    assert (try v6(Gregorian { sequence: 0x4000, ..t })).is_err()
+    assert (try v1(Gregorian { node: 0x1000000000000, ..t })).is_err()
+}

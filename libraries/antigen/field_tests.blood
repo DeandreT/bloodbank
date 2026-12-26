@@ -1,0 +1,82 @@
+namespace antigen
+
+@derive(std.Json)
+priv struct Label {
+    pub item: Id,
+    pub location: str,
+}
+
+/// This record format uses JSON strings or a one-byte length before byte fields.
+priv struct RecordWriter {
+    priv readable: bool,
+    priv out: std.bytes.Bytes,
+}
+
+priv impl FieldWriter for RecordWriter {
+    fn human_readable(w: Self) -> bool { w.readable }
+    fn string_field(mut w: Self, value: str) { w.out.push_str(std.json.encode(value)) }
+    fn byte_field(mut w: Self, value: [u8]) {
+        w.out.push_byte(value.len().to_u8())
+        w.out.push_bytes(value)
+    }
+    fn fixed_field(mut w: Self, value: [u8; 16]) { w.out.push_bytes(value) }
+}
+
+test "typed record identifiers keep canonical JSON and the selected string token" {
+    let x = parse("000102030405060708090A0B0C0D0E0F")?
+    let label = Label { item: x, location: "https://example.org/aisle/9" }
+    let json = std.json.encode(label)
+    assert json.contains("\"item\":\"00010203-0405-0607-0809-0a0b0c0d0e0f\"")
+    let decoded = std.json.decode<Label>(json)?
+    assert decoded.item == x && decoded.location == label.location
+    let w = RecordWriter { readable: true, out: std.bytes.Bytes.new() }
+    x.write_field(mut w)
+    assert w.out.to_str()? == std.json.encode(x)
+    assert Encoding.Readable.decode(x.text())? == x
+}
+
+test "binary token framing belongs to the writer and compact storage has no prefix" {
+    let x = Id { hi: 0x0001020304050607, lo: 0x08090a0b0c0d0e0f }
+    let w = RecordWriter { readable: false, out: std.bytes.Bytes.new() }
+    x.write_field(mut w)
+    x.compact().write_field(mut w)
+    let record = w.out.view_of()
+    assert record.len() == 33 && record[0] == 16
+    for i in 0..16 {
+        assert record[1 + i] == i.to_u8()
+        assert record[17 + i] == i.to_u8()
+    }
+    assert Encoding.Binary.decode(record[1..17])? == x
+    assert Encoding.Fixed.decode(record[17..33])? == x
+    assert (try Encoding.Binary.decode(record[0..17])).err() == .Some(.Length)
+}
+
+test "compact storage owns its bytes and decoders never guess from ASCII" {
+    let source = std.bytes.of_str("0123456789abcdef")
+    let fixed = Compact.from_slice(source)?
+    source[0] = 255
+    assert fixed.data[0] == '0'
+    assert fixed.id() == Encoding.Binary.decode("0123456789abcdef")?
+    assert (try Encoding.Readable.decode(fixed.data)).err() == .Some(.Length)
+    assert (try Encoding.Binary.decode(DNS.text())).err() == .Some(.Length)
+    assert (try Encoding.Fixed.decode([0u8; 15])).err() == .Some(.Length)
+    assert (try Encoding.Fixed.decode([0u8; 17])).err() == .Some(.Length)
+    assert (try Encoding.Binary.decode([0u8; 15])).err() == .Some(.Length)
+    assert (try Encoding.Binary.decode([0u8; 17])).err() == .Some(.Length)
+}
+
+test "text wrappers preserve the selected form across JSON and binary records" {
+    let forms: [Format; 4] = [.Simple, .Hyphenated, .Braced, .Urn]
+    for form in forms {
+        let text = DNS.as_text(form)
+        let json = std.json.encode(text)
+        assert json == std.json.encode(DNS.format(form))
+        assert std.json.decode<Text>(json)? == text
+        assert std.json.decode<Id>(json)? == DNS
+        let w = RecordWriter { readable: false, out: std.bytes.Bytes.new() }
+        text.write_field(mut w)
+        assert w.out.to_str()? == json
+    }
+    assert (try std.json.decode<Text>("\"invalid\"")).is_err()
+    assert (try std.json.decode<Text>("16")).is_err()
+}
