@@ -132,6 +132,25 @@ pub fn WakeQueue.len<J, T>(q: WakeQueue<J, T>) -> u64 { q.jobs.len() - q.free.le
 
 pub fn WakeQueue.polls<J, T>(q: WakeQueue<J, T>) -> u64 { q.polls }
 
+/// Mark the current jobs for cancellation. Delivery releases each slot.
+pub fn WakeQueue.abort_all<J, T>(mut q: WakeQueue<J, T>) -> u64 {
+    std.sync.Shared.with_mutex(q.hub, |mut d: Dispatch| -> u64 {
+        let marked: u64 = 0
+        for index in 0..d.slots.len() {
+            let slot = d.slots[index]
+            if !slot.active || slot.cancelled { continue }
+            d.slots[index].cancelled = true
+            marked += 1
+            // The driver owns this turn. A notified slot is already queued.
+            if !slot.notified {
+                d.slots[index].notified = true
+                enqueue(mut d, index)
+            }
+        }
+        marked
+    })
+}
+
 priv fn invalidate(hub: std.sync.Shared<std.sync.Mutex<Dispatch>>) {
     std.sync.Shared.with_mutex(hub, |mut d: Dispatch| {
         d.closed = true
@@ -286,6 +305,11 @@ pub fn OrderedWake.close<J, T>(move q: OrderedWake<J, T>) {
 pub fn OrderedWake.len<J, T>(q: OrderedWake<J, T>) -> u64 { q.driver.len() }
 
 pub fn OrderedWake.polls<J, T>(q: OrderedWake<J, T>) -> u64 { q.driver.polls() }
+
+/// Cancel unfinished jobs only. Retain buffered outcomes in admission order.
+pub fn OrderedWake.abort_all<J, T>(mut q: OrderedWake<J, T>) -> u64 {
+    q.driver.abort_all()
+}
 
 pub fn OrderedWake.offer<J: Runnable<T>, T: Payload>(mut q: OrderedWake<J, T>, move job: J)
     -> Result<Registration, J> {
