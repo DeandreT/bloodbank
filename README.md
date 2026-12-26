@@ -5,6 +5,37 @@ buffers. The official Blood `tls` package handles certificates, signatures,
 handshakes, key updates and record protection. **Both the provider and this
 library are experimental and unaudited. Do not use them in production.**
 
+## Choose a package
+
+| Package directory | API and authentication | Offline checks |
+| --- | --- | --- |
+| This directory | `tunica`: TLS 1.3 streams with server authentication | `blood test config_tests.blood connection_tests.blood --engine native` |
+| [native/](native/README.md) | `tunica.native`: TLS 1.2, TLS 1.3 or both, with mandatory mutual certificate authentication | [streamlab/](streamlab/README.md) |
+| [quic/](quic/README.md) | `tunica.quic`: QUIC v1 over TLS 1.3, with server authentication and optional client authentication | [quic/checks/](quic/README.md#stage-the-standalone-native-tests) |
+
+The root package needs no native transport grant. To opt in, select the
+desired package directory as a dependency, grant `allow_ffi: true` on that
+dependency and provide `tunica.native.Provider` or `tunica.quic.Native` at
+the application boundary. In a workspace with the package already present,
+use `Dep { name: "tunica.native", caps: [], allow_ffi: true }` or
+`Dep { name: "tunica.quic", caps: [], allow_ffi: true }`. For a Git source,
+select `path: "native"` or `path: "quic"` at your chosen revision.
+
+Both optional packages are experimental. They require Linux, C11 and
+matching OpenSSL 4 development and runtime libraries. QUIC targets Linux
+x86-64 with OpenSSL 4.1.1, ngtcp2 1.26.0 and its OpenSSL adapter. Native
+code runs with process privileges. Each connection requires an explicit
+trust policy and one negotiated ALPN value. Stream I/O has 4 KiB queues
+in each direction and a 16 KiB pending write. QUIC retains up to 256 KiB
+of accepted stream bytes per connection. Applications own transport,
+deadlines and cleanup. Neither package supplies a socket driver.
+
+The check packages use fresh in-memory identities. Follow their staging
+instructions in separate temporary workspaces; do not add their fixture
+sources or grants to an application.
+
+## Default package
+
 Use Blood 0.0.23. Run `blood pkg lock` to resolve the release dependency,
 then `blood test`. Applications that reference `tls` types directly should
 declare that dependency too. The provider requires the `.Fs` capability
@@ -101,7 +132,7 @@ See `connection_tests.blood` for a complete in-memory exchange with a
 temporary authority, distinct name and issuer failures, and record I/O.
 No network access or stored credentials are required.
 
-## Scope
+## Default package scope
 
 `Policy` defaults to `.Tls13`. `.Tls12And13` allows the same TLS 1.3
 handshake; `.Tls12` fails locally with `.NoCommonVersion` before any bytes

@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MIT
+namespace tunica.native
+
+/// Provide explicitly at the application boundary. Each handle is exclusively owned.
+pub extern service Provider {
+    priv fn start(server: u32, mode: u32, anchors: [u8], chain: [u8], key: [u8],
+        peer: [u8], protocol: [u8], mut status: i32) -> Option<std.ffi.MutPtr<u8>> = "tn_open"
+    priv fn release(p: std.ffi.MutPtr<u8>) = "tn_free"
+    priv fn handshake(p: std.ffi.MutPtr<u8>) -> i32 = "tn_handshake"
+    priv fn feed(p: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "tn_feed"
+    priv fn drain(p: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "tn_drain"
+    priv fn eof(p: std.ffi.MutPtr<u8>) -> i32 = "tn_eof"
+    priv fn queue(p: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "tn_queue"
+    priv fn flush(p: std.ffi.MutPtr<u8>) -> i32 = "tn_flush"
+    priv fn read(p: std.ffi.MutPtr<u8>, mut out: [u8], mut count: std.ffi.CSize) -> i32 = "tn_read"
+    priv fn shutdown(p: std.ffi.MutPtr<u8>) -> i32 = "tn_shutdown"
+    priv fn version(p: std.ffi.MutPtr<u8>) -> i32 = "tn_version"
+    priv fn protocol(p: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "tn_protocol"
+    priv fn sni(p: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "tn_sni"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Versions { Only12, Only13, Both }
+
+@derive(Copy, Eq, Show)
+pub enum Version { Tls12, Tls13 }
+
+@derive(Copy, Eq, Show)
+pub enum Progress { Done, NeedInput, NeedOutput, PeerClosed, Again }
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Configuration, Trust, Identity, PeerName, Purpose, MissingCertificate,
+    ApplicationProtocol, ProtocolVersion, Truncated, Protocol, State, ProviderFailure, Validity
+}
+
+pub struct Policy {
+    pub versions: Versions = .Only13
+    pub peer: str
+    pub protocol: str
+}
+
+pub linear struct Connection { priv handle: std.ffi.MutPtr<u8> }
+
+priv fn problem(code: i32) -> Error {
+    if code == -1 { return .Configuration }
+    if code == -2 { return .Trust }
+    if code == -3 { return .Identity }
+    if code == -4 { return .PeerName }
+    if code == -5 { return .Purpose }
+    if code == -6 { return .MissingCertificate }
+    if code == -7 { return .ApplicationProtocol }
+    if code == -8 { return .ProtocolVersion }
+    if code == -9 { return .Truncated }
+    if code == -10 { return .Protocol }
+    if code == -11 { return .State }
+    if code == -13 { return .Validity }
+    .ProviderFailure
+}
+
+priv fn progress(code: i32) -> Progress fails { Error } {
+    if code == 0 { return .Done }
+    if code == 1 { return .NeedInput }
+    if code == 2 { return .NeedOutput }
+    if code == 3 { return .PeerClosed }
+    if code == 4 { return .Again }
+    fail problem(code)
+}
+
+priv fn count(code: i32) -> u64 fails { Error } {
+    if code < 0 { fail problem(code) }
+    code.to_u64()
+}
+
+priv fn open_side(server: u32, policy: Policy, anchors: [u8], chain: [u8], move key: std.bytes.Bytes)
+    -> Connection needs { Provider } fails { Error } {
+    defer key.zeroize()
+    let mode: u32 = match policy.versions { .Only12 => 0, .Only13 => 1, .Both => 2 }
+    let status: i32 = 0
+    let .Some(handle) = Provider.start(server, mode, anchors, chain, key.view_of(),
+        policy.peer, policy.protocol, mut status) else { fail problem(status) }
+    Connection { handle }
+}
+
+/// Trust only these DER anchors. Consume and erase the supplied PKCS#8 bytes.
+pub fn Connection.client(policy: Policy, anchors: [u8], chain: [u8], move key: std.bytes.Bytes)
+    -> Connection needs { Provider } fails { Error } {
+    open_side(0, policy, anchors, chain, move key)?
+}
+
+/// Require a valid client certificate with the configured peer SAN.
+pub fn Connection.server(policy: Policy, anchors: [u8], chain: [u8], move key: std.bytes.Bytes)
+    -> Connection needs { Provider } fails { Error } {
+    open_side(1, policy, anchors, chain, move key)?
+}
+
+pub fn Connection.handshake(mut c: Connection) -> Progress needs { Provider } fails { Error } {
+    progress(Provider.handshake(c.handle))?
+}
+
+/// Accept a prefix of the received ciphertext. Retain any unconsumed suffix.
+pub fn Connection.feed(mut c: Connection, data: [u8]) -> u64 needs { Provider } fails { Error } {
+    count(Provider.feed(c.handle, data))?
+}
+
+/// Drain even after a failure to retrieve any pending alert.
+pub fn Connection.drain(mut c: Connection, mut out: [u8]) -> u64 needs { Provider } fails { Error } {
+    count(Provider.drain(c.handle, mut out))?
+}
+
+/// Signal transport EOF. Continue driving the active operation to authenticate closure.
+pub fn Connection.end_input(mut c: Connection) needs { Provider } fails { Error } {
+    let _ = count(Provider.eof(c.handle))?
+}
+
+/// Copy at most 16 KiB. Finish flush before queueing another prefix.
+pub fn Connection.queue(mut c: Connection, plaintext: [u8]) -> u64 needs { Provider } fails { Error } {
+    count(Provider.queue(c.handle, plaintext))?
+}
+
+pub fn Connection.flush(mut c: Connection) -> Progress needs { Provider } fails { Error } {
+    progress(Provider.flush(c.handle))?
+}
+
+/// On NeedOutput, drain and retry read before starting any other TLS operation.
+pub fn Connection.read(mut c: Connection, mut out: [u8]) -> (Progress, u64)
+    needs { Provider } fails { Error } {
+    let n = std.ffi.CSize.from_u64(0)
+    let state = progress(Provider.read(c.handle, mut out, mut n))?
+    (state, n.to_u64())
+}
+
+pub fn Connection.version(c: Connection) -> Version needs { Provider } fails { Error } {
+    let v = Provider.version(c.handle)
+    if v == 0x0303 { return .Tls12 }
+    if v == 0x0304 { return .Tls13 }
+    fail problem(v)
+}
+
+pub fn Connection.protocol(c: Connection) -> str needs { Provider } fails { Error } {
+    let buf = std.bytes.Bytes.zeroed(255)
+    let n = count(Provider.protocol(c.handle, mut buf.slice_mut(0, 255)))?
+    buf.truncate(n)
+    try { buf.to_str()? } catch { std.Malformed { .. } => fail Error.ApplicationProtocol }
+}
+
+/// On servers only. SNI is caller-supplied routing metadata, never the client's identity.
+pub fn Connection.sni(c: Connection) -> Option<str> needs { Provider } fails { Error } {
+    let buf = std.bytes.Bytes.zeroed(255)
+    let n = count(Provider.sni(c.handle, mut buf.slice_mut(0, 255)))?
+    if n == 0 { return .None }
+    buf.truncate(n)
+    let name = try { buf.to_str()? } catch { std.Malformed { .. } => fail Error.PeerName }
+    .Some(name)
+}
+
+/// Drain even on Done. Again requests an immediate bounded retry without waiting for input.
+pub fn Connection.shutdown(mut c: Connection) -> Progress needs { Provider } fails { Error } {
+    progress(Provider.shutdown(c.handle))?
+}
+
+/// Consume at any phase, including cancellation and fatal failure. Performs no I/O.
+pub fn Connection.close(move c: Connection) needs { Provider } {
+    let Connection { handle } = c
+    Provider.release(handle)
+}

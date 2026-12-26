@@ -1,0 +1,198 @@
+namespace tunica.quic
+
+pub struct Settings {
+    pub protocol: str
+    pub deadline_ns: u64
+    pub datagrams: bool = true
+    /// Initial connection receive credit in bytes, replenished on delivery.
+    pub receive_window: u64 = 262144
+}
+
+pub enum PeerName { Dns(str), Ip(str) }
+pub enum ClientAuth {
+    ServerOnly
+    Require(Vec<u8>)
+    Named { root: Vec<u8>, peer: PeerName }
+}
+
+/// One directly issued DER certificate and a matching unencrypted DER key.
+pub linear struct Identity {
+    priv cert: Vec<u8>
+    priv key: Vec<u8>
+}
+
+pub fn identity(move certificate: Vec<u8>, move private_key: Vec<u8>) -> Identity {
+    Identity { cert: move certificate, key: move private_key }
+}
+
+pub fn Identity.dispose(move value: Identity) {
+    let Identity { cert, key } = move value
+    let _ = move cert
+    std.crypto.Wipe.wipe_in_place(mut key)
+}
+
+pub linear struct Connection {
+    priv handle: std.ffi.MutPtr<u8>
+    priv protocol: str
+    priv owner: u64
+}
+
+priv fn flag(value: bool) -> u32 { if value { 1 } else { 0 } }
+
+priv fn start(mode: u32, name: str, trust: [u8], cert: [u8], key: [u8],
+    initial: [u8], settings: Settings, now_ns: u64) -> Connection
+    needs { Native } fails { Error } {
+    let error: i32 = 0
+    let ptr = Native.create(mode, name, trust, cert, key, settings.protocol, initial,
+        now_ns, settings.deadline_ns, flag(settings.datagrams), settings.receive_window, mut error)
+    let .Some(handle) = ptr else { fail failure(error) }
+    Connection { handle, protocol: settings.protocol.clone(), owner: std.sync.next_unique_id() }
+}
+
+priv fn dial(peer: PeerName, root: [u8], cert: [u8], key: [u8],
+    settings: Settings, now_ns: u64) -> Connection needs { Native } fails { Error } {
+    match peer {
+        .Dns(name) => start(1, name, root, cert, key, b"", settings, now_ns)?,
+        .Ip(name) => start(2, name, root, cert, key, b"", settings, now_ns)?,
+    }
+}
+
+/// The caller retains any identity and can reuse it until disposal.
+pub fn client(peer: PeerName, root: [u8], settings: Settings, now_ns: u64)
+    -> Connection needs { Native } fails { Error } {
+    dial(peer, root, b"", b"", settings, now_ns)?
+}
+
+pub fn client_with_identity(peer: PeerName, root: [u8], local: Identity,
+    settings: Settings, now_ns: u64) -> Connection needs { Native } fails { Error } {
+    if local.cert.is_empty() || local.key.is_empty() { fail Error.Credential }
+    dial(peer, root, local.cert, local.key, settings, now_ns)?
+}
+
+/// Consumes the first packet as part of acceptance. Never feed it twice.
+pub fn accept(initial: [u8], local: Identity, auth: ClientAuth,
+    settings: Settings, now_ns: u64) -> Connection needs { Native } fails { Error } {
+    match auth {
+        .ServerOnly => start(3, "", b"", local.cert, local.key, initial, settings, now_ns)?,
+        .Require(root) => start(4, "", root, local.cert, local.key, initial, settings, now_ns)?,
+        .Named { root, peer } => match peer {
+            .Dns(name) => start(5, name, root, local.cert, local.key, initial, settings, now_ns)?,
+            .Ip(name) => start(6, name, root, local.cert, local.key, initial, settings, now_ns)?,
+        },
+    }
+}
+
+pub fn Connection.dispose(move c: Connection) needs { Native } {
+    let Connection { handle, protocol, .. } = move c
+    let _ = move protocol
+    Native.destroy(handle)
+}
+
+pub struct Established {
+    pub protocol: str
+    /// False only on the accepting side of a server-only connection.
+    pub peer_authenticated: bool
+}
+
+pub fn Connection.established(c: Connection) -> Option<Established> needs { Native } fails { Error } {
+    let state = Native.status(c.handle)
+    check(state)?
+    if state == 0 { return .None }
+    .Some(Established { protocol: c.protocol.clone(), peer_authenticated: state == 2 })
+}
+
+pub fn Connection.receive(mut c: Connection, packet: [u8], now_ns: u64)
+    needs { Native } fails { Error } {
+    check(Native.input(c.handle, packet, now_ns))?
+}
+
+pub fn Connection.expiry(c: Connection) -> Option<u64> needs { Native } {
+    let at = Native.expiry(c.handle)
+    if at == std.u64.MAX { .None } else { .Some(at) }
+}
+
+pub fn Connection.tick(mut c: Connection, now_ns: u64) needs { Native } fails { Error } {
+    check(Native.tick(c.handle, now_ns))?
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Direction { Bidirectional, Unidirectional }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct StreamId { priv owner: u64, priv id: i64 }
+
+priv fn stream_id(owner: u64, id: i64) -> StreamId { StreamId { owner, id } }
+
+pub fn StreamId.number(s: StreamId) -> u64 { s.id.to_u64() }
+
+pub fn Connection.open(mut c: Connection, direction: Direction) -> StreamId
+    needs { Native } fails { Error } {
+    let id: i64 = 0
+    check(Native.open(c.handle, flag(direction == .Unidirectional), mut id))?
+    stream_id(c.owner, id)
+}
+
+pub struct Transmission {
+    pub packet: Vec<u8>
+    pub accepted: u64
+    /// True when the entire submitted payload (and requested FIN) was accepted.
+    pub complete: bool
+}
+
+priv fn emit(mut c: Connection, kind: u32, stream: i64, data: [u8], now_ns: u64)
+    -> Transmission needs { Native } fails { Error } {
+    let packet = std.bytes.Bytes.zeroed(1200)
+    let info = Output {}
+    check(Native.write(c.handle, kind, stream, data, now_ns, mut packet.slice_mut(0, 1200), mut info))?
+    packet.truncate(info.size)
+    Transmission { packet: std.bytes.Bytes.into_vec(move packet), accepted: info.offset, complete: info.kind == 1 }
+}
+
+/// An empty packet means there is currently nothing to transmit.
+pub fn Connection.packet(mut c: Connection, now_ns: u64) -> Vec<u8>
+    needs { Native } fails { Error } {
+    let tx = emit(mut c, 0, 0, b"", now_ns)?
+    let Transmission { packet, .. } = move tx
+    move packet
+}
+
+pub fn Connection.send(mut c: Connection, stream: StreamId, data: [u8], finish: bool, now_ns: u64)
+    -> Transmission needs { Native } fails { Error } {
+    if stream.owner != c.owner { fail Error.Stream }
+    let kind: u32 = if finish { 2 } else { 1 }
+    emit(mut c, kind, stream.id, data, now_ns)?
+}
+
+pub fn Connection.datagram(mut c: Connection, data: [u8], now_ns: u64)
+    -> Transmission needs { Native } fails { Error } {
+    emit(mut c, 3, 0, data, now_ns)?
+}
+
+/// Generate a final application close packet. Always dispose the owner afterward.
+pub fn Connection.close(mut c: Connection, now_ns: u64) -> Vec<u8>
+    needs { Native } fails { Error } {
+    let tx = emit(mut c, 4, 0, b"", now_ns)?
+    let Transmission { packet, .. } = move tx
+    move packet
+}
+
+pub enum Event {
+    Stream { stream: StreamId, offset: u64, data: Vec<u8>, finished: bool }
+    Datagram(Vec<u8>)
+    Reset { stream: StreamId, code: u64 }
+}
+
+/// Stream bytes returned here release receive credit. Drain packet output afterward.
+pub fn Connection.next(mut c: Connection) -> Option<Event> needs { Native } fails { Error } {
+    let buf = std.bytes.Bytes.zeroed(16384)
+    let info = Output {}
+    let rc = Native.event(c.handle, mut buf.slice_mut(0, 16384), mut info)
+    check(rc)?
+    if rc == 0 { return .None }
+    let stream = stream_id(c.owner, info.id.to_i64())
+    if info.kind == 4 { return .Some(.Reset { stream, code: info.offset }) }
+    buf.truncate(info.size)
+    let data = std.bytes.Bytes.into_vec(move buf)
+    if info.kind == 3 { return .Some(.Datagram(move data)) }
+    .Some(.Stream { stream, offset: info.offset, data: move data, finished: info.kind == 2 })
+}
