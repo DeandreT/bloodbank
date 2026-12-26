@@ -58,7 +58,7 @@ pub fn sketch(words: Vec<str>) -> hilum.Matches fails { cli.Usage } {
     c.arg(cli.ROOT_CMD, hilum.Arg { id: "paper", scope: .Local })
     c.arg(cli.ROOT_CMD, hilum.Arg { id: "trace", action: .SetTrue, scope: .Global })
     let draw = c.sub(cli.ROOT_CMD, "draw", [], "Draw the selected layers")
-    c.children(cli.ROOT_CMD, .Optional, true, false)
+    c.children(cli.ROOT_CMD, .Optional, hilum.ChildOptions { infer: true })
     c.arg(draw, hilum.Arg {
         id: "layers", range: .Some(hilum.CountRange { max: 3 }), parser: .NonEmpty,
     })
@@ -78,10 +78,10 @@ test "a short command name and a global switch" {
 }
 ```
 
-`children(parent, policy, infer, external)` sets a parent's policy once.
-Choose `.Required` or `.Optional`. With inference enabled, a unique prefix
-of a canonical name selects that child. Exact names and aliases win. With
-external commands enabled, the first unknown child word and all following
+Call `children(parent, policy, options)` once per parent. Choose `.Required`
+or `.Optional`. `hilum.ChildOptions {}` defaults both fields to `false`.
+Set `infer: true` to accept a unique prefix of a canonical name. Exact names
+and aliases win. With `external: true`, the first unknown child word and all following
 tokens become `m.external` (`parent`, `name`, `tail`). This includes `--`
 in the tail. Reserve the child slot for names when using this mode; avoid
 mixing it with parent operands. Hilum never executes an external command.

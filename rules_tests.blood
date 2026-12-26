@@ -5,7 +5,7 @@ priv fn routes(scope: Scope, policy: Children) -> Command {
     c.arg(cli.ROOT_CMD, Arg { id: "trace", short: "t", action: .SetTrue, scope })
     c.arg(cli.ROOT_CMD, Arg { id: "name", short: "n", scope })
     let _ = c.sub(cli.ROOT_CMD, "walk", ["w"], "Visit a trail")
-    c.children(cli.ROOT_CMD, policy, false, false)
+    c.children(cli.ROOT_CMD, policy, ChildOptions {})
     c
 }
 
@@ -101,7 +101,7 @@ test "unique prefixes resolve and an external child owns the untouched tail" {
     let c = Command.new(cli.Header { name: "bench" })
     let paint = c.sub(cli.ROOT_CMD, "paint", [], "Apply color")
     let _ = c.sub(cli.ROOT_CMD, "pack", [], "Collect tools")
-    c.children(cli.ROOT_CMD, .Required, true, true)
+    c.children(cli.ROOT_CMD, .Required, ChildOptions { infer: true, external: true })
     assert c.parse(["pai"])?.child(cli.ROOT_CMD) == Option.Some(paint)
     assert stop(c, ["pa"]).kind is .Error { err: .UnknownSubcommand { .. } }
     assert stop(c, []).kind is .Error { err: .MissingSubcommand { .. } }
