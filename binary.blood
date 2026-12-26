@@ -20,7 +20,6 @@ impl Serializer for Encoder {
     }
 }
 
-@overflow(wrap)
 priv fn signed_bits(x: i64) -> u64 { x.to_u64() }
 
 priv fn put_value(mut w: std.bytes.Writer, v: Value, depth: u64) fails { Error } {
