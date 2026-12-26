@@ -51,6 +51,58 @@ pub fn defaulted<T: Deserialize + std.Default>(v: Value, name: str, alias: str) 
 
 pub fn skipped<T: std.Default>() -> T from {} { std.Default.default<T>() }
 
+/// Share the canonical output name and accepted input alias across a codec.
+pub struct FieldName {
+    pub name: str
+    pub alias: str = ""
+}
+
+pub fn FieldName.read<T: Deserialize>(key: FieldName, v: Value) -> T from {} fails { Error } {
+    required<T>(v, key.name, key.alias)?
+}
+
+/// The factory runs only after lookup has ruled out duplicates and found no value.
+pub fn FieldName.or_else<T: Deserialize>(key: FieldName, v: Value, make: fn() -> T) -> T fails { Error } {
+    let .Some(item) = lookup(v, key.name, key.alias)? else { return make() }
+    from_value<T>(item) catch { e => fail e.at(".${key.name}") }
+}
+
+pub fn FieldName.write<T: Serialize>(key: FieldName, item: T) -> Option<Entry> fails { Error } {
+    member(key.name, item)?
+}
+
+pub fn FieldName.omit_if<T: Serialize>(key: FieldName, item: T, skip: fn(T) -> bool) -> Option<Entry> fails { Error } {
+    if skip(item) { return .None }
+    key.write(item)?
+}
+
+/// Include aliases and omitted fields when reserving names for flattened data.
+pub fn field_names(keys: Vec<FieldName>) -> Vec<str> {
+    let names: Vec<str> = []
+    for key in keys {
+        names.push(key.name.clone())
+        if key.alias != "" { names.push(key.alias.clone()) }
+    }
+    names
+}
+
+/// Append extension members in order. Reject names that shadow any declared field.
+pub fn flatten(base: Value, rest: Vec<Entry>, reserved: Vec<str>) -> Value fails { Error } {
+    let .Map(fields) = base else { fail invalid("expected record") }
+    let pairs = fields.clone()
+    for entry in rest {
+        let .Text(name) = entry.key else { fail invalid("expected field name") }
+        if reserved.contains(name) { fail invalid("reserved field").at(".$name") }
+        for existing in fields {
+            if existing.key is .Text(k) {
+                if k == name { fail invalid("duplicate field").at(".$name") }
+            }
+        }
+        pairs.push(entry.clone())
+    }
+    .Map(move pairs)
+}
+
 /// Preserve additional fields, including duplicates, for later re-emission.
 pub fn extras(v: Value, known: Vec<str>) -> Vec<Entry> fails { Error } {
     let .Map(pairs) = v else { fail invalid("expected record") }

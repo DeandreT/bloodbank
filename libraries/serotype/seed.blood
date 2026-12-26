@@ -1,0 +1,79 @@
+namespace serotype
+
+/// Decode a borrowed value using caller-owned state. The result is independent.
+pub trait Seed<T> {
+    fn decode_seed(mut state: Self, v: Value) -> T from {} fails { Error }
+}
+
+pub fn seeded<T, S: Seed<T>>(mut state: S, v: Value) -> T from {} fails { Error } {
+    Seed.decode_seed(mut state, v)?
+}
+
+pub fn decode_json_seed<T, S: Seed<T>>(mut state: S, bytes: [u8]) -> T from {} fails { JsonError } {
+    let tree = json_input(bytes)?
+    seeded<T, S>(mut state, tree) catch { e => fail field_error(e) }
+}
+
+pub trait ElementVisitor {
+    fn element(mut state: Self, index: u64, v: Value) fails { Error }
+}
+
+pub trait EntryVisitor {
+    fn entry(mut state: Self, index: u64, key: Value, v: Value) fails { Error }
+}
+
+/// Visit every element in order until a callback fails.
+pub fn visit_elements<S: ElementVisitor>(mut state: S, v: Value) fails { Error } {
+    let .Sequence(items) = v else { fail invalid("expected sequence") }
+    for i in 0..items.len() {
+        ElementVisitor.element(mut state, i, items[i]) catch { e => fail e.at("[$i]") }
+    }
+}
+
+/// Each callback borrows both halves of one pair, including repeated keys.
+pub fn visit_entries<S: EntryVisitor>(mut state: S, v: Value) fails { Error } {
+    let .Map(pairs) = v else { fail invalid("expected map") }
+    for i in 0..pairs.len() {
+        EntryVisitor.entry(mut state, i, pairs[i].key, pairs[i].value) catch { e => {
+            if pairs[i].key is .Text(name) { fail e.at(".$name") }
+            fail e.at("[$i]")
+        } }
+    }
+}
+
+priv fn field_position(pairs: [Entry], name: str, alias: str) -> Option<u64> fails { Error } {
+    let found: Option<u64> = .None
+    for i in 0..pairs.len() {
+        let .Text(key) = pairs[i].key else { continue }
+        if key == name || (alias != "" && key == alias) {
+            if found.is_some() { fail invalid("duplicate field").at(".$name") }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// Absence skips the seed. A present null is an ordinary input to it.
+pub fn FieldName.seed<T, S: Seed<T>>(key: FieldName, mut state: S, v: Value) -> Option<T> from {} fails { Error } {
+    let .Map(pairs) = v else { fail invalid("expected record") }
+    let .Some(i) = field_position(pairs, key.name, key.alias)? else { return .None }
+    let item = seeded<T, S>(mut state, pairs[i].value) catch { e => fail e.at(".${key.name}") }
+    .Some(move item)
+}
+
+/// Validate the envelope before handing the payload to a stateful decoder.
+pub fn AdjacentCase.seed<T, S: Seed<T>>(c: AdjacentCase, mut state: S, v: Value) -> T from {} fails { Error } {
+    if c.tag == c.content { fail invalid("tag and content names must differ") }
+    let .Map(pairs) = v else { fail invalid("expected record") }
+    if c.strict {
+        for pair in pairs {
+            let .Text(key) = pair.key else { fail invalid("expected field name") }
+            if key != c.tag && key != c.content { fail invalid("unknown field").at(".$key") }
+        }
+    }
+    let .Some(i) = field_position(pairs, c.tag, "")? else { fail invalid("missing field").at(".${c.tag}") }
+    let .Text(name) = pairs[i].value else { fail invalid("expected text").at(".${c.tag}") }
+    if name != c.name { fail invalid("unexpected variant: $name").at(".${c.tag}") }
+    let .Some(j) = field_position(pairs, c.content, "")? else { fail invalid("missing field").at(".${c.content}") }
+    seeded<T, S>(mut state, pairs[j].value) catch { e => fail e.at(".${c.content}") }
+}

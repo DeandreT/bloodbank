@@ -81,6 +81,13 @@ test "custom event and renamed record round trip through bytes" {
     let decoded = decode<Bulletin>(encode(event)?)?
     assert decoded is .RouteChanged(r) && r.stops[0] == "East" && !r.cached
     assert decode<Bulletin>(encode(Bulletin.Quiet)?)? is .Quiet
+    let json = encode_json_bytes(event)?
+    let restored = decode_json_bytes<Bulletin>(json)?
+    assert restored is .RouteChanged(r) && r.id == 55 && r.note.is_none()
+    let wire = r#"{"data":{"station":12,"note":"line\nbreak"},"event":"route.changed"}"#
+    let changed = decode_json<Bulletin>(wire)?
+    assert changed is .RouteChanged(r) && r.note == .Some("line\nbreak")
+    assert encode_json(Bulletin.Quiet)? == r#"{"event":"idle"}"#
 }
 
 test "explicit some and strict field policy" {

@@ -1,0 +1,168 @@
+namespace serotype
+
+@derive(Copy, serotype.Deserialize)
+priv struct Meter { pub channel: u64 }
+
+@derive(serotype.Deserialize)
+priv struct SampleSet { pub samples: Vec<u64> }
+
+test "permissive records ignore valid oversized numbers but syntax is mandatory" {
+    let body = r#"{"samples":[18446744073709551616,1e99999],"channel":2,"meta":{"gain":1e-99999}}"#
+    assert decode_json_bytes<Meter>(body)?.channel == 2
+    let selected = try decode_json_bytes<SampleSet>(body)
+    assert selected is .Err(e) && e.kind == .Range && e.detail.path == ".samples[0]"
+    let exponent = try decode_json_bytes<Meter>(r#"{"channel":1e99999}"#)
+    assert exponent is .Err(e) && e.kind == .Range && e.detail.path == ".channel"
+    for bad in [r#"{"channel":2,"unused":[1e+]}"#, r#"{"channel":2,"unused":{"k":01}}"#] {
+        assert (try decode_json_bytes<Meter>(bad)) is .Err(e) && e.kind == .Syntax
+    }
+    let strict = try decode_json_bytes<Window>(r#"{"extra":1e99999}"#)
+    assert strict is .Err(e) && e.kind == .Data && e.detail.path == ".extra"
+}
+
+test "retained number tokens preserve exact bytes and native cases stay distinct" {
+    let text = r#"[18446744073709551616,-9223372036854775809,1.20E+9999,2e-9999,0,-1,0.25]"#
+    let data = decode_json_bytes<Retained>(text)?
+    assert encode_json_bytes(data)? == std.bytes.of_str(text)
+    let .Sequence(values) = data.value else { fail invalid("expected array") }
+    assert values[0] is .Wide(n) && n.text() == "18446744073709551616"
+    assert values[4] is .Unsigned(z) && z == 0
+    assert values[5] is .Signed(n) && n == -1
+    assert values[6] is .Float(f) && f == 0.25
+    assert (try encode(data)).is_err()
+    assert (try from_value<Value>(data.value)) is .Err(e) && e.numeric_range && e.path == "[0]"
+}
+
+priv fn channel_key() -> FieldName { FieldName { name: "channelName", alias: "channel" } }
+
+priv struct ExtendedMeter {
+    pub label: str
+    pub other: Vec<Entry>
+}
+
+impl Deserialize for ExtendedMeter {
+    fn deserialize(v: Value) -> ExtendedMeter fails { Error } {
+        let key = channel_key()
+        let label = FieldName.read<str>(key, v)?
+        ExtendedMeter { label, other: extras(v, field_names([move key]))? }
+    }
+}
+
+impl Serialize for ExtendedMeter {
+    fn serialize(x: ExtendedMeter) -> Value fails { Error } {
+        let key = channel_key()
+        let base = record([key.write(x.label)?])
+        flatten(base, x.other, field_names([move key]))?
+    }
+}
+
+test "flattening keeps ordered extras including huge tokens and repeated keys" {
+    let text = r#"{"x":1234567890123456789012345,"channel":"west","y":[1E+9999],"x":0}"#
+    let item = decode_json_bytes<ExtendedMeter>(text)?
+    let expected = r#"{"channelName":"west","x":1234567890123456789012345,"y":[1E+9999],"x":0}"#
+    assert encode_json(item)? == expected
+    let collision = ExtendedMeter { label: "west", other: [field("channel", .Null)] }
+    assert (try encode_json(collision)) is .Err(e) && e.detail.path == ".channel"
+}
+
+priv struct Window {
+    pub count: u64
+    pub note: Option<str>
+}
+
+priv fn count_key() -> FieldName { FieldName { name: "tickCount", alias: "ticks" } }
+
+priv fn default_count() -> u64 { 7 }
+priv fn missing_note(value: Option<str>) -> bool { value.is_none() }
+
+priv fn read_count(key: FieldName, v: Value) -> u64 fails { Error } {
+    FieldName.or_else<u64>(key, v, default_count)?
+}
+
+priv fn write_note(note: FieldName, x: Window) -> Option<Entry> fails { Error } {
+    FieldName.omit_if<Option<str>>(note, x.note, missing_note)?
+}
+
+impl Deserialize for Window {
+    fn deserialize(v: Value) -> Window fails { Error } {
+        let key = count_key()
+        deny_unknown(v, field_names([key.clone(), FieldName { name: "note" }]))?
+        let count = read_count(key, v)?
+        Window { count, note: defaulted<Option<str>>(v, "note", "")? }
+    }
+}
+
+impl Serialize for Window {
+    fn serialize(x: Window) -> Value fails { Error } {
+        let note = FieldName { name: "note" }
+        let optional = write_note(note, x)?
+        record([count_key().write(x.count)?, move optional])
+    }
+}
+
+priv fn window_case() -> AdjacentCase {
+    AdjacentCase { tag: "type", content: "details", name: "window.open", strict: true }
+}
+
+priv enum Action { Open(Window) }
+
+impl Serialize for Action {
+    fn serialize(x: Action) -> Value fails { Error } {
+        match x {
+            .Open(window) => window_case().encode(window)?,
+        }
+    }
+}
+
+impl Deserialize for Action {
+    fn deserialize(v: Value) -> Action fails { Error } {
+        .Open(AdjacentCase.decode<Window>(window_case(), v)?)
+    }
+}
+
+priv fn reply(body: [u8]) -> Vec<u8> fails { JsonError } {
+    let action = decode_json_bytes<Action>(body)?
+    encode_json_bytes(action)?
+}
+
+test "adjacent payload applies a lazy default and keeps zero and present notes" {
+    let empty = r#"{"details":{},"type":"window.open"}"#
+    assert reply(empty)? == std.bytes.of_str(r#"{"type":"window.open","details":{"tickCount":7}}"#)
+    let zero = r#"{"type":"window.open","details":{"ticks":0,"note":"ready"}}"#
+    assert reply(zero)? == std.bytes.of_str(r#"{"type":"window.open","details":{"tickCount":0,"note":"ready"}}"#)
+    let null_count = try reply(r#"{"type":"window.open","details":{"tickCount":null}}"#)
+    assert null_count is .Err(e) && e.kind == .Data && e.detail.path == ".details.tickCount"
+}
+
+test "adjacent case rejects duplicate fields, aliases and envelope errors" {
+    let escaped = try reply(r#"{"type":"window.open","details":{"tickCount":1,"tick\u0043ount":2}}"#)
+    assert escaped is .Err(e) && e.detail.message == "duplicate field" && e.detail.path == ".details.tickCount"
+    let alias = try reply(r#"{"type":"window.open","details":{"tickCount":1,"ticks":2}}"#)
+    assert alias is .Err(e) && e.detail.path == ".details.tickCount"
+    assert (try reply(r#"{"type":"window.open","details":{},"extra":0}"#)).is_err()
+    assert (try reply(r#"{"type":"window.open","details":{"extra":0}}"#)).is_err()
+    assert (try reply(r#"{"type":"window.open"}"#)).is_err()
+    assert (try reply(r#"{"type":"window.close","details":{}}"#)).is_err()
+}
+
+test "untagged matching selects the first successful record shape" {
+    let both = r#"{"channel":5,"samples":[4]}"#
+    assert decode_json_bytes<Choice<Meter, SampleSet>>(both)? is .First(a) && a.channel == 5
+    assert decode_json_bytes<Choice<SampleSet, Meter>>(both)? is .First(b) && b.samples[0] == 4
+}
+
+test "ignored data still observes document byte and nesting limits" {
+    let nested = "1e99999"
+    for i in 1..MAX_DEPTH { nested = "[$nested]" }
+    let exact = "{\"channel\":0,\"other\":$nested}"
+    assert decode_json_bytes<Meter>(exact)?.channel == 0
+    let over = "{\"channel\":0,\"other\":[$nested]}"
+    assert (try decode_json_bytes<Meter>(over)) is .Err(e) && e.kind == .Limit
+    let body = std.bytes.of_str(r#"{"channel":5}"#)
+    while body.len() < MAX_JSON_BYTES - 1 { body.push(' ') }
+    assert decode_json_bytes<Meter>(body)?.channel == 5
+    body.push(' ')
+    assert decode_json_bytes<Meter>(body)?.channel == 5
+    body.push(' ')
+    assert (try decode_json_bytes<Meter>(body)) is .Err(e) && e.kind == .Limit
+}

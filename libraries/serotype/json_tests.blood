@@ -1,0 +1,121 @@
+namespace serotype
+
+@derive(serotype.Serialize, serotype.Deserialize)
+priv struct Reading {
+    @serotype.Serialize(rename: "sensorName", alias: "sensor")
+    pub label: str
+    @serotype.Serialize(defaulted)
+    pub samples: Vec<i16>
+    @serotype.Serialize(omit_none)
+    pub note: Option<str>
+}
+
+@derive(serotype.Serialize)
+priv struct Schedule {
+    @serotype.Serialize(rename: "dayName")
+    pub day: str
+    pub interval: u16
+    @serotype.Serialize(omit_none)
+    pub note: Option<str>
+}
+
+impl Deserialize for Schedule {
+    fn deserialize(v: Value) -> Schedule fails { Error } {
+        deny_unknown(v, ["dayName", "day", "interval", "note"])?
+        let interval: u16 = if lookup(v, "interval", "")?.is_some() {
+            required<u16>(v, "interval", "")?
+        } else { 7 }
+        Schedule {
+            day: required<str>(v, "dayName", "day")?,
+            interval,
+            note: defaulted<Option<str>>(v, "note", "")?,
+        }
+    }
+}
+
+test "JSON bytes keep record policies and omit absent fields" {
+    let raw = std.bytes.of_str(" \r\n{\"sensor\":\"east\",\"extra\":[{\"a\":null}]} \t")
+    let reading = decode_json_bytes<Reading>(raw)?
+    assert reading.label == "east" && reading.samples.is_empty() && reading.note.is_none()
+    let encoded = encode_json_bytes(reading)?
+    assert encoded == std.bytes.of_str(r#"{"sensorName":"east","samples":[]}"#)
+    let bad = try decode_json<Reading>(r#"{"sensor":"east","samples":null}"#)
+    assert bad is .Err(e) && e.kind == .Data && e.detail.path == ".samples"
+    let nested = try decode_json<Reading>(r#"{"samples":[1,32768],"sensor":"east"}"#)
+    assert nested is .Err(e) && e.detail.path == ".samples[1]"
+}
+
+test "JSON decoded key collisions reach field policy before normalization" {
+    let repeated = try decode_json<Reading>(r#"{"sensorName":"a","sensor\u004eame":"b"}"#)
+    assert repeated is .Err(e) && e.kind == .Data && e.detail.message == "duplicate field"
+    let alias = try decode_json<Reading>(r#"{"sensor":"a","sensorName":"b"}"#)
+    assert alias is .Err(e) && e.detail.path == ".sensorName"
+    let escaped = decode_json<Reading>(r#"{"s\u0065nsor":"west","x":2,"x":3}"#)?
+    assert escaped.label == "west"
+}
+
+test "JSON strict record separates absence, invalid data and syntax" {
+    let schedule = decode_json<Schedule>(r#"{"day":"Thu"}"#)?
+    assert schedule.interval == 7
+    assert encode_json(schedule)? == r#"{"dayName":"Thu","interval":7}"#
+    let unknown = try decode_json<Schedule>(r#"{"day":"Thu","other":1}"#)
+    assert unknown is .Err(e) && e.kind == .Data && e.detail.path == ".other"
+    let explicit = try decode_json<Schedule>(r#"{"day":"Thu","interval":null}"#)
+    assert explicit is .Err(e) && e.kind == .Data && e.detail.path == ".interval"
+    let collision = try decode_json<Schedule>(r#"{"day":"Thu","dayName":"Fri"}"#)
+    assert collision is .Err(e) && e.kind == .Data
+    let malformed = try decode_json<Schedule>(r#"{"day":}"#)
+    assert malformed is .Err(e) && e.kind == .Syntax && e.detail.offset.is_some()
+}
+
+test "JSON dynamic extras retain order, repeated members and nested arrays" {
+    let tree = decode_json<Value>(r#"{"z":[true,null],"sensor":"east","a":{"n":1},"z":2}"#)?
+    let rest = extras(tree, ["sensor"])?
+    assert rest.len() == 3
+    assert encode_json(Value.Map(move rest))? == r#"{"z":[true,null],"a":{"n":1},"z":2}"#
+    let reordered = decode_json<Value>(r#"{"a":0,"z":1,"sensor":"west"}"#)?
+    assert encode_json(Value.Map(extras(reordered, ["sensor"])?))? == r#"{"a":0,"z":1}"#
+    let wide = try decode_json<Value>(r#"{"other":[1234567890123456789012345]}"#)
+    assert wide is .Err(e) && e.kind == .Range && e.detail.path == ".other[0]"
+}
+
+test "JSON keeps integers distinct from finite fractional values" {
+    assert decode_json<u64>("18446744073709551615")? == std.u64.MAX
+    assert decode_json<i64>("-9223372036854775808")? == std.i64.MIN
+    assert (try decode_json<Value>("18446744073709551616")) is .Err(e) && e.kind == .Range
+    assert (try decode_json<Value>("-9223372036854775809")) is .Err(e) && e.kind == .Range
+    assert (try decode_json<Value>("1e9999")) is .Err(e) && e.kind == .Range
+    assert (try decode_json<Value>("1e-9999")) is .Err(e) && e.kind == .Range
+    assert (try decode_json<u8>("1.0")) is .Err(e) && e.kind == .Data
+    assert decode_json<f64>("1.25e1")? == 12.5
+    let fraction: f64 = -2.75
+    assert decode_json<f64>(encode_json(fraction)?)? == fraction
+    assert encode_json(std.i64.MIN)? == "-9223372036854775808"
+}
+
+test "JSON rejects invalid documents and unrepresentable output" {
+    for text in ["", "true null", "[]x", "[1,]", "01", r#""\uD800""#] {
+        assert (try decode_json<Value>(text)) is .Err(e) && e.kind == .Syntax
+    }
+    let bytes: Vec<u8> = [34, 255, 34]
+    assert (try decode_json_bytes<Value>(bytes)) is .Err(e) && e.kind == .Syntax
+    assert (try encode_json(Value.Float(std.f64.INFINITY))) is .Err(e) && e.kind == .Range
+    assert (try encode_json(Value.Bytes([1, 2]))) is .Err(e) && e.kind == .Data
+    let some: Option<Option<u8>> = .Some(.None)
+    assert (try encode_json(some)) is .Err(e) && e.kind == .Data
+    let bad: Value = .Map([Entry { key: .Unsigned(1), value: .Null }])
+    assert (try encode_json(bad)) is .Err(e) && e.kind == .Data
+}
+
+test "JSON enforces input, output and nesting budgets" {
+    let large: Vec<u8> = Vec.filled(MAX_JSON_BYTES + 1, ' ')
+    assert (try decode_json_bytes<Value>(large)) is .Err(e) && e.kind == .Limit
+    let text = std.text.from_utf8(large)?
+    assert (try encode_json(text)) is .Err(e) && e.kind == .Limit
+    let nested = "0"
+    for i in 0..MAX_DEPTH { nested = "[$nested]" }
+    let tree = decode_json<Value>(nested)?
+    assert encode_json(tree)? == nested
+    assert (try decode_json<Value>("[$nested]")) is .Err(e) && e.kind == .Limit
+    assert (try encode_json(Value.Sequence([move tree]))) is .Err(e) && e.kind == .Limit
+}

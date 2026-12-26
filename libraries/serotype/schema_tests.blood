@@ -1,0 +1,189 @@
+namespace serotype
+
+@derive(serotype.Serialize, serotype.Deserialize, serotype.RecordSchema)
+priv struct Parcel {
+    @serotype.Serialize(rename: "itemId", alias: "id")
+    pub number: u64
+    @serotype.Serialize(omit_none)
+    pub note: Option<str>
+}
+
+test "one schema supplies canonical names and omitted fields for both policies" {
+    let policy = RecordSchema.fields(Option<Parcel>.None)
+    assert policy.len() == 2
+    assert policy[0].key.name == "itemId" && policy[0].key.alias == "id"
+    assert policy[1].key.name == "note" && policy[1].readable && policy[1].writable
+    let input = r#"{"id":7}"#
+    let parcel = decode_strict<Parcel>(input)?
+    assert parcel.number == 7 && parcel.note.is_none()
+    assert encode_json(parcel)? == r#"{"itemId":7}"#
+    let edit = decode_open_schema<Parcel>(input)?
+    assert encode_open(edit)? == r#"{"itemId":7}"#
+    edit.fields.note = .Some("ready")
+    assert encode_open(edit)? == r#"{"itemId":7,"note":"ready"}"#
+}
+
+test "both record policies reject decoded duplicates before typed conversion" {
+    for input in [r#"{"id":7,"item\u0049d":8}"#, r#"{"id":null,"\u0069d":8}"#] {
+        let closed = try decode_strict<Parcel>(input)
+        let edited = try decode_open_schema<Parcel>(input)
+        assert closed is .Err(e) && e.detail.path == ".itemId" && e.detail.message == "duplicate field"
+        assert edited is .Err(e) && e.detail.path == ".itemId" && e.detail.message == "duplicate field"
+    }
+    let notes = r#"{"id":7,"note":null,"n\u006fte":"late"}"#
+    assert (try decode_open_schema<Parcel>(notes)) is .Err(e) && e.detail.path == ".note"
+    let wrong = try decode_strict<Parcel>(r#"{"id":null}"#)
+    assert wrong is .Err(e) && e.kind == .Data && e.detail.path == ".itemId"
+}
+
+test "strict rejects unknowns while an open edit keeps duplicate raw values" {
+    let body = r#"{"extra":9007199254740993.0,"id":7,"extra":[1.2300e+02],"note":null}"#
+    let closed = try decode_strict<Parcel>(body)
+    assert closed is .Err(e) && e.detail.path == ".extra"
+    let edit = decode_open_schema<Parcel>(body)?
+    assert raw_extras(edit).len() == 2
+    edit.fields.number = 8
+    assert encode_open(edit)? == r#"{"extra":9007199254740993.0,"itemId":8,"extra":[1.2300e+02]}"#
+    let invalid_body = r#"{"extra":[1e+],"id":7}"#
+    assert (try decode_strict<Parcel>(invalid_body)) is .Err(e) && e.kind == .Syntax
+    assert (try decode_open_schema<Parcel>(invalid_body)) is .Err(e) && e.kind == .Syntax
+}
+
+@derive(serotype.Serialize, serotype.Deserialize, serotype.RecordSchema)
+priv struct Stamp {
+    @serotype.Serialize(skip_read)
+    pub verified: bool
+    @serotype.Serialize(skip_write)
+    pub origin: str
+    @serotype.Serialize(skip)
+    pub cache: str
+}
+
+test "directional fields reserve output names and skip private state" {
+    let policy = RecordSchema.fields(Option<Stamp>.None)
+    assert policy.len() == 2
+    assert !policy[0].readable && policy[0].writable
+    assert policy[1].readable && !policy[1].writable
+    let edit = decode_open_schema<Stamp>(r#"{"origin":"dock","cache":12}"#)?
+    assert edit.fields.origin == "dock" && edit.fields.cache == ""
+    assert encode_open(edit)? == r#"{"cache":12,"verified":false}"#
+    let bad = r#"{"origin":"dock","verified":true}"#
+    assert (try decode_open_schema<Stamp>(bad)) is .Err(e) && e.detail.path == ".verified"
+    assert (try decode_strict<Stamp>(bad)) is .Err(e) && e.detail.path == ".verified"
+}
+
+@derive(Copy, serotype.Deserialize)
+priv struct Conflict { pub first: u64 }
+
+impl RecordSchema for Conflict {
+    fn fields(probe: Option<Conflict>) -> Vec<SchemaField> {
+        let _ = probe
+        [schema_field("first", "old"), schema_field("second", "old")]
+    }
+}
+
+test "handwritten schema collisions fail even when neither name occurs" {
+    let a = try decode_strict<Conflict>("{}")
+    let b = try decode_open_schema<Conflict>("{}")
+    assert a is .Err(e) && e.detail.message == "overlapping field alias"
+    assert b is .Err(e) && e.detail.message == "overlapping field alias"
+}
+
+@derive(Copy)
+priv struct IdReader { pub calls: u64 = 0 }
+
+impl Seed<u64> for IdReader {
+    fn decode_seed(mut state: IdReader, v: Value) -> u64 fails { Error } {
+        state.calls += 1
+        from_value<u64>(v)?
+    }
+}
+
+priv fn beside_records(first: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(if first { r#"{"id":7,"extra":["# } else { r#"{"extra":["# })
+    for i in 0..4096 {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(r#"{"wide":1e99999,"n":18446744073709551616}"#)
+    }
+    out.push_str(if first { "]}" } else { r#"],"id":7}"# })
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "field selection converts one scalar around thousands of ignored records" {
+    let key = FieldName { name: "itemId", alias: "id" }
+    let state = IdReader {}
+    let counts = ConversionCount {}
+    for first in [true, false] {
+        let input = beside_records(first)
+        let result = FieldName.seed_json_counted<u64, IdReader>(key, mut state, input, mut counts)?
+        assert result is .Some(n) && n == 7
+        assert counts.nodes == 1 && counts.scalars == 1
+    }
+    assert state.calls == 2
+}
+
+test "late malformed siblings and escaped duplicates prevent conversion and dispatch" {
+    let key = FieldName { name: "itemId", alias: "id" }
+    let state = IdReader {}
+    let counts = ConversionCount { nodes: 9, scalars: 9 }
+    let bad = r#"{"id":7,"tail":{"value":1e+}}"#
+    let syntax = try FieldName.seed_json_counted<u64, IdReader>(key, mut state, bad, mut counts)
+    assert syntax is .Err(e) && e.kind == .Syntax
+    assert state.calls == 0 && counts.nodes == 0 && counts.scalars == 0
+    let repeated = r#"{"id":7,"tail":[1e900],"item\u0049d":8}"#
+    let duplicate = try FieldName.seed_json_counted<u64, IdReader>(key, mut state, repeated, mut counts)
+    assert duplicate is .Err(e) && e.kind == .Data && e.detail.path == ".itemId"
+    assert counts.nodes == 0 && state.calls == 0
+    assert FieldName.seed_json<u64, IdReader>(key, mut state, "{}")?.is_none()
+    assert state.calls == 0
+}
+
+test "selected null and overflow reach the seed with canonical paths" {
+    let key = FieldName { name: "itemId", alias: "id" }
+    let state = IdReader {}
+    let wide = try FieldName.seed_json<u64, IdReader>(key, mut state, r#"{"id":18446744073709551616}"#)
+    assert wide is .Err(e) && e.kind == .Range && e.detail.path == ".itemId"
+    let cleared = try FieldName.seed_json<u64, IdReader>(key, mut state, r#"{"id":null}"#)
+    assert cleared is .Err(e) && e.kind == .Data && e.detail.path == ".itemId"
+    assert state.calls == 2
+}
+
+test "selection enforces byte and depth limits on ignored data" {
+    let key = FieldName { name: "id" }
+    let state = IdReader {}
+    let nested = "0"
+    for i in 1..MAX_DEPTH { nested = "[$nested]" }
+    let fit = "{\"id\":7,\"x\":$nested}"
+    assert FieldName.seed_json<u64, IdReader>(key, mut state, fit)? is .Some(n) && n == 7
+    let deep = "{\"id\":7,\"x\":[$nested]}"
+    assert (try FieldName.seed_json<u64, IdReader>(key, mut state, deep)) is .Err(e) && e.kind == .Limit
+    let bytes = std.bytes.of_str(r#"{"id":7}"#)
+    while bytes.len() < MAX_JSON_BYTES { bytes.push(' ') }
+    assert FieldName.seed_json<u64, IdReader>(key, mut state, bytes)? is .Some(n) && n == 7
+    bytes.push(' ')
+    assert (try FieldName.seed_json<u64, IdReader>(key, mut state, bytes)) is .Err(e) && e.kind == .Limit
+    assert state.calls == 2
+}
+
+@derive(Copy)
+priv struct TextReader {}
+
+impl Seed<Vec<str>> for TextReader {
+    fn decode_seed(mut state: TextReader, v: Value) -> Vec<str> fails { Error } {
+        let _ = state
+        from_value<Vec<str>>(v)?
+    }
+}
+
+test "nested conversion counts include containers and selected text outlives input" {
+    let state = TextReader {}
+    let key = FieldName { name: "names" }
+    let counts = ConversionCount {}
+    let bytes = std.bytes.of_str(r#"{"names":["a","b"],"unused":[true]}"#)
+    let result = FieldName.seed_json_counted<Vec<str>, TextReader>(key, mut state, bytes, mut counts)?
+    bytes.clear()
+    let .Some(values) = result else { fail invalid("missing names") }
+    assert counts.nodes == 3 && counts.scalars == 2
+    assert values.len() == 2 && values[0] == "a" && values[1] == "b"
+}

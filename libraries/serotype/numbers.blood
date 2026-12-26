@@ -7,6 +7,7 @@ impl Deserialize for u64 {
     fn deserialize(v: Value) -> u64 fails { Error } {
         match v {
             .Unsigned(n) => n,
+            .Wide(_) => fail number_range(),
             .Signed(n) => {
                 if n < 0 { fail invalid("expected a nonnegative integer") }
                 n.to_u64()
@@ -22,6 +23,7 @@ impl Deserialize for i64 {
     fn deserialize(v: Value) -> i64 fails { Error } {
         match v {
             .Signed(n) => n,
+            .Wide(_) => fail number_range(),
             .Unsigned(n) => {
                 if n > std.i64.MAX.to_u64() { fail invalid("expected a signed 64-bit integer") }
                 n.to_i64()
@@ -98,6 +100,7 @@ impl Deserialize for f64 {
     fn deserialize(v: Value) -> f64 fails { Error } {
         match v {
             .Float(n) => n,
+            .Wide(_) => fail number_range(),
             .Signed(n) => n.to_f64(),
             .Unsigned(n) => n.to_f64(),
             _ => fail invalid("expected number"),

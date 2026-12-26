@@ -1,0 +1,119 @@
+namespace serotype
+
+@derive(Copy, serotype.Serialize, serotype.Deserialize)
+priv struct Ticket { pub id: u64 }
+
+priv fn ticket_key() -> FieldName { FieldName { name: "id", alias: "number" } }
+
+test "typed edits preserve duplicate extensions and exact decimal spans" {
+    let input = r#"{"id":1,"x":9007199254740993.0,"x":[1.2300e+02]}"#
+    let ticket = decode_open<Ticket>(input, [ticket_key()])?
+    assert ticket.fields.id == 1
+    let rest = raw_extras(ticket)
+    assert rest.len() == 2
+    let (key, token) = rest[0]
+    assert key == "x" && token == "9007199254740993.0"
+    ticket.fields.id = 2
+    assert encode_open(ticket)? == r#"{"id":2,"x":9007199254740993.0,"x":[1.2300e+02]}"#
+}
+
+test "aliases keep their position between raw values with decoded keys" {
+    let input = r#"{"\u0078":1.20E+9999,"number":0,"x":{ "s":"\u0041", "n":-0.0 },"x":18446744073709551616}"#
+    let ticket = decode_open<Ticket>(input, [ticket_key()])?
+    assert ticket.fields.id == 0
+    ticket.fields.id = 3
+    assert encode_open(ticket)? == r#"{"x":1.20E+9999,"id":3,"x":{ "s":"\u0041", "n":-0.0 },"x":18446744073709551616}"#
+}
+
+test "open records validate the entire document and enforce typed ranges" {
+    for bad in [r#"{"id":1,"x":[1e+]}"#, r#"{"id":1,"x":"\uD800"}"#, r#"{"id":1} {}"#] {
+        assert (try decode_open<Ticket>(bad, [ticket_key()])) is .Err(e) && e.kind == .Syntax
+    }
+    let large = try decode_open<Ticket>(r#"{"number":1e9999}"#, [ticket_key()])
+    assert large is .Err(e) && e.kind == .Range && e.detail.path == ".id"
+    assert (try decode_open<Ticket>("[]", [ticket_key()])).is_err()
+    assert (try decode_open<Ticket>("{}", [ticket_key()])).is_err()
+}
+
+test "known duplicates and overlapping names fail before editing" {
+    for bad in [r#"{"id":1,"number":2}"#, r#"{"id":1,"i\u0064":2}"#, r#"{"number":1,"number":2}"#] {
+        let result = try decode_open<Ticket>(bad, [ticket_key()])
+        assert result is .Err(e) && e.kind == .Data && e.detail.path == ".id"
+    }
+    let input = r#"{"id":1}"#
+    let alias = FieldName { name: "other", alias: "id" }
+    assert (try decode_open<Ticket>(input, [ticket_key(), move alias])).is_err()
+    assert (try decode_open<Ticket>(input, [ticket_key(), FieldName { name: "number" }])).is_err()
+    assert (try decode_open<Ticket>(input, [ticket_key(), ticket_key()])).is_err()
+}
+
+@derive(serotype.Serialize, serotype.Deserialize)
+priv struct Label {
+    @serotype.Serialize(omit_none)
+    pub note: Option<str>
+}
+
+test "new fields append and omitted fields leave extension order intact" {
+    let label = decode_open<Label>(r#"{"x":false,"x":null}"#, [FieldName { name: "note" }])?
+    label.fields.note = .Some("ok")
+    assert encode_open(label)? == r#"{"x":false,"x":null,"note":"ok"}"#
+    let middle = decode_open<Label>(r#"{"x":0,"note":"ok","x":1}"#, [FieldName { name: "note" }])?
+    middle.fields.note = .None
+    assert encode_open(middle)? == r#"{"x":0,"x":1}"#
+    let undeclared = decode_open<Label>(r#"{"note":1}"#, [])?
+    undeclared.fields.note = .Some("shadow")
+    assert (try encode_open(undeclared)) is .Err(e) && e.detail.path == ".note"
+}
+
+test "open record limits include retained input and edited output" {
+    let nested = "0"
+    for i in 1..MAX_DEPTH { nested = "[$nested]" }
+    let exact = "{\"id\":1,\"x\":$nested}"
+    assert encode_open(decode_open<Ticket>(exact, [ticket_key()])?)? == exact
+    let deep = "{\"id\":1,\"x\":[$nested]}"
+    assert (try decode_open<Ticket>(deep, [ticket_key()])) is .Err(e) && e.kind == .Limit
+    let bytes = std.bytes.of_str(r#"{"id":1,"x":["#)
+    while bytes.len() < MAX_JSON_BYTES - 3 { bytes.push(' ') }
+    bytes.push('0')
+    bytes.push(']')
+    bytes.push('}')
+    let ticket = decode_open<Ticket>(bytes, [ticket_key()])?
+    ticket.fields.id = 10
+    assert (try encode_open(ticket)) is .Err(e) && e.kind == .Limit
+    bytes.push(' ')
+    assert (try decode_open<Ticket>(bytes, [ticket_key()])) is .Err(e) && e.kind == .Limit
+}
+
+test "signed maps use integer lookups and canonical object keys" {
+    let input = r#"{"-2":"a","7":"b"}"#
+    let data = decode_json<SignedMap<str>>(input)?
+    assert data.entries.lookup(-2) is .Some(a) && a == "a"
+    assert data.entries.lookup(7) is .Some(b) && b == "b"
+    assert encode_json(data)? == input
+    let bounds = r#"{"-9223372036854775808":0,"0":1,"9223372036854775807":2}"#
+    assert encode_json(decode_json<SignedMap<u64>>(bounds)?)? == bounds
+    let labels = decode_json<Map<str, str>>(r#"{"07":"label"}"#)?
+    assert labels.lookup("07") is .Some(v) && v == "label"
+}
+
+test "signed maps reject noncanonical duplicate and composite keys" {
+    for text in ["07", "-0", "+7", " 7", "", "1.0", "1e2", "[1]", "{}"] {
+        let input = "{\"$text\":1}"
+        assert (try decode_json<SignedMap<u64>>(input)) is .Err(e) && e.kind == .Data
+    }
+    let duplicate = try decode_json<SignedMap<u64>>(r#"{"1":0,"\u0031":1}"#)
+    assert duplicate is .Err(e) && e.detail.path == ".1"
+    let composite: Value = .Map([Entry { key: .Sequence([]), value: .Unsigned(1) }])
+    assert (try from_value<SignedMap<u64>>(composite)).is_err()
+    assert (try encode_json(composite)).is_err()
+}
+
+test "signed key overflow and typed value errors retain paths" {
+    for text in ["9223372036854775808", "-9223372036854775809"] {
+        let input = "{\"$text\":0}"
+        let result = try decode_json<SignedMap<u64>>(input)
+        assert result is .Err(e) && e.kind == .Range && e.detail.path == ".$text"
+    }
+    let wrong = try decode_json<SignedMap<u64>>(r#"{"-2":"bad"}"#)
+    assert wrong is .Err(e) && e.kind == .Data && e.detail.path == ".-2"
+}

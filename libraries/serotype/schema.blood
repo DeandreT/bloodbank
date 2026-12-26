@@ -1,0 +1,85 @@
+namespace serotype
+
+pub struct SchemaField {
+    pub key: FieldName
+    pub readable: bool
+    pub writable: bool
+}
+
+pub fn schema_field(name: str, alias: str) -> SchemaField {
+    let key = FieldName { name: name.clone(), alias: alias.clone() }
+    SchemaField { key: move key, readable: true, writable: true }
+}
+
+pub fn schema_input(name: str, alias: str) -> SchemaField {
+    let key = FieldName { name: name.clone(), alias: alias.clone() }
+    SchemaField { key: move key, readable: true, writable: false }
+}
+
+pub fn schema_output(name: str, alias: str) -> SchemaField {
+    let key = FieldName { name: name.clone(), alias: alias.clone() }
+    SchemaField { key: move key, readable: false, writable: true }
+}
+
+@deriver(serotype.derive_schema, attr_owner: serotype.Serialize, uses: [serotype.schema_field, serotype.schema_input, serotype.schema_output])
+pub trait RecordSchema {
+    fn fields(probe: Option<Self>) -> Vec<SchemaField>
+}
+
+priv fn read_schema<T: RecordSchema + Deserialize>(bytes: [u8], strict: bool) -> OpenRecord<T> from {} fails { JsonError } {
+    let policy = RecordSchema.fields(Option<T>.None)
+    let keys: Vec<FieldName> = []
+    let blocked: Map<str, bool> = Map.new()
+    for item in policy {
+        if !item.readable { blocked.insert(item.key.name.clone(), true) }
+        keys.push(item.key.clone())
+    }
+    let doc = json_document(bytes)?
+    read_members<T>(doc.root(), keys, blocked, strict)?
+}
+
+pub fn decode_strict<T: RecordSchema + Deserialize>(bytes: [u8]) -> T from {} fails { JsonError } {
+    let record = read_schema<T>(bytes, true)?
+    let OpenRecord { fields, .. } = move record
+    fields
+}
+
+pub fn decode_open_schema<T: RecordSchema + Deserialize>(bytes: [u8]) -> OpenRecord<T> from {} fails { JsonError } {
+    read_schema<T>(bytes, false)?
+}
+
+/// Validate once, check every decoded name, then convert only the selected node.
+pub fn FieldName.seed_json_counted<T, S: Seed<T>>(
+    key: FieldName, mut state: S, bytes: [u8], mut counts: ConversionCount
+) -> Option<T> from {} fails { JsonError } {
+    counts.nodes = 0
+    counts.scalars = 0
+    let doc = json_document(bytes)?
+    let root = doc.root()
+    if !root.is_object() { fail json_failure(.Data, "expected object") }
+    let fields = root.fields()
+    let found = false
+    while fields.next(root) is .Some(pair) {
+        let name = pair.key_str()
+        if name == key.name || (key.alias != "" && name == key.alias) {
+            if found { fail field_error(invalid("duplicate field").at(".${key.name}")) }
+            found = true
+        }
+    }
+    if !found { return .None }
+    let selected = root.fields()
+    while selected.next(root) is .Some(pair) {
+        let name = pair.key_str()
+        if name == key.name || (key.alias != "" && name == key.alias) {
+            let value = convert_node(pair.value, mut counts) catch { e => fail json_at(e, ".${key.name}") }
+            let result = seeded<T, S>(mut state, value) catch { e => fail json_at(field_error(e), ".${key.name}") }
+            return .Some(move result)
+        }
+    }
+    fail json_failure(.Data, "missing selected field")
+}
+
+pub fn FieldName.seed_json<T, S: Seed<T>>(key: FieldName, mut state: S, bytes: [u8]) -> Option<T> from {} fails { JsonError } {
+    let counts = ConversionCount {}
+    FieldName.seed_json_counted<T, S>(key, mut state, bytes, mut counts)?
+}

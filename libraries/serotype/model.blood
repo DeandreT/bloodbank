@@ -7,6 +7,8 @@ pub enum Value {
     Signed(i64)
     Unsigned(u64)
     Float(f64)
+    /// Valid numeric syntax outside the built-in integer or float range.
+    Wide(WideNumber)
     Text(str)
     Bytes(Vec<u8>)
     Sequence(Vec<Value>)
@@ -23,6 +25,7 @@ pub struct Error {
     pub path: str = ""
     pub message: str
     pub offset: Option<u64> = .None
+    pub numeric_range: bool = false
 }
 
 pub fn invalid(message: str) -> Error {
@@ -30,7 +33,7 @@ pub fn invalid(message: str) -> Error {
 }
 
 pub fn Error.at(e: Error, prefix: str) -> Error {
-    Error { path: "$prefix${e.path}", message: e.message.clone(), offset: e.offset }
+    Error { path: "$prefix${e.path}", message: e.message.clone(), offset: e.offset, numeric_range: e.numeric_range }
 }
 
 @deriver(serotype.derive_write, attrs: serotype.Attributes, uses: [serotype.member, serotype.omittable, serotype.record])
@@ -77,7 +80,49 @@ impl Serialize for Value {
 }
 
 impl Deserialize for Value {
-    fn deserialize(v: Value) -> Value fails { Error } { v.clone() }
+    fn deserialize(v: Value) -> Value fails { Error } {
+        check_numbers(v)?
+        v.clone()
+    }
+}
+
+/// Opt in to retaining numbers beyond the native numeric model.
+pub struct Retained { pub value: Value }
+
+impl Deserialize for Retained {
+    fn deserialize(v: Value) -> Retained fails { Error } { Retained { value: v.clone() } }
+}
+
+impl Serialize for Retained {
+    fn serialize(x: Retained) -> Value fails { Error } { x.value.clone() }
+}
+
+priv fn number_range() -> Error {
+    Error { message: "number outside supported range", numeric_range: true }
+}
+
+// A request for a native Value selects the whole subtree. Record decoders
+// select individual fields instead, leaving unrequested numbers untouched.
+priv fn check_numbers(v: Value) fails { Error } {
+    match v {
+        .Wide(_) => fail number_range(),
+        .Sequence(items) => {
+            for i in 0..items.len() {
+                check_numbers(items[i]) catch { e => fail e.at("[$i]") }
+            }
+        },
+        .Map(pairs) => {
+            for pair in pairs {
+                check_numbers(pair.key)?
+                check_numbers(pair.value) catch { e => {
+                    if pair.key is .Text(name) { fail e.at(".$name") }
+                    fail e
+                } }
+            }
+        },
+        .Present(inner) => check_numbers(inner.view())?,
+        _ => (),
+    }
 }
 
 @derive(Copy)

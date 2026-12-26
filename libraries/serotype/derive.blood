@@ -23,7 +23,7 @@ priv fn is_option(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
     info.path == "std.Option" || info.generic_path == "std.Option"
 }
 
-priv fn plan(s: std.meta.Schema, writing: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
+priv fn plan(s: std.meta.Schema, writing: bool, schema: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)
     let .Struct { linear: false, fields } = info.shape else {
         fail std.meta.Refused { field: "", reason: "expected a non-linear record" }
@@ -42,7 +42,19 @@ priv fn plan(s: std.meta.Schema, writing: bool) -> std.meta.DerivePlan fails { s
         let skip = std.meta.attr_bool(f.attrs, "skip")?
         let omit = std.meta.attr_bool(f.attrs, "omit_none")?
         let ignore = skip || std.meta.attr_bool(f.attrs, "skip_read")?
-        if writing && (skip || std.meta.attr_bool(f.attrs, "skip_write")?) { continue }
+        let hidden = skip || std.meta.attr_bool(f.attrs, "skip_write")?
+        if schema {
+            if ignore && hidden { continue }
+            reserve_name(mut names, name, f.name)?
+            if alias != "" { reserve_name(mut names, alias, f.name)? }
+            let helper = if ignore { "serotype.schema_output" }
+                else if hidden { "serotype.schema_input" }
+                else { "serotype.schema_field" }
+            let make = std.meta.declared_use(s, helper)?
+            members.push(quote { $make($name, $alias) })
+            continue
+        }
+        if writing && hidden { continue }
         if writing || !ignore {
             reserve_name(mut names, name, f.name)?
             if !writing && alias != "" { reserve_name(mut names, alias, f.name)? }
@@ -65,6 +77,10 @@ priv fn plan(s: std.meta.Schema, writing: bool) -> std.meta.DerivePlan fails { s
             inits.push(std.meta.FieldInit { name: f.name.clone(), value: decoded })
         }
     }
+    if schema {
+        let body = quote { [..$members] }
+        return std.meta.emit_one(b, "fields", .Default, body)
+    }
     if writing {
         let build = std.meta.declared_use(s, "serotype.record")?
         let values = quote { [..$members] }
@@ -79,10 +95,15 @@ priv fn plan(s: std.meta.Schema, writing: bool) -> std.meta.DerivePlan fails { s
 
 @budget(max_steps: 500000)
 pub fn derive_write(s: std.meta.Schema) -> std.meta.DerivePlan {
-    plan(s, true) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+    plan(s, true, false) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
 }
 
 @budget(max_steps: 500000)
 pub fn derive_read(s: std.meta.Schema) -> std.meta.DerivePlan {
-    plan(s, false) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+    plan(s, false, false) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+@budget(max_steps: 500000)
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    plan(s, false, true) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
 }
