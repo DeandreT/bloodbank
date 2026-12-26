@@ -91,21 +91,81 @@ test "compute the count without listing names" {
 }
 ```
 
-Implement `Error` directly for computations involving multiple fields:
+For a message that depends on several fields, mark the struct or individual
+variant `computed` and implement `pathotype.Message`. The method borrows the
+whole error and returns an owned string. It runs only for marked cases.
+Other variants keep their templates. A computed case cannot also specify
+`message` or `transparent`. Keep formatting free of service calls and
+failures, and avoid calling `display` on the same error inside `message`.
 
 ```blood
-pub struct Interval {
-    pub start: u64,
-    pub finish: u64,
+@deriver(pathotype.derive_source, attr_owner: pathotype.Error, uses: [std.Option])
+priv trait SeatInspection {
+    fn source(x: Self) -> Option<view Occupied> from { x }
 }
 
-impl pathotype.Error for Interval {
-    fn report(x: Self) -> pathotype.Report {
-        let distance = if x.start > x.finish { x.start - x.finish } else { 0 }
-        pathotype.Report.new("Interval", "start is $distance ticks late")
+@derive(pathotype.Error, SeatInspection)
+pub enum BatchFault {
+    @pathotype.Error(computed)
+    Paused { done: u64, total: u64, source: Option<Occupied> },
+    @pathotype.Error(message: "cancelled")
+    Cancelled,
+}
+
+impl pathotype.Message for BatchFault {
+    fn message(x: Self) -> str {
+        let .Paused { done, total, .. } = x else { return "cancelled" }
+        if done >= total { return "complete" }
+        "${total - done} remaining"
     }
 }
+
+test "inspect the seat while keeping a display snapshot" {
+    let e: BatchFault = .Paused {
+        done: 2, total: 5, source: .Some(Occupied { seat: 12 }),
+    }
+    let snapshot = pathotype.Error.report(e)
+    let .Some(occupied) = SeatInspection.source(e) else { fail NotFound {} }
+    assert occupied.seat == 12
+    e = .Paused { done: 5, total: 5, source: .None }
+    assert pathotype.display(e) == "complete"
+    assert SeatInspection.source(e).is_none()
+    assert snapshot.chain(": ") == "3 remaining: seat 12 is reserved"
+}
 ```
+
+## Inspecting the immediate source
+
+`derive_source` reads the original error without formatting it. Declare a
+local trait as above with one `source` method. The `from { x }` clause ties
+the result to the error. Finish using the view before mutating or moving
+the error. Missing optional causes and cases without a source return `.None`.
+A transparent wrapper delegates to the inner error, which must implement
+the same inspection trait.
+
+Use `Option<view T>` when every direct cause has type `T`. For different
+types, declare a concrete choice enum with one case per source-bearing
+variant and a `cause` view in each. For example, the `TicketFault` below
+can add `TicketInspection` to its `@derive` list with these declarations:
+
+```blood
+@derive(Copy)
+priv enum TicketSource {
+    Seat { cause: view Occupied },
+    Desk { cause: view DeskClosed },
+}
+
+@deriver(pathotype.derive_source, attr_owner: pathotype.Error, uses: [std.Option])
+priv trait TicketInspection {
+    fn source(x: Self) -> Option<TicketSource> from { x }
+}
+```
+
+Use the case name `Source` for a nontransparent struct. The generated
+method selects cases by declaration, even when messages coincide. A
+`Report` remains an independent snapshot of the messages, tags and traces.
+
+## Source and trace fields
 
 * A field named `source` or marked `@pathotype.Error(source)` supplies the
   cause. On a struct or variant, `source` selects its sole non-trace field.

@@ -21,6 +21,7 @@ priv struct Roles {
     priv trace: Option<u64> = .None,
     priv transparent: bool,
     priv convert: bool,
+    priv computed: bool,
 }
 
 priv fn refuse(field: str, reason: str) -> std.meta.Refused {
@@ -36,6 +37,10 @@ priv fn roles(
     let r = Roles {
         transparent: std.meta.attr_bool(attrs, "transparent")?,
         convert: std.meta.attr_bool(attrs, "convert")?,
+        computed: std.meta.attr_bool(attrs, "computed")?,
+    }
+    if r.computed && (r.transparent || std.meta.has_attr(attrs, "message")?) {
+        fail refuse(tag, "computed cannot be combined with message or transparent")
     }
     if std.meta.has_attr(attrs, "trace")? { fail refuse(tag, "mark a trace field") }
     if r.transparent && (fields.len() != 1 || std.meta.has_attr(attrs, "message")?) {
@@ -43,6 +48,9 @@ priv fn roles(
     }
     for i in 0..fields.len() {
         let f = fields[i]
+        if std.meta.has_attr(f.attrs, "computed")? {
+            fail refuse(f.name, "put computed on the struct or variant")
+        }
         if std.meta.has_attr(f.attrs, "message")? || std.meta.has_attr(f.attrs, "transparent")? {
             fail refuse(f.name, "put message or transparent on the struct or variant")
         }
@@ -98,8 +106,14 @@ priv fn frame_body(
         let x = std.meta.read_op(mut b, ops[0])
         return quote { $tr.report($x) }
     }
-    let text = std.meta.attr_str(attrs, "message", tag)?
-    let msg = render(mut b, s, tag, text, fields, ops, r.source)?
+    let msg: std.meta.Expr = if r.computed {
+        let formatter = std.meta.declared_use(s, "pathotype.Message")?
+        let whole = std.meta.param(mut b, 0)
+        quote { $formatter.message($whole) }
+    } else {
+        let text = std.meta.attr_str(attrs, "message", tag)?
+        render(mut b, s, tag, text, fields, ops, r.source)?
+    }
     let body: std.meta.Expr = match r.source {
         .None => {
             let new_report = std.meta.declared_use(s, "pathotype.Report.new")?
@@ -162,6 +176,113 @@ pub fn derive_error(s: std.meta.Schema) -> std.meta.DerivePlan {
         let b = std.meta.builder(s)
         let body = report_body(mut b, s)?
         std.meta.emit_one(b, "report", .Default, body)
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+/// A local inspection trait fixes the result type for a family of errors.
+/// Sharing that result lets transparent wrappers delegate without another tag.
+@derive(Copy)
+priv struct Projection {
+    priv option: std.meta.Def,
+    priv choice: Option<std.meta.Def>,
+}
+
+priv fn projection(s: std.meta.Schema) -> Projection fails { std.meta.Refused } {
+    let fns = std.meta.trait_fns(s)?
+    if fns.len() != 1 || fns[0].name != "source" || fns[0].params.len() != 1
+        || !std.meta.is_self(s, fns[0].params[0].ty)
+        || !std.meta.is_read(fns[0].params[0].convention) || !fns[0].fails.is_empty()
+    {
+        fail refuse("", "expected a single fn source(x: Self) -> Option<...> from { x }")
+    }
+    let .Some(item) = std.meta.instance_item(s, fns[0].return_type, "std.Option") else {
+        fail refuse("", "source must return Option<view T> or Option of a borrowed enum")
+    }
+    let choice: Option<std.meta.Def> = match std.meta.ty_node(s, item) {
+        .View { .. } => .None,
+        .Named { def, .. } => .Some(def),
+        _ => fail refuse("", "expected a borrowed source or a source choice enum"),
+    }
+    Projection { option: std.meta.declared_use(s, "std.Option")?, choice }
+}
+
+priv fn present_source(
+    mut b: std.meta.Builder,
+    p: Projection,
+    variant: str,
+    value: std.meta.Expr,
+) -> std.meta.Expr {
+    let opt = p.option
+    let item: std.meta.Expr = match p.choice {
+        .None => value,
+        .Some(choice) => {
+            let inits: Vec<std.meta.FieldInit> = [std.meta.FieldInit { name: "cause", value }]
+            quote { $choice.$variant { ..$inits } }
+        },
+    }
+    quote { $opt.Some { value: $item } }
+}
+
+priv fn source_case(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    p: Projection,
+    variant: str,
+    fields: Vec<std.meta.Field>,
+    ops: Vec<std.meta.Operand>,
+    r: Roles,
+) -> std.meta.Expr {
+    let opt = p.option
+    let .Some(i) = r.source else { return quote { $opt.None {} } }
+    let value = std.meta.read_op(mut b, ops[i])
+    if r.transparent {
+        let tr = s.trait_def
+        return quote { $tr.source($value) }
+    }
+    if !optional(s, fields[i].ty) {
+        return present_source(mut b, p, variant, value)
+    }
+    let bind = std.meta.push_pat(mut b, .Bind { name: "present_cause" })
+    let inner = std.meta.local(mut b, "present_cause")
+    let present = present_source(mut b, p, variant, inner)
+    quote {
+        match $value {
+            $opt.Some { value: $bind } => $present,
+            $opt.None => $opt.None {},
+        }
+    }
+}
+
+/// Derive an immediate-source projection on the original error, independent
+/// of report construction. Declare the trait with `attr_owner: pathotype.Error`
+/// and `uses: [std.Option]`. Named choices mirror the enclosing variant.
+@budget(max_steps: 4000000)
+pub fn derive_source(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let p = projection(s)?
+        let b = std.meta.builder(s)
+        let info = std.meta.def_info(s, s.target)
+        let body: std.meta.Expr = if info.shape is .Struct { fields, .. } {
+            let r = roles(s, info.name, std.meta.def_attrs(s, s.target), fields)?
+            source_case(mut b, s, p, "Source", fields, std.meta.struct_ops(0, fields), r)
+        } else {
+            let arms: Vec<std.meta.MatchArm> = []
+            let variants = s.variants()
+            for v in variants {
+                let r = roles(s, v.name, v.attrs, v.fields)?
+                let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "s_", v.fields)
+                let ops = std.meta.local_ops("s_", v.fields)
+                let projected = source_case(mut b, s, p, v.name, v.fields, ops, r)
+                arms.push(std.meta.arm(mut b, pat, projected))
+            }
+            if arms.is_empty() { fail refuse(info.name, "an empty enum cannot be inspected") }
+            let x = std.meta.param(mut b, 0)
+            quote { match $x { ..$arms } }
+        }
+        std.meta.emit_one(b, "source", .Default, body)
     } catch {
         std.meta.Refused { field, reason } => .Refuse { field, reason },
     }

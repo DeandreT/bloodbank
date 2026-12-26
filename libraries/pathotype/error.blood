@@ -88,6 +88,12 @@ pub fn Report.chain(r: Report, separator: str) -> str {
     text
 }
 
+/// Compute the outer message from the whole borrowed error. Called only for
+/// the structs and variants marked `@pathotype.Error(computed)`.
+pub trait Message {
+    fn message(x: Self) -> str from {}
+}
+
 /// Build an owned diagnostic without consuming the typed failure.
 @deriver(
     pathotype.derive_error,
@@ -96,6 +102,7 @@ pub fn Report.chain(r: Report, separator: str) -> str {
         pathotype.Report.new, pathotype.Report.context, pathotype.with_trace,
         pathotype.with_optional, pathotype.display, std.text.concat, std.text.show,
         std.text.fmt_quoted, std.text.fmt_hex_u64, std.text.fmt_hex_u64_upper,
+        pathotype.Message,
     ],
 )
 pub trait Error {
@@ -108,6 +115,7 @@ pub struct Attrs {
     pub source: bool = false,
     pub trace: bool = false,
     pub convert: bool = false,
+    pub computed: bool = false,
 }
 
 pub fn display<E: Error>(x: E) -> str {
