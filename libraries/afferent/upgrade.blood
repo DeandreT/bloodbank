@@ -1,0 +1,177 @@
+namespace afferent
+
+@derive(Copy)
+pub struct UpgradeLimits {
+    pub prefix_bytes: u64 = 65536,
+    pub message_bytes: u64 = 1048576,
+    pub reply_bytes: u64 = 1048576,
+    pub idle_ns: u64 = 30000000000,
+}
+
+@derive(Copy, std.Eq)
+pub enum MessageKind { Binary, Text }
+
+@derive(Copy, std.Eq)
+pub enum UpgradeEnd { PeerClose, Drained }
+
+pub enum UpgradeError {
+    Cancelled,
+    Truncated,
+    Protocol,
+    PrefixLimit,
+    MessageLimit,
+    ReplyLimit,
+    Handler,
+    Wire(StreamError),
+}
+
+/// One optional response per complete inbound message. The adapter owns framing.
+pub struct UpgradeReply {
+    priv limit: u64,
+    priv rejected: bool = false,
+    priv frame: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub fn UpgradeReply.send(mut reply: UpgradeReply, kind: MessageKind, data: [u8]) fails { UpgradeError } {
+    if reply.rejected || !reply.frame.is_empty() || data.len() > reply.limit {
+        reply.rejected = true
+        fail .ReplyLimit
+    }
+    if kind is .Text && !std.bytes.is_valid_utf8(data) {
+        reply.rejected = true
+        fail .Protocol
+    }
+    let opcode = if kind is .Text { http.WS_OPCODE_TEXT } else { http.WS_OPCODE_BINARY }
+    http.ws_encode_frame_into(mut reply.frame, true, opcode, data, .None)
+}
+
+pub service UpgradeHandler {
+    fn message(kind: MessageKind, data: [u8], mut reply: UpgradeReply) fails { UpgradeError }
+}
+
+priv fn send_upgrade(frame: std.bytes.Bytes) needs { StreamWire } fails { UpgradeError } {
+    flush(frame) catch {
+        StreamError.Cancelled => fail .Cancelled,
+        err => fail .Wire(move err),
+    }
+}
+
+priv fn read_upgrade(mut rx: std.bytes.Bytes, partial: bool) needs { StreamWire } fails { UpgradeError } {
+    receive(mut rx, BLOCK) catch {
+        StreamError.Cancelled => fail .Cancelled,
+        StreamError.Closed => {
+            if partial { fail .Truncated }
+            fail .Wire(.Closed)
+        },
+        err => fail .Wire(move err),
+    }
+}
+
+priv fn deliver_message(opcode: u8, data: [u8], limit: u64)
+    needs { StreamWire, UpgradeHandler } fails { UpgradeError } {
+    let kind: MessageKind = if opcode == http.WS_OPCODE_TEXT { .Text } else { .Binary }
+    if kind is .Text && !std.bytes.is_valid_utf8(data) { fail .Protocol }
+    if StreamWire.cancelled() { fail .Cancelled }
+    let reply = UpgradeReply { limit }
+    UpgradeHandler.message(kind, data, mut reply)?
+    if reply.rejected { fail .ReplyLimit }
+    if StreamWire.cancelled() { fail .Cancelled }
+    if !reply.frame.is_empty() { send_upgrade(reply.frame)? }
+}
+
+priv fn pump_upgrade(group: view std.sync.Shared<std.sync.Mutex<Drain>>, move rx: std.bytes.Bytes,
+    limits: UpgradeLimits) -> UpgradeEnd needs { StreamWire, UpgradeHandler } fails { UpgradeError } {
+    if rx.len() > limits.prefix_bytes { fail .PrefixLimit }
+    let data = std.bytes.Bytes.new()
+    let opcode: u8 = 0
+    let at: u64 = 0
+    loop {
+        if StreamWire.cancelled() { fail .Cancelled }
+        let available = rx.len() - at
+        let remaining = limits.message_bytes - data.len()
+        // Control frames have a separate 125-byte budget even during fragmentation.
+        let control = available > 0 && (rx.byte(at) & 8) != 0
+        let cap: u64 = if control { 125 } else { remaining }
+        let decoded = http.ws_decode_frame(rx.view_range(at, rx.len()), cap)
+        match move decoded {
+            .Incomplete => {
+                if at > 0 { rx.consume(at); at = 0 }
+                read_upgrade(mut rx, available > 0 || opcode != 0)?
+            },
+            .TooLarge { .. } => fail .MessageLimit,
+            .Malformed => fail .Protocol,
+            .Frame { frame, consumed } => {
+                if !frame.masked { fail .Protocol }
+                at += consumed
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    let close = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, frame.payload.view_of(), .None)
+                    send_upgrade(close)?
+                    return .PeerClose
+                }
+                if frame.opcode == http.WS_OPCODE_PING {
+                    let pong = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                    send_upgrade(pong)?
+                    continue
+                }
+                if frame.opcode == http.WS_OPCODE_PONG { continue }
+                if frame.opcode == http.WS_OPCODE_CONTINUATION {
+                    if opcode == 0 { fail .Protocol }
+                } else {
+                    if opcode != 0 { fail .Protocol }
+                    opcode = frame.opcode
+                }
+                data.push_bytes(frame.payload.view_of())
+                if frame.fin {
+                    deliver_message(opcode, data.view_of(), limits.reply_bytes)?
+                    opcode = 0
+                    data.clear()
+                    let draining = std.sync.Shared.with_mutex<Drain, bool>(group) { mut d => d.until.is_some() }
+                    if draining {
+                        if StreamWire.cancelled() { fail .Cancelled }
+                        return .Drained
+                    }
+                }
+            },
+        }
+    }
+}
+
+// The caller holds admission through transport cleanup. Begin/end belong to the
+// base wire; the inner wrapper supplies cancellable read/write retries only.
+priv fn run_upgrade(group: std.sync.Shared<std.sync.Mutex<Drain>>, move prefix: std.bytes.Bytes,
+    limits: UpgradeLimits) -> UpgradeEnd needs { StreamWire, std.sys.Clock, UpgradeHandler } fails { UpgradeError } {
+    if !StreamWire.begin() { fail .Cancelled }
+    defer StreamWire.end()
+    provide { Supervised(group, limits.idle_ns) } {
+        pump_upgrade(group, move prefix, limits)?
+    }
+}
+
+/// Custom transport entry. Supply an unsupervised wire only after the 101 has flushed.
+pub fn with_upgraded_wire(group: std.sync.Shared<std.sync.Mutex<Drain>>, move prefix: std.bytes.Bytes,
+    limits: UpgradeLimits = UpgradeLimits {}) -> UpgradeEnd
+    needs { StreamWire, std.sys.Clock, UpgradeHandler } fails { UpgradeError } {
+    if !admit_stream(group) { fail .Cancelled }
+    defer retire(group)
+    run_upgrade(group, move prefix, limits)?
+}
+
+/// Consume a detached socket in the current task, closing it before leaving the drain group.
+pub fn with_upgraded(group: std.sync.Shared<std.sync.Mutex<Drain>>, move conn: http.DetachedConn,
+    limits: UpgradeLimits = UpgradeLimits {}) -> UpgradeEnd
+    needs { std.sys.Net, std.sys.Clock, UpgradeHandler } fails { UpgradeError } {
+    if !admit_stream(group) {
+        conn.close()
+        fail .Cancelled
+    }
+    defer retire(group)
+    let (fd, prefix) = conn.into_fd()
+    let result: Result<UpgradeEnd, UpgradeError> = try {
+        std.sys.Net.set_nonblocking(fd, true) catch { err => fail UpgradeError.Wire(.Read(move err)) }
+        provide { SocketWire(fd) } {
+            run_upgrade(group, move prefix, limits)?
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    result?
+}

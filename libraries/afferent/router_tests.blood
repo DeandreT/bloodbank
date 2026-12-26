@@ -103,6 +103,18 @@ test "wildcards require a nonempty suffix and decode percent escapes exactly onc
     }
 }
 
+test "a named prefix leaves fifteen buffered slots for encoded wildcard components" {
+    let app = Router.new()
+    app.route(.Get, "/logs/{zone}/{*file}", "file")?
+    let prefix = "a/b/c/d/e/f/g/h/i/j/k/l/m/n"
+    provide { Observatory("lake") } {
+        assert app.call(http.TestReq.get("/logs/north/$prefix/x%2Fy%2fz")).body_text()? == "$prefix/x/y/z"
+        assert app.call(http.TestReq.get("/logs/north/$prefix/o/x%2Fy%2fz")).status == 400
+        assert app.call(http.TestReq.get("/logs/north/$prefix/o/x%252Fy")).body_text()? == "$prefix/o/x%2Fy"
+        assert app.call(http.TestReq.get("/logs/north/$prefix/o/x%2Xy")).status == 400
+    }
+}
+
 test "nested routes strip the mount, retain outer captures and scope fallback" {
     let child = Router.new()
     child.route(.Get, "/", "home")?

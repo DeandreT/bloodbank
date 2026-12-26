@@ -9,6 +9,9 @@ priv struct Script {
     pub cancel_after_first: bool = false,
     pub write_size: u64 = 2,
     pub max_read: u64 = 0,
+    pub trace: str = "",
+    pub stall: bool = false,
+    pub blocked_writes: u64 = 0,
 }
 
 priv fn acknowledged(s: Script) -> bool {
@@ -18,6 +21,10 @@ priv fn acknowledged(s: Script) -> bool {
 
 priv layer ScriptWire(state: std.sync.Mutex<Script>): StreamWire {
     fn read(mut dst: std.bytes.Bytes, cap: u64) -> u64 fails { std.sys.IoError } {
+        let blocked = std.sync.Mutex.with<Script, bool>(state) { mut s =>
+            if s.stall && s.reads > 0 { s.reads += 1; true } else { false }
+        }
+        if blocked { fail std.sys.io(.WouldBlock, "pending") }
         let packet = std.sync.Mutex.with<Script, Option<str>>(state) { mut s =>
             let at = s.reads
             s.reads += 1
@@ -34,7 +41,11 @@ priv layer ScriptWire(state: std.sync.Mutex<Script>): StreamWire {
         data.len()
     }
 
-    fn write(tx: std.bytes.Bytes, offset: u64) -> u64 {
+    fn write(tx: std.bytes.Bytes, offset: u64) -> u64 fails { std.sys.IoError } {
+        let blocked = std.sync.Mutex.with<Script, bool>(state) { mut s =>
+            if s.blocked_writes > 0 { s.blocked_writes -= 1; true } else { false }
+        }
+        if blocked { fail std.sys.io(.WouldBlock, "pending") }
         std.sync.Mutex.with<Script, u64>(state) { mut s =>
             s.writes += 1
             let count = std.num.min(s.write_size, tx.len() - offset)
@@ -156,4 +167,217 @@ test "oversized declared bodies reject before continue or payload read" {
     assert result is .Err(.Refused(413))
     assert s.reads == 1
     assert s.output.to_str()?.starts_with("HTTP/1.1 413 ")
+}
+
+@derive(std.Json)
+priv struct Tenant { pub label: str }
+@derive(std.Json)
+priv struct Subject { pub label: str }
+
+impl Extension for Tenant {
+    fn slot() -> str { "tenant" }
+}
+
+impl Extension for Subject {
+    fn slot() -> str { "subject" }
+}
+
+impl FromHead for Subject {
+    fn extract(req: http.Request, ctx: Context) -> Self fails { StreamError } {
+        let .Some(token) = req.bearer() else { fail .Refused(401) }
+        let .Some(tenant) = Context.find<Tenant>(ctx)? else { fail .InvalidState }
+        if token != tenant.label { fail .Refused(403) }
+        Subject { label: token.clone() }
+    }
+}
+
+@derive(Copy)
+priv struct Decision { pub code: u16 }
+
+impl IntoHead for Decision {
+    fn response(value: Self) -> StreamHead {
+        StreamHead { status: value.code, fields: [("X-Step", "first"), ("X-Step", "second")] }
+    }
+}
+
+priv fn record(state: view std.sync.Mutex<Script>, event: str) {
+    std.sync.Mutex.with<Script, ()>(state) { mut s => s.trace.push(event) }
+}
+
+priv layer Checked(state: std.sync.Mutex<Script>, group: std.sync.Shared<std.sync.Mutex<Drain>>):
+    StreamHandler needs { StreamWire, std.sys.Clock } {
+    fn enter(hook: str, _req: http.Request, mut ctx: Context) fails { StreamError } {
+        record(state, "+$hook")
+        if hook == "outer" {
+            if Context.find<Subject>(ctx)?.is_some() { fail .InvalidState }
+            ctx.put(Tenant { label: "ridge" })
+        } else if hook == "inner" {
+            if Context.find<Tenant>(ctx)?.is_none() { fail .InvalidState }
+        } else {
+            fail .Refused(403)
+        }
+    }
+
+    fn authorize(_name: str, req: http.Request, mut ctx: Context) fails { StreamError } {
+        record(state, ":auth")
+        let subject = from_head<Subject>(req, ctx)?
+        ctx.put(subject)
+    }
+
+    fn leave(hook: str, _ctx: Context, completed: bool) {
+        record(state, if completed { "-$hook" } else { "!$hook" })
+    }
+
+    fn rejection(status: u16, _ctx: Context) -> StreamHead {
+        into_head(Decision { code: status })
+    }
+
+    fn run(name: str, _req: http.Request, ctx: Context, mut flow: Transfer) fails { StreamError } {
+        let .Some(user) = Context.find<Subject>(ctx)? else { fail .InvalidState }
+        let .Some(site) = Context.find<Tenant>(ctx)? else { fail .InvalidState }
+        if user.label != site.label || active_streams(group) != 1 { fail .InvalidState }
+        record(state, ":run")
+        shutdown(group, 3_000_000)
+        if StreamWire.begin() { StreamWire.end(); fail .InvalidState }
+        let part = std.bytes.Bytes.new()
+        flow.start_head(into_head(Decision { code: 201 }))?
+        while flow.read(mut part)? {
+            if name == "swallow" {
+                let result = try flow.write(part.view_of())
+                if !result.is_ok() { return }
+            } else {
+                flow.write(part.view_of())?
+            }
+        }
+    }
+}
+
+priv fn supervised(app: Router, state: view std.sync.Mutex<Script>,
+    group: std.sync.Shared<std.sync.Mutex<Drain>>) -> Result<(), StreamError>
+    needs { StreamWire, std.sys.Clock } {
+    provide { Supervised(group, 10_000_000), Checked(state, group) } {
+        try app.stream_one(3)
+    }
+}
+
+priv fn checked_wire(app: Router, state: view std.sync.Mutex<Script>,
+    group: std.sync.Shared<std.sync.Mutex<Drain>>) -> Result<(), StreamError> needs { std.sys.Clock } {
+    provide { ScriptWire(state) } {
+        supervised(app, state, group)
+    }
+}
+
+priv fn checked_exchange(move script: Script, name: str) -> (Script, Result<(), StreamError>)
+    needs { std.sys.Clock } fails { RouteError } {
+    let app = Router.new()
+    app.route(.Post, "/in", name)?
+    app.wrap_routes("inner")
+    app.wrap("outer")
+    let state = std.sync.Mutex.new(move script)
+    let group = Drain.open()
+    let result = checked_wire(app, state, group)
+    let remaining = active_streams(group)
+    std.sync.Shared.release_mutex(move group)
+    if remaining != 0 { return (state.into_inner(), .Err(.Incomplete)) }
+    (state.into_inner(), move result)
+}
+
+priv const AUTH_HEAD: str = "POST /in HTTP/1.1\r\nHost: inlet.local\r\nAuthorization: Bearer ridge\r\n"
+
+test "authorization denies before continue and unwinds both entered hooks" {
+    let script = Script { packets: [
+        "POST /in HTTP/1.1\r\nHost: inlet.local\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\n",
+        "one",
+    ] }
+    let (s, result) = provide { std.sys.Clock.Test } { checked_exchange(move script, "forward")? }
+    assert result is .Err(.Refused(401))
+    assert s.reads == 1
+    assert s.trace == "+outer+inner:auth!inner!outer"
+    let wire = s.output.to_str()?
+    assert wire.starts_with("HTTP/1.1 401 ")
+    assert wire.contains("X-Step: first\r\nX-Step: second\r\n")
+    assert !wire.contains("100 Continue")
+}
+
+test "drain closes admission while an accepted response completes in short writes" {
+    let script = Script { blocked_writes: 1, packets: ["${AUTH_HEAD}Content-Length: 3\r\n\r\n", "one"] }
+    let (s, result) = provide { std.sys.Clock.Test } { checked_exchange(move script, "forward")? }
+    assert result.is_ok()
+    assert s.trace == "+outer+inner:auth:run-inner-outer"
+    let wire = s.output.to_str()?
+    assert wire.starts_with("HTTP/1.1 201 ")
+    assert wire.contains("X-Step: first\r\nX-Step: second\r\n")
+    assert wire.ends_with("3\r\none\r\n0\r\n\r\n")
+}
+
+test "an unwritable response expires without starting another body pull" {
+    let script = Script { blocked_writes: 8, packets: ["${AUTH_HEAD}Content-Length: 3\r\n\r\n", "one"] }
+    let (s, result) = provide { std.sys.Clock.Test } { checked_exchange(move script, "forward")? }
+    assert result is .Err(.Cancelled)
+    assert s.reads == 1 && s.blocked_writes == 5
+    assert s.output.is_empty()
+    assert s.trace.ends_with("!inner!outer")
+}
+
+test "drain deadline interrupts a stalled producer after its first frame" {
+    let script = Script { stall: true, packets: ["${AUTH_HEAD}Transfer-Encoding: chunked\r\n\r\n3\r\none\r\n"] }
+    let (s, result) = provide { std.sys.Clock.Test } { checked_exchange(move script, "forward")? }
+    assert result is .Err(.Cancelled)
+    assert s.trace == "+outer+inner:auth:run!inner!outer"
+    assert s.reads == 4
+    assert acknowledged(s)
+}
+
+test "caught output failure cannot become a successful end of stream" {
+    let script = Script { packets: ["${AUTH_HEAD}Content-Length: 4\r\n\r\nfour"] }
+    let (s, result) = provide { std.sys.Clock.Test } { checked_exchange(move script, "swallow")? }
+    assert result is .Err(.InvalidState)
+    assert s.trace.ends_with("!inner!outer")
+    assert !s.output.to_str()?.ends_with("\r\n0\r\n\r\n")
+}
+
+test "overlapping request contexts isolate same-text typed values" {
+    let a = Context { meta: http.RequestMeta {}, path: "/a" }
+    let b = Context { meta: http.RequestMeta {}, path: "/b" }
+    a.put(Tenant { label: "ridge" })
+    a.put(Subject { label: "ridge" })
+    b.put(Tenant { label: "lake" })
+    a.put(Tenant { label: "hill" })
+    assert Context.find<Subject>(b)?.is_none()
+    let .Some(site) = Context.find<Tenant>(a)? else { fail StreamError.InvalidState }
+    let .Some(user) = Context.find<Subject>(a)? else { fail StreamError.InvalidState }
+    let .Some(other) = Context.find<Tenant>(b)? else { fail StreamError.InvalidState }
+    assert site.label == "hill" && user.label == "ridge" && other.label == "lake"
+}
+
+priv layer EchoTail: StreamHandler needs { StreamWire } {
+    fn run(_name: str, _req: http.Request, ctx: Context, mut flow: Transfer) fails { StreamError } {
+        let .Some(file) = ctx.params.lookup("file") else { fail .InvalidState }
+        flow.write(file)?
+    }
+}
+
+priv fn send_tail(app: Router, state: view std.sync.Mutex<Script>) -> Result<(), StreamError> {
+    provide { ScriptWire(state), EchoTail } { try app.stream_one(128) }
+}
+
+priv fn tail_exchange(app: Router, path: str) -> (Script, Result<(), StreamError>) {
+    let state = std.sync.Mutex.new(Script { packets: ["GET /logs/north/$path HTTP/1.1\r\nHost: inlet.local\r\n\r\n"] })
+    let result = send_tail(app, state)
+    (state.into_inner(), move result)
+}
+
+test "direct HTTP streams validate encoded tails independently of host slot count" {
+    let app = Router.new()
+    app.route(.Get, "/logs/{zone}/{*file}", "file")?
+    let prefix = "a/b/c/d/e/f/g/h/i/j/k/l/m/n"
+    let (a, short) = tail_exchange(app, "$prefix/x%2Fy%2fz")
+    assert short.is_ok() && a.output.to_str()?.ends_with("$prefix/x/y/z\r\n0\r\n\r\n")
+    let (b, long) = tail_exchange(app, "$prefix/o/x%2fy%2Fz+%252F")
+    assert long.is_ok() && b.output.to_str()?.ends_with("$prefix/o/x/y/z+%2F\r\n0\r\n\r\n")
+    let (c, malformed) = tail_exchange(app, "$prefix/o/x%2Xy")
+    assert malformed is .Err(.Refused(400))
+    assert c.output.to_str()?.starts_with("HTTP/1.1 400 ")
+    let (_, invalid) = tail_exchange(app, "$prefix/o/x%2f..")
+    assert invalid is .Err(.Refused(400))
 }

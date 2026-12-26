@@ -136,10 +136,61 @@ pub fn exchange(fd: std.os.Fd) needs { std.sys.Net }
 }
 ```
 
-Use one accepted blocking socket per call. The caller sets timeouts and
-closes the socket on success or failure. Cancellation is checked between
-I/O operations. The stream path rejects HEAD, CONNECT, upgrades and routes
-with buffered middleware; put authorization in the stream handler.
+Use one accepted socket per call. The caller sets timeouts and closes the
+socket on every exit. The stream path rejects HEAD, CONNECT and upgrades.
+It reads the raw request directly, so the buffered host's 16-slot limit
+doesn't apply. Wildcard components containing encoded slashes must have
+nonempty decoded parts without controls, backslashes or trailing dots or
+spaces. The HTTP head size still bounds the target.
+
+### Streaming middleware
+
+Implement `StreamHandler.enter` for the names installed with `wrap` and
+`wrap_routes`. Unknown hooks should fail closed (the default rejects with
+500). The last installed outer hook enters first. After successful entries,
+`authorize` receives the selected handler name, request head and mutable
+context. Reject with `fail .Refused(403)` before `100 Continue`, body
+decoding or another read. The initial head read may already contain payload
+bytes. On return, `leave` observes each successful entry in reverse order,
+including on failure. Its completion flag means the final frame was sent.
+Buffered `Handlers` and streaming `StreamHandler` have separate providers.
+
+Use `from_head<T>` with `FromHead` to extract an owned value in `authorize`.
+`ctx.put(value)` and `Context.find<T>(ctx)?` store and read request-local JSON
+snapshots. Implement `Extension.slot()` with a distinct, stable key per
+type; reused keys replace the previous snapshot. Missing values return
+`.None`; incompatible stored data fails with `.InvalidState`. Application
+state can stay on the handler layer.
+
+`flow.start_head(afferent.into_head(value))?` converts an `IntoHead` value
+to status, media type and ordered header pairs. Override `rejection` to
+convert a refusal before headers start. Rejections are empty 4xx/5xx
+responses; the caller receives the original refusal. Repeated fields stay
+in order. Supply at most 64 extra fields totaling 8192 bytes. The writer
+owns framing, connection, upgrade, trailer, content type and Allow fields.
+See [the checked handler](transfer_tests.blood) for both conversions.
+
+### Draining connections
+
+Create `let group = afferent.Drain.open()` once. Give each worker a
+`group.share()` handle and release every handle with
+`std.sync.Shared.release_mutex(move group)` when finished. Wrap a
+nonblocking wire in `afferent.Supervised(group, idle_ns)` alongside a
+monotonic `std.sys.Clock`. Wire the base and wrapper together at `main`
+or `test`. To install the wrapper in a helper, declare
+`needs { afferent.StreamWire, std.sys.Clock }` and supply the base wire
+and clock in the caller. Install the handler inside the supervised scope
+so its I/O uses the wrapper. Calls returning `WouldBlock` must transfer
+zero bytes. The wrapper retries them at 1 ms intervals up to the per-I/O
+idle timeout, preserving partial write offsets.
+
+`afferent.shutdown(group, grace_ns)` closes admission and sets a deadline
+for accepted work. A zero grace period requests immediate cancellation.
+Check `afferent.active_streams(group)` for outstanding exchanges. The caller
+owns the listener and worker lifecycle. Cancellation is cooperative at I/O
+boundaries: a blocking socket needs its own timeout, and a handler that
+never returns or calls the wire cannot be interrupted here. Bytes already
+accepted by the transport cannot be withdrawn.
 
 `read` clears its destination, decodes fixed-length or chunked input and
 returns false at completion. Reads and response frames are capped at 8 KiB.
@@ -166,6 +217,62 @@ with application-defined limits and message handling. The default hook
 returns the connection to the host for closure. The official handshake
 cryptography is experimental and unaudited.
 
+### Scoped WebSocket sessions
+
+To handle a detached socket in the current task, install an `UpgradeHandler`
+and pass the connection to `with_upgraded` from `Handlers.upgraded`. For
+example, this handler echoes complete text and binary messages:
+
+```blood
+priv layer Echo: afferent.UpgradeHandler {
+    fn message(kind: afferent.MessageKind, data: [u8], mut reply: afferent.UpgradeReply)
+        fails { afferent.UpgradeError } {
+        reply.send(kind, data)?
+    }
+}
+```
+
+Inside a handler layer with a shared `group` from `afferent.Drain.open()`
+and `needs { std.sys.Net, std.sys.Clock }`, implement the hook as follows:
+
+```blood
+fn upgraded(_meta: http.RequestMeta, _flight: http.FlightId, move conn: http.DetachedConn)
+    -> Option<http.DetachedConn> {
+    provide { Echo } {
+        let _ = try afferent.with_upgraded(group, move conn,
+            afferent.UpgradeLimits { message_bytes: 4096, reply_bytes: 4096 })
+    }
+    .None
+}
+```
+
+The hook runs after the 101 flush. It consumes and closes the socket even
+on refusal or error. It occupies the calling task until return. A shared
+reactor should transfer the detached connection to a dedicated, joined
+worker before calling this function. The adapter starts no tasks. Keep
+the group alive through all workers and release each shared handle once.
+
+The decoder reads the detached prefix first (default cap 64 KiB). It checks
+client masking, fragment order and complete text encoding. Each message
+and its single optional reply default to 1 MiB each. The payload slice
+lasts for one callback. Replies flush before the next message. Ping and
+close responses use a separate control budget of 125 bytes. A partial
+frame or unfinished fragmented message at EOF yields `Truncated`.
+
+`shutdown` refuses new sessions. An admitted session can finish a message
+and its reply within grace, then returns `Drained` and discards unread input.
+Expiry and cooperative cancellation interrupt retries. Keep callbacks short:
+cancellation cannot preempt handler code. The idle timeout defaults to 30
+seconds per stalled read or write. Only a peer close gets a close echo.
+
+For a custom transport, call `with_upgraded_wire(group, move prefix, limits)`
+after the handshake flush with a nonblocking `StreamWire`, clock and handler.
+Provide the base wire directly. Its `begin` must refuse an unfinished handoff;
+each successful begin gets one `end` before registration release. The caller
+owns the transport and must clean up a refused handoff.
+
+### HTTP/2
+
 `app.respond_h2(message)` handles complete buffered `http.H2Message` requests
 from a caller-managed HTTP/2 connection. Send its result with
 `socket.respond(stream_id, move response)?`. This adapter uses the in-memory
@@ -175,3 +282,61 @@ stream assembly and flow control. Live streams and upgrades use the
 HTTP/1.1 host.
 
 See [router_tests.blood](router_tests.blood) for complete in-memory examples.
+
+## Combining routes
+
+```blood
+let app = afferent.Router.new()
+app.route(.Get, "/items", "list")?
+let writes = afferent.Router.new()
+writes.route(.Post, "/items", "create")?
+writes.wrap("authorize")
+app.merge(move writes)?
+app.wrap("audit")
+```
+
+`merge` consumes its argument even on failure. Duplicate methods, ambiguous
+capture names and competing explicit 404 or 405 handlers raise `RouteError`
+before changing the destination. Existing wrappers stay with their endpoints.
+A path miss uses the explicit fallback's wrappers, or the receiver's if neither
+sets one. A method miss uses the first matching route's table wrappers. The
+receiver's body cap remains an upper bound. Install common wrappers after
+merging to cover future registrations and both tables.
+On a method hit the selected endpoint determines the stripped path, including
+explicit HEAD and implicit GET handling. Nested method misses retain table
+and union wrappers, excluding endpoint-only wrappers.
+
+## Reading multipart uploads
+
+Inside `StreamHandler.run`, select multipart before any raw body read:
+
+```blood
+flow.multipart(req, afferent.FormLimits { fields: 8, field_bytes: 65536 })?
+let data = std.bytes.Bytes.new()
+loop {
+    let .Some(field) = flow.next_field()? else { break }
+    while flow.field_chunk(mut data)? {
+        if field.name == "sample" { flow.write(data.view_of())? }
+    }
+}
+```
+
+Drain every field, including ignored ones. Metadata is owned. Each successful
+chunk replaces `data` with up to 8192 bytes. A final payload can arrive before
+the closing line is validated. Continue until `field_chunk` returns false.
+Invalid transitions such as reopening the form or mixing raw reads with
+field reads invalidate the transfer even if the handler catches the error.
+Repeated names keep wire order. Treat filenames
+as untrusted labels. Propagate errors; output already sent cannot be recalled.
+The router counts all decoded body bytes, including delimiters and headers.
+Default per-form limits are 128 fields, 8192 header bytes per field including
+the blank line, and no additional field payload cap. Exceeding a cap gives
+413. An unsupported media type gives 415; malformed or truncated forms give 400.
+
+This reader accepts `multipart/form-data` with one boundary parameter (1–70
+ASCII letters, digits, dots, underscores or hyphens; quotes optional). Use
+CRLF lines, one `Content-Disposition: form-data` with `name` and optional
+`filename`, and optionally one `Content-Type`. Parameters are tokens or simple
+quoted UTF-8 strings without escapes or semicolons. Other part headers, nested
+decoding, preambles and epilogues are unsupported. The closing delimiter may
+end at EOF or have a single CRLF. See [multipart_tests.blood](multipart_tests.blood).

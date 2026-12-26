@@ -1,0 +1,34 @@
+namespace afferent
+
+// Bind existing wrappers to their own table. Later wrap calls cover the union.
+priv fn bind_table(mut table: Router) {
+    for route in mut table.routes {
+        route.limit = std.num.min(route.limit, table.limit)
+        for hook in table.hooks {
+            route.hooks.push(hook.clone())
+            route.method_hooks.push(hook.clone())
+        }
+    }
+    for hook in table.hooks { table.miss_hooks.push(hook.clone()) }
+    table.miss_limit = std.num.min(table.limit, table.miss_limit)
+    table.hooks.clear()
+}
+
+/// Consume a peer at this prefix. Validate every incoming entry before publishing any.
+pub fn Router.merge(mut router: Router, move other: Router) fails { RouteError } {
+    if router.missing.is_some() && other.missing.is_some() { fail .Conflict("404") }
+    if router.disallowed.is_some() && other.disallowed.is_some() { fail .Conflict("405") }
+    for route in other.routes { check_route(router, route)? }
+
+    let staged = move other
+    bind_table(mut staged)
+    bind_table(mut router)
+    if staged.missing.is_some() {
+        router.missing = staged.missing.clone()
+        router.miss_hooks = staged.miss_hooks.clone()
+        router.miss_limit = staged.miss_limit
+    }
+    if staged.disallowed.is_some() { router.disallowed = staged.disallowed.clone() }
+    let additions = std.mem.replace<Vec<Route>>(mut staged.routes, [])
+    for route in move additions { router.routes.push(move route) }
+}
