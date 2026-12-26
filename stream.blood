@@ -143,6 +143,7 @@ impl ByteSink for std.bytes.Bytes {
     fn flush(mut _sink: std.bytes.Bytes) fails { std.sys.IoError } {}
 }
 
+// Keep the sink and its retry position under one owner. An implicit copy could resend a suffix.
 /// A stream that owns its encoder and destination. Finish explicitly before extraction.
 pub struct Encoder<E: GroupEncoder, S: ByteSink> {
     priv codec: E
