@@ -10,6 +10,8 @@ pub struct ArrayReader {
     priv delivered: u64 = 0,
     priv closed: bool = false,
     priv stopped: bool = false,
+    priv early: bool = false,
+    priv needs_separator: bool = false,
 }
 
 pub fn ArrayReader.new(limit: u64, depth: u64) -> ArrayReader {
@@ -17,10 +19,19 @@ pub fn ArrayReader.new(limit: u64, depth: u64) -> ArrayReader {
     ArrayReader { framer: std.json.Framer.with_options(options), buf: [0u8; 4096] }
 }
 
-/// Zero-based next element, unchanged on failure.
+/// Return decoded strings, arrays and objects before checking their separator.
+/// Keep pulling to None to validate the whole array. Numbers and literals
+/// still require a separator before delivery.
+pub fn ArrayReader.before_separator(limit: u64, depth: u64) -> ArrayReader {
+    let reader = ArrayReader.new(limit, depth)
+    reader.early = true
+    move reader
+}
+
+/// Number of items returned, unchanged on failure.
 pub fn ArrayReader.index(r: ArrayReader) -> u64 { r.delivered }
 
-/// Bytes consumed, including a comma or closing bracket after a delivered item.
+/// Bytes consumed, excluding buffered input and any pending separator.
 pub fn ArrayReader.offset(r: ArrayReader) -> u64 { r.pos.offset }
 
 priv fn array_error(pos: Position, kind: Kind, message: str) -> Error {
@@ -59,10 +70,13 @@ priv fn required_byte<S: Source>(mut r: ArrayReader, mut source: S) -> u8 fails 
     c
 }
 
+priv fn self_delimited(first: u8) -> bool {
+    first == '"' || first == '[' || first == '{'
+}
+
 // Only a bare number or literal needs a synthetic end at an array delimiter.
-// Strings and containers pass all their internal punctuation to the framer.
 priv fn array_item<S: Source>(mut r: ArrayReader, mut source: S, first: u8) -> RawValue fails { Error, ReadError } {
-    let bare = first != '"' && first != '[' && first != '{'
+    let bare = !self_delimited(first)
     let start = r.pos
     r.framer.reset()
     loop {
@@ -101,11 +115,22 @@ priv fn array_end<S: Source>(mut r: ArrayReader, mut source: S) fails { Error, R
     }
 }
 
-/// Pull through the next separator. Pull once after the last item to check EOF.
-/// On any error, index() identifies the failed slot and later pulls return None.
+priv fn array_separator<S: Source>(mut r: ArrayReader, mut source: S) fails { Error, ReadError } {
+    let sep = required_byte(mut r, mut source)?
+    if sep != ',' && sep != ']' { fail array_error(r.pos, .Syntax, "expected comma or closing bracket") }
+    consume_array_byte(mut r)
+    r.closed = sep == ']'
+}
+
+/// By default each pull checks the separator before returning an item.
+/// Pull through None to check EOF. After an error later pulls return None.
 pub fn ArrayReader.next<T: std.Json, S: Source>(mut r: ArrayReader, mut source: S) -> Option<T> fails { Error, ReadError } {
     if r.stopped { return .None }
     r.stopped = true
+    if r.needs_separator {
+        array_separator(mut r, mut source)?
+        r.needs_separator = false
+    }
     if r.closed {
         array_end(mut r, mut source)?
         return .None
@@ -124,10 +149,11 @@ pub fn ArrayReader.next<T: std.Json, S: Source>(mut r: ArrayReader, mut source: 
     let start = r.pos
     let value = array_item(mut r, mut source, first)?
     let item = decode<T>(value.text) catch { e => fail at_start(start, e) }
-    let sep = required_byte(mut r, mut source)?
-    if sep != ',' && sep != ']' { fail array_error(r.pos, .Syntax, "expected comma or closing bracket") }
-    consume_array_byte(mut r)
-    r.closed = sep == ']'
+    if r.early && self_delimited(first) {
+        r.needs_separator = true
+    } else {
+        array_separator(mut r, mut source)?
+    }
     r.delivered += 1
     r.stopped = false
     .Some(move item)

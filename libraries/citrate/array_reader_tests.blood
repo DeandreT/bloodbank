@@ -125,3 +125,146 @@ test "array source failure counts partial item and stops reads" {
     assert reader.index() == 1 && reader.offset() == 6
     assert next_number(mut reader, mut source)?.is_none()
 }
+
+priv struct ArrayFeed {
+    priv data: str,
+    priv at: u64 = 0,
+    priv pulls: u64 = 0,
+}
+
+impl Source for ArrayFeed {
+    fn read(mut feed: ArrayFeed, mut dst: [u8]) -> u64 fails { ReadError } {
+        feed.pulls += 1
+        if feed.at == feed.data.len() { return 0 }
+        if dst.len == 0 { fail ReadError { message: "empty destination" } }
+        dst[0] = feed.data.byte(feed.at)
+        feed.at += 1
+        1
+    }
+}
+
+priv fn next_name(mut reader: ArrayReader, mut feed: ArrayFeed) -> Option<str> fails { Error, ReadError } {
+    ArrayReader.next<str, ArrayFeed>(mut reader, mut feed)?
+}
+
+priv fn name_error(mut reader: ArrayReader, mut feed: ArrayFeed) -> Error fails { ReadError, NotFound } {
+    let _ = next_name(mut reader, mut feed) catch {
+        Error { kind, offset, line, column, message, field } => return Error { kind, offset, line, column, message, field },
+        _ => ?,
+    }
+    fail NotFound {}
+}
+
+test "a split name is available before the comma arrives" {
+    let feed = ArrayFeed { data: "[\"雪\"" }
+    let reader = ArrayReader.before_separator(5, 1)
+    assert next_name(mut reader, mut feed)? == .Some("雪")
+    assert feed.at == 6 && feed.pulls == 6 && reader.offset() == 6 && reader.index() == 1
+    feed.data.push(",\n\"N\"")
+    assert next_name(mut reader, mut feed)? == .Some("N")
+    assert feed.pulls == 11 && reader.offset() == 11 && reader.index() == 2
+    let e = name_error(mut reader, mut feed)?
+    assert e.kind == .Eof && e.offset == 11 && e.line == 2 && e.column == 4
+    assert feed.pulls == 12 && reader.index() == 2
+    feed.data.push("]")
+    assert next_name(mut reader, mut feed)?.is_none()
+    assert feed.pulls == 12 && reader.offset() == 11 && reader.index() == 2
+}
+
+test "the default reader still requires the separator before each name" {
+    let feed = ArrayFeed { data: "[\"雪\",\n\"N\"" }
+    let reader = ArrayReader.new(5, 1)
+    assert next_name(mut reader, mut feed)? == .Some("雪")
+    assert feed.pulls == 7 && reader.offset() == 7
+    let e = name_error(mut reader, mut feed)?
+    assert e.kind == .Eof && e.offset == 11 && reader.index() == 1
+    assert next_name(mut reader, mut feed)?.is_none()
+    assert feed.pulls == 12
+}
+
+test "the last pull checks the closing bracket and trailing whitespace" {
+    let feed = ArrayFeed { data: "[\"a\", \"b\"] \n" }
+    let reader = ArrayReader.before_separator(3, 1)
+    assert next_name(mut reader, mut feed)? == .Some("a")
+    assert next_name(mut reader, mut feed)? == .Some("b")
+    assert reader.offset() == 9 && feed.pulls == 9
+    assert next_name(mut reader, mut feed)?.is_none()
+    assert reader.offset() == 12 && feed.pulls == 13 && reader.index() == 2
+    let empty = ArrayFeed { data: "[ ]" }
+    let other = ArrayReader.before_separator(0, 0)
+    assert next_name(mut other, mut empty)?.is_none()
+    assert other.index() == 0 && empty.pulls == 4
+}
+
+test "a deferred separator rejects missing commas trailing commas and trailing input" {
+    let invalid: Vec<str> = ["[\"a\" \"b\"]", "[\"a\",]", "[\"a\"]x"]
+    for data in invalid {
+        let feed = ArrayFeed { data: data.clone() }
+        let reader = ArrayReader.before_separator(3, 1)
+        assert next_name(mut reader, mut feed)? == .Some("a")
+        let e = name_error(mut reader, mut feed)?
+        assert e.kind == .Syntax && e.offset == 5 && e.column == 6
+        assert reader.index() == 1 && reader.offset() == 5 && feed.pulls == 6
+    }
+}
+
+test "a container can end early while bare items still consume their separators" {
+    let feed = ArrayFeed { data: "[[1]" }
+    let reader = ArrayReader.before_separator(4, 1)
+    let value = ArrayReader.next<RawValue, ArrayFeed>(mut reader, mut feed)?
+    let .Some(raw) = value else { fail NotFound {} }
+    assert raw.get() == "[1]" && feed.pulls == 4 && reader.offset() == 4
+    feed.data.push(",12,true]")
+    assert ArrayReader.next<u64, ArrayFeed>(mut reader, mut feed)? == .Some(12)
+    assert reader.offset() == 8 && feed.pulls == 8
+    assert ArrayReader.next<bool, ArrayFeed>(mut reader, mut feed)? == .Some(true)
+    assert reader.offset() == 13 && feed.pulls == 13
+    assert next_name(mut reader, mut feed)?.is_none()
+    assert feed.pulls == 14 && reader.index() == 3
+}
+
+test "a failed decode cannot deliver an item or demand its separator" {
+    let feed = ArrayFeed { data: "[\"a\",\n[]" }
+    let reader = ArrayReader.before_separator(3, 1)
+    assert next_name(mut reader, mut feed)? == .Some("a")
+    let e = name_error(mut reader, mut feed)?
+    assert e.kind == .Data && e.offset == 6 && e.line == 2 && e.column == 1
+    assert reader.index() == 1 && feed.pulls == 8
+}
+
+test "early delivery keeps the byte and depth limits on the next item" {
+    let feed = ArrayFeed { data: "[\"a\",\"long\"]" }
+    let reader = ArrayReader.before_separator(3, 1)
+    assert next_name(mut reader, mut feed)? == .Some("a")
+    let large = name_error(mut reader, mut feed)?
+    assert large.kind == .Limit && reader.index() == 1
+    let nested = ArrayFeed { data: "[\"a\",[[]]]" }
+    let shallow = ArrayReader.before_separator(8, 1)
+    assert next_name(mut shallow, mut nested)? == .Some("a")
+    let deep = name_error(mut shallow, mut nested)?
+    assert deep.kind == .Limit && deep.offset == 6 && shallow.index() == 1
+}
+
+test "a deferred separator read failure keeps the delivered name" {
+    let source = Chunks { data: "[\"a\" ", width: 5, broken: true }
+    let reader = ArrayReader.before_separator(3, 1)
+    assert ArrayReader.next<str, Chunks>(mut reader, mut source)? == .Some("a")
+    assert reader.offset() == 4 && reader.index() == 1
+    assert interrupted_array(mut reader, mut source)? == 5
+    assert reader.offset() == 5 && reader.index() == 1
+    source.data.push(",7]")
+    assert next_number(mut reader, mut source)?.is_none()
+    assert source.at == 5
+}
+
+test "a buffered object leaves its comma for the next pull" {
+    let source = Chunks { data: "[{\"s\":\"x\"},7]", width: 64 }
+    let reader = ArrayReader.before_separator(9, 1)
+    let first = ArrayReader.next<Label, Chunks>(mut reader, mut source)?
+    let .Some(label) = first else { fail NotFound {} }
+    assert label.s == "x" && reader.index() == 1
+    assert source.at == 13 && reader.offset() == 10
+    assert next_number(mut reader, mut source)? == .Some(7)
+    assert reader.offset() == 13 && reader.index() == 2
+    assert next_number(mut reader, mut source)?.is_none()
+}
