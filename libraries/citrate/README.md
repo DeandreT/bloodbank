@@ -334,12 +334,29 @@ Start with `citrate.ArrayReader.new(1024, 16)` and reuse the same source.
 Each item can occupy 1024 wire bytes and 16 nested containers, excluding
 outer punctuation and surrounding whitespace. Typed decoding also enforces
 its usual 128-level ceiling. Reads retain up to 4096 bytes of input plus
-storage for one element and its decoding. A pull consumes the following
-comma or closing bracket before returning an item. Continue to `.None`
+storage for one element and its decoding. By default a pull consumes the
+following comma or closing bracket before returning an item. Continue to `.None`
 to check trailing whitespace and EOF. Previously delivered items stand.
 On failure `index()` counts delivered items; `offset()` counts consumed
 bytes excluding read-ahead. JSON errors carry absolute positions and
 source errors report `consumed`. Further pulls return `.None`.
+
+Use `ArrayReader.before_separator` when a string, array or object should
+reach the caller as soon as it decodes. The next pull checks the comma or
+closing bracket. Keep pulling through `.None` to check the whole input.
+A later error leaves earlier items delivered. Numbers and literals still
+wait for their separator. The source may still fill the same input buffer.
+
+```blood
+pub fn names<S: citrate.Source>(mut input: S) -> str fails { citrate.Error, citrate.ReadError } {
+    let reader = citrate.ArrayReader.before_separator(1024, 16)
+    let text = ""
+    while citrate.ArrayReader.next<str, S>(mut reader, mut input)? is .Some(name) {
+        text.push(name)
+    }
+    move text
+}
+```
 
 ## Replace a raw subtree
 
