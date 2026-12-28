@@ -14,7 +14,7 @@ add just two direct dependencies:
 
 - `afferent` from `https://github.com/DeandreT/bloodbank.git` using `.Git`,
   with `path` set to `libraries/afferent` and `rev` set to
-  `b106c63d963b828921580e8dcd6cd10e97a01d57`.
+  `02d1f5fa036264ffe552bdfaf46d8118ed8c0aa4`.
 - `http` from `.Blood`, which selects the official `v0.0.23` release.
 
 Set `caps` separately on the application, the `afferent` dependency and
