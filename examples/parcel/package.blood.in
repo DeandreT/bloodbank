@@ -1,0 +1,10 @@
+Package {
+    name: "parcel"
+    toolchain: "0.0.23"
+    caps: []
+    deps: [
+        Dep { name: "antigen", source: .Git { url: "<URL>", rev: "<REV>", path: "libraries/antigen" }, caps: [] },
+        Dep { name: "globin", source: .Git { url: "<URL>", rev: "<REV>", path: "libraries/globin" }, caps: [] },
+        Dep { name: "porta", source: .Git { url: "<URL>", rev: "<REV>", path: "libraries/porta" }, caps: [] },
+    ]
+}

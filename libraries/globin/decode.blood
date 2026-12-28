@@ -225,12 +225,6 @@ pub service Input {
     fn receive(mut bytes: std.bytes.Bytes) fails { std.sys.IoError }
 }
 
-pub layer Stdin: Input needs { std.sys.Stdio } {
-    fn receive(mut bytes: std.bytes.Bytes) fails { std.sys.IoError } {
-        let _n = std.sys.Stdio.read_in_max(mut bytes, 1024)?
-    }
-}
-
 /// Pull decoder. Pending decoded bytes are retained across short reads.
 pub struct Reader {
     priv decoder: Decoder

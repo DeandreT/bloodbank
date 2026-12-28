@@ -1,0 +1,15 @@
+namespace dispatch
+
+pub layer Stdin: globin.Input needs { std.sys.Stdio } {
+    fn receive(mut bytes: std.bytes.Bytes) fails { std.sys.IoError } {
+        let _n = std.sys.Stdio.read_in_max(mut bytes, 1024)?
+    }
+}
+
+pub layer Stdout: globin.Output needs { std.sys.Stdio } {
+    fn send(bytes: [u8]) -> Option<u64> fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        return .Some(bytes.len)
+    }
+    fn flush() fails { std.sys.IoError } {}
+}

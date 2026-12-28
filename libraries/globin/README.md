@@ -16,36 +16,56 @@ test "encode a short ticket" {
 
 ## Dependency permissions
 
-Blood 0.0.23 checks both `globin.Stdin` and `globin.Stdout` when it checks
-an external package, even if you only call `encode` or `decode`. Include
-`.Stdio` in your package's `caps` and grant only `.Stdio` on the direct
-`globin` dependency. For example, with both packages in one workspace:
+Use a direct Git dependency named `globin` with `path: "libraries/globin"`.
+Pin the repository URL and immutable revision in `source: .Git`. Set
+`caps: []` on that dependency. In-memory callers can also set `caps: []`
+on their own package. No host service is needed to format, encode, decode
+or use a memory sink.
+
+Applications that use standard streams own the layers implementing
+`globin.Input` and `globin.Output`. Grant `.Stdio` to the application only.
+The layers need `std.sys.Stdio`; tests can supply `std.sys.Stdio.Capture`.
+Use the same layer instance for the lifetime of each stream.
+
+### Migrating standard streams to 0.2.0
+
+The proposed 0.2.0 change removes `globin.Stdin` and `globin.Stdout`.
+Keep your current revision and its grants until you choose to migrate.
+You can install the following bindings in your application first. Use your
+application namespace in place of `dispatch`.
 
 ```blood
-Package {
-    name: "tickets"
-    caps: [.Stdio]
-    deps: [Dep { name: "globin", caps: [.Stdio] }]
+namespace dispatch
+
+pub layer Stdin: globin.Input needs { std.sys.Stdio } {
+    fn receive(mut bytes: std.bytes.Bytes) fails { std.sys.IoError } {
+        let _n = std.sys.Stdio.read_in_max(mut bytes, 1024)?
+    }
+}
+
+pub layer Stdout: globin.Output needs { std.sys.Stdio } {
+    fn send(bytes: [u8]) -> Option<u64> fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        return .Some(bytes.len)
+    }
+    fn flush() fails { std.sys.IoError } {}
 }
 ```
 
-The revision below is a basic example. If you use additional APIs, pin a
-commit that contains them.
+Under the same `std.sys.Stdio` provider, replace `provide { globin.Stdin }`
+with `provide { dispatch.Stdin }` and `provide { globin.Stdout }` with
+`provide { dispatch.Stdout }`. Update capture scopes the same way. Keep
+one reader across short reads. A flush leaves partial input pending.
+`dispatch.Stdout` reports the full count only on success. If `write_out`
+fails, an unknown prefix may already have reached the destination. Stop:
+replaying the pending bytes can duplicate output. Resume on the same writer
+only if you establish that the failed send wrote nothing and retry is safe.
 
-For Git, add this field to the `globin` dependency above:
-
-```blood
-source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "18ea1a46f94702c5d33b9d1a18c681278c72ab75", path: "libraries/globin" }
-```
-
-A direct dependency needs no separate `Grant`. If globin is only transitive,
-approve `.Stdio` along its dependency path in the root `grants`, for example
-`Grant { via: ["tickets", "globin"], caps: [.Stdio] }` in `workspace.blood`
-or, without a workspace, the root `package.blood`.
-
-These declarations supply no live I/O provider. In-memory operations use
-no host services. The standard stream adapters require an explicit
-`std.sys.Stdio` provider; use `std.sys.Stdio.Capture` in tests.
+If 0.2.0 is released and you adopt it, pin the containing commit, update
+the lock and remove the dependency's `.Stdio` grant. Keep `.Stdio` on
+applications using standard streams. Older revisions still require their
+original permissions. The engine, memory sinks and custom stream services
+keep their existing calls.
 
 ## Choose a format
 
@@ -202,36 +222,35 @@ test "split the last group" {
 }
 
 test "send text in two writes" {
-    provide { std.sys.Stdio.Capture, globin.Stdout } {
-        let w = globin.standard().writer()
-        w.write_all("i")?
-        w.flush()?
-        w.write_all("c")?
-        w.finish()?
-        assert std.sys.Stdio.Capture.stdout_text()? == "aWM="
-    }
+    let w = globin.standard().with_sink(std.bytes.Bytes.new())
+    w.write_all("i")?
+    w.flush()?
+    w.write_all("c")?
+    w.finish()?
+    let sink = globin.Encoder.into_sink(move w)
+    assert sink.to_str()? == "aWM="
 }
 ```
 
 `feed` emits complete triples. Always call `finish` to validate the suffix
 and emit any remaining bytes. Discard a decoder after a decoding error.
-For pull access, provide `globin.Stdin` over `std.sys.Stdio` or implement
-`globin.Input.receive`. Append a chunk to the supplied empty buffer and leave
+For pull access, implement `globin.Input.receive` in your application.
+Append a chunk to the supplied empty buffer and leave
 it empty at EOF. Call `e.reader().read` on a stored reader with a mutable
 slice. Each read returns up to three bytes; zero on a nonempty slice means EOF.
 
-Keep the same `Output` provider throughout a writer's lifetime. `write`
-returns the number of bytes accepted, up to three. Retry the same slice on
-an I/O error. `write_all` loops for convenience; use `write` when you need
-the precise input position after an error. `flush` preserves a partial
-triple. Explicit `finish` writes the suffix and closes the writer on success.
-Retry a failed `finish` to resume without resending accepted bytes.
+Keep one `Output` provider. `write` returns the input count accepted (up to
+three). On error it accepts none of this slice, but earlier output may have
+advanced. `write_all` can accept a prefix before failing without returning
+its length. Never replay it blindly. Use `write` to track the input offset.
+`flush` keeps partial triples. `finish` emits the tail and closes on success.
+After starting `finish`, only `finish` can resume a failed finalization.
 
-Custom `Output.send` implementations return `Some(n)` for a written prefix,
-`None` for an interruption with no progress, or fail with `std.sys.IoError`.
-The writer retries interruptions. Zero progress and impossible counts raise
-`WriteError.WriteZero` and `WriteError.InvalidCount`. The provider's `flush`
-operation should handle transient interruptions internally.
+`Output.send` must report each known positive prefix as `Some(n)`, even on a
+short write. Return `None` only on interruption without progress: retry is immediate.
+`Some(0)` raises `WriteError.WriteZero`; excess counts raise `WriteError.InvalidCount`.
+After `std.sys.IoError`, repeat a failed `write`, `flush` or `finish` only on the same
+writer for a retryable zero-progress send or safely repeatable flush. Stop if unsure.
 
 ## Decode consecutive records
 
@@ -303,18 +322,18 @@ test "recover the buffer after the final group" {
 }
 ```
 
-`Encoder.write` and `write_all` follow the same partial-write rules as
-`Writer`. A sink implements `send` and `flush` with `std.sys.IoError`.
-`send` returns `Some(n)` for a positive accepted prefix or `None` for a
-retryable interruption. An error must accept no bytes in that attempt.
-Return a `WouldBlock` error if the caller needs to wait before retrying.
-`flush` must handle interruptions internally and propagate any failure.
+`Encoder.write` and `write_all` have the same input accounting as `Writer`.
+`ByteSink.send` must return `Some(n)` for the exact positive prefix accepted,
+`None` for an interruption with no progress, or `std.sys.IoError` with no
+bytes accepted in that attempt. Return `WouldBlock` to wait before retrying.
+Both `Output.flush` and `ByteSink.flush` must handle interruptions internally
+and propagate failures. Repeat a failed flush only if the provider allows it.
 
-After `finish` begins, only another `finish` or `into_sink` is valid.
-Retry `finish` after transient failure, including a failed final flush.
-The stream tracks each accepted prefix. `into_sink` performs no writes:
-early extraction abandons pending bytes. Dropping the adapter also skips
-finalization. Always check `finish` when you need the complete output.
+Once `finish` starts, only `finish` or `into_sink` is valid. On a retryable
+failure, the same encoder skips reported prefixes; after a failed final flush
+it repeats only the flush. Stop if progress or flush safety is uncertain.
+`into_sink` performs no writes and abandons pending bytes. Dropping the
+adapter also skips finalization. Check `finish` for complete output.
 
 For a custom alphabet, use `with_sink` on the configured engine. To supply
 your own group encoder, implement `globin.GroupEncoder` and construct

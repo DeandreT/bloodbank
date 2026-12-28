@@ -83,24 +83,20 @@ let label = antigen.v5(antigen.URL, "https://example.org/bins/42")
 assert label.version_num() == 5
 assert label.variant() == .Rfc
 
-provide { std.sys.Host } {
-    let ticket = antigen.v4()?
-    let stream = antigen.Generator.new()
-    let first = stream.next()?
-    let second = stream.next()?
-    assert first < second
-    assert ticket.version_num() == 4
-}
+let stream = antigen.Generator.new()
+let first = stream.next_at(42, [0u8; 10])?
+let second = stream.next_at(42, [0u8; 10])?
+assert first < second
 ```
 
 - `v3` (MD5) and `v5` (SHA-1) use the namespace bytes followed by the exact name bytes. Choose `DNS`, `URL`, `OID`, `X500` or your own `Id`. Normalize names before calling if needed. Use these digests for naming only; they provide no authentication.
-- `v4()` requests 16 bytes from `std.sys.Random`. `v4_from` accepts a caller-supplied 16-byte array. `v8` sets the version and variant on 16 application-defined bytes.
-- `v7()` reads `std.sys.Clock` and `std.sys.Random`. `v7_from(ms, random)?` accepts unsigned Unix milliseconds and ten bytes. Both reserve 74 random bits. Use fresh system entropy for independent identifiers. Hosts without a live entropy provider can supply a service layer or pass secure random bytes directly.
-- `Generator.next()` holds ordering state per instance. `next_at(ms, random)?` takes explicit inputs. If a candidate would repeat or sort earlier, the generator advances the last payload, carrying into logical milliseconds when necessary. At the final representable value it fails with `.Exhausted`. Failed calls leave the cursor unchanged.
+- `v4_from` takes 16 random bytes. `v8` sets the version and variant on 16 application-defined bytes.
+- `v7_from(ms, random)?` accepts unsigned Unix milliseconds and ten random bytes. The timestamp must fit 48 bits. The payload retains 74 random bits.
+- `Generator.next_at(ms, random)?` holds ordering state per instance. If a candidate would repeat or sort earlier, the generator advances the last payload, carrying into logical milliseconds when necessary. At the final representable value it fails with `.Exhausted`. Failed calls leave the cursor unchanged.
 
 Each generator owns one heap-allocated cursor. Pass the generator by `mut` or move it to transfer the stream. Keep one generator per ordered stream: explicitly cloning a cursor can produce duplicate identifiers. Separate streams and restarts have independent state.
 
-The clock and entropy operations propagate operating system entropy failures. A negative Unix reading or a millisecond count exceeding 48 bits fails with `.Timestamp`. Fixed test layers are deterministic and unsuitable for live identifiers.
+This API takes explicit inputs and requires no host grants. Move clock and entropy reads into your application. Supply fresh secure random bytes for independent identifiers and reject short reads before calling a generator. The zero bytes above illustrate ordering only. Check signed readings before converting to unsigned milliseconds.
 
 ## Time and node fields
 
@@ -112,9 +108,9 @@ assert ordered.gregorian() == .Some(stamp)
 assert instant.millis()? == 1712345678123
 ```
 
-`v1` and `v6` accept a `Gregorian` with 60-bit ticks since 1582-10-15, a 14-bit sequence and a 48-bit node. `Gregorian.now(sequence, node)` reads the clock with an explicit caller-managed sequence. Invalid ticks fail with `.Timestamp`; invalid sequence or node values fail with `.Sequence`.
+`v1` and `v6` accept a `Gregorian` with 60-bit ticks since 1582-10-15, a 14-bit sequence and a 48-bit node. `Gregorian.from_unix_ns(ns, sequence, node)` converts a signed Unix nanosecond reading with an explicit caller-managed sequence. Invalid ticks fail with `.Timestamp`; invalid sequence or node values fail with `.Sequence`.
 
-For repeated generation, keep one `Sequence` per node and pass it by `mut` to producers. Call `at` once per event with a supplied timestamp, or `now()` to read `std.sys.Clock`. Share a stamp across layouts only when both describe the same event.
+For repeated generation, keep one `Sequence` per node and pass it by `mut` to producers. Call `at` once per event with a supplied timestamp, or `at_ns(ns)` with a signed Unix nanosecond reading. Share a stamp across layouts only when both describe the same event.
 
 ```blood
 let stream = antigen.Sequence.new(0x021122334455, 7)?
@@ -127,7 +123,7 @@ let second = antigen.v1(stream.at(t)?)?
 assert first != second
 ```
 
-`Sequence.new(node)` starts at zero. `Sequence.random(node)?` draws the initial 14 bits from `std.sys.Random` and propagates entropy failures. A new highest tick starts at the initial sequence. Equal or earlier readings keep their measured ticks and try the next sequence, wrapping at 16,384 and skipping unsafe choices.
+`Sequence.new(node)` starts at zero. To randomize the starting point, pass a caller-supplied 14-bit seed as the second argument. A new highest tick starts at the initial sequence. Equal or earlier readings keep their measured ticks and try the next sequence, wrapping at 16,384 and skipping unsafe choices.
 
 Each sequence number can only be reused at a strictly later tick than its last use. This prevents duplicates within one context even when the clock repeatedly revisits earlier peaks. If every sequence has already been used at or after the requested tick, the call fails with `.Exhausted`. A reading above the previous peak always restores availability. Invalid timestamps and failed reservations leave the history unchanged.
 

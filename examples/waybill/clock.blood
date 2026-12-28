@@ -1,0 +1,9 @@
+namespace waybill
+
+pub fn gregorian_now(sequence: u16, node: u64) -> antigen.Gregorian needs { std.sys.Clock } {
+    antigen.Gregorian.from_unix_ns(std.sys.Clock.wall().ns, sequence, node)
+}
+
+pub fn sequence_now(mut q: antigen.Sequence) -> antigen.Gregorian needs { std.sys.Clock } fails { antigen.Error } {
+    q.at_ns(std.sys.Clock.wall().ns)?
+}

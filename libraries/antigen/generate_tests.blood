@@ -1,44 +1,5 @@
 namespace antigen
 
-priv layer NoEntropy: std.sys.Random {
-    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
-        fail std.os.Errno { code: std.os.EIO }
-    }
-}
-
-test "entropy failure leaves the generator untouched" {
-    let g = Generator.new()
-    let first = g.next_at(37, [0u8; 10])?
-    provide { NoEntropy, std.sys.Clock.Fixed } {
-        let failed_v4 = try {
-            let _ = v4()?
-            false
-        } catch {
-            std.os.Errno { code } => code == std.os.EIO,
-        }
-        assert failed_v4
-        let failed_seed = try {
-            let _ = Sequence.random(3)?
-            false
-        } catch {
-            std.os.Errno { code } => code == std.os.EIO,
-            _ => ?,
-        }
-        assert failed_seed
-        let failed = try {
-            let _ = g.next()?
-            false
-        } catch {
-            std.os.Errno { code } => code == std.os.EIO,
-            _ => ?,
-        }
-        assert failed
-    }
-    let after = g.next_at(0, [0u8; 10])?
-    assert after.hi == first.hi
-    assert after.lo == first.lo + 1
-}
-
 test "RFC 9562 name vectors and byte sensitive names" {
     assert v3(DNS, "www.example.com").text() == "5df41881-3aed-3515-88a7-2f4a814cf09e"
     assert v5(DNS, "www.example.com").text() == "2ed6657d-e927-568b-95e1-2665a8aea6a2"
@@ -57,20 +18,6 @@ test "version and variant overwrite only their own bits" {
     assert v4_from([0u8; 16]).text() == "00000000-0000-4000-8000-000000000000"
     assert v8([255u8; 16]).text() == "ffffffff-ffff-8fff-bfff-ffffffffffff"
     assert x.timestamp().is_none()
-}
-
-test "fixed services and a single stream resolve equal readings" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Test } {
-        let x = v4()?
-        assert x.version_num() == 4 && x.variant() == .Rfc
-        let g = Generator.new()
-        let a = g.next()?
-        let b = g.next()?
-        assert a == v7()?
-        assert a.unix_ms() == .Some(0)
-        assert a < b
-        assert Gregorian.now(0, 0).ticks == 122192928000000000
-    }
 }
 
 test "RFC 9562 millisecond vector and logical carry" {
