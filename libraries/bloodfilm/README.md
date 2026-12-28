@@ -172,7 +172,10 @@ It installs the checked-out commit into a temporary package and tests
 success, 502/429, 503/403 and 403/503.
 
 ```sh
+(
+set -eu
 work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
 cp examples/bloodfilm/retry_tests.blood "$work/"
 cat > "$work/package.blood" <<EOF
 Package {
@@ -183,7 +186,10 @@ Package {
     deps: [Dep { name: "bloodfilm", source: .Git { url: "file://$(git rev-parse --path-format=absolute --git-common-dir)", rev: "$(git rev-parse HEAD)", path: "libraries/bloodfilm" }, caps: [] }]
 }
 EOF
-(cd "$work" && blood pkg lock && blood test)
+cd "$work"
+blood pkg lock
+blood test
+)
 ```
 
 ## Take ownership of a slot
