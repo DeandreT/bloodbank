@@ -1,0 +1,75 @@
+namespace serotype
+
+@derive(Copy, serotype.Serialize, serotype.Deserialize)
+@serotype.Serialize(untagged)
+priv enum UntaggedWidthReading {
+    Small(u8)
+    Wide(u16)
+}
+
+@derive(Copy, serotype.Serialize, serotype.Deserialize)
+@serotype.Serialize(untagged)
+priv enum WideFirst {
+    Wide(u16)
+    Small(u8)
+}
+
+@derive(Copy, serotype.Serialize, serotype.Deserialize)
+priv struct Gauge {
+    @serotype.Serialize(rename: "level")
+    pub reading: UntaggedWidthReading
+}
+
+@derive(serotype.Serialize, serotype.Deserialize)
+priv struct Caption {
+    pub level: str
+}
+
+@derive(serotype.Serialize, serotype.Deserialize)
+@serotype.Serialize(untagged)
+priv enum Display {
+    Numeric(Gauge)
+    Label(Caption)
+}
+
+test "untagged alternatives choose the first successful payload" {
+    let first = decode_json<UntaggedWidthReading>("7")?
+    assert first is .Small(n) && n == 7
+    assert decode_json<WideFirst>("7")? is .Wide(n) && n == 7
+    assert encode_json(first)? == "7"
+    let overlap = encode_json(UntaggedWidthReading.Wide(7))?
+    assert decode_json<UntaggedWidthReading>(overlap)? is .Small(n) && n == 7
+}
+
+test "untagged range fallback writes only the selected payload" {
+    let wide = decode_json<UntaggedWidthReading>("300")?
+    assert wide is .Wide(n) && n == 300
+    let wire = encode_json(wide)?
+    assert wire == "300"
+    assert decode_json<UntaggedWidthReading>(wire)? is .Wide(n) && n == 300
+    let bytes = encode(wide)?
+    assert decode<u16>(bytes)? == 300
+    assert decode<UntaggedWidthReading>(bytes)? is .Wide(n) && n == 300
+}
+
+test "untagged exhaustion reports the enclosing wire path" {
+    let bad = try decode_json<UntaggedWidthReading>("false")
+    assert bad is .Err(e) && e.kind == .Data && e.detail.path == "" && e.detail.message == "no matching variant"
+    let nested = try decode_json<Gauge>(r#"{"level":false}"#)
+    assert nested is .Err(e) && e.kind == .Data && e.detail.path == ".level" && e.detail.message == "no matching variant"
+    let outside = try decode_json<Gauge>(r#"{"level":65536}"#)
+    assert outside is .Err(e) && e.kind == .Data && e.detail.path == ".level"
+    let gauge = decode_json<Gauge>(r#"{"level":300}"#)?
+    assert gauge.reading is .Wide(n) && n == 300
+    assert encode_json(gauge)? == r#"{"level":300}"#
+}
+
+test "untagged record fallback rereads the complete value and owns its text" {
+    let wire = r#"{"level":"quiet"}"#
+    let value = decode_json<Value>(wire)?
+    let display = from_value<Display>(value)?
+    assert display is .Label(c) && c.level == "quiet"
+    let again = from_value<Caption>(value)?
+    assert again.level == "quiet"
+    assert encode_json(display)? == wire
+}

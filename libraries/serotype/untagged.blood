@@ -1,0 +1,55 @@
+namespace serotype
+
+/// A generated decoder can try another payload after any decoding error.
+pub fn try_payload<T: Deserialize>(v: Value) -> Option<T> from {} {
+    if (try from_value<T>(v)) is .Ok(item) { return .Some(move item) }
+    .None
+}
+
+priv fn untagged_plan(s: std.meta.Schema, writing: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_linear(s)?
+    let target = s.target
+    let variants = s.variants()
+    if variants.is_empty() {
+        fail std.meta.Refused { field: "", reason: "expected an enum with at least one variant" }
+    }
+    for v in variants {
+        if !v.attrs.is_empty() || v.fields.len() != 1 || !std.meta.is_positional(v.fields.view_of()) || !v.fields[0].attrs.is_empty() {
+            fail std.meta.Refused { field: v.name.clone(), reason: "expected an unannotated variant with one positional payload" }
+        }
+    }
+    let b = std.meta.builder(s)
+    let arg = std.meta.param(mut b, 0)
+    if writing {
+        let put = std.meta.declared_use(s, "serotype.to_value")?
+        let arms: Vec<std.meta.MatchArm> = []
+        for v in variants {
+            let pat = std.meta.variant_bind_pat(mut b, target, v.name, "p_", v.fields)
+            let ops = std.meta.local_ops("p_", v.fields)
+            let item = std.meta.read_op(mut b, ops[0])
+            let body = quote { $put($item)? }
+            arms.push(std.meta.arm(mut b, pat, body))
+        }
+        let body = quote { match $arg { ..$arms } }
+        return std.meta.emit_one(b, "serialize", .Default, body)
+    }
+    let read = std.meta.declared_use(s, "serotype.try_payload")?
+    let invalid_case = std.meta.declared_use(s, "serotype.invalid")?
+    let opt = std.meta.declared_use(s, "std.Option")?
+    let rest = quote { fail $invalid_case("no matching variant") }
+    // Build inside out so the first declared payload gets the first trial.
+    let i = variants.len()
+    while i > 0 {
+        i = i - 1
+        let v = variants[i]
+        let ty = v.fields[0].ty
+        let variant = v.name
+        let bind = std.meta.bind_pat(mut b, "payload")
+        let local = std.meta.local(mut b, "payload")
+        let args: Vec<std.meta.CallArg> = [std.meta.CallArg { convention: .Move, value: local }]
+        let make = quote { $target.$variant(..$args) }
+        let attempt = quote { $read::<$(ty)>($arg) }
+        rest = quote { match $attempt { $opt.Some { value: $bind } => $make, _ => $rest } }
+    }
+    std.meta.emit_one(b, "deserialize", .Default, rest)
+}

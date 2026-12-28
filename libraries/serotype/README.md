@@ -171,6 +171,27 @@ errors start at the content key. The payload decoder controls its own
 unknown fields. Use distinct nonempty keys and unique nonempty case
 names. See [adjacent_tests.blood](adjacent_tests.blood).
 
+Use `untagged` when the wire carries only the payload:
+
+```blood
+@derive(serotype.Serialize, serotype.Deserialize)
+@serotype.Serialize(untagged)
+pub enum Reading {
+    Small(u8)
+    Wide(u16)
+}
+```
+
+Each variant takes one positional payload. Leave the variants and their
+arguments unannotated and omit `tag` and `content`. Decoding tries each
+payload type against the same value in declaration order. The first
+success wins: `7` selects `Small`, `300` selects `Wide`, and `false`
+returns `no matching variant` at the enclosing path. A failed trial
+discards its error, including a numeric range error.
+
+Encoding writes the payload alone. `Wide(300)` writes `300`. Overlapping
+cases can change on a round trip: `Wide(7)` reads back as `Small(7)`.
+
 For fieldless enums, wrap a type deriving `std.Name` and `std.FromName` in
 `Named<T>`. For custom layouts, implement the two traits using `tagged` and
 `variant_of`. `Tag.External` uses a name or a single-entry map;
