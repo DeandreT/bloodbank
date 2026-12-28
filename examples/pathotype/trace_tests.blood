@@ -1,0 +1,86 @@
+namespace trace_example
+
+@derive(pathotype.TraceView)
+pub struct Location { pub trace: pathotype.Backtrace }
+
+@derive(pathotype.Error)
+@pathotype.Error(computed)
+pub struct ReadFault {
+    pub location: Option<Location>,
+    pub formats: std.sync.Atomic<u64>,
+}
+
+impl pathotype.TraceView for ReadFault {
+    fn trace_view(x: Self) -> Option<view pathotype.Backtrace> {
+        pathotype.optional_trace_view<Location>(x.location)
+    }
+}
+
+impl pathotype.Message for ReadFault {
+    fn message(x: Self) -> str {
+        let _ = x.formats.fetch_add(1u64, .Relaxed)
+        "read failed"
+    }
+}
+
+@derive(pathotype.Error, pathotype.TraceView, pathotype.Convert)
+@pathotype.Error(transparent, convert)
+pub struct ReadError { pub fault: ReadFault }
+
+@derive(pathotype.Error, pathotype.TraceView, pathotype.Convert)
+@pathotype.Error(message: "cannot load", convert, forward_trace)
+pub struct LoadError {
+    pub source: ReadError,
+    pub trace: pathotype.Backtrace,
+}
+
+priv layer Capture(calls: std.sync.Atomic<u64>): pathotype.Trace {
+    fn capture() -> pathotype.Backtrace {
+        let n = calls.fetch_add(1u64, .Relaxed)
+        pathotype.Backtrace { sites: ["load $n"] }
+    }
+}
+
+priv fn load(calls: std.sync.Atomic<u64>, move error: ReadError) -> LoadError {
+    provide { Capture(calls) } {
+        LoadError.from_source(move error)
+    }
+}
+
+priv fn read_error(move location: Option<Location>) -> ReadError {
+    let fault = ReadFault { location: move location, formats: std.sync.Atomic.new<u64>(0u64) }
+    ReadError.from_source(move fault)
+}
+
+test "a transparent wrapper forwards the original trace without formatting" {
+    let calls = std.sync.Atomic.new<u64>(0u64)
+    let error = read_error(.Some(Location { trace: pathotype.Backtrace { sites: ["read"] } }))
+    let .Some(trace) = pathotype.TraceView.trace_view(error) else { fail NotFound {} }
+    assert trace.sites == ["read"]
+    assert error.fault.formats.load(.Relaxed) == 0
+    let failure = load(calls, move error)
+    assert failure.trace.sites == ["read"]
+    assert calls.load(.Relaxed) == 0
+    failure.trace.sites[0] = "changed"
+    let .Some(inner) = pathotype.TraceView.trace_view(failure.source) else { fail NotFound {} }
+    assert inner.sites == ["read"]
+    assert failure.source.fault.formats.load(.Relaxed) == 0
+    assert pathotype.Error.report(failure).chain(": ") == "cannot load: read failed"
+    assert failure.source.fault.formats.load(.Relaxed) == 1
+    assert calls.load(.Relaxed) == 0
+}
+
+test "a missing trace stays absent on the source when the boundary captures" {
+    let calls = std.sync.Atomic.new<u64>(0u64)
+    let error = read_error(.None)
+    assert pathotype.TraceView.trace_view(error).is_none()
+    assert error.fault.formats.load(.Relaxed) == 0
+    let failure = load(calls, move error)
+    assert failure.trace.sites == ["load 0"]
+    assert calls.load(.Relaxed) == 1
+    assert pathotype.TraceView.trace_view(failure.source).is_none()
+    assert failure.source.fault.formats.load(.Relaxed) == 0
+    assert pathotype.Error.report(failure).chain(": ") == "cannot load: read failed"
+    assert failure.source.fault.formats.load(.Relaxed) == 1
+    assert calls.load(.Relaxed) == 1
+}
