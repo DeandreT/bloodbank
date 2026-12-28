@@ -1,0 +1,128 @@
+namespace perfusion
+
+/// One controller borrows the queues until the end of with_group.
+pub linear struct Group<I, T, E> {
+    priv jobs: view std.sync.Channel<I>
+    priv results: view std.sync.Channel<Result<T, E>>
+    priv stop: view std.sync.WaitFlag
+    priv limit: u64
+    priv pending: u64 = 0
+}
+
+/// Includes completed outcomes that the controller has not received yet.
+pub fn Group.len<I, T, E>(g: Group<I, T, E>) -> u64 { g.pending }
+
+/// Refusal preserves the input. Closing admission takes precedence over capacity.
+pub fn Group.submit<I: std.Portable, T, E>(mut g: Group<I, T, E>, move input: I)
+    -> Result<(), std.sync.SendError<I>> {
+    if g.jobs.is_closed() { return .Err(.Closed { item: move input }) }
+    if g.pending == g.limit { return .Err(.Full { item: move input }) }
+    let sent = g.jobs.try_send(move input)
+    if sent.is_ok() { g.pending += 1 }
+    sent
+}
+
+/// Probe once without running a job or waiting. None with len() > 0 means pending.
+pub fn Group.try_next<I, T: std.Portable, E: std.Portable>(mut g: Group<I, T, E>) -> Option<Result<T, E>> {
+    let .Ok(value) = g.results.try_recv() else { return .None }
+    g.pending -= 1
+    .Some(move value)
+}
+
+/// Wait for one outcome in publication order. An empty group returns immediately.
+pub fn Group.next<I, T: std.Portable, E: std.Portable>(mut g: Group<I, T, E>)
+    -> Option<Result<T, E>> fails { std.tasks.Cancelled } {
+    if g.pending == 0 { return .None }
+    let value = g.results.recv() catch { std.sync.ChannelClosed {} => fail std.tasks.Cancelled {} }
+    g.pending -= 1
+    .Some(move value)
+}
+
+/// Stop accepting work. Workers finish queued jobs and the controller can drain results.
+pub fn Group.close<I: std.Portable, T, E>(g: Group<I, T, E>) { g.jobs.close() }
+
+/// Close admission and request cooperation from every job, including queued jobs.
+pub fn Group.cancel<I: std.Portable, T, E>(g: Group<I, T, E>) {
+    g.close()
+    g.stop.notify_all()
+}
+
+/// Read-only cancellation signal shared by this group's jobs.
+@derive(Copy)
+pub struct GroupStop { priv signal: view std.sync.WaitFlag }
+
+pub fn GroupStop.is_cancelled(stop: GroupStop) -> bool { stop.signal.is_set() }
+
+/// Wake on group cancellation or interruption by the enclosing scope.
+pub fn GroupStop.wait(stop: GroupStop) { let _ = stop.signal.wait_cancel(.None) }
+
+// Each accepted input reserves one output slot until receipt.
+priv fn publish_result<T: std.Portable, E: std.Portable>(
+    results: std.sync.Channel<Result<T, E>>, move value: Result<T, E>,
+) {
+    let sent = results.try_send(move value)
+    assert sent.is_ok()
+}
+
+/// Workers share the handler and take ownership of each submitted input.
+pub trait GroupWorker<I, T, E> {
+    fn run_job(handler: Self, move input: I, stop: GroupStop) -> Result<T, E> from {};
+}
+
+/// Runs once on the calling thread, with exclusive access to the group.
+pub trait GroupController<I, T, E, R> {
+    fn collect(controller: Self, mut group: Group<I, T, E>) -> R from {};
+}
+
+// A cancelled receive can leave the queue open. Close before the final
+// probe so a concurrent submission either gets its input back or is drained.
+priv fn finish_group<I: std.Portable, T: std.Portable, E: std.Portable, W: GroupWorker<I, T, E>>(
+    handler: W, jobs: std.sync.Channel<I>, results: std.sync.Channel<Result<T, E>>,
+    stop: GroupStop,
+) {
+    if !jobs.is_closed() {
+        jobs.close()
+        stop.signal.notify_all()
+    }
+    loop {
+        let .Ok(input) = jobs.try_recv() else { break }
+        publish_result(results, handler.run_job(move input, stop))
+    }
+}
+
+priv fn serve_group<I: std.Portable, T: std.Portable, E: std.Portable, W: GroupWorker<I, T, E>>(
+    handler: W, jobs: std.sync.Channel<I>, results: std.sync.Channel<Result<T, E>>,
+    stop: GroupStop,
+) {
+    loop {
+        let input = jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        let value = handler.run_job(move input, stop)
+        publish_result(results, move value)
+    }
+    finish_group(handler, jobs, results, stop)
+}
+
+/// Use a concurrent Tasks provider. On return, signal cancellation and join all
+/// workers before releasing unread outcomes. Job failures are ordinary results.
+pub fn with_group<I: std.Portable, T: std.Portable, E: std.Portable, W: std.Shareable + GroupWorker<I, T, E> + GroupController<I, T, E, R>, R>(
+    limit: u64, handler: W,
+) -> R needs { std.tasks.Tasks } fails { EmptyCapacity } {
+    let jobs = bounded<I>(limit)?
+    defer std.sync.Channel.release(move jobs)
+    let results = std.sync.Channel.new<Result<T, E>>(limit)
+    defer std.sync.Channel.release(move results)
+    let stop = std.sync.WaitFlag.new()
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..limit {
+            let worker = fork { serve_group(handler, jobs, results, GroupStop { signal: stop }) }
+            workers.push_linear(move worker)
+        }
+        let group = Group<I, T, E> { jobs, results, stop, limit }
+        let value = handler.collect(mut group)
+        group.cancel()
+        let Group { .. } = move group
+        for worker in move workers { std.tasks.Task.join_ok(move worker) }
+        value
+    }
+}

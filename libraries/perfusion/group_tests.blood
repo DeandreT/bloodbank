@@ -1,0 +1,162 @@
+namespace perfusion
+
+@derive(Copy, Eq, Show)
+priv enum WorkError { Stopped, Invalid }
+
+test "a queued outcome holds its slot until a successful probe" {
+    let jobs = bounded<str>(1)?
+    defer std.sync.Channel.release(move jobs)
+    let results = bounded<Result<str, WorkError>>(1)?
+    defer std.sync.Channel.release(move results)
+    let stop = std.sync.WaitFlag.new()
+    let group = Group<str, str, WorkError> { jobs, results, stop, limit: 1 }
+    assert group.submit("one").is_ok()
+    assert jobs.try_recv() == .Ok("one")
+    assert results.try_send(.Ok("one")).is_ok()
+    assert group.submit("two") is .Err(.Full { item: "two" })
+    assert group.try_next() == .Some(.Ok("one"))
+    assert group.try_next().is_none() && group.len() == 0
+    assert group.submit("two").is_ok()
+    assert jobs.try_recv() == .Ok("two")
+    assert results.try_send(.Err(.Invalid)).is_ok()
+    group.cancel()
+    assert stop.is_set()
+    assert group.try_next() == .Some(.Err(.Invalid))
+    assert group.try_next().is_none()
+    assert group.len() == 0
+    assert group.submit("late") is .Err(.Closed { item: "late" })
+    let Group { .. } = move group
+}
+
+@derive(Copy, Eq)
+priv enum Scenario { Race, Close, Leave }
+
+priv struct Jobs {
+    started: std.sync.WaitFlag
+    retired: std.sync.WaitFlag
+    scenario: Scenario
+}
+
+priv fn Jobs.new(scenario: Scenario) -> Jobs {
+    Jobs { started: std.sync.WaitFlag.new(), retired: std.sync.WaitFlag.new(), scenario }
+}
+
+impl GroupWorker<str, str, WorkError> for Jobs {
+    fn run_job(handler: Jobs, move job: str, stop: GroupStop) -> Result<str, WorkError> {
+        if job == "slow" {
+            handler.started.notify_all()
+            stop.wait()
+            handler.retired.notify_all()
+            .Err(.Stopped)
+        } else if job == "bad" {
+            .Err(.Invalid)
+        } else if stop.is_cancelled() {
+            .Err(.Stopped)
+        } else {
+            .Ok(move job)
+        }
+    }
+}
+
+test "an interrupted last worker closes admission before it retires" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = bounded<str>(1)?
+        defer std.sync.Channel.release(move jobs)
+        let results = bounded<Result<str, WorkError>>(1)?
+        defer std.sync.Channel.release(move results)
+        let stop = std.sync.WaitFlag.new()
+        let handler = Jobs.new(.Race)
+        let group = Group<str, str, WorkError> { jobs, results, stop, limit: 1 }
+        scope {
+            let worker = fork { serve_group(handler, jobs, results, GroupStop { signal: stop }) }
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move worker)
+            assert stop.is_set() && jobs.is_closed()
+            assert group.submit("late") is .Err(.Closed { item: "late" })
+            assert group.len() == 0 && group.try_next().is_none()
+        }
+        let Group { .. } = move group
+    }
+}
+
+test "a submission between interrupted receive and close drains once" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = bounded<str>(1)?
+        defer std.sync.Channel.release(move jobs)
+        let results = bounded<Result<str, WorkError>>(1)?
+        defer std.sync.Channel.release(move results)
+        let stop = std.sync.WaitFlag.new()
+        let handler = Jobs.new(.Race)
+        let group = Group<str, str, WorkError> { jobs, results, stop, limit: 1 }
+        scope {
+            let receiver = fork { try jobs.recv() }
+            std.tasks.scope_token().cancel()
+            let interrupted = std.tasks.Task.join_ok(move receiver)
+            assert interrupted.is_err() && !jobs.is_closed()
+            assert group.submit("bad").is_ok()
+            assert group.len() == 1
+            finish_group(handler, jobs, results, GroupStop { signal: stop })
+            assert group.try_next() == .Some(.Err(.Invalid))
+            assert group.try_next().is_none() && group.len() == 0
+            assert group.submit("late") is .Err(.Closed { item: "late" })
+        }
+        let Group { .. } = move group
+    }
+}
+
+impl GroupController<str, str, WorkError, bool> for Jobs {
+    fn collect(handler: Jobs, mut group: Group<str, str, WorkError>) -> bool {
+        if handler.scenario == .Close {
+            if !group.submit("accepted").is_ok() { return false }
+            group.close()
+            if !(group.submit("late") is .Err(.Closed { item: "late" })) { return false }
+            return (group.next() ?? .None) == .Some(.Ok("accepted")) && group.try_next().is_none()
+        }
+        if !group.try_next().is_none() || group.len() != 0 { return false }
+        if !group.submit("slow").is_ok() || !handler.started.wait_cancel(.None) { return false }
+        if handler.scenario == .Leave { return !handler.retired.is_set() }
+        if !group.try_next().is_none() || group.len() != 1 { return false }
+        if !group.submit("fast").is_ok() { return false }
+        if !(group.submit("third") is .Err(.Full { item: "third" })) { return false }
+        if (group.next() ?? .None) != .Some(.Ok("fast")) { return false }
+        if group.len() != 1 || !group.try_next().is_none() { return false }
+        if !group.submit("bad").is_ok() { return false }
+        if (group.next() ?? .None) != .Some(.Err(.Invalid)) { return false }
+        group.cancel()
+        if !(group.submit("late") is .Err(.Closed { item: "late" })) { return false }
+        if (group.next() ?? .None) != .Some(.Err(.Stopped)) { return false }
+        group.len() == 0 && group.try_next().is_none() && (group.next() ?? .None).is_none()
+    }
+}
+
+test "a fast job frees capacity on receipt while its older sibling waits" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs.new(.Race)
+        assert with_group<str, str, WorkError, Jobs, bool>(2, jobs)?
+        assert jobs.retired.is_set()
+    }
+}
+
+test "close drains accepted jobs and rejects further admission" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs.new(.Close)
+        assert with_group<str, str, WorkError, Jobs, bool>(1, jobs)?
+    }
+}
+
+test "leaving the controller cancels and joins a suspended worker with unread output" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs.new(.Leave)
+        assert with_group<str, str, WorkError, Jobs, bool>(1, jobs)?
+        assert jobs.retired.is_set()
+    }
+}
+
+test "zero capacity never enters the controller" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs.new(.Leave)
+        let result = try with_group<str, str, WorkError, Jobs, bool>(0, jobs)
+        assert result.err() == .Some(EmptyCapacity {})
+        assert !jobs.started.is_set()
+    }
+}

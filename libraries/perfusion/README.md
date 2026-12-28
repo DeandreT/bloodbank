@@ -61,6 +61,34 @@ or `try_batch(count, limit) { i => ... }` with a `Result` per index.
 the lowest index wins. The worker bound limits concurrent attempts; a pending
 job must never depend on an index still waiting for a worker.
 
+### Collect outcomes as jobs finish
+
+Use [`with_group`](../../examples/perfusion/completions/README.md) with a
+positive capacity and a concurrent `std.tasks.PoolTasks` provider. It starts
+one scoped worker per slot. Implement `GroupWorker.run_job` and
+`GroupController.collect` on the same shareable handler. Blood 0.0.23 trait
+methods cannot declare service requirements. `collect` runs on the caller
+with exclusive access to the group. Each job returns a `Result`;
+the group delivers successes and failures in publication order. Keep an
+identifier in the outcome if you need to associate it with a request.
+
+`submit` returns the input in `Full` or `Closed` on refusal. `len()` counts
+queued jobs, running jobs and unread results. `try_next()` probes once and
+returns `None` when nothing is ready. With outstanding work, `next()` waits
+for one result; with none, it returns `None`. Receiving frees one slot.
+
+`close()` stops admission and lets accepted work finish. `cancel()` also
+signals the `GroupStop` passed to every job. Check `is_cancelled()` between
+steps or call `wait()` to park until cancellation. Jobs must cooperate even
+if they start after cancellation. Drain results inside `collect`. Returning
+requests cancellation, joins the workers and discards unread results.
+An enclosing cancellation can interrupt `next()`. A worker interrupted
+while waiting for input closes admission and drains jobs accepted before
+closure. Use a provider with enough concurrent workers; inline execution
+cannot service a waiting group.
+
+### Choose a task provider
+
 `run { group => ... }` runs its root callback on the current thread under
 the supplied `Tasks` provider. For a single-threaded readiness loop, use
 `Selector.drive`; it dispatches one handler at a time on the calling thread.
@@ -269,7 +297,7 @@ sed '/^    toolchain:/d' libraries/perfusion/package.blood > "$demo/perfusion/pa
 From the package root, select the files for each engine explicitly:
 
 ```sh
-blood test channel_tests.blood host_tests.blood net_tests.blood tasks_tests.blood time_tests.blood topic_tests.blood --engine native
+blood test channel_tests.blood group_tests.blood host_tests.blood net_tests.blood tasks_tests.blood time_tests.blood topic_tests.blood --engine native
 blood test deterministic_tests.blood fibers_tests.blood --engine vm
 ```
 
