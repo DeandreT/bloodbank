@@ -2,8 +2,29 @@
 
 Graft composes lazy streams, one-result computations and bounded output queues in Blood 0.0.23. The root package uses the standard library.
 
-For a Git install, include `.Scheduler` in the application’s `caps` and set
-`caps: [.Scheduler]` on the `graft` `Dep`, even if you only pull streams.
+Keep `.Scheduler` in both `caps` lists in your standalone `package.blood`,
+even if you only pull streams:
+
+```blood
+Package {
+    name: "orchard"
+    toolchain: "0.0.23"
+    src: "."
+    caps: [.Scheduler]
+    deps: [
+        Dep {
+            name: "graft"
+            source: .Git {
+                url: "https://github.com/DeandreT/bloodbank.git"
+                rev: "48a9859ac1d3a4a259ac824f7308f42b5fb95236"
+                path: "libraries/graft"
+            }
+            caps: [.Scheduler]
+        }
+    ]
+}
+```
+
 Supply a `std.tasks.Tasks` provider when you run task operations.
 
 ## Pull a stream

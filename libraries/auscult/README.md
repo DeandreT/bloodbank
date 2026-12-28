@@ -3,12 +3,31 @@
 Route Blood `std.Log` events and spans to independently filtered human and JSON
 outputs. Requires Blood 0.0.23 and its standard library.
 
-For a Git install, include `.Clock`, `.Env` and `.Stdio` in the application’s
-`caps` and set `caps: [.Clock, .Env, .Stdio]` on the `auscult` `Dep`.
-Auscult uses `.Scheduler` only in tests.
+Use this standalone `package.blood` for the console example:
+
+```blood
+Package {
+    name: "hangar"
+    toolchain: "0.0.23"
+    src: "."
+    caps: [.Clock, .Env, .Stdio]
+    deps: [
+        Dep {
+            name: "auscult"
+            source: .Git {
+                url: "https://github.com/DeandreT/bloodbank.git"
+                rev: "48a9859ac1d3a4a259ac824f7308f42b5fb95236"
+                path: "libraries/auscult"
+            }
+            caps: [.Clock, .Env, .Stdio]
+        }
+    ]
+}
+```
 
 At runtime, `Subscriber` reads the clock even when timestamps are hidden.
 `Console` uses `std.sys.Stdio`, and environment filters use `std.sys.Env`.
+Auscult uses `.Scheduler` only in tests.
 
 ## Wire the application
 

@@ -150,13 +150,33 @@ package builds `native.c` for capacity, poll sets and Linux affinity.
 and `yield_now` fail with `ENOSYS` outside these operating systems. `fifo_at`,
 `affinity` and `rename_noreplace_at` fail with `ENOSYS` outside Linux.
 
-For a Git install, include `.Clock` and `.Random` in the application’s
-`caps` and set `caps: [.Clock, .Random]` and `allow_ffi: true` on the
-`intima` `Dep`, even for descriptor-only use. Leave Intima’s `test_caps`
-out of the dependency permissions.
+Use this standalone `package.blood` for the `inspect` example:
 
-For descriptor operations, provide `std.os.Libc` at the application boundary.
-Declare `ffi: Ffi {}` in the application when it provides `std.os.Libc`.
+```blood
+Package {
+    name: "example"
+    toolchain: "0.0.23"
+    src: "."
+    caps: [.Clock, .Random]
+    ffi: Ffi {}
+    deps: [
+        Dep {
+            name: "intima"
+            source: .Git {
+                url: "https://github.com/DeandreT/bloodbank.git"
+                rev: "48a9859ac1d3a4a259ac824f7308f42b5fb95236"
+                path: "libraries/intima"
+            }
+            caps: [.Clock, .Random]
+            allow_ffi: true
+        }
+    ]
+}
+```
+
+Keep both capabilities for descriptor-only use. Leave out Intima’s `test_caps`.
+The application declares `ffi: Ffi {}` because it provides `std.os.Libc`
+for descriptor operations. `allow_ffi` authorizes Intima’s native code.
 Supply `intima.Unix` for `identity`,
 `limits`, `thread_id`, `yield_now`, `fifo_at`, `rename_noreplace_at`,
 `capacity`, `affinity` and poll sets.

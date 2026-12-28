@@ -24,21 +24,43 @@ blood test native_integration_tests.blood --engine native
 
 ## Consumer permissions
 
-Carmine includes file-backed storage. Include `.Fs` in the application’s
-`caps` and set `caps: [.Fs]` and `allow_ffi: true` on the `carmine` Git
-`Dep`. This recipe also requires a direct `ui` dependency. Set
-`source: .Blood`, `caps: []`, `allow_ffi: true` and
-`allow_callbacks: ["blood_ui_live_relayout_cb"]` on the `ui` `Dep`.
-Approve indirect native dependencies in the root manifest
-(`workspace.blood` for a workspace):
+This standalone `package.blood` uses `carmine` and the official `ui` package
+as direct dependencies. Only `ui` receives callback permission.
 
 ```blood
-grants: [
-    Grant { via: ["carmine", "ui.app"], allow_ffi: true }
-    Grant { via: ["carmine", "ui.web"], allow_ffi: true }
-]
+Package {
+    name: "desk"
+    toolchain: "0.0.23"
+    src: "."
+    caps: [.Fs]
+    deps: [
+        Dep {
+            name: "carmine"
+            source: .Git {
+                url: "https://github.com/DeandreT/bloodbank.git"
+                rev: "48a9859ac1d3a4a259ac824f7308f42b5fb95236"
+                path: "libraries/carmine"
+            }
+            caps: [.Fs]
+            allow_ffi: true
+        }
+        Dep {
+            name: "ui"
+            source: .Blood
+            caps: []
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        }
+    ]
+    grants: [
+        Grant { via: ["carmine", "ui.app"], allow_ffi: true }
+        Grant { via: ["carmine", "ui.web"], allow_ffi: true }
+    ]
+}
 ```
 
+Provide `std.sys.Fs` for file-backed storage. In a workspace, put `grants`
+in `workspace.blood`.
 For each directly imported `ui.app` or `ui.web`, put `allow_ffi: true`
 on its dependency and omit its indirect grant. Refresh the consumer lock
 after changing permissions. A headless application can use `Storage.new()`
