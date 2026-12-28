@@ -11,6 +11,8 @@ priv struct Handoff {
     priv releases: u64 = 0,
     priv during_release: u64 = 0,
     priv remaining: u64 = 0,
+    priv commanded: bool = false,
+    priv submissions: u64 = 0,
 }
 
 priv layer DetachedWire(state: std.sync.Mutex<Handoff>, group: std.sync.Shared<std.sync.Mutex<Drain>>):
@@ -43,9 +45,10 @@ priv layer DetachedWire(state: std.sync.Mutex<Handoff>, group: std.sync.Shared<s
 
     fn write(tx: std.bytes.Bytes, offset: u64) -> u64 fails { std.sys.IoError } {
         let wait = std.sync.Mutex.with<Handoff, Option<u64>>(state) { mut s =>
-            if !s.blocked && s.trace == "BMRM" && (s.mode == "grace" || s.mode == "expire") {
+            let queued = offset == 2 && (s.mode == "queued" || s.mode == "queued-expire")
+            if !s.blocked && (queued || (s.trace == "BMRM" && (s.mode == "grace" || s.mode == "expire"))) {
                 s.blocked = true
-                if s.mode == "expire" { .Some(1000000) } else { .Some(5000000) }
+                if s.mode == "expire" || s.mode == "queued-expire" { .Some(1000000) } else { .Some(5000000) }
             } else { .None }
         }
         if wait is .Some(ns) {
@@ -66,6 +69,29 @@ priv layer DetachedWire(state: std.sync.Mutex<Handoff>, group: std.sync.Shared<s
         std.sync.Mutex.with<Handoff, bool>(state) { mut s =>
             s.mode == "cancel" && !s.output.is_empty()
         }
+    }
+}
+
+priv layer Readings(state: std.sync.Mutex<Handoff>): UpgradeHandler {
+    fn message(kind: MessageKind, data: [u8], mut _reply: UpgradeReply) fails { UpgradeError } {
+        let accepted = std.sync.Mutex.with<Handoff, bool>(state) { mut s =>
+            s.trace.push("M")
+            if kind == .Text && std.bytes.eq(data, b"sample") && !s.commanded {
+                s.commanded = true
+                true
+            } else if kind == .Binary && std.bytes.eq(data, [42u8]) && s.commanded && s.submissions == 0 {
+                s.submissions += 1
+                true
+            } else { false }
+        }
+        if !accepted { fail .Handler }
+    }
+}
+
+priv fn run_readings(state: view std.sync.Mutex<Handoff>, group: std.sync.Shared<std.sync.Mutex<Drain>>,
+    move prefix: std.bytes.Bytes) -> Result<UpgradeEnd, UpgradeError> needs { std.sys.Clock } {
+    provide { DetachedWire(state, group), Readings(state) } {
+        try with_upgraded_wire(group, move prefix)
     }
 }
 
@@ -137,6 +163,44 @@ test "wire handoff gates callbacks and completes the split frame once after pref
     http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_BINARY, b"cd", .None)
     http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_CLOSE, b"", .None)
     assert std.bytes.eq(s.output.view_of(), tx.view_of())
+}
+
+test "a repeated command fails after one submission and releases admission before shutdown" {
+    let prefix = std.bytes.Bytes.new()
+    client_frame(mut prefix, true, http.WS_OPCODE_TEXT, b"sample")
+    client_frame(mut prefix, true, http.WS_OPCODE_BINARY, [42u8])
+    client_frame(mut prefix, true, http.WS_OPCODE_TEXT, b"sample")
+    let group = Drain.open()
+    let state = std.sync.Mutex.new(Handoff {})
+    let result = provide { std.sys.Clock.Test } {
+        run_readings(state, group, move prefix)
+    }
+    let s = state.into_inner()
+    assert result is .Err(.Handler)
+    assert s.commanded && s.submissions == 1 && s.trace == "BMMM"
+    assert s.releases == 1 && s.during_release == 1 && active_streams(group) == 0
+    provide { std.sys.Clock.Test } { shutdown(group, 0) }
+    assert !admit_stream(group) && active_streams(group) == 0
+    std.sync.Shared.release_mutex(move group)
+}
+
+test "shutdown during a partial frame leaves the next buffered message untouched" {
+    for mode in ["queued", "queued-expire"] {
+        let prefix = std.bytes.Bytes.new()
+        client_frame(mut prefix, true, http.WS_OPCODE_BINARY, b"ab")
+        client_frame(mut prefix, true, http.WS_OPCODE_BINARY, b"cd")
+        let (s, result) = simulate(move prefix, Handoff { mode: mode.clone() })
+        assert released(s) && s.blocked && s.refused && s.trace == "BM"
+        assert std.bytes.eq(s.seen.view_of(), b"ab")
+        let frame = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, b"ab", .None)
+        if mode == "queued" {
+            assert result is .Ok(.Drained)
+            assert std.bytes.eq(s.output.view_of(), frame.view_of())
+        } else {
+            assert result is .Err(.Cancelled)
+            assert std.bytes.eq(s.output.view_of(), frame.view_range(0, 2))
+        }
+    }
 }
 
 test "shutdown during a blocked reply refuses admission and drains within grace" {

@@ -77,6 +77,15 @@ priv fn paired_h1(
     if sent is .Err(err) {
         if !early || err != .Cancelled { fail err }
     }
+    drain_h1(mut state, io, consume)?
+    finish_reply(move state)?
+}
+
+priv fn drain_h1(
+    mut state: ReplyState,
+    io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
+    consume: (Head, [u8]) -> bool,
+) fails { Error } {
     while !state.done {
         let phase: Phase = if state.head.status == 0 { .Headers } else { .Body }
         match io(phase, b"") {
@@ -85,7 +94,6 @@ priv fn paired_h1(
             .Ok(.Some(bytes)) => receive_reply(mut state, bytes, consume)?,
         }
     }
-    finish_reply(move state)?
 }
 
 /// Run an explicitly local, single-hop, in-process HTTP/1.1 exchange.
@@ -96,6 +104,81 @@ pub fn Loopback.exchange_h1(
 ) -> Exchange fails { Error } {
     let Loopback { request } = move local
     paired_h1(move request, move upload, ContinueGate {}, { => 0 }, next, io, consume)?
+}
+
+/// Buffer the local reply and optionally call a responder once for a same-origin GET.
+pub fn Loopback.send_h1_follow_303(
+    move local: Loopback, move upload: Upload, next: u64 -> Result<Chunk, Error>,
+    io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
+    respond: http.ClientRequest -> Result<LocalReply, Error> from {},
+) -> Response fails { Error } {
+    let policy = local.request.policy.clone()
+    let body: Vec<u8> = []
+    let reply = local.exchange_h1(move upload, next, io) { _head, bytes =>
+        body.push_bytes(bytes)
+        true
+    }?
+    let Exchange { head, .. } = move reply
+    if head.method == .Post && head.status == 303 && policy.redirects > 0 {
+        if redirect_location(head.headers, head.redirects, policy.redirects)? is .Some(value) {
+            let current = parse_url(head.url)?
+            let target = current.resolve(value) catch { std.Malformed { .. } => fail .Redirect }
+            if !target.userinfo.is_empty() { fail .Redirect }
+            if current.origin() != target.origin() { return Response { head, body } }
+            let url = target.origin()
+            url.push(target.path)
+            if target.query is .Some(query) { url.push("?$query") }
+            let get = Client.new(move policy).loopback(.Get, url) catch { err => fail .Redirect }
+            let receipt = get.send(respond)?
+            receipt.head.redirects = 1
+            return receipt
+        }
+    }
+    Response { head, body }
+}
+
+// Only the fresh numeric loopback GET built by send_h1_follow_303 reaches here.
+priv fn receipt_reply(
+    wire: http.ClientRequest, io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
+) -> LocalReply fails { Error } {
+    let url = parse_url(wire.url)?
+    let host = url.host.clone()
+    if url.port is .Some(number) { host.push(":$number") }
+    let target = url.path.clone()
+    if target.is_empty() { target.push("/") }
+    if url.query is .Some(query) { target.push("?$query") }
+    if target.len() > http.MAX_HEAD { fail .Header }
+    if !target.starts_with("/") { fail .Redirect }
+    for i in 0..target.len() {
+        let byte = target.byte(i)
+        if byte <= 32 || byte >= 127 || byte == '#' { fail .Redirect }
+    }
+    let frame = std.bytes.of_str("GET $target HTTP/1.1\r\nHost: $host\r\n\r\n")
+    if frame.len() > http.MAX_HEAD { fail .Header }
+    let state = reply_state(wire)
+    let body: Vec<u8> = []
+    acknowledge(mut state, frame, ContinueGate {}, { => 0 }, io) { _head, data =>
+        body.push_bytes(data)
+        true
+    }?
+    drain_h1(mut state, io) { _head, data =>
+        body.push_bytes(data)
+        true
+    }?
+    let Exchange { head, .. } = finish_reply(move state)?
+    let Head { status, headers, .. } = move head
+    LocalReply { status, headers, body }
+}
+
+/// Send the optional receipt GET through a separate in-process byte exchange.
+pub fn Loopback.send_h1_follow_303_bytes(
+    move local: Loopback, move upload: Upload, next: u64 -> Result<Chunk, Error>,
+    io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
+    receipt_io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
+) -> Response fails { Error } {
+    local.send_h1_follow_303(move upload, next, io) { wire =>
+        try receipt_reply(wire, receipt_io)
+    }?
 }
 
 /// Wait for HTTP/1.1 100 before releasing even the first multipart frame.
