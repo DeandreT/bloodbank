@@ -100,3 +100,43 @@ test "windowless file snapshots restore without display or wall clock" {
         assert !restored.frame.child.is_open()
     }
 }
+
+test "a reopened child uses saved size but rejects its previous session's close" {
+    let r = Windowless.open(fresh()?)?
+    assert r.host.frame.show_child_saved("tools", "Tools", 180.0, 120.0)
+    assert r.step(10, .Focus(.Child))
+    let old = r.child_session()
+    assert old != 0
+    r.resize(.Parent, 720.0, 540.0)
+    r.resize(.Child, 280.0, 160.0)
+    assert r.focused() == .Child
+    assert r.step_from(11, .Close(.Child), .Some(old))
+    assert r.count() == 1 && r.host.state.child_closes == 1
+    assert r.host.frame.show_child_saved("tools", "Tools again", 100.0, 100.0)
+    assert r.step_from(12, .Close(.Child), .Some(old))
+    let current = r.child_session()
+    assert current != 0 && current != old && r.host.state.child_closes == 1
+    assert r.panes[0].session.scene.slab.v.vw == 720.0
+    assert r.panes[0].session.scene.slab.v.vh == 540.0
+    assert r.panes[1].session.scene.slab.v.vw == 280.0
+    assert r.panes[1].session.scene.slab.v.vh == 160.0
+    assert r.step_from(13, .Close(.Child), .Some(current))
+    assert r.host.state.child_closes == 2 && r.child_session() == 0
+    assert !r.step(14, .Close(.Parent))
+}
+
+test "child replacement cancels only the retired repaint" {
+    let r = Windowless.open(fresh()?)?
+    assert r.host.frame.show_child_saved("left", "Tools", 160.0, 120.0)
+    assert r.step(10, .Focus(.Child))
+    let original = r.child_session()
+    r.host.frame.request_repaint_for(.Child, 1)
+    r.host.frame.request_repaint_for(.Parent, 2)
+    assert r.host.frame.show_child_saved("right", "Tools", 220.0, 140.0)
+    assert r.host.frame.deadline() == .Some(12)
+    assert r.step(12, .Tick)
+    assert r.child_session() != original && r.focused() == .Parent
+    assert r.targeted_invalidations(.Parent) == 1
+    assert r.targeted_invalidations(.Child) == 0
+    assert !r.step(13, .Close(.Parent))
+}

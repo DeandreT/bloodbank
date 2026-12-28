@@ -168,6 +168,17 @@ an accepted child close drops only that scene. `output(id)` reports
 presentation counts, and `declaration(id)` returns decoded declaration
 bytes for inspection. These outputs contain no raster image.
 
+Use `r.resize(id, width, height)` to resize a pane without moving focus.
+For a queued child event, capture `r.child_session()` when receiving it and
+pass `.Some(session)` to `r.step_from(now, turn, .Some(session))`. The host
+advances its clock first and skips the event if the child was replaced,
+closed or hidden. Session numbers belong to one controller; zero means
+there is no current child scene.
+
+`frame.request_repaint_for(.Child, delay_ns)` invalidates just the child.
+Each pane keeps its earliest deadline. Disposing the child cancels its
+pending repaint and leaves the parent's deadline intact.
+
 `start_file<S, M>(path, move opts, now_ns, create)` restores settings with
 only `std.sys.Fs`. Call `r.host.frame.storage.flush(path)?` when
 `r.host.frame.saves` changes, including after the final turn.
@@ -204,6 +215,13 @@ Use trusted application keys. For custom storage, load before `start` and
 flush `h.frame.storage` when `h.frame.saves` changes.
 
 ## Embed a child window
+
+Call `frame.show_child_saved("tools", "Tools", 280.0, 160.0)` to remember
+one child size independently of the parent. Saving or accepting a child
+close records the size when `persist` and `remember_size` are enabled.
+After restart, show the child explicitly with the same key. A different
+key or either invalid saved dimension selects both supplied defaults.
+Hiding and showing the same child keeps its session and size.
 
 Use `next_pair` in place of `run` when the application needs a second
 desktop window. The runner creates separate scenes for `.Parent` and

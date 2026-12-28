@@ -10,6 +10,11 @@ pub struct Child {
     priv active: bool = false
     priv visible: bool = false
     priv closing: bool = false
+    // The host must release the old scene even if show follows dispose immediately.
+    priv retired: bool = false
+    priv size_key: str = ""
+    priv repaint_ns: Option<u64> = .None
+    priv repaint_pending: bool = false
 }
 
 pub fn Child.new() -> Child { Child {} }
@@ -25,6 +30,37 @@ pub fn Child.show(mut c: Child, title: str, width: f32, height: f32) -> bool {
     true
 }
 
+/// Open explicitly. The same live child keeps its size, even while hidden.
+pub fn Frame.show_child_saved(mut f: Frame, key: str, title: str, width: f32, height: f32) -> bool {
+    if f.is_closed() || key == "" || !valid_dimension(width) || !valid_dimension(height) { return false }
+    if f.child.is_open() && f.child.size_key == key {
+        return f.child.show(title, width, height)
+    }
+    let w = width
+    let h = height
+    if f.options.persist && f.options.remember_size {
+        if f.storage.child_size is .Some(saved) && saved.key == key &&
+            valid_dimension(saved.width) && valid_dimension(saved.height) {
+            w = saved.width
+            h = saved.height
+        }
+    }
+    if f.child.is_open() { f.child.dispose() }
+    if !f.child.show(title, w, h) { return false }
+    f.child.size_key = key.clone()
+    true
+}
+
+priv fn remember_child(mut f: Frame) {
+    if !f.options.persist || !f.options.remember_size || !f.child.is_open() || f.child.size_key == "" { return }
+    let w = f.child.window.w
+    let h = f.child.window.h
+    if valid_dimension(w) && valid_dimension(h) {
+        let key = f.child.size_key.clone()
+        f.storage.child_size = .Some(ChildSize { key: move key, width: w, height: h })
+    }
+}
+
 pub fn Child.is_open(c: Child) -> bool { c.active }
 pub fn Child.is_visible(c: Child) -> bool { c.visible }
 pub fn Child.hide(mut c: Child) { c.visible = false }
@@ -34,6 +70,10 @@ pub fn Child.cancel_close(mut c: Child) { c.closing = false }
 
 /// Omitting the child on the next shell pass releases its native resources.
 pub fn Child.dispose(mut c: Child) {
+    if c.active { c.retired = true }
+    c.size_key = ""
+    c.repaint_ns = .None
+    c.repaint_pending = false
     c.active = false
     c.visible = false
     c.closing = false
@@ -50,6 +90,25 @@ priv fn child_spec(f: Frame) -> ui.app.WindowSpec {
     spec
 }
 
+priv fn pair_shell<M>(f: Frame, mut shell: ui.app.Shell<WindowId, Event<M>>) {
+    shell.window_with(.Parent, f.options.title, f.options.viewport)
+    shell.on_close(.Close)
+    shell.on_change { info => Event<M>.Window(info) }
+    if f.child.is_open() && !f.child.retired {
+        shell.window_with(.Child, f.child.title, child_spec(f))
+        shell.on_close(.ChildClose)
+        shell.on_change { info => Event<M>.ChildWindow(info) }
+    }
+    // A named timer delivers a model message through the front window. A hint
+    // only bounds the poll; the next host tick consumes each due target once.
+    if earlier(f.parent_ns, f.child.repaint_ns) is .Some(at) {
+        shell.hint = ui.Wakeup.join(shell.wakeup(), .At { deadline_ns: at })
+    }
+    if earlier(f.repaint_ns, next_save(f)) is .Some(at) {
+        shell.at("carmine", at, .Wake)
+    }
+}
+
 /// Embed a parent and optional child with distinct scenes and a shared application model.
 /// Widget messages use the application's M. Use separate variants for window-specific actions.
 pub fn next_pair<S: App<M> + std.Storable, M: std.Clone + std.Storable>(
@@ -59,38 +118,47 @@ pub fn next_pair<S: App<M> + std.Storable, M: std.Clone + std.Storable>(
     if h.frame.options.platform == .Web { fail .WrongPlatform }
     if h.frame.is_closed() { return false }
     let saves = h.frame.saves
-    if h.tick(ui.WindowHost.now_ns()) { runner.invalidate_all() }
+    let updates = h.frame.updates
+    let _ = h.tick(ui.WindowHost.now_ns())
     if h.frame.is_closed() { return false }
+    if h.frame.child.retired {
+        if runner.is_open(.Child) {
+            // Reconcile the omission before the same public id can be reused.
+            runner.sh.clear()
+            pair_shell(h.frame, mut runner.sh)
+            runner.reconcile_windows()
+            if runner.is_open(.Child) { fail .OpenChild }
+        }
+        h.frame.child.retired = false
+        runner.wake_now()
+    }
+    let parent = take_target(mut h.frame, .Parent)
+    let child = take_target(mut h.frame, .Child)
+    if h.frame.updates != updates {
+        runner.invalidate_all()
+    } else {
+        if parent { runner.invalidate(.Parent) }
+        if child { runner.invalidate(.Child) }
+    }
     if !runner.is_open(.Parent) || runner.is_open(.Child) != h.frame.child.is_open() || saves != h.frame.saves {
         runner.wake_now()
     }
     let live = runner.next(
         mut h,
-        { host, mut shell =>
-            shell.window_with(.Parent, host.frame.options.title, host.frame.options.viewport)
-            shell.on_close(.Close)
-            shell.on_change { info => Event<M>.Window(info) }
-            if host.frame.child.is_open() {
-                shell.window_with(.Child, host.frame.child.title, child_spec(host.frame))
-                shell.on_close(.ChildClose)
-                shell.on_change { info => Event<M>.ChildWindow(info) }
-            }
-            if host.frame.deadline() is .Some(at) {
-                shell.at("carmine", at, .Wake)
-            }
-        },
+        { host, mut shell => pair_shell(host.frame, mut shell) },
         { id, host, mut v =>
             match id {
                 .Parent => host.paint(mut v)
                 .Child => {
-                    if host.frame.child.is_open() && !host.frame.is_closed() {
+                    if host.frame.child.is_open() && !host.frame.child.retired && !host.frame.is_closed() {
                         draw_child(host.state, host.frame, mut v)
                     }
                 }
             }
         },
         { mut host, move event, mut cmds =>
-            let _ = host.dispatch(ui.WindowHost.now_ns(), event)
+            let stale = host.frame.child.retired && (event is .ChildClose || event is .ChildWindow(_))
+            if !stale { let _ = host.dispatch(ui.WindowHost.now_ns(), event) }
             if host.frame.is_closed() { cmds.quit() }
         },
     )

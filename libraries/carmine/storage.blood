@@ -1,11 +1,20 @@
 namespace carmine
 
+/// The most recently saved secondary viewport, identified independently of its title.
+@derive(std.Json)
+pub struct ChildSize {
+    pub key: str
+    pub width: f32
+    pub height: f32
+}
+
 /// One application per snapshot. Keys are application-controlled.
 @derive(std.Json)
 pub struct Storage {
     pub values: Map<str, str>
     pub width: f32 = 0.0
     pub height: f32 = 0.0
+    pub child_size: Option<ChildSize> = .None
 }
 
 pub fn Storage.new() -> Storage { Storage { values: Map.new() } }
