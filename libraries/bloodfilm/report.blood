@@ -114,6 +114,26 @@ pub fn from_source<W, C, E>(move wrapper: W, split: (move W) -> (C, Report<E>)) 
     source.wrap(move context)
 }
 
+priv fn typed_view<E>(frame: Frame<E>) -> Option<view E> from { frame } {
+    match frame {
+        .Typed(value) => Option<view E>.Some { value: value },
+        .Text(_) => .None,
+    }
+}
+
+/// Borrow the first accepted typed context, newest first, then try the root.
+/// Plain text frames and embedded sources are outside this search.
+pub fn Report.find_typed<E>(r: Report<E>, accepts: E -> bool) -> Option<view E> from { r } {
+    for i in 0..r.frames.len() {
+        let at = r.frames.len() - 1 - i
+        if r.frames[at] is .Typed(value) {
+            if accepts(value) { return typed_view<E>(r.frames[at]) }
+        }
+    }
+    if accepts(r.root) { return .Some(r.root) }
+    .None
+}
+
 /// Select an owned value from the first matching typed slot, outermost first.
 /// Plain context strings are skipped. A text root still has its declared type.
 pub fn Report.project<E, T>(r: Report<E>, select: E -> Option<T>) -> Option<T> {

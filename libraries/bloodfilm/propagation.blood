@@ -79,3 +79,11 @@ pub fn annotate<T, E>(move result: Result<T, Report<E>>, explain: () -> str) -> 
         .Err(r) => .Err(Report.context(move r, explain())),
     }
 }
+
+/// Build a typed context only for an existing failure, preserving its report.
+pub fn with_layer<T, E, C>(move result: Result<T, Report<E>>, build: () -> C) -> Result<T, Report<Layer<E, C>>> {
+    match move result {
+        .Ok(value) => .Ok(move value),
+        .Err(report) => .Err(report.wrap(build())),
+    }
+}
