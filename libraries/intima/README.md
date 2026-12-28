@@ -149,12 +149,17 @@ package builds `native.c` for capacity, poll sets and Linux affinity.
 `walk_at`, `open_path_at`, `capacity`, poll sets, `duplicate`, `identity`, `limits`, `thread_id`
 and `yield_now` fail with `ENOSYS` outside these operating systems. `fifo_at`,
 `affinity` and `rename_noreplace_at` fail with `ENOSYS` outside Linux.
-Supply `std.os.Libc` at the application
-boundary for descriptor operations. Supply `intima.Unix` for `identity`,
+
+For a Git install, include `.Clock` and `.Random` in the application’s
+`caps` and set `caps: [.Clock, .Random]` and `allow_ffi: true` on the
+`intima` `Dep`, even for descriptor-only use. Leave Intima’s `test_caps`
+out of the dependency permissions.
+
+For descriptor operations, provide `std.os.Libc` at the application boundary.
+Declare `ffi: Ffi {}` in the application when it provides `std.os.Libc`.
+Supply `intima.Unix` for `identity`,
 `limits`, `thread_id`, `yield_now`, `fifo_at`, `rename_noreplace_at`,
-`capacity`, `affinity` and poll sets. An application using native
-bindings needs `ffi: Ffi {}` and must grant `allow_ffi: true` to the dependency.
-Grant `.Clock` and `.Random` for the corresponding services.
+`capacity`, `affinity` and poll sets.
 
 ```blood
 pub fn descriptor_budget() -> intima.Limits needs { intima.Unix } fails { std.os.Errno } {

@@ -1,6 +1,10 @@
 # Graft
 
-Graft composes lazy streams, one-result computations and bounded output queues in Blood 0.0.23. The root package uses the standard library. Task operations require the `Scheduler` capability and a `std.tasks.Tasks` provider.
+Graft composes lazy streams, one-result computations and bounded output queues in Blood 0.0.23. The root package uses the standard library.
+
+For a Git install, include `.Scheduler` in the application’s `caps` and set
+`caps: [.Scheduler]` on the `graft` `Dep`, even if you only pull streams.
+Supply a `std.tasks.Tasks` provider when you run task operations.
 
 ## Pull a stream
 

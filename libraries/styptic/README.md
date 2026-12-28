@@ -4,6 +4,11 @@ Temporary files, directories and seekable scratch buffers for Blood 0.0.23.
 Every resource has a linear owner. Arrange cleanup with `defer` as soon as
 you acquire it, or consume it explicitly to check cleanup errors.
 
+For a Git install, include `.Env`, `.Fs` and `.Random` in the application’s
+`caps` and set `caps: [.Env, .Fs, .Random]` on the `styptic` `Dep`.
+Keep `.Env` in both lists even when you pass an explicit parent. The
+`_in(parent)` calls use only `std.sys.Fs` and `std.sys.Random` at runtime.
+
 Run `blood test --engine native os/retry_tests.blood` from `libraries/styptic/`
 on Linux or macOS to exercise a two-name publication budget with non-UTF-8 paths.
 

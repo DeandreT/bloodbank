@@ -24,11 +24,12 @@ blood test native_integration_tests.blood --engine native
 
 ## Consumer permissions
 
-Carmine includes file-backed storage. Set `caps: [.Fs]` on the application
-and its `carmine` dependency. For a Git dependency, also set
-`allow_ffi: true` on the `carmine` edge. When importing `ui` directly,
-set `allow_ffi: true` and `allow_callbacks: ["blood_ui_live_relayout_cb"]`
-on `ui`. Approve indirect native dependencies in the root manifest
+Carmine includes file-backed storage. Include `.Fs` in the application’s
+`caps` and set `caps: [.Fs]` and `allow_ffi: true` on the `carmine` Git
+`Dep`. This recipe also requires a direct `ui` dependency. Set
+`source: .Blood`, `caps: []`, `allow_ffi: true` and
+`allow_callbacks: ["blood_ui_live_relayout_cb"]` on the `ui` `Dep`.
+Approve indirect native dependencies in the root manifest
 (`workspace.blood` for a workspace):
 
 ```blood
