@@ -192,7 +192,8 @@ Implement `StreamHandler.enter` for the names installed with `wrap` and
 context. Reject with `fail .Refused(403)` before `100 Continue`, body
 decoding or another read. The initial head read may already contain payload
 bytes. On return, `leave` observes each successful entry in reverse order,
-including on failure. Its completion flag means the final frame was sent.
+including on failure. The completion flag is true when the handler succeeds
+and the response finishes, including a header-only 204.
 Buffered `Handlers` and streaming `StreamHandler` have separate providers.
 
 Use `from_head<T>` with `FromHead` to extract an owned value in `authorize`.
@@ -209,6 +210,22 @@ responses; the caller receives the original refusal. Repeated fields stay
 in order. Supply at most 64 extra fields totaling 8192 bytes. The writer
 owns framing, connection, upgrade, trailer, content type and Allow fields.
 See [the checked handler](transfer_tests.blood) for both conversions.
+
+### Finish an upload with 204 No Content
+
+After consuming the request and saving the upload, call
+`flow.finish_no_content([("ETag", "\"v2\"")])?` or
+`flow.finish_no_content()?` and return. The same header checks apply.
+The response ends at the blank line after the headers. It has no
+`Content-Length`, `Transfer-Encoding`, payload or final chunk, so a zero
+output byte budget is enough.
+
+Read until `flow.read` returns false. For multipart input, finish every
+field and consume the closing boundary. Calling `finish_no_content` early
+fails with `Incomplete`. Use it instead of `start` or `start_head`, which
+still reject 204. Starting a second response, finishing twice or writing
+even an empty slice fails with `InvalidState`. A later failure cannot
+retract bytes already sent or send a second response.
 
 ### Draining connections
 
@@ -237,7 +254,7 @@ returns false at completion. Reads and response frames are capped at 8 KiB.
 `app.limit` bounds total decoded input; `stream_one` takes the output byte
 budget. Call `flow.start(status, media_type)?` before writing to override
 the binary 200 default. Each `write` finishes its short writes before
-returning. Propagate failures with `?`: only a successful handler that
+returning. For chunked responses, only a successful handler that
 consumed the entire request gets a final chunk. A failure after headers
 leaves the response truncated. See [transfer_tests.blood](transfer_tests.blood)
 for a transport that withholds the second packet until the first reply arrives.

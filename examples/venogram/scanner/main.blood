@@ -1,0 +1,97 @@
+namespace scanner
+
+// Each scan can report one failure.
+priv struct Inbox {
+    priv enabled: bool,
+    priv pending: std.sync.Mutex<Option<venogram.LogSnapshot>>,
+}
+
+impl venogram.LogTarget for Inbox {
+    fn accepts(inbox: Self, site: venogram.Metadata) -> bool {
+        inbox.enabled && site.target == "scanner"
+    }
+
+    fn send(inbox: Self, move snapshot: venogram.LogSnapshot) -> venogram.LogDelivery {
+        inbox.pending.with { mut slot =>
+            assert slot.is_none()
+            slot = .Some(snapshot.clone())
+        }
+        venogram.LogDelivery { emitted: true }
+    }
+}
+
+// An event-only destination. The application chooses which target it counts.
+priv shareable service Writes {
+    fn count() -> u64;
+}
+
+priv layer Counter(target: str): std.Log, Writes {
+    let writes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn count() -> u64 { writes.load(.SeqCst) }
+    fn enabled(level: std.log.Level, name: str) -> bool {
+        name == target && level == .Error
+    }
+    fn emit(level: std.log.Level, name: str, _ctx: Option<std.log.SpanContext>,
+        _message: str, _fields: [std.log.Field]) {
+        if name == target && level == .Error {
+            let _ = writes.fetch_add(1, .SeqCst)
+        }
+    }
+    fn begin_span(_level: std.log.Level, _name: str, _parent: Option<std.log.SpanContext>,
+        _span: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+@derive(Copy)
+priv struct Unreadable { priv label: u64 }
+
+priv fn scan(enabled: bool) -> Option<venogram.LogSnapshot> needs { venogram.Context, std.Log } {
+    let adapter = venogram.LogAdapter.new(1)
+    defer adapter.close()
+    let inbox = Inbox { enabled, pending: std.sync.Mutex.new<Option<venogram.LogSnapshot>>(.None) }
+    let task = adapter.bind(move inbox, venogram.site(.Info, "scanner", "scan"), [], 73u64, .Root)
+    let id = task.id()
+    let previous = venogram.Context.current()
+    let builds = std.sync.Atomic.new(0u64)
+    let result: Result<Option<u64>, Unreadable> = task.poll_report(
+        venogram.site(.Error, "scanner", "unreadable"),
+        { (failure: Unreadable) -> Vec<venogram.Field> =>
+            let _ = builds.fetch_add(1, .SeqCst)
+            [venogram.field("label", .Unsigned(failure.label))]
+        }
+    ) { label, _ctx =>
+        assert id.is_some() && venogram.Context.current() == id
+        .Err(Unreadable { label })
+    }
+    if result is .Err(failure) { assert failure.label == 73 } else { assert false }
+    assert venogram.Context.current() == previous
+    std.Log.log(.Error, "conveyor", "scan finished")
+    let (_, destination) = task.close_with_target()
+    let Inbox { enabled: _, pending } = move destination
+    let expected: u64 = if enabled { 1 } else { 0 }
+    assert builds.load(.SeqCst) == expected && adapter.counts().emitted == expected
+    std.sync.Mutex.into_inner(move pending)
+}
+
+priv fn project(snapshot: venogram.LogSnapshot) needs { std.Log } {
+    assert snapshot.path.len() == 1 && snapshot.event.parent == snapshot.path[0].record.id
+    assert snapshot.event.find("label") is .Some(.Unsigned(73))
+    let delivery = snapshot.emit()
+    assert delivery.emitted && delivery.filtered == 1
+}
+
+pub fn main() {
+    provide { venogram.Context.Local, Counter("conveyor") } {
+        let captured = scan(true)
+        assert captured.is_some() && Writes.count() == 1
+        provide { Counter("scanner") } {
+            if captured is .Some(snapshot) { project(snapshot) }
+            assert Writes.count() == 1
+        }
+        std.Log.log(.Error, "conveyor", "ready")
+        assert Writes.count() == 2
+    }
+}

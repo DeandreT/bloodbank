@@ -113,19 +113,29 @@ priv fn frame_body(
     fields: Vec<std.meta.Field>,
     ops: Vec<std.meta.Operand>,
     r: Roles,
+    outer_only: bool,
 ) -> std.meta.Expr fails { std.meta.Refused } {
     let tr = s.trait_def
     if r.transparent {
         let x = std.meta.read_op(mut b, ops[0])
+        if outer_only { return quote { $tr.outer_message($x) } }
         return quote { $tr.report($x) }
     }
-    let msg: std.meta.Expr = if r.computed {
+    let (msg, uses_source) = if r.computed {
         let formatter = std.meta.declared_use(s, "pathotype.Message")?
         let whole = std.meta.param(mut b, 0)
-        quote { $formatter.message($whole) }
+        (quote { $formatter.message($whole) }, false)
     } else {
         let text = std.meta.attr_str(attrs, "message", tag)?
         render(mut b, s, tag, text, fields, ops, r.source)?
+    }
+    if outer_only {
+        if !uses_source { return msg }
+        let .Some(i) = r.source else { return msg }
+        let x = std.meta.read_op(mut b, ops[i])
+        let text = quote { $tr.outer_message($x) }
+        let ty = std.meta.push_ty(mut b, .Str)
+        return std.meta.let_expr(mut b, "source_text", ty, text, msg)
     }
     let body: std.meta.Expr = match r.source {
         .None => {
@@ -139,7 +149,22 @@ priv fn frame_body(
                 quote { $wrap($x, $tag, $msg) }
             } else {
                 let wrap = std.meta.declared_use(s, "pathotype.Report.context")?
-                quote { $wrap($tr.report($x), $tag, $msg) }
+                if uses_source {
+                    // Read the source message before moving its report into the new frame.
+                    let report_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "pathotype.Report")?)
+                    let text_ty = std.meta.push_ty(mut b, .Str)
+                    let show = std.meta.declared_use(s, "std.text.show")?
+                    let saved = std.meta.local(mut b, "source_report")
+                    let outer = std.meta.local(mut b, "outer_text")
+                    let combined = quote { $wrap($saved, $tag, $outer) }
+                    let ready = std.meta.let_expr(mut b, "outer_text", text_ty, msg, combined)
+                    let text = quote { $show($saved) }
+                    let formatted = std.meta.let_expr(mut b, "source_text", text_ty, text, ready)
+                    let report = quote { $tr.report($x) }
+                    std.meta.let_expr(mut b, "source_report", report_ty, report, formatted)
+                } else {
+                    quote { $wrap($tr.report($x), $tag, $msg) }
+                }
             }
         },
     }
@@ -180,12 +205,12 @@ priv fn role_pattern(
     std.meta.push_pat(mut b, .Variant { ty: target, variant: v.name.clone(), fields })
 }
 
-priv fn report_body(mut b: std.meta.Builder, s: std.meta.Schema) -> std.meta.Expr fails { std.meta.Refused } {
+priv fn error_body(mut b: std.meta.Builder, s: std.meta.Schema, outer_only: bool) -> std.meta.Expr fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)
     let attrs = std.meta.def_attrs(s, s.target)
     if info.shape is .Struct { fields, .. } {
         let r = roles(s, info.name, attrs, fields)?
-        return frame_body(mut b, s, info.name, attrs, fields, std.meta.struct_ops(0, fields), r)?
+        return frame_body(mut b, s, info.name, attrs, fields, std.meta.struct_ops(0, fields), r, outer_only)?
     }
     if !attrs.is_empty() { fail refuse(info.name, "put error attributes on individual variants") }
     let arms: Vec<std.meta.MatchArm> = []
@@ -203,7 +228,7 @@ priv fn report_body(mut b: std.meta.Builder, s: std.meta.Schema) -> std.meta.Exp
             std.meta.variant_bind_pat(mut b, s.target, v.name, "p_", v.fields)
         }
         let ops = std.meta.local_ops("p_", v.fields)
-        let body = frame_body(mut b, s, tag, v.attrs, v.fields, ops, r)?
+        let body = frame_body(mut b, s, tag, v.attrs, v.fields, ops, r, outer_only)?
         arms.push(std.meta.arm(mut b, pat, body))
     }
     if arms.is_empty() { fail refuse(info.name, "an empty enum has no failure to report") }
@@ -222,8 +247,12 @@ pub fn derive_error(s: std.meta.Schema) -> std.meta.DerivePlan {
     try {
         std.meta.check_target_non_linear(s)?
         let b = std.meta.builder(s)
-        let body = report_body(mut b, s)?
-        std.meta.emit_one(b, "report", .Default, body)
+        let report = error_body(mut b, s, false)?
+        let outer = error_body(mut b, s, true)?
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "report", overflow: .Default, body: report },
+            std.meta.ImplFn { name: "outer_message", overflow: .Default, body: outer },
+        ])
     } catch {
         std.meta.Refused { field, reason } => .Refuse { field, reason },
     }

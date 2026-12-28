@@ -135,6 +135,36 @@ test "scoped joins keep input order and support empty batches" {
     }
 }
 
+test "join returns input order when the right result is ready first" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let left_started = Signal.new()
+        let right_ready = Signal.new()
+        let events = std.sync.Channel.new<u64>(2)
+        defer std.sync.Channel.release(move events)
+        // Signals order the result markers. Timeouts only bound a broken join.
+        let pair = join<u64, u64>(
+            { =>
+                left_started.wake()
+                assert right_ready.wait(100_000_000)
+                let result: u64 = 10
+                assert events.try_send(result).is_ok()
+                result
+            },
+            { =>
+                assert left_started.wait(100_000_000)
+                let result: u64 = 20
+                assert events.try_send(result).is_ok()
+                right_ready.wake()
+                result
+            }
+        )
+        assert receive(events) == .Item(20)
+        assert receive(events) == .Item(10)
+        assert receive(events) is .Pending
+        assert pair.0 == 10 && pair.1 == 20
+    }
+}
+
 test "task errors cancel a join but allow a later success in a race" {
     provide { std.tasks.Tasks.Deterministic } {
         let rejected = try try_join(3, 1, reject_first)

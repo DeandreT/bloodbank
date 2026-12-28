@@ -1,0 +1,44 @@
+name: Blood CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    name: Check and test pull request
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps: &checks
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify checkout
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          actual=$(git rev-parse HEAD)
+          echo "Event ref: $GITHUB_REF; event SHA: $GITHUB_SHA; checkout: $actual"
+          echo "Pull request head: ${PR_HEAD:-n/a}"
+          test "$actual" = "$GITHUB_SHA"
+      - name: Check, lint and test packages and examples
+        run: bash .github/ci/linux.sh
+
+  main:
+    name: Check and test main
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'DeandreT/bloodbank' &&
+      github.repository_id == '1512044487' &&
+      github.repository_owner_id == '4207647' &&
+      github.actor_id == '4207647' &&
+      github.triggering_actor == 'DeandreT' &&
+      !github.event.deleted
+    runs-on: [self-hosted, linux, x64, atlas]
+    steps: *checks

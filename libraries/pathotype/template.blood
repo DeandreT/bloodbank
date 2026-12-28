@@ -85,12 +85,12 @@ priv fn render(
     fields: Vec<std.meta.Field>,
     ops: Vec<std.meta.Operand>,
     source: Option<u64>,
-) -> std.meta.Expr fails { std.meta.Refused } {
+) -> (std.meta.Expr, bool) fails { std.meta.Refused } {
     let names = [f.name.clone() for f in fields]
     let concat = std.meta.declared_use(s, "std.text.concat")?
     let show = std.meta.declared_use(s, "std.text.show")?
     let quoted = std.meta.declared_use(s, "std.text.fmt_quoted")?
-    let inner = std.meta.declared_use(s, "pathotype.display")?
+    let uses_source = false
     let result: std.meta.Expr = quote { "" }
     let tokens = parts(text, names, tag)?
     for token in tokens {
@@ -110,7 +110,8 @@ priv fn render(
                 if debug && std.meta.is_str(s, fields[index].ty) {
                     quote { $quoted($value) }
                 } else if !debug && source == .Some(index) && !optional(s, fields[index].ty) {
-                    quote { $inner($value) }
+                    uses_source = true
+                    std.meta.local(mut b, "source_text")
                 } else {
                     quote { $show($value) }
                 }
@@ -118,5 +119,5 @@ priv fn render(
         }
         result = quote { $concat($result, $piece) }
     }
-    result
+    (result, uses_source)
 }
