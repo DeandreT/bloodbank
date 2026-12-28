@@ -1,0 +1,77 @@
+namespace aliquot.buffered
+
+priv fn read_across_chunks() fails { aliquot.Error } {
+    let input = aliquot.Cursor.chain("ab", "cd")
+    let reader = input.into_reader()
+    for _ in 0..2 {
+        assert std.bytes.eq(aliquot.BufferedSource.peek_chunk(reader), "ab")
+        assert aliquot.BufferedSource.offset(reader) == 0
+    }
+    // There are four bytes left, but consume only accepts the visible run.
+    match try aliquot.BufferedSource.consume(mut reader, 3) {
+        .Err(.Short { requested, available }) => {
+            assert requested == 3 && available == 2
+        },
+        _ => { assert false },
+    }
+    assert aliquot.BufferedSource.offset(reader) == 0
+    assert std.bytes.eq(aliquot.BufferedSource.peek_chunk(reader), "ab")
+    aliquot.BufferedSource.consume(mut reader, 1)?
+    assert aliquot.BufferedSource.offset(reader) == 1
+    let dst: [u8; 3] = [255; 3]
+    assert reader.read(mut dst) == 3
+    assert std.bytes.eq(dst, "bcd")
+    assert aliquot.BufferedSource.offset(reader) == 4
+    for _ in 0..2 {
+        assert reader.read(mut dst) == 0
+        assert std.bytes.eq(dst, "bcd")
+        assert aliquot.BufferedSource.offset(reader) == 4
+    }
+    let end = reader.into_cursor()
+    assert end.position() == 4 && end.remaining() == 0
+}
+
+priv fn save_prefix() -> aliquot.Frozen fails { aliquot.Error } {
+    let input = aliquot.Cursor.chain("ab", "cde")
+    aliquot.BufferedSource.consume(mut input, 1)?
+    assert input.position() == 1
+    // Keep the next chunk for the writer, even with room in the destination.
+    let visible = input.chunk().len()
+    input.with_read_limit(visible, { mut run =>
+        let dst: [u8; 2] = [255; 2]
+        assert run.read(mut dst)? == 1
+        assert dst[0] == 'b' && dst[1] == 255
+        assert run.remaining() == 0
+    })?
+    assert input.position() == 2 && std.bytes.eq(input.chunk(), "cde")
+
+    let out = aliquot.Buffer.new()
+    out.limit(2)
+    match try out.put(mut input) {
+        .Err(.Full { requested, available }) => {
+            assert requested == 3 && available == 2
+        },
+        _ => { assert false },
+    }
+    assert out.len() == 0 && out.remaining_mut() == 2
+    assert input.position() == 2 && input.remaining() == 3
+    let writer = out.into_writer()
+    assert writer.pull(mut input, 3)? == 2
+    assert input.position() == 4 && std.bytes.eq(input.chunk(), "e")
+    assert writer.remaining_mut() == 0
+    assert writer.pull(mut input, 1)? == 0
+    assert input.position() == 4 && input.remaining() == 1
+    assert std.bytes.eq(input.chunk(), "e")
+    let saved = writer.into_buffer()
+    assert saved.remaining_mut() == 0 && std.bytes.eq(saved.view_of(), "cd")
+    saved.freeze()
+}
+
+pub fn main() -> u8 fails { aliquot.Error } {
+    read_across_chunks()?
+    let saved = save_prefix()?
+    let dst: [u8; 2] = [0; 2]
+    copy_range(move saved, 0, 2, mut dst)?
+    assert std.bytes.eq(dst, "cd")
+    0
+}

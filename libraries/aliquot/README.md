@@ -152,6 +152,44 @@ or release. `.Ok(writer)` contains only the selected range; a nonzero start
 requires shifting that range to the front. No mutable view exists while a
 second owner remains.
 
+### Copy a range after releasing its parent
+
+`Retained.copy_to_slice` requires an exact fit. For example, copying `[1, 3)`
+from `bcde` writes `cd` into a two-byte destination. A smaller destination
+returns `Full`; a larger one returns `Short`. Both errors leave every byte
+untouched. The child keeps the allocation alive until the copy finishes.
+
+<!-- retained-copy -->
+```blood
+namespace aliquot.buffered
+
+priv fn copy_range(
+    move packet: aliquot.Frozen, start: u64, end: u64, mut dst: [u8]
+) fails { aliquot.Error } {
+    let parent = packet.retain()
+    let .Some(part) = parent.slice(start, end) else {
+        aliquot.Retained.release(move parent)
+        fail .InvalidRange
+    }
+    aliquot.Retained.release(move parent)
+    let result = try part.copy_to_slice(mut dst)
+    aliquot.Retained.release(move part)
+    result?
+}
+```
+
+From `libraries/aliquot`, run `sh examples/buffered/run.sh` with Blood 0.0.23.
+The script builds a temporary workspace and compiles this exact snippet into
+the [example](examples/buffered/main.blood) and its [tests](examples/buffered/main_tests.blood).
+The executable exits silently on success.
+
+The first reader peeks at `ab` twice, rejects a three-byte consume, then
+consumes `a` and reads `bcd` across the split. The second reader limits its
+read to the visible `b` with `with_read_limit`. An exact `put` of `cde`
+fails without spending the two-byte budget or advancing the cursor. `pull`
+then saves `cd` and leaves `e` unread. The next pull returns zero because
+the writer is full, even though the cursor still has data.
+
 ## Partition writable capacity
 
 ```blood

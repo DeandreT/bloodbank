@@ -1,0 +1,6 @@
+Package {
+    name: "aliquot.buffered"
+    entry: "aliquot.buffered.main"
+    caps: []
+    deps: [Dep { name: "aliquot", caps: [] }]
+}
