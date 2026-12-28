@@ -152,20 +152,25 @@ test "drive gives a ready timer a turn between reads and stops with data queued"
         let selector = Selector.new()
         let order: Vec<u64> = []
         let next: u64 = 1
-        let result = try selector.drive(mut slot, sources, .None) { mut current, index =>
-            assert order.len() < 3
-            order.push(index)
-            if index == 0 {
-                assert current.chan_recv(channel) == .Ok(next)
-                next += 1
-            } else {
-                assert index == 1
-                assert current.set_timer(sources[index], std.u64.MAX)
-            }
-            order.len() < 3
+        let result: Option<u64> = try {
+            let count = selector.drive(mut slot, sources, .None) { mut current, index =>
+                assert order.len() < 3
+                order.push(index)
+                if index == 0 {
+                    assert current.chan_recv(channel) == .Ok(next)
+                    next += 1
+                } else {
+                    assert index == 1
+                    assert current.set_timer(sources[index], std.u64.MAX)
+                }
+                order.len() < 3
+            }?
+            Option.Some(count)
+        } catch {
+            std.sys.IoError { .. } | std.tasks.Cancelled {} => .None,
         }
         assert slot.remove_chan(move channel) is .None
-        assert result? == 3
+        assert result == .Some(3)
         assert order == [0, 1, 0]
         assert queue.len() == 1
         assert queue.try_recv() == .Ok(3)
