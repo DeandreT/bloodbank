@@ -86,9 +86,19 @@ pub fn main() fails { afferent.RouteError, std.sys.IoError, http.RouteConflict }
 
 `Router.serve` accepts an optional `http.ServeOptions`. Supply a custom
 `http.Ticker` whose `on_tick` returns `.Stop` to begin graceful drain;
-`tick_ms` and `drain_ms` control the intervals. The transport applies its
-own framing and buffer limits before dispatch. `Router.limit` caps the
-decoded body in bytes (default 2 MiB). Set the transport ceiling too when
+`tick_ms` and `drain_ms` control the intervals. The server then accepts no
+new connections. An idle peer already accepted can still start its first request
+during the drain and receive a response with `Connection: close`.
+
+To stop admitting new work, set a shared application flag before returning
+`.Stop`. Install `app.wrap("admission")` last so its `enter` runs first.
+When the flag is set, use `fail afferent.reject(503)` in that hook to
+decline the request before the handler runs. The stream `Drain` below
+controls a separate group of connections.
+
+The transport applies its own framing and buffer limits before dispatch.
+`Router.limit` caps the decoded body in bytes (default 2 MiB).
+Set the transport ceiling too when
 bounding memory. For an incremental source, use `Collector.new(limit)`,
 `append(chunk)?` and `finish()`. An oversized chunk fails with 413 and
 leaves the accepted prefix intact.

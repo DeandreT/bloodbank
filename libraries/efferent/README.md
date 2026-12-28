@@ -368,15 +368,22 @@ The root can supply these services with `provide { http.Client.Host }`.
 Each call dials one HTTPS origin with system roots, refuses private addresses
 and requires ALPN `h2`. Negotiation failure ends the call. This path makes
 one attempt on one connection and exposes redirects directly, regardless
-of the buffered client's retry and redirect settings. This prevents replay
-of producer data. Do not combine `upload_h2` with a preexisting body.
+of the buffered client's retry and redirect settings. Do not combine
+`upload_h2` with a preexisting body.
 
-The producer receives a positive byte allowance capped at 16 KiB and at the
-current connection and stream credit. Return `Chunk { data, done: true }`
-on the last call, including an empty final chunk for an empty source.
-Return `.Err(efferent.Error.Cancelled)` to abort. A nonfinal empty chunk is
-an error. Efferent flushes each piece before pulling another and returns
-response credit after the consumer accepts the bytes. Fixed parts and
+`upload_h2` asks for at most 16 KiB per pull, limited by the smaller of
+the known stream and connection credits. Both start at 65,535 bytes.
+The first pull can precede processing the peer's SETTINGS.
+
+Efferent flushes each piece before pulling again. A flush does not confirm
+peer receipt. While credit remains, Efferent can pull again before reading
+a final reply. Once it reads a 413 it stops pulling, but the producer may
+already have supplied several chunks. Efferent never replays them.
+
+Return `Chunk { data, done: true }` on the last call, including an empty
+final chunk for an empty source. Return `.Err(efferent.Error.Cancelled)`
+to abort. A nonfinal empty chunk is an error. Efferent returns response
+credit after the consumer accepts the bytes. Fixed parts and
 framing count toward both the form limit and the request upload limit.
 An error during streaming can leave the peer with a partial upload.
 
