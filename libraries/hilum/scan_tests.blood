@@ -54,6 +54,26 @@ test "external mode still validates names and preceding options" {
     assert stop(c, ["--unknown", "plugin"]).kind is .Error { err: .UnknownFlag { .. } }
 }
 
+test "a range terminator stops parsing values before an external byte tail" {
+    let c = relay_command()
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "include", range: .Some(CountRange { max: 4 }), terminator: ";",
+    })
+    let args: Vec<std.bytes.Bytes> = [
+        bytes_of("--include"), bytes_of("src;lib"), bytes_of(";"), bytes_of("compile"),
+        opaque_path(";"), bytes_of(";"), bytes_of("--label"), bytes_of(""),
+    ]
+    let m = c.parse_bytes(args.view_of())?
+    assert m.values(cli.ROOT_CMD, "include") == ["src;lib"]
+    let .Some(ext) = m.external else { fail cli.refuse("expected external command") }
+    assert ext.name == "compile"
+    assert ext.tail.is_empty()
+    assert ext.byte_tail.len() == 4
+    for i in 0..ext.byte_tail.len() {
+        assert std.bytes.eq(ext.byte_tail[i].view_of(), args[i + 4].view_of())
+    }
+}
+
 priv fn argument_batches(min: u8) -> Command {
     let c = Command.new(cli.Header { name: "batch" })
     c.arg(cli.ROOT_CMD, Arg {
