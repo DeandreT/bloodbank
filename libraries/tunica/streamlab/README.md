@@ -68,7 +68,12 @@ BIOs, verification parameters, ALPN selection, application exchange and
 shutdown. It calls `SSL_connect` or `SSL_accept` and shares no connection
 state or transport loop with the library. Each role runs at TLS 1.2 and
 TLS 1.3. Both sides check a 12,001-byte binary exchange, including zero
-bytes. Omission checks require a typed rejection and delivery of the fatal
+bytes. Against a server requiring `ink1`, the independent client offers
+`ink2, ink1` or `ink2, ink3`. Both endpoints check `ink1` before handling
+the payload. Disjoint offers and missing required ALPN leave both receive
+buffers empty and deliver a `no_application_protocol` alert to the client.
+An empty mandatory token fails locally during configuration. Omission
+checks require a typed rejection and delivery of the fatal
 alert to the peer. All identities use ephemeral OpenSSL keys and an
 in-memory synthetic authority. These checks exercise one provider and
 do not establish production assurance.
