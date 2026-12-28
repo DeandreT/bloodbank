@@ -1,0 +1,60 @@
+namespace retry
+
+priv struct Status {
+    code: u64,
+    formats: std.sync.Atomic<u64>,
+}
+
+priv fn status(code: u64) -> Status {
+    Status { code, formats: std.sync.Atomic.new<u64>(0u64) }
+}
+
+impl std.Show for Status {
+    fn show(x: Self, mut out: str) {
+        let _ = x.formats.fetch_add(1u64, .Relaxed)
+        out.push("${x.code}")
+    }
+}
+
+priv fn retryable(root: Status) -> bool {
+    root.code == 429 || root.code == 503
+}
+
+priv fn check_status(x: Status, code: u64, formats: u64) {
+    assert x.code == code
+    assert x.formats.load(.Relaxed) == formats
+}
+
+priv fn check_retry(outer: u64, root: u64, expected: bool) fails { NotFound } {
+    let report = bloodfilm.Report.new(status(root)).typed_context(status(outer))
+    let failed: Result<u64, bloodfilm.Report<Status>> = .Err(move report)
+    let calls: u64 = 0
+    let result = bloodfilm.annotate(move failed) {
+        calls += 1
+        "upload"
+    }
+    assert calls == 1
+    let r = result.err().get()?
+    let latest = r.find_typed { _status => true }.get()?
+    let original = r.root_cause()
+    assert retryable(original) == expected
+    check_status(latest, outer, 0)
+    check_status(original, root, 0)
+    assert r.chain() == ["upload", "$outer", "$root"]
+    check_status(latest, outer, 1)
+    check_status(original, root, 1)
+}
+
+test "success skips the explanation" {
+    let ok: Result<u64, bloodfilm.Report<Status>> = .Ok(42)
+    let calls: u64 = 0
+    let result = bloodfilm.annotate(move ok) {
+        calls += 1
+        "upload"
+    }
+    assert result.ok().get()? == 42 && calls == 0
+}
+
+test "retry a rate limit behind a gateway error" { check_retry(502, 429, true)? }
+test "refusal overrides a transient gateway error" { check_retry(503, 403, false)? }
+test "retry a terminal service outage" { check_retry(403, 503, true)? }
