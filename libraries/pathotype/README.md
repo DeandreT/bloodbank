@@ -16,7 +16,10 @@ Run both cases from the repository root with Blood 0.0.23. This installs
 the checked-out commit into a temporary package:
 
 ```sh
+(
+set -eu
 work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
 cp examples/pathotype/trace_tests.blood "$work/"
 cat > "$work/package.blood" <<EOF
 Package {
@@ -27,7 +30,10 @@ Package {
     deps: [Dep { name: "pathotype", source: .Git { url: "file://$(git rev-parse --path-format=absolute --git-common-dir)", rev: "$(git rev-parse HEAD)", path: "libraries/pathotype" }, caps: [] }]
 }
 EOF
-(cd "$work" && blood pkg lock && blood test)
+cd "$work"
+blood pkg lock
+blood test
+)
 ```
 
 ## A typed failure boundary
