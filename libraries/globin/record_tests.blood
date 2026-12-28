@@ -1,0 +1,48 @@
+namespace globin
+
+test "short sends and rejected records preserve the decode destination suffix" {
+    let raw: Vec<u8> = [251, 255]
+    let dst: [u8; 6] = [42; 6]
+    for padded in [true, false] {
+        let e = if padded { standard() } else { url_unpadded() }
+        let w = e.with_sink(Narrow { data: std.bytes.Bytes.new() })
+        assert w.write(raw[0..1])? == 1
+        assert w.write(raw[1..2])? == 1
+        w.flush()?
+        w.finish()?
+        let sink = Encoder.into_sink(move w)
+        assert sink.first_flush_len == 0
+        let encoded = sink.data.to_str()?
+        let expected = if padded { "+/8=" } else { "-_8" }
+        assert encoded == expected
+        assert sink.sends == expected.len()
+        dst[0] = 42
+        dst[1] = 42
+        assert e.decode_into(encoded, mut dst[0..6])? == 2
+        assert dst[0] == raw[0] && dst[1] == raw[1]
+        assert std.text.from_utf8_slice(dst[2..6])? == "****"
+    }
+
+    let e = standard()
+    let malformed = try {
+        let _ = e.decode_into("cmVk!A==", mut dst[0..6])?
+        false
+    } catch {
+        DecodeError.InvalidByte { at: 4, byte: '!' } => true,
+        err => fail err
+    }
+    assert malformed
+    assert std.text.from_utf8_slice(dst[0..6])? == "red***"
+
+    let short = try {
+        let _ = e.decode_into("c2t5+/8=", mut dst[0..4])?
+        false
+    } catch {
+        OutputTooSmall {} => true,
+        err => fail err
+    }
+    assert short
+    assert std.text.from_utf8_slice(dst[0..6])? == "sky***"
+    assert e.decode_into("bmV3", mut dst[0..6])? == 3
+    assert std.text.from_utf8_slice(dst[0..6])? == "new***"
+}
