@@ -76,6 +76,25 @@ pub fn Windowless.output<S, M>(r: Windowless<S, M>, id: WindowId) -> Option<ui.F
     .Some(r.panes[ix].shell)
 }
 
+/// Borrow the last projection until the next mutable turn. Run offsets index paint_bytes.
+pub fn Windowless.quads<S, M>(r: Windowless<S, M>, id: WindowId) -> [ui.engine.Quad] from { r } fails { NotFound } {
+    let ix = pane_index(id)
+    if ix >= r.panes.len() { fail NotFound {} }
+    r.panes[ix].session.scene.slab.out.quads.view_of()
+}
+
+pub fn Windowless.runs<S, M>(r: Windowless<S, M>, id: WindowId) -> [ui.engine.Run] from { r } fails { NotFound } {
+    let ix = pane_index(id)
+    if ix >= r.panes.len() { fail NotFound {} }
+    r.panes[ix].session.scene.slab.out.runs.view_of()
+}
+
+pub fn Windowless.paint_bytes<S, M>(r: Windowless<S, M>, id: WindowId) -> [u8] from { r } fails { NotFound } {
+    let ix = pane_index(id)
+    if ix >= r.panes.len() { fail NotFound {} }
+    r.panes[ix].session.scene.slab.v.decl.bytes.view_of()
+}
+
 /// The committed declaration's text and key bytes, decoded for inspection.
 pub fn Windowless.declaration<S, M>(r: Windowless<S, M>, id: WindowId) -> str fails { NotFound } {
     let ix = pane_index(id)

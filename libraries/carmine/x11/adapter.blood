@@ -1,0 +1,118 @@
+namespace carmine.x11
+
+pub struct Capture {
+    pub parent: carmine.glx.Image
+    pub child: Option<carmine.glx.Image>
+}
+
+priv fn geometry(at: ui.Rect, clip: ui.Rect, alpha: f32) -> carmine.glx.Geometry {
+    // Only the UI's exact no-clip marker can expand to the native drawable.
+    let valid = ui.engine.is_no_clip(clip) || (
+        clip.w > 0.0 && clip.h > 0.0 &&
+        std.f32.is_finite(clip.x) && std.f32.is_finite(clip.y) &&
+        std.f32.is_finite(clip.w) && std.f32.is_finite(clip.h)
+    )
+    let bounds = if valid { clip } else { ui.engine.empty_clip() }
+    carmine.glx.Geometry {
+        x: at.x, y: at.y, w: at.w, h: at.h
+        cx: bounds.x, cy: bounds.y, cw: bounds.w, ch: bounds.h
+        alpha
+    }
+}
+
+priv fn paint<S, M>(
+    mut d: carmine.glx.Display, r: carmine.Windowless<S, M>, id: carmine.WindowId,
+) -> carmine.glx.Image needs { carmine.glx.Native } fails { carmine.glx.Error, NotFound } {
+    let target: carmine.glx.Target = if id == .Parent { .Parent } else { .Child }
+    d.begin(target)?
+    let quads = r.quads(id)?
+    for q in quads {
+        d.fill(target, geometry(q.at, q.clip, q.alpha))?
+    }
+    let bytes = r.paint_bytes(id)?
+    let runs = r.runs(id)?
+    for run in runs {
+        let start = run.text_at.to_u64()
+        let end = start + run.text_len.to_u64()
+        if end > bytes.len() { fail carmine.glx.Error.Paint }
+        d.text(target, geometry(run.at, run.clip, run.alpha), bytes[start..end])?
+    }
+    d.present(target)?
+}
+
+priv fn deliver<S: carmine.App<M> + carmine.ChildView<M>, M: std.Clone + std.Storable>(
+    mut d: carmine.glx.Display, mut r: carmine.Windowless<S, M>, now: u64, event: carmine.glx.Event,
+) -> bool needs { carmine.glx.Native } fails { carmine.glx.Error } {
+    let id: carmine.WindowId = if event.target == .Parent { .Parent } else { .Child }
+    let session = r.child_session()
+    if id == .Child && session == 0 { return true }
+    // A configure can arrive just as the same drawable is hidden. Keep its
+    // size for the next show, but never forward hidden input or focus.
+    if event.input is .Resize { width, height } {
+        r.resize(id, width, height)
+        return !r.host.frame.is_closed()
+    }
+    if id == .Child && !r.host.frame.child.is_visible() { return true }
+    let expected: Option<u64> = if id == .Child { .Some(session) } else { .None }
+    let down = event.input is .Down { .. }
+    if down || event.input is .Focus {
+        if r.focused() != id {
+            // Cancel the source pane, not the destination of the focus change.
+            let source: Option<u64> = if r.focused() == .Child { .Some(session) } else { .None }
+            if !r.step_from(now, .Input(.Cancel), source) { return false }
+            if id == .Child && (session != r.child_session() || !r.host.frame.child.is_visible()) {
+                return true
+            }
+        }
+        if r.focused() != id && !r.step_from(now, .Focus(id), expected) { return false }
+    }
+    if id == .Child && (session != r.child_session() || !r.host.frame.child.is_visible()) { return true }
+    let ev: ui.Input = match event.input {
+        .Resize { .. } => return true
+        .Focus => return true
+        .Close => return r.step_from(now, .Close(id), expected)
+        .Expose => return true
+        .Blur => .Cancel
+        .Function(n) => .Key { key: .F { n } }
+        .Move { x, y } => .Move { x, y }
+        .Down { x, y } => .Down { x, y }
+        .Up { x, y } => .Up { x, y }
+    }
+    if r.focused() != id { return true }
+    if !r.step_from(now, .Input(move ev), expected) { return false }
+    // The input turn itself can retire the target. Never focus its old X window.
+    if down && (id == .Parent || (r.child_session() == session && r.host.frame.child.is_visible())) {
+        d.request(event.target, .Focus)?
+    }
+    true
+}
+
+/// One bounded pump. None means the host has already saved and exited.
+pub fn pump<S: carmine.App<M> + carmine.ChildView<M>, M: std.Clone + std.Storable>(
+    mut d: carmine.glx.Display, mut r: carmine.Windowless<S, M>, now: u64,
+) -> Option<Capture> needs { carmine.glx.Native } fails { carmine.glx.Error, NotFound } {
+    if !r.step(now, .Tick) { return .None }
+    for _ in 0..64 {
+        // A prior callback can replace the scene during this same pump.
+        d.select_child(r.child_session())?
+        let next = d.poll()?
+        if next is .Some(event) {
+            if !deliver(mut d, mut r, now, event)? { return .None }
+        } else { break }
+    }
+    if !r.step(now, .Tick) { return .None }
+    d.select_child(r.child_session())?
+    let c = r.host.frame.child
+    if c.is_visible() {
+        d.child(.Visible { width: c.window.w.to_u32(), height: c.window.h.to_u32() })?
+    } else if c.is_open() {
+        d.child(.Hidden)?
+    } else {
+        d.child(.Closed)?
+    }
+    let parent = paint(mut d, r, .Parent)?
+    let child: Option<carmine.glx.Image> = if c.is_visible() {
+        .Some(paint(mut d, r, .Child)?)
+    } else { .None }
+    .Some(Capture { parent: move parent, child: move child })
+}
