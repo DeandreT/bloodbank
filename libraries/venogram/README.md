@@ -318,9 +318,23 @@ should bound individual field sizes.
 `LogAdapter.bind` retains the adapter and takes a concrete `LogTarget`.
 Use owned configuration or shared handles for a task you poll repeatedly.
 Stored views can keep a borrow live across polls or prevent closing the task.
-Implement `accepts` by checking the desired provider's interest and `send`
-by installing that same provider and calling
-`snapshot.emit()`. A target can also consume the structured snapshot directly.
+
+`LogTarget.accepts` and `send` have no `needs` clause. Check interest using
+state available to the target. If a self-contained `std.Log` layer can run
+entirely from that state, `send` can provide it locally and call
+`snapshot.emit()`. Binding does not grant access to the caller's services.
+
+For a provider that needs application services, let `send` take ownership
+of the snapshot. Have the application provide the intended `std.Log` layer
+and pass the snapshot to a helper with `needs { std.Log }`. The snapshot
+owns its path even after the task closes. A rejected site skips lazy field
+construction. Once captured, the fields already exist; the provider can
+still filter delivery. `counts().emitted` counts successful handoffs as
+reported by the target, so count final writes at the provider.
+
+The [parcel scanner example](../../examples/venogram/README.md) polls under
+a different log provider, restores the caller's context and delivers through
+the scanner's provider.
 
 ```blood
 pub fn run_sheet<D: ?Discard + venogram.LogTarget>(adapter: venogram.LogAdapter,

@@ -58,7 +58,7 @@ priv fn encode_head(head: StreamHead, chunked: bool, allow: str) -> std.bytes.By
     if chunked {
         valid = valid && writer.header(mut tx, "Content-Type", head.media_type)
         valid = valid && writer.header(mut tx, "Transfer-Encoding", "chunked")
-    } else {
+    } else if head.status != 204 {
         valid = valid && writer.header(mut tx, "Content-Length", "0")
         if head.status == 405 { valid = valid && writer.header(mut tx, "Allow", allow) }
     }

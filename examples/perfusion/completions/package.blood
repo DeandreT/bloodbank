@@ -1,0 +1,8 @@
+Package {
+    name: "completions"
+    entry: "completions.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "perfusion", caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+    ]
+}

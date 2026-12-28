@@ -1,0 +1,35 @@
+namespace completions
+
+@derive(Copy, Eq, Show)
+priv enum Failure { Cancelled }
+
+priv struct Jobs { ready: std.sync.WaitFlag }
+
+impl perfusion.GroupWorker<str, str, Failure> for Jobs {
+    fn run_job(handler: Jobs, move name: str, stop: perfusion.GroupStop) -> Result<str, Failure> {
+        if name == "background" {
+            handler.ready.notify_all()
+            stop.wait()
+            .Err(.Cancelled)
+        } else { .Ok(move name) }
+    }
+}
+
+impl perfusion.GroupController<str, str, Failure, bool> for Jobs {
+    fn collect(handler: Jobs, mut group: perfusion.Group<str, str, Failure>) -> bool {
+        if !group.submit("background").is_ok() { return false }
+        if !handler.ready.wait_cancel(.None) || !group.try_next().is_none() { return false }
+        if !group.submit("answer").is_ok() { return false }
+        if (group.next() ?? .None) != .Some(.Ok("answer")) { return false }
+        group.cancel()
+        (group.next() ?? .None) == .Some(.Err(.Cancelled)) && group.len() == 0
+    }
+}
+
+pub fn main() fails { perfusion.EmptyCapacity } {
+    provide { std.tasks.PoolTasks } {
+        let jobs = Jobs { ready: std.sync.WaitFlag.new() }
+        let ok = perfusion.with_group<str, str, Failure, Jobs, bool>(2, jobs)?
+        assert ok
+    }
+}
