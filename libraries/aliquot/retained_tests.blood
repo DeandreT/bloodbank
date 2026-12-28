@@ -88,3 +88,74 @@ test "shared endpoints, split ordering and invalid ranges preserve owner counts"
     assert r.inspect({ src => std.bytes.eq(src, "d") })
     Retained.release(move r)
 }
+
+test "exact copies preserve overlapping ranges after the parent releases" {
+    let data: Vec<u8> = [0xaa, 0, 0xff, 0xbb]
+    let parent = Retained.from_vec(move data)
+    let .Some(middle) = parent.slice(1, 3) else {
+        Retained.release(move parent)
+        assert false
+        return
+    }
+    let .Some(tail) = parent.slice(2, 4) else {
+        Retained.release(move middle)
+        Retained.release(move parent)
+        assert false
+        return
+    }
+    Retained.release(move parent)
+    assert middle.owners() == 2
+    let small: [u8; 1] = [0x71]
+    let full = try middle.copy_to_slice(mut small)
+    match full {
+        .Err(.Full { requested, available }) => {
+            assert requested == 2 && available == 1
+        },
+        _ => { assert false },
+    }
+    assert small[0] == 0x71
+    let large: [u8; 3] = [7, 8, 9]
+    let short = try middle.copy_to_slice(mut large)
+    match short {
+        .Err(.Short { requested, available }) => {
+            assert requested == 3 && available == 2
+        },
+        _ => { assert false },
+    }
+    assert large[0] == 7 && large[1] == 8 && large[2] == 9
+    let dst: [u8; 2] = [5, 6]
+    assert (try middle.copy_to_slice(mut dst)).is_ok()
+    assert dst[0] == 0 && dst[1] == 0xff
+    assert middle.len() == 2 && middle.owners() == 2
+    assert (try tail.copy_to_slice(mut dst)).is_ok()
+    assert dst[0] == 0xff && dst[1] == 0xbb
+    Retained.release(move tail)
+    assert middle.owners() == 1
+    assert middle.inspect({ src => src[0] == 0 && src[1] == 0xff })
+    Retained.release(move middle)
+}
+
+test "an empty retained range accepts only an empty destination" {
+    let data = std.bytes.of_str("x")
+    let parent = Retained.from_vec(move data)
+    let .Some(empty) = parent.slice(1, 1) else {
+        Retained.release(move parent)
+        assert false
+        return
+    }
+    Retained.release(move parent)
+    let guard: Vec<u8> = [42]
+    let dst = guard.slice_mut(1, 1)
+    assert (try empty.copy_to_slice(mut dst)).is_ok()
+    let byte: [u8; 1] = [42]
+    let short = try empty.copy_to_slice(mut byte)
+    match short {
+        .Err(.Short { requested, available }) => {
+            assert requested == 1 && available == 0
+        },
+        _ => { assert false },
+    }
+    assert guard[0] == 42 && byte[0] == 42
+    assert empty.len() == 0 && empty.owners() == 1
+    Retained.release(move empty)
+}

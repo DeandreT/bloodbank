@@ -32,6 +32,18 @@ pub fn Retained.inspect(r: Retained, predicate: |[u8]| -> bool) -> bool {
     accepted
 }
 
+/// Copy the entire range without consuming it. The destination must fit exactly.
+/// A shorter destination raises Full and a longer one raises Short. Neither writes bytes.
+pub fn Retained.copy_to_slice(r: Retained, mut dst: [u8]) fails { Error } {
+    let n = r.len()
+    if dst.len() < n { fail .Full { requested: n, available: dst.len() } }
+    if dst.len() > n { fail .Short { requested: dst.len(), available: n } }
+    let start = r.start
+    r.owner.with({ (data: Vec<u8>) -> () =>
+        for i in 0..n { dst[i] = data[start + i] }
+    })
+}
+
 pub fn Retained.slice(r: Retained, start: u64, end: u64) -> Option<Retained> {
     if start > end || end > r.len() { return .None }
     .Some(Retained { owner: r.owner.share(), start: r.start + start, end: r.start + end })
