@@ -18,7 +18,7 @@ Package {
     deps: [
         Dep {
             name: "perfusion"
-            source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "18ea1a46f94702c5d33b9d1a18c681278c72ab75", path: "libraries/perfusion" }
+            source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "8252a0440f28a3df588d379489ddbe320a729c38", path: "libraries/perfusion" }
             caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio]
         }
     ]
@@ -27,6 +27,9 @@ Package {
 
 Run `blood pkg lock` and commit the application's `package.lock` to pin the
 resolved revision. A direct dependency needs no separate `Grant`.
+For offline use, resolve the Git dependency while connected and keep its
+sources available locally alongside the lockfile. The repository examples
+stage Perfusion as a local workspace member and skip Git resolution.
 
 Blood checks the installed package's exported service requirements even if
 the application uses only a channel. `.Clock` covers deadlines and intervals,
