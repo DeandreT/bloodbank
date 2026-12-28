@@ -27,6 +27,21 @@ test "one text node traces references and each byte inside CDATA" {
     assert plain.descendants(0)[2].span == d.descendants(0)[2].span
 }
 
+test "a merged node covers markup while its origins exclude CDATA delimiters" {
+    let source = "<p>go&#33;<![CDATA[π]]><br/>x&amp;y</p>"
+    let d = parse_with_origins(source, Options {}, [], 6)?
+    let nodes = d.descendants(0)
+    assert d.children(1) == [2, 3, 4]
+    assert d.text(2) is .Some(v) && v == "go!π"
+    assert d.source_text(nodes[2].span) is .Some(raw) && raw == "go&#33;<![CDATA[π]]>"
+    check_origin(d, 2, 2, "&#33;", .None)
+    for i in 3..5 { check_origin(d, 2, i, "π", .None) }
+    assert d.source_text(nodes[4].span) is .Some(raw) && raw == "x&amp;y"
+    check_origin(d, 4, 1, "&amp;", .None)
+    let short = try parse_with_origins(source, Options {}, [], 5)
+    assert short is .Err(e) && e.fault is .Limit && source[e.span.start..e.span.end] == "y"
+}
+
 test "literal line endings and numeric references keep their original widths" {
     let d = parse_with_origins("<r>é\r\n雪\rX&#x1F341;<![CDATA[\r\nZ]]></r>", Options {}, [], 6)?
     assert d.text(2) is .Some(v) && v == "é\n雪\nX🍁\nZ"
@@ -55,6 +70,29 @@ test "repeated uses share declaration bytes and retain separate outer invocation
     if d.text_origin(2, 0) is .Some(a) {
         assert d.text_origin(2, 4) is .Some(b) && a.span == b.span
     }
+}
+
+test "two entity uses retain distinct invocations before a multibyte literal" {
+    let s = "<!DOCTYPE p [<!ENTITY k 'sun'>]><p>&k;&k;雪</p>"
+    let opts = Options { allow_dtd: true }
+    let d = parse_with_origins(s, opts, [], 3)?
+    let declaration = s.find("sun")?
+    let first = s.find("&k;")?
+    let snow = s.find("雪")?
+    assert d.text(2) is .Some(v) && v == "sunsun雪"
+    for i in 0..3 {
+        let .Some(a) = d.text_origin(2, i) else { assert false; return }
+        let .Some(b) = d.text_origin(2, i + 3) else { assert false; return }
+        assert a.span == Span { start: declaration + i, end: declaration + i + 1 }
+        assert b.span == a.span
+        assert a.invocation == .Some(Span { start: first, end: first + 3 })
+        assert b.invocation == .Some(Span { start: first + 3, end: first + 6 })
+        let .Some(hit) = d.text_origin(2, i + 6) else { assert false; return }
+        assert hit.span == Span { start: snow, end: snow + 3 } && hit.invocation.is_none()
+    }
+    let .Err(e) = try parse_with_origins(s, opts, [], 2) else { assert false; return }
+    assert e.fault is .Limit && e.span == Span { start: snow, end: snow + 3 }
+    assert e.position == Position { row: 1, column: snow + 1 }
 }
 
 test "markup expansion keeps text IDs separate and restores the calling scope" {

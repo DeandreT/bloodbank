@@ -139,10 +139,10 @@ priv fn markup(mut r: Reader, t: xml.Token, start: u64) -> Event fails { Error }
         .EndTag => {
             e.kind = .End
             e.scope = capture_scope(r.stack, r.capture, r.opts.name_bytes, start)?
-            e.name = pop_frame(mut r.stack, start)?
-            if e.name.qualified != std.text.from_utf8_lossy(t.qualified(buf)) {
+            if r.stack.is_empty() || r.stack[r.stack.len() - 1].name.qualified != std.text.from_utf8_lossy(t.qualified(buf)) {
                 fail Error { at: start, fault: .MismatchedEnd }
             }
+            e.name = pop_frame(mut r.stack, start)?
         }
         .Pi => {
             let target = std.text.from_utf8_lossy(t.qualified(buf))
