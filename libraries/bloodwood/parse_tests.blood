@@ -26,6 +26,15 @@ test "closing tag diagnostic covers the complete offending tag" {
     assert rejected("<a xmlns:q='x' xmlns:p='x'><p:b></q:b></a>", .MismatchedClose)
 }
 
+test "unclosed spans distinguish an open element from a truncated token" {
+    let .Some(open) = rejection("<page><i>ø", Options {}) else { assert false; return }
+    assert open.fault is .Unclosed
+    assert open.span == Span { start: 6, end: 11 }
+    let .Some(cut) = rejection("<page><i>ø</i", Options {}) else { assert false; return }
+    assert cut.fault is .Unclosed
+    assert cut.span == Span { start: 11, end: 11 }
+}
+
 test "document boundaries and malformed markup" {
     assert rejected("", .MissingRoot)
     assert rejected("<!--empty-->", .MissingRoot)
