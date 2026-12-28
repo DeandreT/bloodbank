@@ -142,7 +142,12 @@ line break and counts CR as one column. For example, byte 5 in
 `"<r>a\rb</r>"` is row 1, column 6 in raw coordinates and row 2, column 1
 in XML coordinates. Use `bloodwood.raw_position(source, e.span.start)` for
 raw coordinates when parsing fails. Markup expanded from an entity points into its
-declaration. A merged text span covers its contributing source ranges.
+declaration. `Unclosed` covers the innermost open element through the end of
+the input fragment when the scanner reaches EOF. For a truncated token it
+marks the scanner's error offset with a zero-width span.
+
+A merged text span covers its contributing source ranges, including any
+CDATA delimiters. Use `text_origin` to locate individual decoded bytes.
 
 `Options` defaults to 32 MiB input, 500,000 nodes including the synthetic
 root, 512 element levels, 512 attributes per tag including namespace

@@ -101,6 +101,15 @@ pub fn Writer.end(mut w: Writer, name: str) fails { Error } {
 }
 
 pub fn Writer.text(mut w: Writer, s: str) fails { Error } {
+    write_text(mut w, s, false)?
+}
+
+/// Escape both quote marks as named references without changing text whitespace.
+pub fn Writer.quoted_text(mut w: Writer, s: str) fails { Error } {
+    write_text(mut w, s, true)?
+}
+
+priv fn write_text(mut w: Writer, s: str, quotes: bool) fails { Error } {
     if s.len() > w.opts.token_bytes { fail Error { at: w.written, fault: .Limit } }
     if !w.opts.fragment && w.reader.depth() == 0 && skip_space(s, 0) != s.len() {
         fail Error { at: w.written, fault: .OutsideRoot }
@@ -108,7 +117,11 @@ pub fn Writer.text(mut w: Writer, s: str) fails { Error } {
     let encoded = escape(s) catch {
         Error { at, fault } => fail Error { at: w.written + at, fault }
     }
-    emit(mut w, encoded)?
+    if quotes {
+        emit(mut w, encoded.replace("\"", "&quot;").replace("'", "&apos;"))?
+    } else {
+        emit(mut w, encoded)?
+    }
 }
 
 /// Write a single reference, including both delimiters.

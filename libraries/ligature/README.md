@@ -261,7 +261,11 @@ pub fn message(title: str) -> str fails { ligature.Error } {
 
 `message("A & B")` produces
 `<note lang="en">A &amp; B<break/><![CDATA[a < b]]></note>`.
-Supply plain values to `text` and `Field`. `reference` takes one complete
+Supply plain values to `text` and `Field`. `text` leaves both quote marks
+literal. Use `quoted_text` to emit `&quot;` and `&apos;` in character data
+while keeping tabs and line feeds literal. Both methods escape an input
+ampersand, even when it starts a reference spelling.
+`reference` takes one complete
 spelling such as `&#x21;`. `cdata` splits embedded `]]>` safely. Other methods
 include `bom`, `declaration`, `comment`, `instruction` and `indent(levels)`.
 `escape`, `escape_attribute` and `unescape` also work on standalone strings.
@@ -302,8 +306,12 @@ control references are outside this profile. Document types and unknown
 references fail by default. No external entity is loaded.
 
 `Error` carries a `fault` and zero-based byte offset `at`. A mismatched end
-points to its `<`, an invalid reference to `&`, and an unclosed element to
-EOF. A failing `next` closes the reader. A buffer capacity failure on `push`
+points to its `<` and leaves the open element on the stack. The reader's
+`offset()` can already be past that tag. An invalid reference points to `&`.
+After `finish`, `Unclosed` means the scanner reached EOF with elements still
+open; `Incomplete` reports truncated input. Only `Eof` signals success.
+Track the bytes from successful pushes separately from the reader cursor.
+A failing `next` closes the reader. A buffer capacity failure on `push`
 leaves input untouched; drain available events or retry with a smaller chunk.
 
 Defaults: 1 MiB per token, 4 MiB unread input, 128 attributes per tag,
