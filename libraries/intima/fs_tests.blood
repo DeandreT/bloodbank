@@ -231,6 +231,17 @@ test "create-only move preserves an existing destination and its source" {
             let invalid_name = try rename_noreplace_at(root, "source", root, "./nested")
             assert invalid_name is .Err(e) && e.code == std.os.EINVAL
             assert metadata_at(root, "source", .No)?.inode == source.inode
+            let held = open_at(root, "source", Open {})?
+            defer std.os.close_quiet(move held)
+            rename_noreplace_at(root, "source", root, "alternate")?
+            assert open_error(root, "source", Open {}) == std.os.ENOENT
+            assert metadata_at(root, "alternate", .No)?.inode == metadata(held.borrow())?.inode
+            assert std.sys.Fs.read_text(fixture.join("alternate")?)? == "candidate"
+            let missing = try rename_noreplace_at(root, "source", root, "unused")
+            assert missing is .Err(e) && e.code == std.os.ENOENT
+            assert open_error(root, "unused", Open {}) == std.os.ENOENT
+            assert metadata_at(root, "chosen", .No)?.inode == chosen.inode
+            assert std.sys.Fs.read_text(fixture.join("chosen")?)? == "existing"
         }
     }
 }
