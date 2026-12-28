@@ -4,6 +4,9 @@ Temporary files, directories and seekable scratch buffers for Blood 0.0.23.
 Every resource has a linear owner. Arrange cleanup with `defer` as soon as
 you acquire it, or consume it explicitly to check cleanup errors.
 
+Run `blood test --engine native os/retry_tests.blood` from `libraries/styptic/`
+on Linux or macOS to exercise a two-name publication budget with non-UTF-8 paths.
+
 ## Write a report
 
 ```blood

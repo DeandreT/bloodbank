@@ -1,0 +1,10 @@
+Package {
+    name: "publication"
+    src: "."
+    caps: [.Clock, .Random]
+    test_caps: [.Env, .Fs]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "intima", caps: [.Clock, .Random], allow_ffi: true }
+    ]
+}

@@ -40,6 +40,42 @@ test "exclusive byte publication preserves the occupied file and retries a vacan
     }
 }
 
+test "two occupied byte names leave only the staging file owned by close" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Fixed } {
+        let fixture = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        if std.path.host_flavor() is .Posix {
+            let parent = std.path.OsPath.from_str(fixture.path()).join_path(raw_name([0x80]))
+            std.sys.Fs.create_dir_mode_os(parent, 448)?
+            let first = parent.join_path(raw_name([0x81]))
+            let second = parent.join_path(raw_name([0x82]))
+            std.sys.Fs.write_os(first, std.bytes.of_str("first"))?
+            std.sys.Fs.write_os(second, std.bytes.of_str("second"))?
+            let opts = Options { random_chars: 0 }
+            let (entry, fd) = opts.named_with_os(parent, raw_name([0x83]), std.path.OsPath.new())?
+            defer std.sys.Fs.close_quiet(move fd)
+            let source = entry.path()
+            {
+                errdefer { let _ = OsEntry.close_quiet(move entry) }
+                std.sys.Fs.write_all(fd, "pending")?
+                let id = std.sys.Fs.stat_fd(fd)?.file_id()
+                assert id is .Some(_)
+                for dest in [first.clone(), second.clone()] {
+                    let result = try entry.persist_new_os(dest)
+                    assert result is .Err(std.sys.IoError { kind: .Exists, .. })
+                    assert entry.path() == source
+                    assert std.sys.Fs.stat_os(source)?.file_id() == id
+                    assert std.sys.Fs.read_text_os(source)? == "pending"
+                }
+            }
+            OsEntry.close(move entry)?
+            assert !std.sys.Fs.exists_os(source)?
+            assert std.sys.Fs.read_text_os(first)? == "first"
+            assert std.sys.Fs.read_text_os(second)? == "second"
+        }
+    }
+}
+
 test "a byte link commits before cleanup and close retries only the source" {
     provide { std.sim.SimDisk, RestrictedDisk, std.sys.SimFs, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/lab")?
