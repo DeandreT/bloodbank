@@ -116,6 +116,42 @@ test "single byte chunks compact the buffer without shifting error offsets" {
     assert (try r.next()).is_err()
 }
 
+test "a mismatched close leaves the open element and its namespace in scope" {
+    let r = Reader.new()
+    r.push("<a><b xmlns='u'>é</")?
+    assert item(mut r)?.kind is .Start
+    assert item(mut r)?.kind is .Start
+    assert item(mut r)?.value == "é"
+    assert r.next()? is .NeedMore
+    assert r.depth() == 2 && r.offset() == 18
+    r.push("a>tail")?
+    let .Err(e) = try r.next() else { assert false; return }
+    assert e == Error { at: 18, fault: .MismatchedEnd }
+    assert r.offset() == 22 && r.depth() == 2
+    assert r.resolve("")? == "u"
+    assert (try r.next()).err() == .Some(Error { at: 22, fault: .Closed })
+}
+
+test "finish distinguishes an open element from a partial closing tag" {
+    for suffix in ["", "</box", "</box>"] {
+        let r = Reader.new()
+        r.push("<box>")?
+        assert item(mut r)?.kind is .Start
+        r.push(suffix)?
+        r.finish()
+        if suffix == "</box>" {
+            assert item(mut r)?.kind is .End
+            assert r.next()? is .Eof
+            assert r.depth() == 0 && r.offset() == 11
+        } else {
+            let expected: Fault = if suffix.is_empty() { .Unclosed } else { .Incomplete }
+            let .Err(e) = try r.next() else { assert false; return }
+            assert e == Error { at: 5, fault: expected }
+            assert r.depth() == 1 && r.offset() == 5
+        }
+    }
+}
+
 test "malformed and incomplete UTF-8 never becomes replacement text" {
     for bad in [0x80u8, 0xc0u8, 0xffu8] {
         let r = Reader.new()
