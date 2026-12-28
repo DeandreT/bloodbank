@@ -1,0 +1,24 @@
+namespace routing
+
+/// Only Host.Ipv4 and Host.Ipv6 bypass DNS. With a port selected, Host.Domain
+/// uses the caller's resolver even for a numeric opaque host.
+pub fn socket_addrs(u: porta.Url, fallback: Option<u16> = .None) -> Vec<std.sys.SocketAddr>
+    needs { std.sys.Dns } fails { porta.Error, std.sys.DnsError, std.Malformed } {
+    let .Some(host) = u.host() else { fail porta.Error.MissingHost }
+    let known = u.port_or_known_default()
+    let selected = if known.is_some() { known } else { fallback }
+    let .Some(port) = selected else { fail porta.Error.MissingPort }
+    let addresses: Vec<std.sys.SocketAddr> = []
+    match host {
+        .Ipv4(ip) => addresses.push(std.sys.SocketAddr.v4(ip, port)),
+        .Ipv6(ip) => addresses.push(std.sys.SocketAddr.v6(ip, port)),
+        .Domain(name) => {
+            let records = std.sys.Dns.resolve(name)?
+            for record in records {
+                let address = std.sys.IpAddr.parse_bytes(record)?
+                addresses.push(std.sys.SocketAddr.from_ip(address, port))
+            }
+        }
+    }
+    addresses
+}

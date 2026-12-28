@@ -34,28 +34,12 @@ pub fn v5(space: Id, name: [u8]) -> Id {
 pub fn v4_from(random: [u8; 16]) -> Id { tagged(Id.from_bytes(random), 4) }
 pub fn v8(custom: [u8; 16]) -> Id { tagged(Id.from_bytes(custom), 8) }
 
-pub fn v4() -> Id needs { std.sys.Random } fails { std.os.Errno } {
-    let data = std.sys.Random.bytes(16)?
-    let x = Id.from_slice(data) catch { _err => fail std.os.Errno { code: std.os.EIO } }
-    tagged(x, 4)
-}
-
 /// The low four bits of random[0], random[1] and 62 tail bits form the payload.
 pub fn v7_from(ms: u64, random: [u8; 10]) -> Id fails { Error } {
     if ms > LIMIT { fail .Timestamp }
     let a = std.bytes.load_u16_be(random, 0).to_u64() & 0xfff
     let b = std.bytes.load_u64_be(random, 2)
     Id { hi: (ms << 16) | 0x7000 | a, lo: RFC_BITS | (b & PAYLOAD) }
-}
-
-pub fn v7() -> Id needs { std.sys.Clock, std.sys.Random } fails { Error, std.os.Errno } {
-    let ns = std.sys.Clock.wall().ns
-    if ns < 0 { fail Error.Timestamp }
-    let data = std.sys.Random.bytes(10)?
-    if data.len() != 10 { fail std.os.Errno { code: std.os.EIO } }
-    let random = [0u8; 10]
-    for i in 0..10 { random[i] = data[i] }
-    v7_from((ns / 1000000).to_u64(), random)?
 }
 
 /// Carry across the 62-bit tail, then the 12-bit field, then logical time.
@@ -81,11 +65,6 @@ priv fn accept(mut g: Generator, candidate: Id) -> Id fails { Error } {
 
 pub fn Generator.next_at(mut g: Generator, ms: u64, random: [u8; 10]) -> Id fails { Error } {
     let candidate = v7_from(ms, random)?
-    accept(mut g, candidate)?
-}
-
-pub fn Generator.next(mut g: Generator) -> Id needs { std.sys.Clock, std.sys.Random } fails { Error, std.os.Errno } {
-    let candidate = v7()?
     accept(mut g, candidate)?
 }
 

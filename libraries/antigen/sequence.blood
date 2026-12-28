@@ -16,14 +16,6 @@ pub fn Sequence.new(node: u64, initial: u16 = 0) -> Sequence fails { Error } {
     Sequence { node, initial, peak: 0, next_slot: 0, earliest: Vec.filled(2 * SLOTS, 0u64) }
 }
 
-/// Seed the sequence from the caller's entropy service.
-pub fn Sequence.random(node: u64) -> Sequence needs { std.sys.Random } fails { Error, std.os.Errno } {
-    if node > 0xffffffffffff { fail Error.Sequence }
-    let bytes = std.sys.Random.bytes(2)?
-    if bytes.len() != 2 { fail std.os.Errno { code: std.os.EIO } }
-    Sequence.new(node, std.bytes.load_u16_be(bytes, 0) & 0x3fff)?
-}
-
 /// Leaves hold the first safe tick per sequence: zero when unused, otherwise
 /// one past its last issued tick. Each parent holds its children's minimum.
 /// Index zero is unused. A new peak changes preference only, never history.
@@ -60,8 +52,8 @@ pub fn Sequence.at(mut q: Sequence, instant: Timestamp) -> Gregorian fails { Err
     reserve(mut q, stamp.ticks)?
 }
 
-/// Read the clock once. A single stamp can feed both layouts for one event.
-pub fn Sequence.now(mut q: Sequence) -> Gregorian needs { std.sys.Clock } fails { Error } {
-    let stamp = Gregorian.now(0, q.node)
+/// Reserve one stamp for an explicit signed Unix nanosecond reading.
+pub fn Sequence.at_ns(mut q: Sequence, ns: i64) -> Gregorian fails { Error } {
+    let stamp = Gregorian.from_unix_ns(ns, 0, q.node)
     reserve(mut q, stamp.ticks)?
 }

@@ -1,0 +1,27 @@
+namespace waybill
+
+priv fn read_ms() -> u64 needs { std.sys.Clock } fails { antigen.Error } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { fail antigen.Error.Timestamp }
+    (ns / 1000000).to_u64()
+}
+
+priv fn read_tail() -> [u8; 10] needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(10)?
+    if bytes.len() != 10 { fail std.os.Errno { code: std.os.EIO } }
+    let data = [0u8; 10]
+    for i in 0..10 { data[i] = bytes[i] }
+    data
+}
+
+pub fn v7() -> antigen.Id needs { std.sys.Clock, std.sys.Random } fails { antigen.Error, std.os.Errno } {
+    let ms = read_ms()?
+    let tail = read_tail()?
+    antigen.v7_from(ms, tail)?
+}
+
+pub fn next_id(mut g: antigen.Generator) -> antigen.Id needs { std.sys.Clock, std.sys.Random } fails { antigen.Error, std.os.Errno } {
+    let ms = read_ms()?
+    let tail = read_tail()?
+    g.next_at(ms, tail)?
+}

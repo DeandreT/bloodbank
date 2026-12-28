@@ -1,40 +1,67 @@
 # porta
 
-Work with absolute URLs in Blood 0.0.23. The library uses `std.url` and has no
-external dependencies. Parsing, editing, serialization and path conversion
-require no host services.
+Work with absolute URLs in Blood 0.0.23. Version 0.2.0 uses only the standard
+library and requires no host capabilities.
 
 ## Add a direct dependency
 
-Blood 0.0.23 checks every function in a downloaded package, even if you only
-call `porta.parse`. Because `Url.socket_addrs` needs `std.sys.Dns`, include
-`.Net` in your package's `caps` and in the `Dep` entry for `porta`:
+Use the repository URL and a reviewed commit containing this version of
+`libraries/porta`. The Git path selects the directory with `package.blood`.
 
 ```blood
 Package {
     name: "catalog"
     toolchain: "0.0.23"
-    caps: [.Net]
+    caps: []
     deps: [
         Dep {
             name: "porta"
-            source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "18ea1a46f94702c5d33b9d1a18c681278c72ab75", path: "libraries/porta" }
-            caps: [.Net]
+            source: .Git { url: "<URL>", rev: "<REV>", path: "libraries/porta" }
+            caps: []
         }
     ]
 }
 ```
 
-Choose a commit that contains the APIs you use. Run `blood pkg lock` in your
-application directory. This direct dependency needs no separate `Grant`.
-If `porta` is transitive, the root must also approve `.Net` with a `Grant`
-whose `via` lists the dependency path to `porta`.
+## Migrating address resolution
 
-The declaration allows network access. Parsing and editing never perform DNS
-lookups. For offline address resolution, call `socket_addrs` inside
-`provide { std.sys.Dns.Memory }` and supply records with `std.sys.DnsTable.set`.
-If your package must forbid `.Net` entirely, it cannot use this external
-dependency under Blood 0.0.23.
+Version 0.2.0 removes `Url.socket_addrs`. Keep your existing revision and
+lock until your application owns the resolver. Parsing, joining and editing
+continue to use `porta.Url` directly. Pass that value to a local function:
+
+```blood
+pub fn socket_addrs(u: porta.Url, fallback: Option<u16> = .None) -> Vec<std.sys.SocketAddr>
+    needs { std.sys.Dns } fails { porta.Error, std.sys.DnsError, std.Malformed } {
+    let .Some(host) = u.host() else { fail porta.Error.MissingHost }
+    let known = u.port_or_known_default()
+    let selected = if known.is_some() { known } else { fallback }
+    let .Some(port) = selected else { fail porta.Error.MissingPort }
+    let addresses: Vec<std.sys.SocketAddr> = []
+    match host {
+        .Ipv4(ip) => addresses.push(std.sys.SocketAddr.v4(ip, port)),
+        .Ipv6(ip) => addresses.push(std.sys.SocketAddr.v6(ip, port)),
+        .Domain(name) => {
+            let records = std.sys.Dns.resolve(name)?
+            for record in records {
+                let address = std.sys.IpAddr.parse_bytes(record)?
+                addresses.push(std.sys.SocketAddr.from_ip(address, port))
+            }
+        }
+    }
+    addresses
+}
+```
+
+Replace `u.socket_addrs()?` with `socket_addrs(u)?` and
+`u.socket_addrs(.Some(9000))?` with `socket_addrs(u, .Some(9000))?`.
+A program that requests `std.sys.Dns` at its entry point needs `.Net` in
+its own `caps`. Keep `caps: []` on the `porta` dependency. For deterministic
+tests, use `provide { std.sys.Dns.Memory }` and supply names with
+`std.sys.DnsTable.set`. Only `Host.Ipv4` and `Host.Ipv6` bypass DNS.
+With a port selected, `Host.Domain` uses the resolver even for a numeric
+opaque host such as `demo://192.0.2.5:8000/`. The same host in
+`http://192.0.2.5:8000/` is `Host.Ipv4`. A fallback applies only when the
+URL supplies neither an explicit port nor a known default.
 
 ## Resolve a reference and edit its query
 
@@ -108,8 +135,7 @@ assert std.json.decode<porta.Url>(text)? == u
 - `host()` distinguishes domain text and binary IPv4/IPv6 addresses. An empty
   host returns `.None`; `has_authority()` also recognizes `file:///` and empty
   authorities. `port()` gives the explicit non-default value, including zero.
-  `port_or_known_default()` fills in known defaults. `socket_addrs` needs
-  `std.sys.Dns` and accepts an optional fallback for unknown schemes.
+  `port_or_known_default()` fills in known defaults.
 - `parts()` copies the canonical encoded `std.url.Url` fields.
   `from_parts()` reparses the text and rejects inconsistent fields.
   JSON stores a single canonical string. **These representations and
@@ -163,9 +189,6 @@ Pass the body without a leading `?`. Both return ordered, owned key-value
 pairs. They split on literal `&`, skip empty fields, and split each remaining
 field at its first literal `=`. A missing value becomes the empty string.
 Repeated keys and empty names are preserved.
-
-The installation example above pins an earlier revision. To use
-`parse_form_bytes`, choose a commit that includes it and refresh your lock.
 
 ```blood
 let body: Vec<u8> = ['q', '=', '%', 'C', '3', 0xA9, '&', 'q', '=', '+', '%', '2', 'B']
@@ -225,8 +248,7 @@ DNS length limits or strict hyphen checks. `unicode_host` uses stricter
 display defaults and can fail. Opaque hosts and the borrowed syntax view
 skip contextual domain validation.
 
-Run the local suite with `blood test`. DNS examples in the tests use an
-in-memory resolver.
+Run the local suite with `blood test`.
 
 Code is MIT licensed. `properties.blood` contains derived Unicode Character
 Database ranges for `Bidi_Class`, `Joining_Type` and

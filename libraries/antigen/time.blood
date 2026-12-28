@@ -40,9 +40,9 @@ pub fn Id.gregorian(x: Id) -> Option<Gregorian> {
     .Some(Gregorian { ticks, sequence, node: x.lo & 0xffffffffffff })
 }
 
-/// The caller controls the clock sequence for repeated or regressing reads.
-pub fn Gregorian.now(sequence: u16, node: u64) -> Gregorian needs { std.sys.Clock } {
-    let ns = std.sys.Clock.wall().ns
+/// Floor a signed Unix nanosecond reading to a 100 ns tick.
+/// Layout constructors validate the caller's sequence and node.
+pub fn Gregorian.from_unix_ns(ns: i64, sequence: u16, node: u64) -> Gregorian {
     let partial: i64 = if ns < 0 && ns % 100 != 0 { 1 } else { 0 }
     let ticks = (122192928000000000 + ns / 100 - partial).to_u64()
     Gregorian { ticks, sequence, node }

@@ -1,0 +1,22 @@
+namespace parcel
+
+pub struct Parcel {
+    pub id: antigen.Id
+    pub payload: Vec<u8>
+}
+
+@derive(Copy, Eq)
+pub enum Error { Link, Fields, Label, Data }
+
+/// Parse a link with exactly one id and one data field, in either order.
+pub fn read(link: str) -> Parcel fails { Error } {
+    let url = porta.parse(link) catch { _err => fail Error.Link }
+    let fields = url.query_pairs()
+    if fields.len() != 2 { fail Error.Fields }
+    let i: u64 = if fields[0].key == "id" { 0 } else { 1 }
+    if fields[i].key != "id" || fields[1 - i].key != "data" { fail Error.Fields }
+    let id = antigen.parse(fields[i].value) catch { _err => fail Error.Label }
+    let encoded = std.bytes.of_str(fields[1 - i].value)
+    let payload = globin.url_unpadded().decode(encoded) catch { _err => fail Error.Data }
+    Parcel { id, payload }
+}

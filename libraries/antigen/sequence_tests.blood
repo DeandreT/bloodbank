@@ -109,16 +109,3 @@ test "both layouts stay pairwise distinct across repeated peaks and epochs" {
     }
     assert seen.len() == 42
 }
-
-test "host-backed context reads the supplied clock and random seed" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let q = Sequence.random(11)?
-        let seed = std.sys.Random.bytes(2)?
-        let a = q.now()?
-        let b = q.now()?
-        assert a.ticks == 122192928000000000
-        assert a.sequence == (std.bytes.load_u16_be(seed, 0) & 0x3fff)
-        assert b.sequence == ((a.sequence + 1) & 0x3fff)
-        assert a.node == 11 && b.node == 11
-    }
-}

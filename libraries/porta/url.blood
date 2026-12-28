@@ -137,26 +137,6 @@ pub fn Url.unicode_host(u: Url) -> str fails { std.Malformed } {
     u.host_str().to_owned()
 }
 
-/// Use the provided resolver only for names. The fallback applies to unknown schemes.
-pub fn Url.socket_addrs(u: Url, fallback: Option<u16> = .None) -> Vec<std.sys.SocketAddr>
-    needs { std.sys.Dns } fails { Error, std.sys.DnsError, std.Malformed } {
-    let .Some(host) = u.host() else { fail .MissingHost }
-    let selected = if u.port_or_known_default().is_some() { u.port_or_known_default() } else { fallback }
-    let .Some(port) = selected else { fail .MissingPort }
-    let addresses: Vec<std.sys.SocketAddr> = []
-    match host {
-        .Ipv4(ip) => addresses.push(std.sys.SocketAddr.v4(ip, port)),
-        .Ipv6(ip) => addresses.push(std.sys.SocketAddr.v6(ip, port)),
-        .Domain(name) => {
-            let records = std.sys.Dns.resolve(name)?
-            for record in records {
-                addresses.push(std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse_bytes(record)?, port))
-            }
-        }
-    }
-    addresses
-}
-
 @derive(Eq, Show, Copy)
 pub enum Position {
     BeforeScheme, AfterScheme, BeforeUsername, AfterUsername,

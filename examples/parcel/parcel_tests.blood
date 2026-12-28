@@ -1,0 +1,31 @@
+namespace parcel
+
+test "URL-safe data and an explicit UUID survive query decoding" {
+    let bytes: Vec<u8> = [251, 255]
+    let engine = globin.url_unpadded()
+    let display = engine.display(bytes)
+    let data = "$display"
+    assert data == "-_8"
+    let label = "00010203-0405-4607-8809-0a0b0c0d0e0f"
+    let seed: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let expected = antigen.v4_from(seed)
+    assert expected.text() == label
+    let url = porta.parse("https://example.org/draft")?
+    url.set_path("/p")?
+    url.append_pair("id", expected.text())?
+    url.append_pair("data", data)?
+    assert url.as_str() == "https://example.org/p?id=$label&data=-_8"
+    let first = read(url.as_str().to_owned())?
+    let second = read("https://example.org/p?data=%2D_8&id=$label")?
+    assert first.id == expected && second.id == expected
+    assert first.payload == bytes && second.payload == bytes
+}
+
+test "ambiguous fields and invalid values are refused" {
+    let label = "00010203-0405-4607-8809-0a0b0c0d0e0f"
+    assert (try read("relative")).err() == .Some(.Link)
+    assert (try read("https://example.org/p?id=$label")).err() == .Some(.Fields)
+    assert (try read("https://example.org/p?id=$label&id=$label")).err() == .Some(.Fields)
+    assert (try read("https://example.org/p?data=-_8&id=bad")).err() == .Some(.Label)
+    assert (try read("https://example.org/p?id=$label&data=%21")).err() == .Some(.Data)
+}

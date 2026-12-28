@@ -1,23 +1,15 @@
 namespace globin
 
-/// Return the accepted prefix length, or None for an interrupted attempt.
+/// Report each accepted prefix as Some(n). None retries an interruption with no progress. Stop on uncertain progress.
 pub service Output {
     fn send(bytes: [u8]) -> Option<u64> fails { std.sys.IoError }
     fn flush() fails { std.sys.IoError }
 }
 
-pub layer Stdout: Output needs { std.sys.Stdio } {
-    fn send(bytes: [u8]) -> Option<u64> fails { std.sys.IoError } {
-        std.sys.Stdio.write_out(bytes)?
-        return .Some(bytes.len)
-    }
-    fn flush() fails { std.sys.IoError } {}
-}
-
 @derive(Eq, Show, Copy)
 pub enum WriteError { Closed, WriteZero, InvalidCount }
 
-/// A writer accepts up to one group per write. Pending bytes survive I/O errors.
+/// Keep one Output provider. The writer advances past reported prefixes only.
 pub struct Writer {
     priv engine: Engine
     priv pending: Pending
@@ -95,28 +87,28 @@ priv fn drain(mut w: Pending) needs { Output } fails { WriteError, std.sys.IoErr
     }
 }
 
-/// Errors consume none of this call's input. Retry with the same slice.
+/// Errors accept no new input. Retry this slice only if the failed send is retryable and accepted nothing.
 pub fn Writer.write(mut w: Writer, src: [u8]) -> u64 needs { Output } fails { WriteError, std.sys.IoError } {
     if w.pending.ending { fail WriteError.Closed }
     if src.len == 0 { return 0 }
     drain(mut w.pending)?
     stage(w.engine, mut w.pending, src)?
 }
-
+/// Failure can leave an accepted input prefix of unknown length. Use write to track it.
 pub fn Writer.write_all(mut w: Writer, src: [u8]) needs { Output } fails { WriteError, std.sys.IoError } {
     if w.pending.ending { fail WriteError.Closed }
     let pos: u64 = 0
     while pos < src.len { pos += w.write(src[pos..src.len])? }
 }
 
-/// Emit only complete triples, preserving any partial input.
+/// Keep partial input. Retry only after a retryable zero-progress send failure or a safely repeatable flush failure.
 pub fn Writer.flush(mut w: Writer) needs { Output } fails { WriteError, std.sys.IoError } {
     if w.pending.ending { fail WriteError.Closed }
     drain(mut w.pending)?
     Output.flush()?
 }
 
-/// Retry after transport failure to resume at the first unsent byte.
+/// Retry only finish, on this writer, after a retryable send with no progress or a safely repeatable final flush failure.
 pub fn Writer.finish(mut w: Writer) needs { Output } fails { WriteError, std.sys.IoError } {
     if w.pending.closed { fail WriteError.Closed }
     w.pending.ending = true
@@ -129,7 +121,7 @@ pub fn Writer.finish(mut w: Writer) needs { Output } fails { WriteError, std.sys
     w.pending.closed = true
 }
 
-/// None signals an interruption with no progress. Errors also accept no bytes.
+/// Report the exact accepted prefix as Some(n). None (interruption) and send errors must accept no bytes.
 pub trait ByteSink {
     fn send(mut sink: Self, bytes: [u8]) -> Option<u64> fails { std.sys.IoError }
     fn flush(mut sink: Self) fails { std.sys.IoError }
@@ -172,7 +164,7 @@ pub fn Encoder.write<E: GroupEncoder, S: ByteSink>(mut w: Encoder<E, S>, src: [u
     deliver(mut w.sink, mut w.pending)?
     stage(w.codec, mut w.pending, src)?
 }
-
+/// Failure can leave an accepted input prefix of unknown length. Use write to track it.
 pub fn Encoder.write_all<E: GroupEncoder, S: ByteSink>(mut w: Encoder<E, S>, src: [u8]) fails { WriteError, std.sys.IoError } {
     if w.pending.ending { fail WriteError.Closed }
     let pos: u64 = 0
@@ -185,7 +177,7 @@ pub fn Encoder.flush<E: GroupEncoder, S: ByteSink>(mut w: Encoder<E, S>) fails {
     w.sink.flush()?
 }
 
-/// A failed finish keeps both the sink and unsent suffix for another finish call.
+/// Retry finish only on this encoder after a retryable zero-progress send failure or a safely repeatable flush failure.
 pub fn Encoder.finish<E: GroupEncoder, S: ByteSink>(mut w: Encoder<E, S>) fails { WriteError, std.sys.IoError } {
     if w.pending.closed { fail WriteError.Closed }
     w.pending.ending = true

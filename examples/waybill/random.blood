@@ -1,0 +1,16 @@
+namespace waybill
+
+pub fn v4() -> antigen.Id needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(16)?
+    if bytes.len() != 16 { fail std.os.Errno { code: std.os.EIO } }
+    let data = [0u8; 16]
+    for i in 0..16 { data[i] = bytes[i] }
+    antigen.v4_from(data)
+}
+
+pub fn random_sequence(node: u64) -> antigen.Sequence needs { std.sys.Random } fails { antigen.Error, std.os.Errno } {
+    if node > 0xffffffffffff { fail antigen.Error.Sequence }
+    let bytes = std.sys.Random.bytes(2)?
+    if bytes.len() != 2 { fail std.os.Errno { code: std.os.EIO } }
+    antigen.Sequence.new(node, std.bytes.load_u16_be(bytes, 0) & 0x3fff)?
+}
