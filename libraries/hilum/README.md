@@ -21,7 +21,7 @@ Package {
             name: "hilum"
             source: .Git {
                 url: "https://github.com/DeandreT/bloodbank.git"
-                rev: "b106c63d963b828921580e8dcd6cd10e97a01d57"
+                rev: "526e36958b850a2e49668267745bc32319190425"
                 path: "libraries/hilum"
             }
             caps: [.Env]
