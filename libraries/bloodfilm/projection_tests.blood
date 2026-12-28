@@ -555,6 +555,10 @@ priv fn sample(move name: str) -> Sample {
     Sample { name, renders: std.sync.Atomic.new<u64>(0) }
 }
 
+priv fn sample_render_count(item: Sample) -> u64 {
+    item.renders.load(.Relaxed)
+}
+
 priv fn sample_report() -> Report<Sample> {
     let r = Report.new(sample("root")).typed_context(sample("inner")).context("outer")
     r.typed_context(sample("outer")).attach("site", "west").context("inner").capture() { .Some("sample trace") }
@@ -600,9 +604,9 @@ test "projection and editing select the newest sample before the first rendering
     assert r.backtrace() is .Some("sample trace")
     let newest = r.find_typed { _item => true }.get()?
     assert newest.name == "outer-edited"
-    assert newest.renders.load(.Relaxed) == 0
+    assert sample_render_count(newest) == 0
     assert r.chain() == ["inner", "outer-edited", "outer", "inner", "root"]
-    assert newest.renders.load(.Relaxed) == 1
+    assert sample_render_count(newest) == 1
 }
 
 test "recovery and extraction stop at the newest acceptable sample" {
@@ -621,7 +625,7 @@ test "recovery and extraction stop at the newest acceptable sample" {
     }
     assert visits == 1
     let owner = extracted.ok().get()?
-    assert owner.renders.load(.Relaxed) == 0
+    assert sample_render_count(owner) == 0
     let name = move owner.name
     name.push("-taken")
     assert name == "outer-taken"
