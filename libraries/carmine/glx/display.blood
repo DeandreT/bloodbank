@@ -1,0 +1,191 @@
+namespace carmine.glx
+
+@derive(Copy, Show)
+pub enum Error { NoDisplay, NoContext, Busy, UnassignedDisplay, Window, Paint, Readback }
+
+@derive(Copy, Eq)
+pub enum Target { Parent, Child }
+
+@derive(Copy, Eq)
+pub enum DisplayMode { Environment, AssignedXvfb }
+
+/// Dimensions apply when creating the drawable. Resize a live one via Request.
+@derive(Copy)
+pub enum ChildState {
+    Closed
+    Hidden
+    Visible { width: u32, height: u32 }
+}
+
+@derive(Copy)
+pub enum Request {
+    Resize { width: u32, height: u32 }
+    Focus
+    Close
+    Function(u8)
+    Down { x: u32, y: u32 }
+}
+
+@derive(Copy)
+pub enum Input {
+    Resize { width: f32, height: f32 }
+    Focus
+    Blur
+    Close
+    Function(u8)
+    Move { x: f32, y: f32 }
+    Down { x: f32, y: f32 }
+    Up { x: f32, y: f32 }
+    Expose
+}
+
+@derive(Copy)
+pub struct Event { pub target: Target, pub input: Input }
+
+@repr(C)
+@derive(Copy)
+pub struct Geometry {
+    pub x: f32, pub y: f32, pub w: f32, pub h: f32
+    pub cx: f32, pub cy: f32, pub cw: f32, pub ch: f32
+    pub alpha: f32
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Wire { slot: u32, kind: u32, a: i32, b: i32 }
+
+/// Identity and swap count of an isolated drawable with verified server pixels.
+@repr(C)
+@derive(Copy)
+pub struct Swapped {
+    pub window: u64
+    pub swaps: u64
+}
+
+pub extern service Native {
+    priv fn open(w: u32, h: u32, isolated: u32) -> u64 = "carmine_glx_open"
+    priv fn close(t: u64) = "carmine_glx_close"
+    priv fn child(t: u64, mode: u32, w: u32, h: u32) -> u32 = "carmine_glx_child"
+    priv fn request(t: u64, i: u32, op: u32, a: u32, b: u32) -> u32 = "carmine_glx_request"
+    priv fn focused(t: u64, i: u32) -> u32 = "carmine_glx_focused"
+    priv fn poll(t: u64, mut out: Wire) -> u32 = "carmine_glx_poll"
+    priv fn begin(t: u64, i: u32) -> u32 = "carmine_glx_begin"
+    priv fn paint(t: u64, i: u32, rect: Geometry, kind: u32, bytes: [u8]) -> u32 = "carmine_glx_paint"
+    priv fn finish(t: u64, i: u32) -> u64 = "carmine_glx_end"
+    priv fn observe(t: u64, i: u32, mut out: Swapped) -> u32 = "carmine_glx_observe"
+    priv fn readback(t: u64, i: u32, mut out: [u8]) -> u32 = "carmine_glx_copy"
+}
+
+/// Keep this owner on one OS thread. Close it before opening another display.
+pub linear struct Display {
+    priv token: u64
+    priv child_session: u64 = 0
+}
+
+pub fn Display.open(width: u32, height: u32, mode: DisplayMode) -> Display needs { Native } fails { Error } {
+    let token = Native.open(width, height, if mode == .AssignedXvfb { 1u32 } else { 0u32 })
+    if token == 0 { fail .NoDisplay }
+    if token == 1 { fail .NoContext }
+    if token == 2 { fail .Busy }
+    if token == 3 { fail .UnassignedDisplay }
+    Display { token }
+}
+
+pub fn Display.close(move d: Display) needs { Native } {
+    let Display { token, .. } = move d
+    Native.close(token)
+}
+
+priv fn index(target: Target) -> u32 { if target == .Parent { 0u32 } else { 1u32 } }
+
+/// Bind one host's child scene before polling. Drop the previous drawable
+/// first so that its queued window events cannot reach a replacement.
+pub fn Display.select_child(mut d: Display, session: u64) needs { Native } fails { Error } {
+    if d.child_session == session { return }
+    d.child(.Closed)?
+    d.child_session = session
+}
+
+pub fn Display.child(mut d: Display, state: ChildState) needs { Native } fails { Error } {
+    let ok = match state {
+        .Closed => Native.child(d.token, 0, 0, 0)
+        .Hidden => Native.child(d.token, 1, 0, 0)
+        .Visible { width, height } => Native.child(d.token, 2, width, height)
+    }
+    if ok == 0 { fail .Window }
+    if state is .Closed { d.child_session = 0 }
+}
+
+pub fn Display.request(mut d: Display, target: Target, request: Request) needs { Native } fails { Error } {
+    let i = index(target)
+    let ok = match request {
+        .Resize { width, height } => Native.request(d.token, i, 1, width, height)
+        .Focus => Native.request(d.token, i, 2, 0, 0)
+        .Close => Native.request(d.token, i, 3, 0, 0)
+        .Function(n) => Native.request(d.token, i, 4, n.to_u32(), 0)
+        .Down { x, y } => Native.request(d.token, i, 5, x, y)
+    }
+    if ok == 0 { fail .Window }
+}
+
+/// Query server focus independently of the host's last logical focus.
+pub fn Display.has_focus(d: Display, target: Target) -> bool needs { Native } {
+    Native.focused(d.token, index(target)) != 0
+}
+
+pub fn Display.poll(mut d: Display) -> Option<Event> needs { Native } fails { Error } {
+    let e = Wire { slot: 0, kind: 0, a: 0, b: 0 }
+    if Native.poll(d.token, mut e) == 0 { fail .Window }
+    let target: Target = if e.slot == 0 { .Parent } else { .Child }
+    let x = e.a.to_f32()
+    let y = e.b.to_f32()
+    let input: Input = match e.kind {
+        0 => return .None
+        1 => .Resize { width: x, height: y }
+        2 => .Focus
+        3 => .Close
+        4 => .Function(e.a.to_u8())
+        5 => .Move { x, y }
+        6 => .Down { x, y }
+        7 => .Up { x, y }
+        8 => .Expose
+        9 => .Blur
+        _ => fail .Window
+    }
+    .Some(Event { target, input })
+}
+
+pub fn Display.begin(mut d: Display, target: Target) needs { Native } fails { Error } {
+    if Native.begin(d.token, index(target)) == 0 { fail .Paint }
+}
+
+pub fn Display.fill(mut d: Display, target: Target, rect: Geometry) needs { Native } fails { Error } {
+    let empty: Vec<u8> = []
+    if Native.paint(d.token, index(target), rect, 0, empty.view_of()) == 0 { fail .Paint }
+}
+
+pub fn Display.text(mut d: Display, target: Target, rect: Geometry, bytes: [u8]) needs { Native } fails { Error } {
+    if Native.paint(d.token, index(target), rect, 1, bytes) == 0 { fail .Paint }
+}
+
+/// Top-left origin. Each row has exactly width * 4 bytes in RGBA order.
+pub struct Image { pub width: u64, pub height: u64, pub rgba: Vec<u8> }
+
+pub fn Display.present(mut d: Display, target: Target) -> Image needs { Native } fails { Error } {
+    let size = Native.finish(d.token, index(target))
+    if size == 0 { fail .Paint }
+    let width = size >> 32
+    let height = size & 4294967295u64
+    let n = width * height * 4
+    let raw = std.bytes.Bytes.zeroed(n)
+    let dst: [u8] = raw.slice_mut(0, n)
+    if Native.readback(d.token, index(target), mut dst) == 0 { fail .Readback }
+    Image { width, height, rgba: raw.into_vec() }
+}
+
+/// After present, compare every visible RGB pixel on an isolated 24-bit X server.
+pub fn Display.swapped(d: Display, target: Target) -> Swapped needs { Native } fails { Error } {
+    let result = Swapped { window: 0, swaps: 0 }
+    if Native.observe(d.token, index(target), mut result) == 0 { fail .Readback }
+    result
+}

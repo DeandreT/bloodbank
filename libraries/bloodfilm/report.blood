@@ -146,12 +146,22 @@ pub fn Report.find_typed<E>(r: Report<E>, accepts: E -> bool) -> Option<view E> 
     .None
 }
 
+// Keep the callback's argument type E even when the frame lends a view str.
+priv fn select_value<E, T>(value: E, select: E -> T) -> T {
+    select(value)
+}
+
+priv fn accepts_at<E>(value: E, depth: u64, accepts: (E, u64) -> bool) -> bool {
+    accepts(value, depth)
+}
+
 /// Select an owned value from the first matching typed slot, outermost first.
 /// Plain context strings are skipped. A text root still has its declared type.
 pub fn Report.project<E, T>(r: Report<E>, select: E -> Option<T>) -> Option<T> {
     for i in 0..r.frames.len() {
-        if r.frames[r.frames.len() - 1 - i] is .Typed(value) {
-            if select(value) is .Some(found) { return .Some(move found) }
+        let index = r.frames.len() - 1 - i
+        if typed_view<E>(r.frames[index]) is .Some(value) {
+            if select_value<E, Option<T>>(value, select) is .Some(found) { return .Some(move found) }
         }
     }
     select(r.root)
@@ -162,11 +172,8 @@ pub fn Report.project<E, T>(r: Report<E>, select: E -> Option<T>) -> Option<T> {
 pub fn Report.visit_mut<E: std.Storable>(mut r: Report<E>, accepts: (E, u64) -> bool, edit: (mut E) -> ()) -> bool {
     for i in 0..r.frames.len() {
         let index = r.frames.len() - 1 - i
-        let selected = match r.frames[index] {
-            .Text(_) => false,
-            .Typed(value) => accepts(value, index + 1),
-        }
-        if selected {
+        let .Some(value) = typed_view<E>(r.frames[index]) else { continue }
+        if accepts_at<E>(value, index + 1, accepts) {
             // Move the payload out of its frame so the editor receives the owner.
             let frame = std.mem.replace(mut r.frames[index], .Text(""))
             match move frame {
@@ -197,8 +204,8 @@ pub fn Report.extract<E: std.Storable>(move r: Report<E>, accepts: E -> bool) ->
     let report = move r
     for i in 0..report.frames.len() {
         let index = report.frames.len() - 1 - i
-        let selected = if report.frames[index] is .Typed(value) { accepts(value) } else { false }
-        if selected {
+        let .Some(value) = typed_view<E>(report.frames[index]) else { continue }
+        if select_value<E, bool>(value, accepts) {
             let frame = std.mem.replace(mut report.frames[index], .Text(""))
             match move frame {
                 .Typed(item) => return .Ok(move item),

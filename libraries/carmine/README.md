@@ -218,6 +218,11 @@ flush `h.frame.storage` when `h.frame.saves` changes.
 
 ## Embed a child window
 
+For an opt-in Linux x86-64 alternative, the [X11 workspace adapter](glx/README.md)
+presents `Windowless` scenes in two top-level X windows using GLX and Cairo.
+It requires an explicit display owner and pump. It doesn't change `run`,
+`next_pair`, the default renderer or the meaning of `.OpenGl`.
+
 Call `frame.show_child_saved("tools", "Tools", 280.0, 160.0)` to remember
 one child size independently of the parent. Saving or accepting a child
 close records the size when `persist` and `remember_size` are enabled.

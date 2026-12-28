@@ -1,0 +1,12 @@
+Package {
+    name: "carmine.glx"
+    toolchain: "0.0.23"
+    caps: []
+    ffi: Ffi {
+        symbols: ["carmine_glx_*"]
+        linux: Link {
+            c_sources: ["surface.c"]
+            libs: ["X11", "X11-xcb", "xcb", "GL", "cairo", "m"]
+        }
+    }
+}
