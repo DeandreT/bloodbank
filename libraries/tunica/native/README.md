@@ -23,11 +23,32 @@ already converted to ASCII. The client sends DNS names as SNI and omits SNI
 for IP literals. `server.sni()` returns untrusted routing metadata. It does
 not identify the client.
 
-By default, require one exact UTF-8 ALPN token (1–255 bytes). To allow
-absence, set `allow_absent: true` on each endpoint that permits it. With
-that flag an empty `protocol` omits the offer or disables selection. Two
-nonempty, disjoint tokens fail even with the flag. A mandatory client
-rejects an absent selection locally before it can send application bytes.
+ALPN selection is required by default. Use `protocol` for one UTF-8 token
+or `protocols` for ordered choices on `Policy` and `ServerPolicy`. The
+server selects its first exact, case-sensitive match in the client's offer.
+For example, these policies select `ink3`:
+
+```blood
+let client = tunica.native.Policy {
+    peer: "hub.test", protocols: ["ink2", "ink1", "ink3"]
+}
+let listener = tunica.native.ServerPolicy {
+    protocols: ["ink4", "ink3", "ink2"]
+}
+```
+
+Each token takes 1–255 UTF-8 bytes. The encoded list can occupy up to
+4,096 bytes, including one length byte per token. Empty entries, duplicates,
+excess lengths and setting both fields to nonempty values fail locally
+with `Configuration`. No token is truncated.
+
+Set `allow_absent: true` on each endpoint that permits omission. With that
+flag, leaving both fields empty omits the offer or disables selection.
+Disjoint nonempty choices fail with `ApplicationProtocol` even when
+both peers allow absence. A mandatory client rejects an absent selection
+locally before it can send application bytes. After the handshake, use
+`negotiated().protocol` to distinguish the selected token from `.None`.
+
 `.Only13` is the default. `.Only12` fixes TLS 1.2. `.Both` allows 1.2 and
 1.3 in the same handshake. A failed handshake never triggers a second
 attempt with weaker settings. Sessions do not resume. There is
