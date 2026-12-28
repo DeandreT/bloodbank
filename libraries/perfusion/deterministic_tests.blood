@@ -139,3 +139,35 @@ test "ready timer ties rotate and empty input never blocks" {
         assert dispatched == 3
     }
 }
+
+test "drive gives a ready timer a turn between reads and stops with data queued" {
+    provide { std.sys.Poll.Test } {
+        let queue = std.sync.Channel.new<u64>(3)
+        defer std.sync.Channel.release(move queue)
+        for value in 1..4 { assert queue.try_send(value).is_ok() }
+        let slot = std.sync.IoSlot.new()
+        defer std.sync.IoSlot.close(move slot)?
+        let channel = queue.with_receiver { rx => slot.chan(rx) }
+        let sources: Vec<std.sync.WaitSource> = [channel.source(), slot.timer(0)]
+        let selector = Selector.new()
+        let order: Vec<u64> = []
+        let next: u64 = 1
+        let result = try selector.drive(mut slot, sources, .None) { mut current, index =>
+            assert order.len() < 3
+            order.push(index)
+            if index == 0 {
+                assert current.chan_recv(channel) == .Ok(next)
+                next += 1
+            } else {
+                assert index == 1
+                assert current.set_timer(sources[index], std.u64.MAX)
+            }
+            order.len() < 3
+        }
+        assert slot.remove_chan(move channel) is .None
+        assert result? == 3
+        assert order == [0, 1, 0]
+        assert queue.len() == 1
+        assert queue.try_recv() == .Ok(3)
+    }
+}
