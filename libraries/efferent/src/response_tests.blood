@@ -490,6 +490,101 @@ test "two redirect decisions and consumption share one total deadline" {
     }
 }
 
+@derive(Copy, Eq)
+priv enum ReadStop { Consumer, Signal, Deadline }
+
+// Interrupt the second provider call while it owns the next chunk.
+priv layer PendingRead(trace: std.sync.Shared<std.sync.Mutex<BodyTrace>>, stop: std.tasks.CancelSource,
+    mode: ReadStop): http.Client needs { http.Client, std.sys.Clock.TestControl } {
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let second = std.sync.Shared.with_mutex<BodyTrace, bool>(trace) { mut log =>
+            log.reads += 1
+            log.reads == 2 && log.closes == 0
+        }
+        let chunk = http.Client.read_body(mut handle, max_bytes)?
+        if second {
+            assert std.bytes.eq(chunk.data, b"cd")
+            if mode == .Signal { stop.cancel() }
+            if mode == .Deadline { std.sys.Clock.TestControl.advance(std.time.millis(2)) }
+        }
+        move chunk
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        std.sync.Shared.with_mutex<BodyTrace, ()>(trace) { mut log => log.closes += 1 }
+        http.Client.close_body(move handle)?
+    }
+
+    ..
+}
+
+priv fn interrupt_selected(mode: ReadStop, stop: std.tasks.CancelSource)
+    needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Clock.TestControl }
+    fails { Error, http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Location", "/next")?
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/start"), 302, move headers, std.bytes.of_str("abcd")))
+    http.ClientStubCtrl.on_get("/missing", 404, "gone")
+    http.ClientStubCtrl.set_chunk_size(2)
+    let trace = std.sync.Shared.new_mutex<BodyTrace>(BodyTrace {})
+    defer std.sync.Shared.release_mutex<BodyTrace>(move trace)
+    let client = Client.new(Policy { timeout: http.ClientTimeout { total_ms: 5 } })
+    provide { PendingRead(trace, stop, mode) } {
+        let decisions: u64 = 0
+        let delivered: Vec<u8> = []
+        let request = client.get("https://pine.invalid/start")?
+        let result = try request.stream_redirects_until(stop, { status, history, target =>
+            decisions += 1
+            assert status == 302 && history.len() == 1 && target == "https://pine.invalid/next"
+            if mode == .Deadline { std.sys.Clock.TestControl.advance(std.time.millis(2)) }
+            .Stop
+        }) { head, bytes =>
+            assert head.status == 302 && head.headers.get("Location") == .Some("/next")
+            assert delivered.is_empty() && std.bytes.eq(bytes, b"ab")
+            delivered.push_bytes(bytes)
+            if mode == .Deadline { std.sys.Clock.TestControl.advance(std.time.millis(1)) }
+            mode != .Consumer
+        }
+        if mode == .Deadline { assert result.err() == .Some(Error.Timeout(.Total)) }
+        else { assert result.err() == .Some(Error.Cancelled) }
+        assert stop.is_cancelled() == (mode == .Signal)
+        assert decisions == 1 && std.bytes.eq(delivered, b"ab")
+        assert http.ClientStubCtrl.request_count() == 1 && http.ClientStubCtrl.open_body_count() == 0
+        let before = std.sync.Shared.with_mutex<BodyTrace, BodyTrace>(trace) { mut log => log }
+        let expected: u64 = if mode == .Consumer { 1 } else { 2 }
+        assert before.closes == 1 && before.reads == expected
+
+        let fresh = std.tasks.CancelSource.new()
+        defer fresh.close()
+        let body: Vec<u8> = []
+        let next = client.get("https://pine.invalid/missing")?
+        let head = next.stream_redirects_until(fresh, { _status, _history, _target =>
+            decisions += 1
+            .Stop
+        }) { selected, bytes =>
+            assert selected.status == 404
+            body.push_bytes(bytes)
+            true
+        }?
+        assert decisions == 1 && head.status == 404 && std.bytes.eq(body, b"gone")
+        assert (try head.error_for_status()).err() == .Some(Error.Status(404))
+        assert std.bytes.eq(body, b"gone") && !fresh.is_cancelled()
+        let after = std.sync.Shared.with_mutex<BodyTrace, BodyTrace>(trace) { mut log => log }
+        assert after.closes == 2 && after.reads == expected + 2
+        assert http.ClientStubCtrl.request_count() == 2 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a stopped redirect closes once on consumer refusal, pending cancellation or total expiry" {
+    for mode in [ReadStop.Consumer, ReadStop.Signal, ReadStop.Deadline] {
+        provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            interrupt_selected(mode, stop)?
+        }
+    }
+}
+
 test "duplicate Location fails before streaming decisions or delivery" {
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let headers = http.ClientHeaders.new()
