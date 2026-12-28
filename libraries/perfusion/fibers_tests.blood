@@ -35,6 +35,120 @@ test "broadcast releases both parked waiters and a later waiter stays parked" (s
 }
 
 @timeout(ms: 3000)
+test "prepared wait sees work broadcast between the predicate check and first wait" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let n = Notify.new()
+        defer Notify.release(move n)
+        let waiter = n.waiter()
+        let work = std.sync.Atomic.new(false)
+        defer { let _ = std.sync.Atomic.into_inner(move work) }
+        let checked = std.sync.WaitFlag.new()
+        let published = std.sync.WaitFlag.new()
+        scope {
+            let consumer = fork {
+                let pending = waiter.prepare()
+                assert !work.load(.Acquire)
+                checked.notify_all()
+                assert published.wait_cancel(.None)
+                let result: Option<()> = try PreparedWait.wait(move pending)
+                result.is_some() && work.load(.Acquire)
+            }
+            assert checked.wait_cancel(.None)
+            work.store(true, .Release)
+            assert n.notify_all() == 0
+            published.notify_all()
+            assert std.tasks.Task.join_ok(move consumer)
+        }
+        assert !n.try_wait()
+    }
+}
+
+@timeout(ms: 3000)
+test "prepared wait counts only after parking and a new iteration waits again" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let n = Notify.new()
+        defer Notify.release(move n)
+        let waiter = n.waiter()
+        let early = waiter.prepare()
+        scope {
+            let first = fork { notified(waiter) }
+            let second = fork {
+                let pending = waiter.prepare()
+                let result: Option<()> = try PreparedWait.wait(move pending)
+                result.is_some()
+            }
+            // Virtual time advances only after the runnable fibers park.
+            let parked = try std.tasks.sleep(std.time.Duration { ns: 1 })
+            let count = n.notify_all()
+            let a = std.tasks.Task.join_ok(move first)
+            let b = std.tasks.Task.join_ok(move second)
+            assert parked.is_ok() && count == 2 && a && b
+        }
+        PreparedWait.wait(move early)?
+        scope {
+            let late = fork {
+                let pending = waiter.prepare()
+                let result: Option<()> = try PreparedWait.wait(move pending)
+                result.is_some()
+            }
+            let parked = try std.tasks.sleep(std.time.Duration { ns: 1 })
+            let count = n.notify_all()
+            let woke = std.tasks.Task.join_ok(move late)
+            assert parked.is_ok() && count == 1 && woke
+        }
+    }
+}
+
+@timeout(ms: 3000)
+test "prepared wait cancellation removes a registration but keeps an assigned signal" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let n = Notify.new()
+        defer Notify.release(move n)
+        let waiter = n.waiter()
+        scope {
+            let group = std.tasks.scope_token()
+            let task = fork {
+                let pending = waiter.prepare()
+                try {
+                    PreparedWait.wait(move pending)?
+                    false
+                } catch {
+                    // The VM wakes recv as closed, but scope_cancelled() is native only.
+                    std.sync.ChannelClosed {} => true,
+                    std.tasks.Cancelled {} => false,
+                }
+            }
+            let parked = try std.tasks.sleep(std.time.Duration { ns: 1 })
+            assert !group.is_cancelled()
+            group.cancel()
+            let closed = std.tasks.Task.join_ok(move task)
+            assert parked.is_ok()
+            assert group.is_cancelled()
+            assert closed
+        }
+        assert n.notify_all() == 0
+        assert !n.try_wait()
+        scope {
+            let group = std.tasks.scope_token()
+            let task = fork {
+                let pending = waiter.prepare()
+                let result: Option<()> = try PreparedWait.wait(move pending)
+                result.is_some()
+            }
+            let parked = try std.tasks.sleep(std.time.Duration { ns: 1 })
+            assert n.notify_one()
+            group.cancel()
+            let delivered = std.tasks.Task.join_ok(move task)
+            assert parked.is_ok()
+            assert group.is_cancelled()
+            assert delivered
+        }
+        assert n.notify_all() == 0
+        assert !n.try_wait()
+    }
+}
+
+@timeout(ms: 3000)
 test "watch ignores stale wake hints until a newer publication arrives" (seed: u64, mut t: std.Tape) {
     provide { std.tasks.Tasks.Deterministic } {
         let feed = Topic.new<u64>(1, 1)?

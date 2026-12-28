@@ -18,7 +18,7 @@ Package {
     deps: [
         Dep {
             name: "perfusion"
-            source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "8252a0440f28a3df588d379489ddbe320a729c38", path: "libraries/perfusion" }
+            source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "a04a607ae5d7e9f4cf9de63d8bb61042a426ffd2", path: "libraries/perfusion" }
             caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio]
         }
     ]
@@ -156,8 +156,9 @@ pub fn send_sample() -> u64 needs { std.tasks.Tasks }
   outer linear local by move.
 * `Notify.notify_one` picks the oldest waiter or saves one permit. It returns
   false when a permit already exists or the notifier is closed. `notify_all`
-  wakes only the current waiters and returns their count. It leaves an earlier
-  saved permit intact. Use `std.sync.WaitFlag.notify_all` for a sticky broadcast.
+  wakes parked waiters and returns their count. It also satisfies earlier
+  prepared waits without counting them or spending a saved permit.
+  Use `std.sync.WaitFlag.notify_all` for a sticky broadcast.
   `race_three` waits for three such flags and returns
   the winning zero-based index. `race { ... }` accepts arbitrary operations;
   losing arms are cancelled and joined, and any prior side effects remain.
@@ -180,6 +181,31 @@ on each call. `reader.changed()`, `reader.snapshot()`, `reader.try_read()` and
 `reader.read()` use the ID checked at construction. Copies of a reader share
 one cursor. The handles borrow their owner and need no release. Close the
 owner to wake pending workers, join them, then release the owner once.
+
+When work can arrive between checking a queue and waiting, prepare a fresh
+wait **before** each check. Have the producer update the shared state under
+the queue lock, release it, then call `n.notify_all()`. In the worker:
+
+```blood
+loop {
+    let pending = waiter.prepare()
+    if take_work() { break }
+    perfusion.PreparedWait.wait(move pending)?
+}
+```
+
+`take_work()` checks and claims work under the lock, releasing it before
+the wait. Recheck after each wake because another worker may have won.
+Each wait consumes its preparation. Reuse the waiter, but call `prepare()`
+for every check. A clone keeps the original broadcast boundary, so an old
+broadcast can satisfy it immediately, even after close. A preparation borrows
+the notifier, reserves no place for `notify_one` and needs no cleanup if you
+find work. Finish each iteration before the generation wraps (2^64 broadcasts).
+
+If cancellation interrupts a wait before it receives a signal, native tasks
+report `std.tasks.Cancelled`. In Blood 0.0.23 the deterministic VM reports
+`std.sync.ChannelClosed` for that receive. Check the scope token to distinguish
+cancellation from ordinary closure. An already assigned signal still wins.
 
 ```blood
 namespace example

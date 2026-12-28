@@ -56,6 +56,7 @@ priv linear struct Waiter {
 
 priv linear struct Waiters {
     priv queue: Vec<Waiter>,
+    priv generation: u64 = 0,
     priv permit: bool,
     priv closed: bool,
 }
@@ -67,8 +68,20 @@ pub linear struct Notify { priv state: std.sync.Mutex<Waiters> }
 @derive(Copy)
 pub struct NotifyWaiter { priv state: view std.sync.Mutex<Waiters> }
 
+/// A single iteration's broadcast boundary. Dropping it leaves no registration.
+pub struct PreparedWait {
+    priv waiter: NotifyWaiter,
+    priv generation: u64,
+}
+
 pub fn Notify.waiter(n: Notify) -> NotifyWaiter from { n } {
     NotifyWaiter { state: n.state }
+}
+
+/// Prepare before checking shared work. Only wait if the check finds none.
+pub fn NotifyWaiter.prepare(n: NotifyWaiter) -> PreparedWait from { n } {
+    let generation = n.state.with { mut state => state.generation }
+    PreparedWait { waiter: n, generation }
 }
 
 pub fn Notify.new() -> Notify {
@@ -97,10 +110,11 @@ pub fn Notify.notify_one(n: Notify) -> bool {
     }
 }
 
-/// Wake the registrations present at this instant. A later waiter needs
-/// another notification, unless notify_one already stored a permit.
+/// Count only parked registrations. Earlier preparations also become ready.
 pub fn Notify.notify_all(n: Notify) -> u64 {
     n.state.with { mut state =>
+        if state.closed { return 0 }
+        state.generation = state.generation.wrapping_add(1)
         let batch = std.mem.replace(mut state.queue, Vec.new_linear<Waiter>())
         let count = batch.len()
         for waiter in move batch { finish_waiter(move waiter, true) }
@@ -125,11 +139,22 @@ pub fn Notify.wait(n: Notify) fails { std.tasks.Cancelled, std.sync.ChannelClose
 }
 
 pub fn NotifyWaiter.wait(n: NotifyWaiter) fails { std.tasks.Cancelled, std.sync.ChannelClosed } {
+    wait_since(n, .None)?
+}
+
+pub fn PreparedWait.wait(move pending: PreparedWait) fails { std.tasks.Cancelled, std.sync.ChannelClosed } {
+    wait_since(pending.waiter, .Some(pending.generation))?
+}
+
+priv fn wait_since(n: NotifyWaiter, since: Option<u64>) fails { std.tasks.Cancelled, std.sync.ChannelClosed } {
     let inbox = std.sync.Channel.new<()>(1)
     defer std.sync.Channel.release(move inbox)
     let id = std.tasks.job_id()
     let registration: Registration = n.state.with { mut state =>
-        if state.permit {
+        // A broadcast already satisfied this wait. Leave any single permit alone.
+        if since is .Some(generation) && generation != state.generation {
+            .Ready
+        } else if state.permit {
             state.permit = false
             .Ready
         } else if state.closed {
