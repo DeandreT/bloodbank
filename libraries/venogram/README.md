@@ -359,6 +359,35 @@ check interest yourself before building the record. Missing parents and
 capacity refusals are reported through the same adapter counters as ordinary
 delivery.
 
+### Report a failed poll
+
+Use `task.poll_report` when the step returns `Result<Option<R>, X>`.
+A pending or ready step returns its value without building an event. On
+`.Err`, the bound destination checks interest while the task span is
+current. If accepted, the mapper borrows the error and builds fields for
+one event under that span. The caller gets the original result even when
+delivery is filtered or refused. The mapper must be infallible.
+
+Each poll takes ownership of its event metadata, even when the step
+succeeds. Pass a fresh site directly, or pass `fault.clone()` to keep a
+named site for another poll and `move fault` on its last use. Only the
+metadata changes hands. You can close the task and still move the original
+error out of the result.
+
+```blood
+let outcome: Result<Option<u64>, Crack> = task.poll_report(
+    venogram.site(.Error, "press", "crack"),
+    { (reason: Crack) -> Vec<venogram.Field> => [venogram.field("code", .Unsigned(reason.code))] },
+) { turn, _ctx => inspect_tile(mut turn) }
+```
+
+A step that declares a concrete failure can return `try inspect_tile(mut turn)`
+to capture it as data. A nested `ctx.child` scope ends before its failure
+reaches the mapper. Bind the task itself as a child to report under that
+child. Explicit `ctx.event_lazy` calls are independent; avoid emitting the
+same failure twice. Ordinary logging keeps its ambient provider. Close the
+task once, including after failure.
+
 ## Take an owned path in a subscriber
 
 Feed every lifecycle and event record to the same adapter once. For example,

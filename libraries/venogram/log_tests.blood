@@ -729,3 +729,121 @@ test "structured paths bound depth and causal storage independently" {
     assert items[2].path.is_empty() && items[2].event.metadata.name == "root"
     assert adapter.counts().too_deep == 1 && adapter.counts().live == 0
 }
+
+priv struct Crack { code: u64, detail: str }
+
+priv fn inspect_tile(mut turn: u64) -> Result<Option<u64>, Crack> {
+    turn += 1
+    if turn == 1 { return .Ok(.None) }
+    .Err(Crack { code: 41, detail: "pressure limit exceeded during inspection" })
+}
+
+test "a bound failure reports its numeric code under the child before restoring the caller" {
+    let kiln = Probe.new()
+    defer kiln.close()
+    let desk = Probe.new()
+    defer desk.close()
+    let enabled = Switch.new(true)
+    defer enabled.close()
+    let owner = LogAdapter.new(2)
+    defer owner.close()
+    let caller = LogAdapter.new(1)
+    defer caller.close()
+    let builds = std.sync.Atomic.new(0u64)
+    provide { Context.Local, Capture(kiln, enabled), Subscriber.Log(owner) } {
+        let batch = span(site(.Info, "press", "batch"), [], .Root)
+        let root = batch.id()
+        let parent: Parent = if root is .Some(id) { .Explicit(id) } else { .Root }
+        let target = PressTarget.new(kiln, enabled)
+        let task = owner.bind(move target, site(.Info, "press", "tile"), [], 0u64, parent)
+        let child = task.id()
+        assert child.is_some() && root.is_some() && child != root
+        batch.close()
+        assert owner.counts().retained == 1 && owner.counts().closed == 1
+        let fault = site(.Error, "press", "crack")
+        provide { Capture(desk, enabled), Subscriber.Log(caller) } {
+            let pending: Result<Option<u64>, Crack> = task.poll_report(fault.clone(), { (reason: Crack) -> Vec<Field> =>
+                let _ = builds.fetch_add(1, .SeqCst)
+                [field("code", .Unsigned(reason.code))]
+            }) { turn, _ctx => inspect_tile(mut turn) }
+            assert pending is .Ok(.None) && Context.current().is_none()
+            assert builds.load(.SeqCst) == 0 && kiln.snapshot().rows.is_empty() && desk.snapshot().rows.is_empty()
+            let failed: Result<Option<u64>, Crack> = task.poll_report(move fault, { (reason: Crack) -> Vec<Field> =>
+                let _ = builds.fetch_add(1, .SeqCst)
+                assert Context.current() == child
+                [field("code", .Unsigned(reason.code)), field("detail", .Text(reason.detail.clone()))]
+            }) { turn, _ctx => inspect_tile(mut turn) }
+            if failed is .Err(reason) { assert reason.code == 41 } else { assert false }
+            assert builds.load(.SeqCst) == 1 && Context.current().is_none()
+            assert owner.counts().closed == 1 && owner.counts().live == 1
+            let (turns, destination) = task.close_with_target()
+            destination.close()
+            match move failed {
+                .Err(problem) => {
+                    let Crack { code: _, detail } = move problem
+                    detail.push("; retry")
+                    assert detail == "pressure limit exceeded during inspection; retry"
+                },
+                .Ok(_) => assert false,
+            }
+            assert turns == 2 && Context.current().is_none()
+            event(site(.Warn, "queue", "idle"), [])
+        }
+        let seen = kiln.snapshot()
+        assert seen.rows.len() == 3 && seen.live == 0 && seen.ends == 2
+        assert seen.rows[0].action == .Open && seen.rows[0].metadata.name == "batch"
+        assert seen.rows[1].action == .Open && seen.rows[1].metadata.name == "tile"
+        assert seen.rows[2].action == .Event && seen.rows[2].metadata.name == "crack"
+        assert seen.rows[2].find("code") is .Some(.Unsigned(41))
+        assert seen.rows[2].find("detail") is .Some(.Text("pressure limit exceeded during inspection"))
+        assert seen.rows[2].find("downstream.parent") is .Some(.Unsigned(2))
+        if root is .Some(id) {
+            if seen.rows[1].find("venogram.parent") is .Some(.Unsigned(n)) { assert n == id.number() } else { assert false }
+        } else { assert false }
+        if child is .Some(id) {
+            if seen.rows[2].find("venogram.parent") is .Some(.Unsigned(n)) { assert n == id.number() } else { assert false }
+        } else { assert false }
+    }
+    let local = desk.snapshot()
+    assert local.rows.len() == 1 && local.rows[0].metadata.name == "idle"
+    assert local.rows[0].find("venogram.parent").is_none() && local.rows[0].find("downstream.parent").is_none()
+    assert local.live == 0 && local.ends == 0 && caller.counts().emitted == 1 && caller.counts().opened == 0
+    let counts = owner.counts()
+    assert counts.opened == 2 && counts.closed == 2 && counts.live == 0 && counts.retained == 0
+    assert counts.entered == 2 && counts.exited == 2 && counts.emitted == 1 && counts.missing == 0
+}
+
+test "quiet failures and ready values skip the bound error mapper" {
+    let probe = Probe.new()
+    defer probe.close()
+    let gate = Switch.new(true)
+    defer gate.close()
+    let adapter = LogAdapter.new(1)
+    defer adapter.close()
+    provide { Context.Local } {
+        let target = PressTarget.new(probe, gate)
+        let ready = adapter.bind(move target, site(.Info, "press", "first"), [], 7u64)
+        let fault = site(.Debug, "press", "crack")
+        let done: Result<Option<u64>, Crack> = ready.poll_report(fault.clone(), { _reason =>
+            assert false
+            []
+        }) { value, _ctx => .Ok(.Some(value)) }
+        assert done is .Ok(.Some(7)) && Context.current().is_none()
+        let (value, outlet) = ready.close_with_target()
+        assert value == 7
+        let quiet = adapter.bind(move outlet, site(.Info, "press", "second"), [], 1u64)
+        gate.set(false)
+        let failed: Result<Option<u64>, Crack> = quiet.poll_report(move fault, { _reason =>
+            assert false
+            []
+        }) { turn, _ctx => inspect_tile(mut turn) }
+        if failed is .Err(reason) { assert reason.code == 41 } else { assert false }
+        assert Context.current().is_none()
+        let (turns, destination) = quiet.close_with_target()
+        destination.close()
+        assert turns == 2
+    }
+    let counts = adapter.counts()
+    assert counts.emitted == 0 && counts.opened == 2 && counts.closed == 2 && counts.live == 0
+    assert counts.entered == 2 && counts.exited == 2 && probe.snapshot().rows.is_empty()
+}
