@@ -202,6 +202,13 @@ pub fn Command.parse_bytes_with(c: Command, args: [std.bytes.Bytes], env: Vec<cl
     finish(c, [], tokens.view_of(), env, move prepared, .None)?
 }
 
+priv fn completion_usage(move u: cli.Usage) -> cli.Usage {
+    if u.kind is .Completion { shell: .Bash } {
+        u.message = bash_replies(u.message)
+    }
+    u
+}
+
 priv fn finish(c: Command, args: Vec<str>, bytes: [std.bytes.Bytes], env: Vec<cli.EnvVal>, move prepared: Prepared, prior: Option<Matches>) -> Matches fails { cli.Usage } {
     for f in c.fields {
         let a = f.arg
@@ -239,7 +246,7 @@ priv fn finish(c: Command, args: Vec<str>, bytes: [std.bytes.Bytes], env: Vec<cl
                     }
                 }
             }
-            fail u
+            fail completion_usage(move u)
         },
     }
     information(c, raw)?
@@ -286,7 +293,7 @@ pub fn Command.parse_env(c: Command, args: Vec<str>) -> Matches needs { std.sys.
 
 /// Decode an annotated record or subcommand enum from UTF-8 arguments.
 pub fn parse<T: cli.Command>(args: Vec<str>) -> T fails { cli.Usage } {
-    cli.parse<T>(args)?
+    cli.parse<T>(args) catch { u => fail completion_usage(move u) }
 }
 
 /// Decode with the active Env provider, retaining the native match record.
@@ -296,12 +303,12 @@ pub struct Parsed<T> {
 }
 
 pub fn parse_env<T: cli.Command>() -> Parsed<T> needs { std.sys.Env } fails { cli.Usage } {
-    let matches = cli.match_env_bytes(cli.describe<T>(""))?
+    let matches = cli.match_env_bytes(cli.describe<T>("")) catch { u => fail completion_usage(move u) }
     let value = cli.Command.decode<T>(matches, cli.ROOT_CMD)?
     Parsed { value, matches }
 }
 
 /// Use OsPath or RawOperand fields to retain arbitrary POSIX operand bytes.
 pub fn parse_bytes<T: cli.Command>(args: [std.bytes.Bytes]) -> T fails { cli.Usage } {
-    cli.parse_bytes<T>(args)?
+    cli.parse_bytes<T>(args) catch { u => fail completion_usage(move u) }
 }
