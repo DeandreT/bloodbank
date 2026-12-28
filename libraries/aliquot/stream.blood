@@ -86,16 +86,41 @@ impl BufferedSource for Reader {
 
 /// Stop on a short write without reading ahead into a temporary buffer.
 pub fn Reader.send_with(mut r: Reader, accept: |[u8]| -> Result<u64, Error>) -> u64 fails { Error } {
+    sent(r.try_send_with({ src => accept(src) }))?
+}
+
+/// The sink rejected the current run, or the offset or reported count was out of range.
+@derive(Copy)
+pub enum SendError<E> { Sink(E), InvalidRange }
+
+priv fn sent(move result: Result<u64, SendError<Error>>) -> u64 fails { Error } {
+    match move result {
+        .Ok(n) => n,
+        .Err(.Sink(err)) => fail err,
+        .Err(.InvalidRange) => fail .InvalidRange,
+    }
+}
+
+priv fn accepted<E>(src: [u8],
+    write: |[u8]| -> Result<u64, E> from {}) -> Result<u64, SendError<E>> from {} {
+    match move write(src) {
+        .Ok(n) => if n > src.len() { .Err(.InvalidRange) } else { .Ok(n) },
+        .Err(err) => return .Err(.Sink(move err)),
+    }
+}
+
+/// Keep the sink's error and all previously accepted bytes. A short count stops this call.
+pub fn Reader.try_send_with<E>(mut r: Reader,
+    accept: |[u8]| -> Result<u64, E> from {}) -> Result<u64, SendError<E>> from {} {
     let before = r.remaining()
     while r.input.has_remaining() {
         let run = r.input.chunk()
         let offered = run.len()
-        let used = accept(run)?
-        if used > offered { fail .InvalidRange }
-        r.input.advance(used)?
+        let used = accepted(run, accept)?
+        if (try r.input.advance(used)).is_err() { return .Err(.InvalidRange) }
         if used < offered { break }
     }
-    before - r.remaining()
+    .Ok(before - r.remaining())
 }
 
 pub fn Reader.send_to<W: ByteSink>(mut r: Reader, mut sink: W) -> u64 fails { Error } {

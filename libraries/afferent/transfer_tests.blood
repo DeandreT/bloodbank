@@ -7,6 +7,8 @@ priv struct Script {
     pub writes: u64 = 0,
     pub gate: bool = false,
     pub cancel_after_first: bool = false,
+    pub cancel_after_writes: u64 = std.u64.MAX,
+    pub ends: u64 = 0,
     pub write_size: u64 = 2,
     pub max_read: u64 = 0,
     pub trace: str = "",
@@ -20,6 +22,10 @@ priv fn acknowledged(s: Script) -> bool {
 }
 
 priv layer ScriptWire(state: std.sync.Mutex<Script>): StreamWire {
+    fn end() {
+        std.sync.Mutex.with<Script, ()>(state) { mut s => s.ends += 1 }
+    }
+
     fn read(mut dst: std.bytes.Bytes, cap: u64) -> u64 fails { std.sys.IoError } {
         let blocked = std.sync.Mutex.with<Script, bool>(state) { mut s =>
             if s.stall && s.reads > 0 { s.reads += 1; true } else { false }
@@ -56,7 +62,7 @@ priv layer ScriptWire(state: std.sync.Mutex<Script>): StreamWire {
 
     fn cancelled() -> bool {
         std.sync.Mutex.with<Script, bool>(state) { mut s =>
-            s.cancel_after_first && acknowledged(s)
+            s.writes >= s.cancel_after_writes || (s.cancel_after_first && acknowledged(s))
         }
     }
 }
@@ -202,6 +208,123 @@ impl IntoHead for Decision {
 
 priv fn record(state: view std.sync.Mutex<Script>, event: str) {
     std.sync.Mutex.with<Script, ()>(state) { mut s => s.trace.push(event) }
+}
+
+priv const PUT_HEAD: str = "PUT /asset HTTP/1.1\r\nHost: inlet.local\r\n"
+priv const SAVED: str = "HTTP/1.1 204 No Content\r\nConnection: close\r\nETag: \"v2\"\r\n\r\n"
+
+priv layer Store(state: std.sync.Mutex<Script>): StreamHandler needs { StreamWire } {
+    fn enter(_hook: str, _req: http.Request, mut _ctx: Context) {
+        record(state, "+")
+    }
+
+    fn leave(_hook: str, _ctx: Context, completed: bool) {
+        record(state, if completed { ":ok" } else { ":failed" })
+    }
+
+    fn run(name: str, req: http.Request, _ctx: Context, mut flow: Transfer) fails { StreamError } {
+        let part = std.bytes.Bytes.new()
+        if name == "form" || name == "active" {
+            flow.multipart(req)?
+            let .Some(field) = flow.next_field()? else { fail .InvalidState }
+            if field.name != "item" { fail .InvalidState }
+            if name == "active" { return flow.finish_no_content()? }
+            while flow.field_chunk(mut part)? { record(state, ":field") }
+            if flow.next_field()?.is_some() { fail .InvalidState }
+        } else {
+            while flow.read(mut part)? {
+                if std.bytes.eq(part.view_of(), b"ab") { record(state, ":ab") }
+                else if std.bytes.eq(part.view_of(), b"cd") { record(state, ":cd") }
+                else { fail .InvalidState }
+                if name == "early" { return flow.finish_no_content()? }
+            }
+        }
+        if name == "length" { return flow.finish_no_content([("content-LENGTH", "0")])? }
+        if name == "encoding" { return flow.finish_no_content([("Transfer-Encoding", "chunked")])? }
+        if name == "inject" { return flow.finish_no_content([("ETag", "x\r\nX: y")])? }
+        if name == "start" { return flow.start(204, "text/plain")? }
+        if name == "started" { flow.start(201, "text/plain")? }
+        flow.finish_no_content([("ETag", "\"v2\"")])?
+        if name == "twice" { flow.finish_no_content()? }
+        if name == "body" { flow.write(b"x")? }
+        if name == "empty" { let _ = try flow.write(b"") }
+        if name == "restart" { flow.start(200, "text/plain")? }
+        if name == "refuse" { fail .Refused(409) }
+    }
+}
+
+priv fn run_store(app: Router, state: view std.sync.Mutex<Script>) -> Result<(), StreamError> {
+    provide { ScriptWire(state), Store(state) } { try app.stream_one(0) }
+}
+
+priv fn store_asset(name: str, move script: Script) -> (Script, Result<(), StreamError>) fails { RouteError } {
+    let app = Router.new()
+    app.route(.Put, "/asset", name)?
+    app.wrap("audit")
+    let state = std.sync.Mutex.new(move script)
+    let result = run_store(app, state)
+    (state.into_inner(), move result)
+}
+
+test "204 completes a split PUT with only the checked head in one-byte writes" {
+    let (s, result) = store_asset("save", Script { write_size: 1, packets: [
+        "${PUT_HEAD}Content-Length: 4\r\n\r\n", "ab", "cd",
+    ] })?
+    assert result.is_ok() && s.trace == "+:ab:cd:ok"
+    assert s.reads == 3 && s.ends == 1
+    assert s.output.to_str()? == SAVED && s.writes == SAVED.len()
+}
+
+test "204 waits for the terminal request chunk even after all data arrived" {
+    let first = "${PUT_HEAD}Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n"
+    let (s, result) = store_asset("early", Script { packets: [first.clone(), "0\r\n\r\n"] })?
+    assert result is .Err(.Incomplete)
+    assert s.trace == "+:ab:failed" && s.reads == 1 && s.output.is_empty() && s.ends == 1
+    let (done, ok) = store_asset("save", Script { packets: [first.clone(), "0\r\n\r\n"] })?
+    assert ok.is_ok() && done.reads == 2 && done.trace == "+:ab:ok"
+    assert done.output.to_str()? == SAVED
+}
+
+test "204 waits for multipart completion even when the HTTP body is buffered" {
+    let data = "--k\r\nContent-Disposition: form-data; name=item\r\n\r\nabc\r\n--k--\r\n"
+    let head = "${PUT_HEAD}Content-Type: multipart/form-data; boundary=k\r\nContent-Length: ${data.len()}\r\n\r\n"
+    let (s, result) = store_asset("active", Script { packets: ["$head$data"] })?
+    assert result is .Err(.Incomplete)
+    assert s.trace == "+:failed" && s.output.is_empty() && s.ends == 1
+    let (done, ok) = store_asset("form", Script { packets: ["$head$data"] })?
+    assert ok.is_ok() && done.trace == "+:field:ok"
+    assert done.output.to_str()? == SAVED && done.ends == 1
+}
+
+test "204 rejects framing and invalid fields before any output and requires explicit completion" {
+    for name in ["length", "encoding", "inject", "start"] {
+        let (s, result) = store_asset(name, Script { packets: ["${PUT_HEAD}Content-Length: 0\r\n\r\n"] })?
+        assert result is .Err(.InvalidState)
+        assert s.output.is_empty() && s.trace == "+:failed" && s.ends == 1
+    }
+    let (s, result) = store_asset("started", Script { packets: ["${PUT_HEAD}\r\n"] })?
+    assert result is .Err(.InvalidState)
+    assert s.output.to_str()?.ends_with("Transfer-Encoding: chunked\r\n\r\n")
+}
+
+test "204 is terminal even on caught misuse or a later handler refusal" {
+    for name in ["save", "twice", "body", "empty", "restart", "refuse"] {
+        let (s, result) = store_asset(name, Script { packets: ["${PUT_HEAD}\r\n"] })?
+        if name == "save" { assert result.is_ok() && s.trace == "+:ok" }
+        else if name == "refuse" { assert result is .Err(.Refused(409)) }
+        else { assert result is .Err(.InvalidState) }
+        if name != "save" { assert s.trace == "+:failed" }
+        assert s.output.to_str()? == SAVED && s.ends == 1
+    }
+}
+
+test "204 cancellation and zero progress leave the middleware unsuccessful" {
+    let (s, result) = store_asset("save", Script { packets: ["${PUT_HEAD}\r\n"], cancel_after_writes: 2 })?
+    assert result is .Err(.Cancelled)
+    assert s.output.to_str()? == "HTTP" && s.writes == 2 && s.trace == "+:failed" && s.ends == 1
+    let (stuck, closed) = store_asset("save", Script { packets: ["${PUT_HEAD}\r\n"], write_size: 0 })?
+    assert closed is .Err(.Closed)
+    assert stuck.output.is_empty() && stuck.writes == 1 && stuck.ends == 1 && stuck.trace == "+:failed"
 }
 
 priv layer Checked(state: std.sync.Mutex<Script>, group: std.sync.Shared<std.sync.Mutex<Drain>>):

@@ -572,6 +572,91 @@ priv struct Blocked {
     priv trace: Backtrace,
 }
 
+priv fn counted_fault() -> CountedFault {
+    CountedFault { origin: .Nested { source: .None }, formats: std.sync.Atomic.new<u64>(0u64) }
+}
+
+@derive(pathotype.Error, pathotype.Display)
+@pathotype.Error(message: "save failed")
+priv struct SaveFault {
+    priv source: CountedFault,
+}
+
+@derive(pathotype.Error)
+@pathotype.Error(message: "save: {source}")
+priv struct SaveDetail {
+    priv source: CountedFault,
+}
+
+@derive(pathotype.Error)
+@pathotype.Error(transparent)
+priv struct SaveError { priv source: SaveFault }
+
+@derive(Copy, pathotype.Error)
+@pathotype.Error(computed)
+priv struct TransferCause {
+    priv calls: view std.sync.Atomic<u64>,
+}
+
+priv fn record_format(calls: std.sync.Atomic<u64>) -> str {
+    let _ = calls.fetch_add(1u64, .Relaxed)
+    "retry"
+}
+
+impl pathotype.Message for TransferCause {
+    fn message(x: Self) -> str { record_format(x.calls) }
+}
+
+@derive(Copy, pathotype.Error)
+priv enum TransferFault {
+    @pathotype.Error(message: "upload failed")
+    Upload { source: TransferCause },
+    @pathotype.Error(message: "download: {source} ({0})")
+    Download { source: TransferCause },
+}
+
+test "outer display skips the hidden cause of a struct" {
+    let fault = SaveFault { source: counted_fault() }
+    assert display(fault) == "save failed"
+    assert "$fault" == "save failed"
+    assert fault.source.format_count() == 0
+    assert Error.report(fault).chain(": ") == "save failed: retry"
+    assert fault.source.format_count() == 1
+}
+
+test "source placeholder reuses the reported cause" {
+    let fault = SaveDetail { source: counted_fault() }
+    assert Error.report(fault).chain(": ") == "save: retry: retry"
+    assert fault.source.format_count() == 1
+}
+
+test "transparent display delegates without visiting a hidden cause" {
+    let fault = SaveError { source: SaveFault { source: counted_fault() } }
+    assert display(fault) == "save failed"
+    assert fault.source.source.format_count() == 0
+    assert Error.report(fault).chain(": ") == "save failed: retry"
+    assert fault.source.source.format_count() == 1
+}
+
+test "outer display skips the hidden cause of an enum" {
+    let calls = std.sync.Atomic.new<u64>(0u64)
+    let fault: TransferFault = .Upload { source: TransferCause { calls } }
+    assert display(fault) == "upload failed"
+    assert calls.load(.Relaxed) == 0
+    assert Error.report(fault).chain(": ") == "upload failed: retry"
+    assert calls.load(.Relaxed) == 1
+}
+
+test "outer display and report each format a repeated source once" {
+    let calls = std.sync.Atomic.new<u64>(0u64)
+    let fault: TransferFault = .Download { source: TransferCause { calls } }
+    let report = Error.report(fault)
+    assert report.chain(": ") == "download: retry (retry): retry"
+    assert calls.load(.Relaxed) == 1
+    assert display(fault) == "download: retry (retry)"
+    assert calls.load(.Relaxed) == 2
+}
+
 test "transparent conversion forwards stored sites without formatting or capturing" {
     provide { std.sys.Clock.Test, CountingTrace } {
         std.sys.Clock.Test.set_step(std.time.Duration { ns: 1 })
