@@ -4,6 +4,38 @@ Define typed failures in Blood 0.0.23. Derive messages, retain causes, and
 choose which details to show at the boundary of an application. The library
 uses only the standard library.
 
+## Inspect a trace before rendering
+
+The [standalone example](../../examples/pathotype/trace_tests.blood)
+borrows a trace through a transparent `ReadError`. `LoadError` copies a
+recorded trace or captures one when the source has none. The source keeps
+its original trace or `None`. Only rendering `cannot load: read failed`
+calls the message formatter.
+
+Run both cases from the repository root with Blood 0.0.23. This installs
+the checked-out commit into a temporary package:
+
+```sh
+(
+set -eu
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cp examples/pathotype/trace_tests.blood "$work/"
+cat > "$work/package.blood" <<EOF
+Package {
+    name: "trace_example"
+    toolchain: "0.0.23"
+    src: "."
+    caps: []
+    deps: [Dep { name: "pathotype", source: .Git { url: "file://$(git rev-parse --path-format=absolute --git-common-dir)", rev: "$(git rev-parse HEAD)", path: "libraries/pathotype" }, caps: [] }]
+}
+EOF
+cd "$work"
+blood pkg lock
+blood test
+)
+```
+
 ## A typed failure boundary
 
 ```blood
