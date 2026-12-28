@@ -9,12 +9,13 @@
 
 enum { ROOT, OTHER, SERVICE, MEMBER, WRONG_USAGE, LAB_COUNT };
 enum { HANDSHAKE, RECEIVE, SEND, FINISH, COMPLETE, ALERT };
+enum { NORMAL, NO_IDENTITY, NO_OFFER, DISJOINT, OVERLAP };
 enum { PAYLOAD = 12001 };
 typedef struct {
     X509 *cert[LAB_COUNT];
     EVP_PKEY *key[LAB_COUNT];
     SSL *peer;
-    int stage, server, version, omit;
+    int stage, server, version, scenario;
     size_t received;
     unsigned char data[PAYLOAD];
 } tn_lab;
@@ -93,6 +94,9 @@ int32_t tn_lab_der(tn_lab *lab, uint32_t id, unsigned char *out, size_t cap) {
 }
 
 static const unsigned char offer[] = { 4, 'i', 'n', 'k', '1' };
+// The matching token comes second. Change only its final byte for rejection.
+static const unsigned char common[] = { 4, 'i', 'n', 'k', '2', 4, 'i', 'n', 'k', '1' };
+static const unsigned char disjoint[] = { 4, 'i', 'n', 'k', '2', 4, 'i', 'n', 'k', '3' };
 
 static int choose(SSL *ssl, const unsigned char **selected, unsigned char *len,
                   const unsigned char *input, unsigned int n, void *arg) {
@@ -105,11 +109,11 @@ static int choose(SSL *ssl, const unsigned char **selected, unsigned char *len,
 }
 
 // One independent OpenSSL endpoint. The lab owns both memory BIOs via SSL.
-int32_t tn_lab_peer(tn_lab *lab, uint32_t server, uint32_t version, uint32_t omit) {
+int32_t tn_lab_peer(tn_lab *lab, uint32_t server, uint32_t version, uint32_t scenario) {
     if (lab->peer || server > 1 || (version != 12 && version != 13) ||
-        omit > 2 || (server && omit)) return 0;
+        scenario > OVERLAP || (server && scenario != NORMAL)) return 0;
     lab->server = (int)server;
-    lab->omit = (int)omit;
+    lab->scenario = (int)scenario;
     lab->version = version == 12 ? TLS1_2_VERSION : TLS1_3_VERSION;
     unsigned id = server ? SERVICE : MEMBER;
     SSL_CTX *ctx = SSL_CTX_new(TLS_method());
@@ -124,7 +128,7 @@ int32_t tn_lab_peer(tn_lab *lab, uint32_t server, uint32_t version, uint32_t omi
         !SSL_CTX_set_purpose(ctx, server ? X509_PURPOSE_SSL_CLIENT : X509_PURPOSE_SSL_SERVER))
         goto done;
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | (server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), NULL);
-    if (omit != 1 && (!SSL_CTX_use_certificate(ctx, lab->cert[id]) ||
+    if (scenario != NO_IDENTITY && (!SSL_CTX_use_certificate(ctx, lab->cert[id]) ||
                       !SSL_CTX_use_PrivateKey(ctx, lab->key[id]) ||
                       !SSL_CTX_check_private_key(ctx))) goto done;
     if (server) SSL_CTX_set_alpn_select_cb(ctx, choose, NULL);
@@ -135,8 +139,12 @@ int32_t tn_lab_peer(tn_lab *lab, uint32_t server, uint32_t version, uint32_t omi
     if (server) SSL_set_accept_state(ssl);
     else {
         SSL_set_connect_state(ssl);
-        if (!SSL_set_tlsext_host_name(ssl, "hub.test") ||
-            (omit != 2 && SSL_set_alpn_protos(ssl, offer, sizeof offer))) goto done;
+        if (!SSL_set_tlsext_host_name(ssl, "hub.test")) goto done;
+        if (scenario == DISJOINT) {
+            if (SSL_set_alpn_protos(ssl, disjoint, sizeof disjoint)) goto done;
+        } else if (scenario == OVERLAP) {
+            if (SSL_set_alpn_protos(ssl, common, sizeof common)) goto done;
+        } else if (scenario != NO_OFFER && SSL_set_alpn_protos(ssl, offer, sizeof offer)) goto done;
     }
     BIO *input = BIO_new(BIO_s_mem());
     BIO *output = BIO_new(BIO_s_mem());
@@ -185,7 +193,7 @@ static int drive(tn_lab *lab) {
         case RECEIVE:
             rc = SSL_read_ex(ssl, lab->data + lab->received, PAYLOAD - lab->received, &n);
             if (rc == 1) {
-                if (!n || lab->omit) return 0;
+                if (!n || (lab->scenario != NORMAL && lab->scenario != OVERLAP)) return 0;
                 lab->received += n;
                 if (lab->received == PAYLOAD) {
                     for (size_t j = 0; j < PAYLOAD; ++j) {
@@ -220,8 +228,10 @@ static int drive(tn_lab *lab) {
         unsigned long detail = ERR_peek_last_error();
         int reason = ERR_GET_REASON(detail);
         if (e == SSL_ERROR_SSL && ERR_GET_LIB(detail) == ERR_LIB_SSL &&
-            ((lab->omit == 1 && reason == SSL_R_TLSV13_ALERT_CERTIFICATE_REQUIRED) ||
-             (lab->omit == 2 && reason == SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL))) {
+            !lab->received &&
+            ((lab->scenario == NO_IDENTITY && reason == SSL_R_TLSV13_ALERT_CERTIFICATE_REQUIRED) ||
+             ((lab->scenario == NO_OFFER || lab->scenario == DISJOINT) &&
+              reason == SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL))) {
             lab->stage = ALERT;
             return 1;
         }

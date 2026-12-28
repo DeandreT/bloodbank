@@ -5,7 +5,7 @@ priv extern service Lab {
     priv fn issue() -> Option<std.ffi.MutPtr<u8>> = "tn_lab_new"
     priv fn release(p: std.ffi.MutPtr<u8>) = "tn_lab_free"
     priv fn der(p: std.ffi.MutPtr<u8>, id: u32, mut out: [u8]) -> i32 = "tn_lab_der"
-    priv fn peer(p: std.ffi.MutPtr<u8>, server: u32, version: u32, omit: u32) -> i32 = "tn_lab_peer"
+    priv fn peer(p: std.ffi.MutPtr<u8>, server: u32, version: u32, scenario: u32) -> i32 = "tn_lab_peer"
     priv fn step(p: std.ffi.MutPtr<u8>, input: [u8], mut output: [u8], mut n: std.ffi.CSize)
         -> i32 = "tn_lab_step"
 }
@@ -270,6 +270,14 @@ test "disjoint mandatory ALPN is fatal" {
     provide { tunica.native.Provider, Lab } { rejected(Trial { protocol: "ink2" }, true, .ApplicationProtocol)? }
 }
 
+test "mandatory ALPN selects the second offer before delivery or rejects both" {
+    provide { tunica.native.Provider, Lab } {
+        assert invalid(Trial { protocol: "" })? == .Configuration
+        interop(false, 13, 4)? // ink2, ink1
+        interop(false, 13, 3)? // ink2, ink3
+    }
+}
+
 test "omitted ALPN releases no application bytes on either side" {
     provide { tunica.native.Provider, Lab } { interop(false, 13, 2)? }
 }
@@ -470,12 +478,13 @@ priv fn request() -> std.bytes.Bytes {
 
 // The peer has a dedicated, separate C driver. It consumes whole input
 // fragments; hold its output until the public stream accepts every byte.
-priv fn interop(peer_server: bool, version: u32, omit: u32)
+priv fn interop(peer_server: bool, version: u32, scenario: u32)
     needs { tunica.native.Provider, Lab } fails { tunica.native.Error } {
     let .Some(p) = Lab.issue() else { fail .ProviderFailure }
     defer Lab.release(p)
     let role: u32 = if peer_server { 1 } else { 0 }
-    if Lab.peer(p, role, version, omit) != 1 { fail .ProviderFailure }
+    if Lab.peer(p, role, version, scenario) != 1 { fail .ProviderFailure }
+    let accepts = scenario == 0 || scenario == 4
     let mode: tunica.native.Versions = if version == 12 { .Only12 } else { .Only13 }
     let expected: tunica.native.Version = if version == 12 { .Tls12 } else { .Tls13 }
     let trial = Trial { client: mode, server: mode }
@@ -492,7 +501,7 @@ priv fn interop(peer_server: bool, version: u32, omit: u32)
         match stage {
             .Verify => match (try c.handshake()) {
                 .Ok(.Done) => {
-                    assert omit == 0
+                    assert accepts
                     assert c.protocol()? == "ink1" && c.version()? == expected
                     if !peer_server { assert c.sni()? == .Some("hub.test") }
                     let data = request()
@@ -501,12 +510,13 @@ priv fn interop(peer_server: bool, version: u32, omit: u32)
                 }
                 .Ok(_) => ()
                 .Err(e) => {
-                    assert omit != 0
-                    if omit == 1 { assert e == .MissingCertificate }
+                    assert !accepts
+                    if scenario == 1 { assert e == .MissingCertificate }
                     else { assert e == .ApplicationProtocol }
                     let probe: [u8; 2] = [0; 2]
-                    assert (try c.read(mut probe)).is_err()
-                    assert (try c.queue("late")).is_err()
+                    assert (try c.read(mut probe)) is .Err(reason) && reason == e
+                    assert (try c.queue("late")) is .Err(reason) && reason == e
+                    assert response.is_empty()
                     stage = .Rejected
                 }
             }
@@ -550,8 +560,8 @@ priv fn interop(peer_server: bool, version: u32, omit: u32)
         }
         if peer_state != 0 && held.is_empty() {
             if stage == .Finished || stage == .Rejected {
-                assert (stage == .Finished && peer_state == 1 && omit == 0) ||
-                    (stage == .Rejected && peer_state == 2 && omit != 0)
+                assert (stage == .Finished && peer_state == 1 && accepts) ||
+                    (stage == .Rejected && peer_state == 2 && !accepts)
                 let tail: [u8; 1] = [0; 1]
                 assert c.drain(mut tail)? == 0
                 return
