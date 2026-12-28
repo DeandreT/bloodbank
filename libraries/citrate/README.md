@@ -347,6 +347,11 @@ closing bracket. Keep pulling through `.None` to check the whole input.
 A later error leaves earlier items delivered. Numbers and literals still
 wait for their separator. The source may still fill the same input buffer.
 
+From `libraries/citrate`, run `blood test --engine native -k "split snow"`
+to see how both modes handle `["雪" 2]` and `["雪",` one byte at a time.
+The missing comma leaves only the early reader with a committed string.
+After a comma, both readers have committed the string before they report EOF.
+
 ```blood
 pub fn names<S: citrate.Source>(mut input: S) -> str fails { citrate.Error, citrate.ReadError } {
     let reader = citrate.ArrayReader.before_separator(1024, 16)
