@@ -240,6 +240,42 @@ overreported length leaves earlier runs committed and the current run
 unconsumed. Callback side effects belong to the caller. `Buffer.write`
 accepts the prefix that fits its remaining budget.
 
+### Keep a sink's error
+
+Use `Runs.try_pump` or `Reader.try_send_with` when the callback returns
+`Result<u64, E>`. Both return `Result<u64, aliquot.SendError<E>>`.
+`.Sink(e)` carries the original error. `.InvalidRange` means the callback
+reported more bytes than offered or the offset was outside the window.
+
+```blood
+priv enum QueueError { WouldBlock(str) }
+
+test "resume after the queue becomes writable" {
+    let parts: Vec<Vec<u8>> = [[97], [], [98]]
+    let runs = aliquot.Runs.new(parts)?
+    let at: u64 = 0
+    let queue: Vec<u8> = []
+    let first = runs.try_pump<QueueError>(mut at, { src =>
+        if queue.len() == 1 { .Err(.WouldBlock("outbox")) } else {
+            queue.push_bytes(src)
+            .Ok(src.len())
+        }
+    })
+    assert first is .Err(.Sink(.WouldBlock("outbox"))) && at == 1
+    // Once there is space, offer only the unread suffix.
+    assert runs.try_pump<QueueError>(mut at, { src =>
+        queue.push_bytes(src)
+        .Ok(src.len())
+    }) is .Ok(1)
+    assert std.bytes.eq(queue, "ab")
+}
+```
+
+Return an error only if the sink accepted none of the offered run. For a
+partial write, return the accepted count. A short count, including zero,
+ends the call successfully. The count covers this call only. Earlier runs
+stay committed even on error; retry with the same reader or offset.
+
 ## Binary fields
 
 `Frozen.serialize` supplies raw octets to a fallible encoder. For example,
