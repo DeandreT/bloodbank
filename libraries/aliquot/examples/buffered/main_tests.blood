@@ -1,0 +1,51 @@
+namespace aliquot.buffered
+
+test "buffered reads and a bounded transfer preserve the unread suffix" {
+    assert main()? == 0
+}
+
+test "an empty first chunk exposes the second and preserves the unused tail at EOF" {
+    let input = aliquot.Cursor.chain("", "cd")
+    let reader = input.into_reader()
+    for _ in 0..2 {
+        assert std.bytes.eq(aliquot.BufferedSource.peek_chunk(reader), "cd")
+        assert aliquot.BufferedSource.offset(reader) == 0
+    }
+    aliquot.BufferedSource.consume(mut reader, 1)?
+    assert aliquot.BufferedSource.offset(reader) == 1
+    let dst: [u8; 3] = [255; 3]
+    assert reader.read(mut dst) == 1
+    assert aliquot.BufferedSource.offset(reader) == 2
+    assert dst[0] == 'd' && dst[1] == 255 && dst[2] == 255
+    assert reader.read(mut dst) == 0
+    assert dst[0] == 'd' && dst[1] == 255 && dst[2] == 255
+    let end = reader.into_cursor()
+    assert end.position() == 2 && end.remaining() == 0
+}
+
+test "the README range copy requires an exact destination" {
+    let dst: [u8; 2] = [0; 2]
+    copy_range(aliquot.Frozen.copy_from("bcde"), 1, 3, mut dst)?
+    assert std.bytes.eq(dst, "cd")
+
+    let small: [u8; 1] = [42]
+    match try copy_range(aliquot.Frozen.copy_from("bcde"), 1, 3, mut small) {
+        .Err(.Full { requested, available }) => {
+            assert requested == 2 && available == 1
+        },
+        _ => { assert false },
+    }
+    assert small[0] == 42
+    let large: [u8; 3] = [1, 2, 3]
+    match try copy_range(aliquot.Frozen.copy_from("bcde"), 1, 3, mut large) {
+        .Err(.Short { requested, available }) => {
+            assert requested == 3 && available == 2
+        },
+        _ => { assert false },
+    }
+    assert large[0] == 1 && large[1] == 2 && large[2] == 3
+
+    let invalid = try copy_range(aliquot.Frozen.copy_from("bcde"), 3, 5, mut dst)
+    assert invalid is .Err(.InvalidRange)
+    assert std.bytes.eq(dst, "cd")
+}
