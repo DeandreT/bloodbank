@@ -1,0 +1,17 @@
+namespace porta
+
+test "editing an IPv6 host preserves the port and repeated form fields" {
+    let url = parse("https://lab.example:8443/a?tag=a+b&tag=%2B#top")?
+    url.set_host(.Some("[2001:db8::1]"))?
+    assert url.as_str() == "https://[2001:db8::1]:8443/a?tag=a+b&tag=%2B#top"
+    let fields = url.query_pairs()
+    assert fields.len() == 2
+    assert fields[0].key == "tag" && fields[0].value == "a b"
+    assert fields[1].key == "tag" && fields[1].value == "+"
+
+    for authority in ["site.example:9", "[::1]:2"] {
+        let before = url.as_str().to_owned()
+        assert (try url.set_host(.Some(authority.clone()))).is_err()
+        assert url.as_str() == before
+    }
+}
