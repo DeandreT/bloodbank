@@ -59,12 +59,14 @@ def stage_example(name, source, root):
     library = LIBRARIES / name
     member = root / name
     member.mkdir()
+    # Each declared batch must match files, even when testing only the app.
+    batched = name in ("aliquot", "serotype")
     for file in library.glob("*.blood"):
-        if not file.name.endswith("_tests.blood"):
+        if batched or not file.name.endswith("_tests.blood"):
             shutil.copy(file, member)
     manifest = member / "package.blood"
     text = manifest.read_text().replace('    toolchain: "0.0.23"\n', "")
-    if name in ("aliquot", "serotype"):
+    if batched:
         text = text.replace('"*', f'"{name}/*')
     manifest.write_text(text)
     if (source / "workspace.blood").exists():
