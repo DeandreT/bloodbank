@@ -14,7 +14,7 @@ add just two direct dependencies:
 
 - `efferent` from `https://github.com/DeandreT/bloodbank.git` using `.Git`,
   with `path` set to `libraries/efferent` and `rev` set to
-  `6d2fe9cc51dd788b17568d9e7352cb7c44bf5e18`.
+  `02d1f5fa036264ffe552bdfaf46d8118ed8c0aa4`.
 - `http` from `.Blood`, which selects the official `v0.0.23` release.
 
 Set `caps` separately on the application, the `efferent` dependency and
@@ -33,8 +33,10 @@ indirectly. Keep the `http` → `tls` grant. Your application supplies
 `http.Client` and `std.sys.Clock` when sending requests.
 
 Run `blood pkg lock` in the application directory. Review and commit
-the application’s `package.lock`. Populate the cache with `blood pkg fetch`
-before running `blood check --frozen`, which cannot download missing packages.
+the application’s `package.lock`. Run `blood pkg fetch` to cache the
+dependencies, then `blood check` to initialize the compiler store.
+Use `blood check --frozen` to verify the same revision without downloading
+missing packages.
 
 ## Make an offline request
 
@@ -366,15 +368,22 @@ The root can supply these services with `provide { http.Client.Host }`.
 Each call dials one HTTPS origin with system roots, refuses private addresses
 and requires ALPN `h2`. Negotiation failure ends the call. This path makes
 one attempt on one connection and exposes redirects directly, regardless
-of the buffered client's retry and redirect settings. This prevents replay
-of producer data. Do not combine `upload_h2` with a preexisting body.
+of the buffered client's retry and redirect settings. Do not combine
+`upload_h2` with a preexisting body.
 
-The producer receives a positive byte allowance capped at 16 KiB and at the
-current connection and stream credit. Return `Chunk { data, done: true }`
-on the last call, including an empty final chunk for an empty source.
-Return `.Err(efferent.Error.Cancelled)` to abort. A nonfinal empty chunk is
-an error. Efferent flushes each piece before pulling another and returns
-response credit after the consumer accepts the bytes. Fixed parts and
+`upload_h2` asks for at most 16 KiB per pull, limited by the smaller of
+the known stream and connection credits. Both start at 65,535 bytes.
+The first pull can precede processing the peer's SETTINGS.
+
+Efferent flushes each piece before pulling again. A flush does not confirm
+peer receipt. While credit remains, Efferent can pull again before reading
+a final reply. Once it reads a 413 it stops pulling, but the producer may
+already have supplied several chunks. Efferent never replays them.
+
+Return `Chunk { data, done: true }` on the last call, including an empty
+final chunk for an empty source. Return `.Err(efferent.Error.Cancelled)`
+to abort. A nonfinal empty chunk is an error. Efferent returns response
+credit after the consumer accepts the bytes. Fixed parts and
 framing count toward both the form limit and the request upload limit.
 An error during streaming can leave the peer with a partial upload.
 
