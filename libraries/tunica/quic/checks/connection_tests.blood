@@ -146,6 +146,72 @@ test "mutual authentication gates both directions and retains fragmented stream 
     }
 }
 
+@derive(Copy, std.Eq)
+priv enum Admission { Trusted, Missing, Unrelated, Disjoint }
+
+// Acceptance by the sender is not delivery. Require one event at the peer.
+priv fn deliver(mut source: tunica.quic.Connection, mut dest: tunica.quic.Connection,
+    payload: [u8], start: u64) -> u64 needs { tunica.quic.Native } fails { tunica.quic.Error } {
+    for i in 1..=32 {
+        let now = start + i * 1_000_000
+        let tx = source.datagram(payload, now)?
+        if !tx.packet.is_empty() { dest.receive(tx.packet, now)? }
+        if tx.complete { return now }
+        transfer(mut dest, mut source, now)?
+    }
+    fail tunica.quic.Error.Timeout
+}
+
+test "named client and matching ALPN gate a QUIC request and reply" {
+    provide { tunica.quic.Native, Samples } {
+        let keys = samples()?
+        defer SetUp.release(move keys)
+        let other = samples()?
+        defer SetUp.release(move other)
+        for mode in [Admission.Trusted, Admission.Missing, Admission.Unrelated, Admission.Disjoint] {
+            let options = settings()
+            options.protocol = "status/1"
+            let client = match mode {
+                .Missing => tunica.quic.client(.Dns("unit.test"), keys.root, options, 0)?
+                .Unrelated => tunica.quic.client_with_identity(.Dns("unit.test"), keys.root, other.caller, options, 0)?
+                _ => tunica.quic.client_with_identity(.Dns("unit.test"), keys.root, keys.caller, options, 0)?
+            }
+            defer tunica.quic.Connection.dispose(move client)
+            let first = client.packet(0)?
+            let auth = tunica.quic.ClientAuth.Named { root: keys.root.clone(), peer: .Dns("sender.test") }
+            if mode == .Disjoint { options.protocol = "status/2" }
+            let server = tunica.quic.accept(first, keys.host, auth, options, 0)?
+            defer tunica.quic.Connection.dispose(move server)
+            assert server.next()?.is_none()
+            assert (try client.datagram(b"status?", 0)) is .Err(.Handshaking)
+            let result = try pump(mut client, mut server)
+            if mode != .Trusted {
+                let .Err(reason) = result else { fail tunica.quic.Error.Transport }
+                if mode == .Disjoint { assert reason == .Protocol }
+                else { assert reason == .Peer || reason == .Tls }
+                assert (try server.established()) is .Err(e) && e == reason
+                assert (try server.next()) is .Err(e) && e == reason
+                assert client.established()?.is_none()
+                assert (try client.datagram(b"status?", 400_000_000)) is .Err(.Handshaking)
+                continue
+            }
+            let .Ok(at) = result else { fail tunica.quic.Error.Transport }
+            let .Some(a) = client.established()? else { fail tunica.quic.Error.Transport }
+            let .Some(b) = server.established()? else { fail tunica.quic.Error.Transport }
+            assert a.peer_authenticated && b.peer_authenticated
+            assert a.protocol == "status/1" && b.protocol == a.protocol
+            let sent = deliver(mut client, mut server, b"status?", at)?
+            let .Some(.Datagram(request)) = server.next()? else { fail tunica.quic.Error.Transport }
+            assert std.text.from_utf8_slice(request)? == "status?"
+            assert server.next()?.is_none()
+            let _ = deliver(mut server, mut client, b"ready", sent)?
+            let .Some(.Datagram(reply)) = client.next()? else { fail tunica.quic.Error.Transport }
+            assert std.text.from_utf8_slice(reply)? == "ready"
+            assert client.next()?.is_none()
+        }
+    }
+}
+
 test "IP SAN and server-only policy allow a negotiated datagram" {
     provide { tunica.quic.Native, Samples } {
         let keys = samples()?
