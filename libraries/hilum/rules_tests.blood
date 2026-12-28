@@ -140,16 +140,30 @@ test "a bounded final positional counts words after the terminator" {
 
 test "generated completion scripts quote spaces and apostrophes for each shell" {
     let c = Command.new(cli.Header { name: "mixer" })
-    c.arg(cli.ROOT_CMD, Arg { id: "paint", parser: .Choices { names: ["sky blue", "bee's"] } })
+    c.arg(cli.ROOT_CMD, Arg { id: "paint", parser: .Choices { names: ["sky blue", "bee's", "red"] } })
     let bash = c.complete(.Bash)
     assert bash.contains("'sky blue'")
     assert bash.contains("'bee'\\''s'")
+    assert bash.contains("'red'")
+    assert bash.contains("[[ \"$$cand\" == \"$$cur\"* ]] && printf -v cand '%q' \"$$cand\" && COMPREPLY+=( \"$$cand\" )")
+    let usage = stop(c, ["--completions", "bash"])
+    assert usage.kind is .Completion { shell: .Bash }
+    assert usage.code == 0 && usage.message == bash
     let zsh = c.complete(.Zsh)
+    assert zsh == cli.complete(c.spec, .Zsh)
     assert zsh.contains("sky\\ blue")
     assert zsh.contains("bee\\'\\''s")
     let fish = c.complete(.Fish)
+    assert fish == cli.complete(c.spec, .Fish)
     assert fish.contains("sky\\\\ blue")
     assert fish.contains("bee\\\\\\'s")
+}
+
+test "a literal choice containing the Bash reply statement stays intact" {
+    let c = Command.new(cli.Header { name: "mixer" })
+    let text = "[[ \"$$cand\" == \"$$cur\"* ]] && COMPREPLY+=( \"$$cand\" )"
+    c.arg(cli.ROOT_CMD, Arg { id: "paint", parser: .Choices { names: ["bee's\n$text"] } })
+    assert c.complete(.Bash).contains("'bee'\\''s\n$text'")
 }
 
 priv fn relay() -> Command {
