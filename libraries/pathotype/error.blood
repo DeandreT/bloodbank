@@ -139,14 +139,20 @@ pub trait Message {
     pathotype.derive_error,
     attrs: pathotype.Attrs,
     uses: [
-        pathotype.Report.new, pathotype.Report.context, pathotype.with_trace,
-        pathotype.with_optional, pathotype.display, std.text.concat, std.text.show,
+        pathotype.Report, pathotype.Report.new, pathotype.Report.context, pathotype.with_trace,
+        pathotype.with_optional, std.text.concat, std.text.show,
         std.text.fmt_quoted, std.text.fmt_hex_u64, std.text.fmt_hex_u64_upper,
         pathotype.Message,
     ],
 )
 pub trait Error {
     fn report(x: Self) -> Report from {}
+
+    /// Derived errors render just the message requested by the caller.
+    fn outer_message(x: Self) -> str from {} {
+        let r = Error.report(x)
+        r.current.message
+    }
 }
 
 pub struct Attrs {
@@ -160,8 +166,7 @@ pub struct Attrs {
 }
 
 pub fn display<E: Error>(x: E) -> str {
-    let r = Error.report(x)
-    r.current.message
+    Error.outer_message(x)
 }
 
 /// Keep the original payload while computing its text on each interpolation.
