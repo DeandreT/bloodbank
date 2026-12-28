@@ -195,7 +195,7 @@ pub fn Windowless.step_from<S: App<M> + ChildView<M>, M: std.Clone + std.Storabl
         .None => true
         .Some(session) => session != 0 && r.child_session() == session && r.host.frame.child.is_visible()
     }
-    if current { dispatch_turn(mut r, now, turn) }
+    if current { dispatch_turn(mut r, now, turn, expected_child.is_some()) }
     reconcile(mut r)
     if r.host.frame.is_closed() { return false }
     for ix in 0..r.panes.len() {
@@ -211,7 +211,7 @@ pub fn Windowless.step_from<S: App<M> + ChildView<M>, M: std.Clone + std.Storabl
 }
 
 priv fn dispatch_turn<S: App<M> + ChildView<M>, M: std.Clone + std.Storable>(
-    mut r: Windowless<S, M>, now: u64, turn: Turn,
+    mut r: Windowless<S, M>, now: u64, turn: Turn, child_input: bool,
 ) {
     match turn {
         .Tick => {}
@@ -226,11 +226,11 @@ priv fn dispatch_turn<S: App<M> + ChildView<M>, M: std.Clone + std.Storable>(
             }
         }
         .Input(ev) => {
-            let ix = pane_index(r.focused)
+            let id: WindowId = if child_input { .Child } else { r.focused }
+            let ix = pane_index(id)
             if ev is .Resize { width, height } {
-                let id = r.focused
                 r.resize(id, width, height)
-            } else if !(ev is .Tick { .. }) && ix < r.panes.len() && !r.host.frame.is_closed() {
+            } else if id == r.focused && !(ev is .Tick { .. }) && ix < r.panes.len() && !r.host.frame.is_closed() {
                 route(mut r, ix, ev)
             }
         }

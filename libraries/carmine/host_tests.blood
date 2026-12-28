@@ -50,6 +50,7 @@ impl App<u64> for Probe {
 
     fn draw(p: Probe, _f: Frame, mut v: ui.View<Event<u64>>) {
         v.text("count", "Count: ${p.count}", ui.StyleId.none())
+        v.key(.F { n: 5 }, ui.Mods {}, .Message(1))
     }
 }
 

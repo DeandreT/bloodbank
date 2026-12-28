@@ -172,7 +172,9 @@ Use `r.resize(id, width, height)` to resize a pane without moving focus.
 For a queued child event, capture `r.child_session()` when receiving it and
 pass `.Some(session)` to `r.step_from(now, turn, .Some(session))`. The host
 advances its clock first and skips the event if the child was replaced,
-closed or hidden. Session numbers belong to one controller; zero means
+closed or hidden. A tagged resize follows the child even when the parent
+has focus. Tagged keystrokes require child focus. Untagged input follows
+the focused pane. Session numbers belong to one controller; zero means
 there is no current child scene.
 
 `frame.request_repaint_for(.Child, delay_ns)` invalidates just the child.
