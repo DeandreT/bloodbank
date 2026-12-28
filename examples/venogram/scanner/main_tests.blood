@@ -1,0 +1,26 @@
+namespace scanner
+
+test "a disabled scanner returns the failure without building fields" {
+    provide { venogram.Context.Local, Counter("conveyor") } {
+        assert scan(false).is_none()
+        assert Writes.count() == 1
+    }
+}
+
+test "the provider can reject a captured scan after the task closes" {
+    let history = venogram.Recorder.new()
+    defer history.close()
+    provide { venogram.Context.Local, venogram.Subscriber.Recording(history), Counter("conveyor") } {
+        let belt = venogram.span(venogram.site(.Info, "conveyor", "sort"), [], .Root)
+        defer belt.close()
+        let caller = belt.id()
+        belt.in_scope() {
+            let captured = scan(true)
+            assert caller.is_some() && venogram.Context.current() == caller
+            assert captured.is_some()
+            if captured is .Some(snapshot) { project(snapshot) }
+        }
+        assert venogram.Context.current().is_none()
+        assert Writes.count() == 1
+    }
+}

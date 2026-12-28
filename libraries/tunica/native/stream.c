@@ -43,20 +43,34 @@ static int require_offer(SSL *ssl, int *alert, void *arg) {
 
 static int select_protocol(SSL *ssl, const unsigned char **out, unsigned char *len,
                            const unsigned char *in, unsigned int n, void *arg) {
-    (void)ssl;
-    const tn_stream *s = arg;
-    while (n) {
-        unsigned int k = *in++;
-        if (!k || k > --n) return SSL_TLSEXT_ERR_ALERT_FATAL;
-        if (k == s->alpn[0] && !memcmp(in, s->alpn + 1, k)) {
-            *out = in;
-            *len = (unsigned char)k;
-            return SSL_TLSEXT_ERR_OK;
-        }
-        in += k;
-        n -= k;
+    const unsigned char *local;
+    unsigned int size;
+    unsigned char *choice = NULL;
+    SSL_CTX_get0_alpn_protos(SSL_get_SSL_CTX(ssl), &local, &size);
+    // The helper also supplies a fallback on NO_OVERLAP. Never accept it.
+    if (SSL_select_next_proto(&choice, len, local, size, in, n) != OPENSSL_NPN_NEGOTIATED) {
+        tn_stream *s = arg;
+        s->no_protocol = 1;
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
-    return SSL_TLSEXT_ERR_ALERT_FATAL;
+    *out = choice;
+    return SSL_TLSEXT_ERR_OK;
+}
+
+static int accepts_protocol(tn_stream *s) {
+    const unsigned char *local, *selected;
+    unsigned int size, n;
+    SSL_get0_alpn_selected(s->ssl, &selected, &n);
+    if (!n) return s->allow_absent;
+    SSL_CTX_get0_alpn_protos(SSL_get_SSL_CTX(s->ssl), &local, &size);
+    while (size) {
+        unsigned int k = *local++;
+        if (!k || k > --size) return 0;
+        if (k == n && !memcmp(local, selected, n)) return 1;
+        local += k;
+        size -= k;
+    }
+    return 0;
 }
 
 static int certificates(SSL_CTX *ctx, const unsigned char *p, size_t n, int anchors) {
@@ -119,7 +133,7 @@ tn_stream *tn_open(uint32_t role, uint32_t mode, uint32_t allow_absent,
     ERR_clear_error();
     *status = TN_CONFIG;
     if (role > TN_SERVER_ONLY || mode > 2 || allow_absent > 1 || (!na && !allow_absent) ||
-        na > 255 || (na && !alpn)) return NULL;
+        na > 4096 || (na && !alpn)) return NULL;
     if ((role == TN_VERIFY_SERVER && (nc || nk)) ||
         (role == TN_SERVER_ONLY && (nr || np))) return NULL;
     int server = role == TN_MUTUAL_SERVER || role == TN_SERVER_ONLY;
@@ -132,8 +146,11 @@ tn_stream *tn_open(uint32_t role, uint32_t mode, uint32_t allow_absent,
     SSL_CTX_set_cert_store(ctx, store);
     s->verify_peer = role != TN_SERVER_ONLY;
     s->allow_absent = (int)allow_absent;
-    s->alpn[0] = (unsigned char)na;
-    if (na) memcpy(s->alpn + 1, alpn, na);
+    // The per-connection context copies the length-prefixed vector.
+    if (na && SSL_CTX_set_alpn_protos(ctx, alpn, (unsigned int)na) != 0) {
+        *status = TN_CONFIG;
+        goto done;
+    }
     if (!SSL_CTX_set_min_proto_version(ctx, mode == 1 ? TLS1_3_VERSION : TLS1_2_VERSION) ||
         !SSL_CTX_set_max_proto_version(ctx, mode == 0 ? TLS1_2_VERSION : TLS1_3_VERSION) ||
         !SSL_CTX_set_max_early_data(ctx, 0) ||
@@ -166,8 +183,6 @@ tn_stream *tn_open(uint32_t role, uint32_t mode, uint32_t allow_absent,
     if (!tn_attach(ctx, s, server)) goto done;
     *status = TN_NAME;
     if (s->verify_peer && !peer_name(s->ssl, peer, np, server)) goto done;
-    *status = TN_ALPN;
-    if (!server && na && SSL_set_alpn_protos(s->ssl, s->alpn, (unsigned int)na + 1) != 0) goto done;
     *status = TN_OK;
 done:
     SSL_CTX_free(ctx);
@@ -237,12 +252,7 @@ int32_t tn_handshake(tn_stream *s) {
     if (s->verify_peer && !SSL_get0_peer_certificate(s->ssl)) return fail_stream(s, TN_MISSING);
     int check = verification(SSL_get_verify_result(s->ssl));
     if (check) return fail_stream(s, check);
-    const unsigned char *selected = NULL;
-    unsigned int n = 0;
-    SSL_get0_alpn_selected(s->ssl, &selected, &n);
-    if ((!n && !s->allow_absent) || (n && (n != s->alpn[0] || memcmp(selected, s->alpn + 1, n))))
-        return fail_stream(s, TN_ALPN);
-    s->alpn[0] = (unsigned char)n;
+    if (!accepts_protocol(s)) return fail_stream(s, TN_ALPN);
     if (SSL_session_reused(s->ssl)) return fail_stream(s, TN_PROTOCOL);
     s->ready = 1;
     return TN_OK;
@@ -336,9 +346,13 @@ int32_t tn_version(tn_stream *s) {
 }
 
 int32_t tn_protocol(tn_stream *s, unsigned char *out, size_t n) {
-    if (!s->ready || s->failure || n < s->alpn[0]) return TN_STATE;
-    if (s->alpn[0]) memcpy(out, s->alpn + 1, s->alpn[0]);
-    return s->alpn[0];
+    if (!s->ready || s->failure) return TN_STATE;
+    const unsigned char *selected;
+    unsigned int size;
+    SSL_get0_alpn_selected(s->ssl, &selected, &size);
+    if (size > n) return TN_STATE;
+    if (size) memcpy(out, selected, size);
+    return (int32_t)size;
 }
 
 int32_t tn_sni(tn_stream *s, unsigned char *out, size_t cap) {

@@ -57,6 +57,11 @@ selected DNS identities, an IP reference without SNI, wrong names, unrelated
 issuers and certificate purpose. They check ALPN omission, conflict and
 mandatory selection. A credential-free client must fail on a mutual listener.
 
+Ordered ALPN cases check the server's preference on both endpoints before
+exchanging application records in each direction. They cover a single-token
+peer, optional omission, fatal disjoint offers and UTF-8 byte limits,
+including an offer of exactly 4,096 encoded bytes.
+
 The public pump drives an independent server with alternating 37- and
 151-byte write limits. It checks stalled writes, excess acknowledgements,
 overlapping submissions, the complete binary response and authenticated
