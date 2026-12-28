@@ -5,6 +5,36 @@ words **after** the executable name. Pass `parse_multicall` the complete
 argument vector, including the executable name. Parsing returns a value or
 raises `cli.Usage`. The caller decides what to print and when to exit.
 
+## Add Hilum from Git
+
+In `package.blood`, allow `.Env` in your app's `caps` and grant it to
+Hilum in `Dep.caps`:
+
+```blood
+Package {
+    name: "app"
+    toolchain: "0.0.23"
+    src: "."
+    caps: [.Env]
+    deps: [
+        Dep {
+            name: "hilum"
+            source: .Git {
+                url: "https://github.com/DeandreT/bloodbank.git"
+                rev: "b106c63d963b828921580e8dcd6cd10e97a01d57"
+                path: "libraries/hilum"
+            }
+            caps: [.Env]
+        }
+    ]
+}
+```
+
+Run `blood pkg lock`, then `blood check`. Locking and fetching can succeed
+without `.Env`, but the compiler checks Hilum's exported `parse_env`
+functions even if you only call `c.parse(words)?`. That call uses the words
+you supply and needs no `std.sys.Env` provider at runtime.
+
 ## Declare a command
 
 ```blood
