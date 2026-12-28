@@ -63,7 +63,12 @@ priv fn fresh() -> Host<Probe, u64> fails { Error } {
 }
 
 test "one creation and two scheduled frames preserve application state" {
-    let h = fresh()?
+    let calls: u64 = 0
+    let h = start<Probe, u64>(fixture(), Storage.new(), 10, { f =>
+        calls += 1
+        restore(f)
+    })?
+    assert calls == 1
     assert h.state.trace == "i"
     assert h.tick(10)
     assert h.dispatch(11, .Message(7))
@@ -75,6 +80,7 @@ test "one creation and two scheduled frames preserve application state" {
     assert h.tick(19)
     assert !h.tick(19)
     assert h.state.paints == 2
+    assert calls == 1
     assert h.state.trace == "irmr"
     assert h.state.count == 7
     assert h.frame.deadline() == .Some(110)
@@ -164,8 +170,18 @@ test "broken persisted geometry falls back as a pair" {
 priv fn reject(_f: Frame) -> Result<Probe, Error> { .Err(.Initialization("no model")) }
 
 test "factory failure propagates before first update" {
-    let result = try start<Probe, u64>(fixture(), Storage.new(), 0, reject)
-    assert result is .Err(.Initialization(_))
+    let calls: u64 = 0
+    let result = try start<Probe, u64>(fixture(), Storage.new(), 0, { f =>
+        calls += 1
+        assert f.updates == 0
+        reject(f)
+    })
+    assert calls == 1
+    let rejected = match result {
+        .Err(.Initialization(reason)) => reason == "no model"
+        _ => false
+    }
+    assert rejected
 }
 
 test "file startup propagates rejection without opening a window or writing state" {
@@ -183,14 +199,23 @@ test "file startup propagates rejection without opening a window or writing stat
 }
 
 test "invalid requests fail before invoking the factory" {
+    let calls: u64 = 0
     let opts = fixture()
     opts.renderer = .OpenGl
-    let bad_backend = try start<Probe, u64>(move opts, Storage.new(), 0, reject)
+    let bad_backend = try start<Probe, u64>(move opts, Storage.new(), 0, { f =>
+        calls += 1
+        reject(f)
+    })
     assert bad_backend is .Err(.UnsupportedRenderer)
+    assert calls == 0
     let invalid = fixture()
     invalid.viewport = ui.app.WindowSpec.standard(-1.0, 40.0)
-    let bad_size = try start<Probe, u64>(move invalid, Storage.new(), 0, reject)
+    let bad_size = try start<Probe, u64>(move invalid, Storage.new(), 0, { f =>
+        calls += 1
+        reject(f)
+    })
     assert bad_size is .Err(.InvalidViewport)
+    assert calls == 0
 }
 
 test "browser surface declares text, updates it, tracks resize and honors close veto" {
