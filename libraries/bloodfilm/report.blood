@@ -63,11 +63,23 @@ pub enum Layer<E, C> {
     Outer { value: C },
 }
 
+priv fn Layer.outer_view<E, C>(item: Layer<E, C>) -> Option<view C> from { item } {
+    match item {
+        .Outer(value) => Option<view C>.Some { value: value },
+        .Inner(_) => .None,
+    }
+}
+
+priv fn show_value<T: std.Show>(value: T, mut out: str) {
+    std.Show.show(value, mut out)
+}
+
 impl<E: std.Show, C: std.Show> std.Show for Layer<E, C> {
     fn show(item: Self, mut s: str) {
-        match item {
-            .Inner(value) => std.Show.show(value, mut s),
-            .Outer(value) => std.Show.show(value, mut s),
+        if item.inner_view() is .Some(inner) {
+            show_value<E>(inner, mut s)
+        } else if item.outer_view() is .Some(outer) {
+            show_value<C>(outer, mut s)
         }
     }
 }
@@ -126,7 +138,7 @@ priv fn typed_view<E>(frame: Frame<E>) -> Option<view E> from { frame } {
 pub fn Report.find_typed<E>(r: Report<E>, accepts: E -> bool) -> Option<view E> from { r } {
     for i in 0..r.frames.len() {
         let at = r.frames.len() - 1 - i
-        if r.frames[at] is .Typed(value) {
+        if typed_view<E>(r.frames[at]) is .Some(value) {
             if accepts(value) { return typed_view<E>(r.frames[at]) }
         }
     }
@@ -262,11 +274,18 @@ pub fn from_boxed<E>(move boxed: Box<Report<E>>) -> Report<E> fails { NotFound }
     slot.take()
 }
 
+priv fn frame_view<E>(frame: Frame<E>) -> Result<view E, view str> from { frame } {
+    match frame {
+        .Text(text) => .Err(text),
+        .Typed(cause) => .Ok(cause),
+    }
+}
+
 impl<E: std.Show> std.Show for Frame<E> {
     fn show(frame: Self, mut s: str) {
-        match frame {
-            .Text(text) => s.push(text),
-            .Typed(cause) => std.Show.show(cause, mut s),
+        match frame_view(frame) {
+            .Ok(cause) => show_value<E>(cause, mut s),
+            .Err(text) => s.push(text),
         }
     }
 }

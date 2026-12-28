@@ -106,6 +106,92 @@ the existing frames into a wider type in linear time. Further wraps nest
 variants. Projection uses explicit type composition without runtime type
 inspection or automatic discovery of source fields.
 
+## Borrow a matching slot
+
+`find_typed` follows the same order as `project` and returns a view of the
+first matching slot. For example, wrap a row failure with a `Sheet`, then
+add a batch label. The sheet is now inside `Inner` and then `Outer`:
+
+```blood
+pub fn sheet_number(r: bloodfilm.Report<bloodfilm.Layer<bloodfilm.Layer<BadRow, Sheet>, str>>) -> Option<u64> {
+    let found = r.find_typed { slot =>
+        match slot {
+            .Inner(item) => item is .Outer,
+            .Outer(_) => false,
+        }
+    }
+    if found is .Some(slot) {
+        if slot is .Inner(item) {
+            if item is .Outer(sheet) { return .Some(sheet.number) }
+        }
+    }
+    .None
+}
+```
+
+The original row is inside `Inner` and then `Inner`. The view borrows the
+report. A miss returns `None`. The search skips text frames and embedded
+sources.
+
+To wrap only on failure, use `bloodfilm.with_layer(move result) { "batch 7" }`
+when the error is already a report. Success skips the builder. Neither
+`with_layer` nor `find_typed` formats the values.
+
+## Retry using the root status
+
+The [retry example](../../examples/bloodfilm/retry_tests.blood) keeps both
+HTTP statuses. A gateway's 503 can hide a permanent 403. Only the original
+status decides whether to retry. `annotate` adds the operation on failure,
+and `find_typed` skips that text to borrow the latest status. Both borrows
+remain usable after rendering:
+
+```blood
+priv fn check_retry(outer: u64, root: u64, expected: bool) fails { NotFound } {
+    let report = bloodfilm.Report.new(status(root)).typed_context(status(outer))
+    let failed: Result<u64, bloodfilm.Report<Status>> = .Err(move report)
+    let calls: u64 = 0
+    let result = bloodfilm.annotate(move failed) {
+        calls += 1
+        "upload"
+    }
+    assert calls == 1
+    let r = result.err().get()?
+    let latest = r.find_typed { _status => true }.get()?
+    let original = r.root_cause()
+    assert retryable(original) == expected
+    check_status(latest, outer, 0)
+    check_status(original, root, 0)
+    assert r.chain() == ["upload", "$outer", "$root"]
+    check_status(latest, outer, 1)
+    check_status(original, root, 1)
+}
+```
+
+Run the complete example from the repository root with Blood 0.0.23.
+It installs the checked-out commit into a temporary package and tests
+success, 502/429, 503/403 and 403/503.
+
+```sh
+(
+set -eu
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cp examples/bloodfilm/retry_tests.blood "$work/"
+cat > "$work/package.blood" <<EOF
+Package {
+    name: "retry"
+    toolchain: "0.0.23"
+    src: "."
+    caps: []
+    deps: [Dep { name: "bloodfilm", source: .Git { url: "file://$(git rev-parse --path-format=absolute --git-common-dir)", rev: "$(git rev-parse HEAD)", path: "libraries/bloodfilm" }, caps: [] }]
+}
+EOF
+cd "$work"
+blood pkg lock
+blood test
+)
+```
+
 ## Take ownership of a slot
 
 Use `extract` when a handler needs the original buffer. Its predicate
