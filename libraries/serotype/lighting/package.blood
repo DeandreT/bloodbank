@@ -1,0 +1,5 @@
+Package {
+    name: "lighting"
+    caps: []
+    test_deps: [Dep { name: "serotype", caps: [] }]
+}
