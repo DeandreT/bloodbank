@@ -77,6 +77,29 @@ test "writer escapes values and drains independently of validation" {
     assert unescape(escape_attribute(value)?)? == value
 }
 
+test "quoted text preserves whitespace and escapes literal references once" {
+    let value = "λ\"'\t\n&lt;<>"
+    let w = Writer.new()
+    w.start("p")?
+    w.text("\"'")?
+    w.quoted_text(value)?
+    w.end("p")?
+    let wire = Writer.finish(move w)?
+    assert wire == "<p>\"'λ&quot;&apos;\t\n&amp;lt;&lt;&gt;</p>"
+    let d = deserialize(wire)?
+    assert d.text(d.root())? == "\"'$value"
+}
+
+test "quoted text reports the first invalid byte after previous output" {
+    let w = Writer.new()
+    assert (try w.quoted_text("'")).err() == .Some(Error { at: 0, fault: .OutsideRoot })
+    w.start("p")?
+    w.quoted_text("'")?
+    let .Err(e) = try w.quoted_text("ø\u{1}") else { assert false; return }
+    assert e == Error { at: 11, fault: .Syntax { reason: .InvalidChar } }
+    assert w.offset() == 9 && w.drain() == "<p>&apos;"
+}
+
 test "writer safely splits CDATA terminators and supports instructions" {
     let w = Writer.new()
     w.instruction("display", "mode='night'")?

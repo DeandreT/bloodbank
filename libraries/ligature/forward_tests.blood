@@ -4,6 +4,7 @@ priv struct Window {
     priv received: std.bytes.Bytes = std.bytes.Bytes.new()
     priv capacity: u64 = std.u64.MAX
     priv broken: bool = false
+    priv code: u64 = 71
     priv calls: u64 = 0
 }
 
@@ -11,7 +12,7 @@ impl ByteSink for Window {
     fn write_some(mut sink: Self, bytes: [u8]) -> u64 fails { WriteError } {
         sink.calls += 1
         if sink.received.len() == sink.capacity {
-            if sink.broken { fail WriteError { code: 71 } }
+            if sink.broken { fail WriteError { code: sink.code } }
             return 0
         }
         sink.received.push_byte(bytes[0])
@@ -91,6 +92,42 @@ test "backpressure pauses inside a scalar and leaves the next sibling untouched"
     assert std.bytes.eq(sink.received.view_of(), expected)
     assert item(mut r)?.raw == "<!--tail-->"
     assert r.next()? is .Eof
+}
+
+test "decoded forwarding resumes inside CDATA after backpressure or a failed write" {
+    let source = "<r><p>A&amp;B<![CDATA[雪]]></p><z/></r>"
+    let expected: [u8] = "A&B雪"
+    let end = source.find("</p>")?
+    let snow = source.find("雪")?
+    for broken in [false, true] {
+        let r = Reader.from_str(source)?
+        assert item(mut r)?.raw == "<r>"
+        assert item(mut r)?.raw == "<p>"
+        let sink = Window { capacity: 4, broken, code: 93 }
+        if broken {
+            let failed = try {
+                let _ = r.forward_text(mut sink)?
+                false
+            } catch {
+                ForwardError { at, code, accepted } => code == 93 && accepted == 4 && at == snow + 1,
+                Error { .. } => false
+            }
+            assert failed
+        } else {
+            assert r.forward_text(mut sink)? is .Blocked
+        }
+        assert sink.calls == 5 && r.forwarded() == 4
+        assert std.bytes.eq(sink.received.view_of(), expected[0..4])
+        sink.capacity = std.u64.MAX
+        assert r.forward_text(mut sink)? == ForwardStep.Done { start: 6, end }
+        assert r.forwarded() == 6 && std.bytes.eq(sink.received.view_of(), expected)
+        assert r.depth() == 1 && r.offset() == end + 4
+        let sibling = item(mut r)?
+        assert sibling.kind is .Empty && sibling.raw == "<z/>" && sibling.start == end + 4
+        assert item(mut r)?.raw == "</r>"
+        assert r.next()? is .Eof
+        assert r.depth() == 0 && r.offset() == source.len()
+    }
 }
 
 test "sink failure reports the accepted prefix and retry continues at the next byte" {
