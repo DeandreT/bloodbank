@@ -54,19 +54,38 @@ def test_groups(root):
         yield "vm", vm
 
 
-def stage_example(name, root):
+def stage_example(name, source, root):
     """Give the example and its library a common workspace pin."""
     library = LIBRARIES / name
     member = root / name
     member.mkdir()
-    for source in library.glob("*.blood"):
-        if not source.name.endswith("_tests.blood"):
-            shutil.copy(source, member)
+    for file in library.glob("*.blood"):
+        if not file.name.endswith("_tests.blood"):
+            shutil.copy(file, member)
     manifest = member / "package.blood"
     text = manifest.read_text().replace('    toolchain: "0.0.23"\n', "")
-    if name == "serotype":
-        text = text.replace('"*', '"serotype/*')
-        shutil.copytree(library / "catalog", root / "catalog")
+    if name in ("aliquot", "serotype"):
+        text = text.replace('"*', f'"{name}/*')
+    manifest.write_text(text)
+    if (source / "workspace.blood").exists():
+        shutil.copytree(source, root, dirs_exist_ok=True)
+        return
+
+    app = root / source.name
+    shutil.copytree(source, app)
+    if name == "intima":
+        shutil.copy(library / "native.c", member)
+    if name == "aliquot":
+        # Compile the same README function as examples/buffered/run.sh.
+        readme = (library / "README.md").read_text()
+        marker = "<!-- retained-copy -->\n```blood\n"
+        if readme.count(marker) != 1:
+            raise ValueError("expected one retained-copy example")
+        code, fence, _ = readme.split(marker)[1].partition("\n```\n")
+        if not fence:
+            raise ValueError("unterminated retained-copy example")
+        (app / "copy.blood").write_text(code + "\n")
+    if source.name == "catalog":
         (root / "catalog/package.lock").rename(root / "package.lock")
         (root / "workspace.blood").write_text("""Workspace {
     toolchain: "0.0.23"
@@ -79,8 +98,9 @@ def stage_example(name, root):
 }
 """)
     else:
-        shutil.copytree(Path("examples") / name, root, dirs_exist_ok=True)
-    manifest.write_text(text)
+        (root / "workspace.blood").write_text(
+            f'Workspace {{ toolchain: "0.0.23", members: ["{name}", "{app.name}"] }}\n'
+        )
 
 
 def verify(root, work, groups, entry=None):
@@ -111,12 +131,17 @@ def main():
         # Ubuntu's hosted image includes the OpenSSL development headers.
         roots.append(LIBRARIES / "crossmatch/provider")
     examples = {
-        "porta": ("catalog/main_tests.blood", "catalog.main"),
-        "perfusion": ("frames/recovery_tests.blood", None),
-        "serotype": ("catalog/items_tests.blood", "catalog.main"),
+        Path("examples/porta"): ("porta", "catalog/main_tests.blood", "catalog.main"),
+        Path("examples/perfusion"): ("perfusion", "frames/recovery_tests.blood", None),
+        LIBRARIES / "serotype/catalog": ("serotype", "catalog/items_tests.blood", "catalog.main"),
+        LIBRARIES / "serotype/lighting": ("serotype", "lighting/scene_tests.blood", None),
+        LIBRARIES / "intima/examples/publication": ("intima", "publication/move_tests.blood", None),
+        LIBRARIES / "aliquot/examples/buffered": (
+            "aliquot", "buffered/main_tests.blood", "aliquot.buffered.main"
+        ),
     }
     failures = []
-    for path in roots + [Path("examples") / name for name in examples]:
+    for path in roots + list(examples):
         print(f"::group::{path}", flush=True)
         try:
             with tempfile.TemporaryDirectory() as directory:
@@ -125,10 +150,10 @@ def main():
                     entry = "tetramer.demo.main" if path.name == "tetramer" else None
                     verify(path, work, test_groups(path), entry)
                 else:
-                    target, entry = examples[path.name]
+                    name, target, entry = examples[path]
                     root = work / "workspace"
                     root.mkdir()
-                    stage_example(path.name, root)
+                    stage_example(name, path, root)
                     verify(root, work, [("native", [target])], entry)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             print(f"::error::{path}: {error}", flush=True)
