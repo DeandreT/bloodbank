@@ -24,28 +24,46 @@ test "two byte slices preserve guards and the following record" {
     assert d.finish()? == .StreamEnd
 }
 
-priv fn exact_record(input: [u8]) -> u64 fails { Error } {
-    let d = Decoder.new(.Raw, Limits {})
-    let buf = [0u8; 2]
-    let at: u64 = 0
-    loop {
-        let step = d.push_into(input[at..input.len()], mut buf)?
-        at += step.consumed
-        if step.status != .NeedOutput { break }
-        if !step.progressed() { fail .InvalidProgress }
-    }
+priv fn finish_record(mut d: Decoder, extent: u64) fails { Error } {
     let _ = d.finish()?
-    if at != input.len() { fail .TrailingBytes }
-    d.total_out()
+    if d.total_in() != extent { fail .TrailingBytes }
 }
 
-test "exact extents distinguish trailing data from EOF after a full slice" {
+test "raw record framing rejects short and oversized extents without consuming the marker" {
     let wire = stored_record()
-    assert exact_record(wire.view_of()[0..8])? == 3
-    let extra = try exact_record(wire)
-    assert extra.err() == .Some(.TrailingBytes)
-    let cut = try exact_record(wire.view_of()[0..7])
-    assert cut.err() == .Some(.Truncated)
+    let buf = [0u8; 2]
+    for extent in 7u64..10 {
+        let d = Decoder.new(.Raw, Limits { output: 3 })
+        let payload: Vec<u8> = []
+        let at: u64 = 0
+        let status: Status = .NeedOutput
+        while status == .NeedOutput {
+            let step = d.push_into(wire.view_of()[at..extent], mut buf)?
+            at += step.consumed
+            for i in 0..step.written { payload.push(buf[i]) }
+            status = step.status
+            if status == .NeedOutput { assert step.progressed() }
+        }
+        assert at == d.total_in() && payload.len() == d.total_out()
+        assert wire[8] == 33
+        assert payload.len() >= 2 && payload[0] == 65 && payload[1] == 0
+        if extent == 7 {
+            assert status == .NeedInput && at == 7
+            assert payload.len() == 2 && wire[at] == 66
+            let cut = try finish_record(mut d, extent)
+            assert cut.err() == .Some(.Truncated)
+        } else {
+            // Both slices contain a complete stream. Only one fits the frame.
+            assert status == .StreamEnd && at == 8 && wire[at] == 33
+            assert payload.len() == 3 && payload[2] == 66
+            if extent == 8 {
+                finish_record(mut d, extent)?
+            } else {
+                let extra = try finish_record(mut d, extent)
+                assert extra.err() == .Some(.TrailingBytes)
+            }
+        }
+    }
 }
 
 test "slice and vector steps agree across overlapping matches and checksum" {
