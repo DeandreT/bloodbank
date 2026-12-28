@@ -481,8 +481,9 @@ receives a fresh `http.ClientRequest` as in `Loopback.send`. This GET has
 no body or upload headers. Each response has its own byte limit.
 
 Zero allowed hops, absent Location, other methods and other statuses
-(including 307) return the first response. Invalid or duplicate locations
-and origin changes fail with `Error.Redirect` even with `cross_origin`.
+(including 307) return the first response. A different origin also returns
+the first response, even with `cross_origin`. Invalid or duplicate locations
+and embedded credentials fail with `Error.Redirect`.
 The GET response is final. The method never restarts the producer.
 This option is in-process only.
 

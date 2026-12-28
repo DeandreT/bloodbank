@@ -123,7 +123,8 @@ pub fn Loopback.send_h1_follow_303(
         if redirect_location(head.headers, head.redirects, policy.redirects)? is .Some(value) {
             let current = parse_url(head.url)?
             let target = current.resolve(value) catch { std.Malformed { .. } => fail .Redirect }
-            if !target.userinfo.is_empty() || current.origin() != target.origin() { fail .Redirect }
+            if !target.userinfo.is_empty() { fail .Redirect }
+            if current.origin() != target.origin() { return Response { head, body } }
             let url = target.origin()
             url.push(target.path)
             if target.query is .Some(query) { url.push("?$query") }

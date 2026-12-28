@@ -575,8 +575,33 @@ test "the ordinary local exchange returns a POST 303 directly" {
     assert reply.head.redirects == 0
 }
 
-test "a local receipt rejects another port and ambiguous locations before a GET" {
-    for value in ["http://127.0.0.1:8081/receipt", "/receipt\r\nLocation: /second"] {
+test "a cross-origin receipt returns the POST redirect without restarting the producer" {
+    let local = Client.new().loopback(.Post, "http://127.0.0.1/send")?
+    let upload = Upload.raw("text/plain")?
+    let pulls: u64 = 0
+    let calls: u64 = 0
+    let reply = local.send_h1_follow_303(move upload, { _ask =>
+        pulls += 1
+        .Ok(Chunk { data: [97, 98] })
+    }, { phase, frame =>
+        if phase != .Write { .Err(Error.Transport) }
+        else if std.bytes.starts_with(frame, b"POST /send ") { .Ok(.None) }
+        else if std.bytes.eq(frame, b"2\r\nab\r\n") {
+            .Ok(.Some(std.bytes.of_str("HTTP/1.1 303 See Other\r\nLocation: http://127.0.0.1:81/receipt\r\nContent-Length: 1\r\n\r\nx")))
+        } else { .Err(Error.Transport) }
+    }) { _wire =>
+        calls += 1
+        .Err(Error.Transport)
+    }?
+    assert calls == 0 && pulls == 1
+    assert reply.head.method == .Post && reply.head.url == "http://127.0.0.1/send"
+    assert reply.head.status == 303 && reply.head.redirects == 0
+    assert reply.head.headers.get("Location") == .Some("http://127.0.0.1:81/receipt")
+    assert reply.text()? == "x"
+}
+
+test "a local receipt rejects credentials and ambiguous locations before a GET" {
+    for value in ["http://user@127.0.0.1:8080/receipt", "/receipt\r\nLocation: /second"] {
         let client = Client.new(Policy { cross_origin: true })
         let local = client.loopback(.Post, "http://127.0.0.1:8080/send")?
         let upload = Upload.raw("text/plain")?
@@ -680,20 +705,22 @@ test "disabled and ineligible receipt redirects never touch the second byte scri
     }
 }
 
-test "duplicate and cross-origin locations fail before a receipt write" {
-    for location in ["/a\r\nlocation: /b", "http://127.0.0.1:8081/receipt"] {
+test "cross-origin locations keep the original POST response without a receipt write" {
+    for location in ["http://127.0.0.1:8081/receipt", "https://pine.invalid/receipt"] {
         let client = Client.new(Policy { cross_origin: true })
         let local = client.loopback(.Post, "http://127.0.0.1:8080/send")?
         let upload = Upload.raw("text/plain")?
         let calls: u64 = 0
-        let result = try local.send_h1_follow_303_bytes(move upload, { _ask => .Err(Error.Transport) },
+        let reply = local.send_h1_follow_303_bytes(move upload, { _ask => .Err(Error.Transport) },
             { _phase, _frame =>
-                .Ok(.Some(std.bytes.of_str("HTTP/1.1 303 See Other\r\nLocation: $location\r\nContent-Length: 0\r\n\r\n")))
+                .Ok(.Some(std.bytes.of_str("HTTP/1.1 303 See Other\r\nLocation: $location\r\nContent-Length: 1\r\n\r\nx")))
             }) { _phase, _frame =>
                 calls += 1
                 .Err(Error.Transport)
-            }
-        assert result.err() == .Some(Error.Redirect)
+            }?
+        assert reply.head.status == 303 && reply.head.method == .Post
+        assert reply.head.redirects == 0 && reply.head.headers.get("Location") == .Some(location.clone())
+        assert reply.text()? == "x"
         assert calls == 0
     }
 }
