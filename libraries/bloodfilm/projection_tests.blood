@@ -512,3 +512,82 @@ test "multiple typed frames map in insertion order without touching plain text" 
     let result = r.extract { item => item == "slot 8" }
     assert result.ok().get()? == "slot 8"
 }
+
+priv fn is_load(slot: Layer<Layer<Load, Block>, str>) -> bool {
+    match slot {
+        .Inner(item) => item is .Inner,
+        .Outer(_) => false,
+    }
+}
+
+priv fn is_step(slot: Layer<Layer<Load, Block>, str>) -> bool {
+    match slot {
+        .Inner(item) => item is .Outer,
+        .Outer(_) => false,
+    }
+}
+
+test "lazy layers keep the failure and intermediate step available by borrow" {
+    let calls: u64 = 0
+    let base = Report.new(Load { causes: [Block { id: 4 }, Block { id: 17 }] }).attach("file", "a")
+    let failed: Result<u64, Report<Load>> = .Err(move base)
+    let step = with_layer(move failed) {
+        calls += 1
+        Block { id: 31 }
+    }
+    let marked = annotate(move step) { "read" }
+    let result = with_layer(move marked) {
+        calls += 1
+        "blocked"
+    }
+    assert calls == 2
+    let r = result.err().get()?
+    let failure = r.find_typed(is_load).get()?
+    if failure is .Inner(pair) {
+        if pair is .Inner(load) { assert load.causes[1].id == 17 } else { assert false }
+    } else { assert false }
+    let step_slot = r.find_typed(is_step).get()?
+    if step_slot is .Inner(pair) {
+        if pair is .Outer(step_value) { assert step_value.id == 31 } else { assert false }
+    } else { assert false }
+    assert r.chain() == ["blocked", "read", "blocked", "blocked"]
+    assert r.structure() == "Report {\n    context: \"blocked\",\n    context: \"read\",\n    context: \"blocked\",\n    root: \"blocked\",\n    attachment[0]: \"file\" = \"a\",\n}"
+    assert r.attachments()[0].value == "a"
+    let ids: Vec<u64> = []
+    Report.visit_sources<Layer<Layer<Load, Block>, str>, Block>(r) { source => ids.push(source.id) }
+    assert ids == [4, 17]
+}
+
+test "a missing intermediate type ignores identical text and embedded sources" {
+    let root: Layer<Load, Block> = .Inner(Load { causes: [Block { id: 31 }] })
+    let r = Report.new(move root).context("blocked").wrap("blocked")
+    assert r.find_typed(is_step).is_none()
+    assert !r.find_typed(is_load).is_none()
+    assert r.chain() == ["blocked", "blocked", "blocked"]
+}
+
+test "typed search stops at the newest match without rendering" {
+    let r = Report.new(7u64).typed_context(8).context("9").typed_context(9)
+    let seen: Vec<u64> = []
+    let found = r.find_typed { n =>
+        seen.push(n)
+        n > 7
+    }
+    if found is .Some(n) { assert n == 9 } else { assert false }
+    assert seen == [9]
+}
+
+test "successful results skip both typed builders without display bounds" {
+    let calls: u64 = 0
+    let ok: Result<str, Report<Load>> = .Ok("saved")
+    let first = with_layer(move ok) {
+        calls += 1
+        LoadFailure { operation: "read", cause: Report.new(Block { id: 1 }) }
+    }
+    let second = with_layer(move first) {
+        calls += 1
+        "batch"
+    }
+    assert second.value()? == "saved"
+    assert calls == 0
+}
