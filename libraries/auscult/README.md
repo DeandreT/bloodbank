@@ -16,7 +16,7 @@ Package {
             name: "auscult"
             source: .Git {
                 url: "https://github.com/DeandreT/bloodbank.git"
-                rev: "48a9859ac1d3a4a259ac824f7308f42b5fb95236"
+                rev: "b7fae92e0f6165e9879fddd37e97591472e73603"
                 path: "libraries/auscult"
             }
             caps: [.Clock, .Env, .Stdio]
