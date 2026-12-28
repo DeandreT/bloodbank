@@ -1,0 +1,93 @@
+namespace auscult
+
+priv fn report_routes(summary: std.log.Level) -> Config {
+    let config = Config.new()
+    config.filter = Filter.at(.Info)
+    let format = Format { style: .Json, timestamp: false }
+    config.add("detail", Filter.at(.Debug), format)
+    config.add("summary", Filter.at(summary), format)
+    config
+}
+
+priv layer ReportVisits: ScopeObserver needs { std.sys.Stdio } {
+    fn on_enter(destination: Destination, frame: Frame) {
+        std.sys.Stdio.eprintln("+${destination.channel} ${frame.name}")
+    }
+    fn on_exit(destination: Destination, frame: Frame) {
+        std.sys.Stdio.eprintln("-${destination.channel} ${frame.name}")
+    }
+}
+
+priv layer ReportFields: Observer {
+    fn observe(channel: str, event: Event) {
+        assert event.fields.len() == 1
+        assert event.fields[0].value() is .Uint
+        let depth: u64 = if channel == "summary" { 1 } else { 2 }
+        assert event.scope.len() == depth
+        assert event.scope[0].name == "batch"
+    }
+}
+
+test "reload one destination during a child visit" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    reg.install(report_routes(.Info))?
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, Capture(3), ReportVisits, ReportFields, Builtin } {
+        let root = reg.open_source(SourceKey { source: 1, id: 1 }, .None, .Warn, "reports", "batch", [])
+        let leaf = reg.open_source(SourceKey { source: 1, id: 2 }, root, .Info, "reports", "item", [.Uint("item_id", 42)])
+        assert root.is_some() && leaf.is_some()
+        let path = reg.scope(leaf)
+        assert path.len() == 2
+        let parent = path[0].context
+        let child = path[1].context
+        let visited = reg.in_scope(parent, || -> bool {
+            let first = reg.in_scope(child, || -> u64 {
+                assert (try reg.reload(report_routes(.Warn))).is_ok()
+                assert reg.emit_lazy(.Trace, "reports", .Ambient, .None, || -> Payload {
+                    std.sys.Stdio.eprintln("unexpected build")
+                    Payload.new("disabled", [])
+                }) == 0
+                reg.emit_lazy(.Warn, "reports", .Ambient, .None, || -> Payload {
+                    Payload.new("late", [.Uint("count", 7)])
+                })
+            })
+            assert (first ?? 0) == 2
+            let restored = reg.scope()
+            assert restored.len() == 1 && restored[0].context == parent
+            let rejected = try {
+                reg.refilter("off,reports=invalid")?
+                false
+            } catch {
+                FilterError.Invalid(text) => text == "reports=invalid",
+                FilterError.Missing(_) => false,
+                RegistrationError.AlreadyInstalled => false,
+                RegistrationError.Uninitialized => false,
+            }
+            assert rejected
+            assert reg.interest(.Debug, "reports") == .Denied
+            let second = reg.in_scope(child, || -> u64 {
+                reg.emit_lazy(.Info, "reports", .Ambient, .None, || -> Payload {
+                    Payload.new("ready", [.Uint("count", 8)])
+                })
+            })
+            assert (second ?? 0) == 1
+            let current = reg.scope()
+            current.len() == 1 && current[0].context == parent
+        })
+        assert visited ?? false
+        assert reg.scope().is_empty()
+        assert reg.close_source(child, .Ok, [])
+        assert reg.close_source(parent, .Ok, [])
+
+        let visits = "+detail batch\n+summary batch\n"
+        visits.push("+detail item\n+summary item\n-summary item\n-detail item\n")
+        visits.push("+detail item\n-detail item\n-summary batch\n-detail batch\n")
+        assert std.sys.Stdio.Capture.stderr_text()? == visits
+        let rows = Records.drain()
+        assert rows.len() == 3 && Records.dropped() == 0
+        assert rows[0].channel == "detail" && rows[0].text.contains("\"item_id\":42")
+        assert rows[1].channel == "summary" && !rows[1].text.contains("item")
+        assert rows[0].text.contains("\"count\":7") && rows[1].text.contains("\"count\":7")
+        assert rows[2].channel == "detail" && rows[2].text.contains("\"count\":8")
+    }
+}
