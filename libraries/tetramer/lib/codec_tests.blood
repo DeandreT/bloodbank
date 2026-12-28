@@ -120,3 +120,12 @@ test "a bad low digit leaves its entire destination byte untouched" {
     assert result.error()? == Error.InvalidCharacter { byte: 'Z', at: 3 }
     assert std.bytes.eq(out, b"\x00???")
 }
+
+test "decoding a subfield reports relative offsets and preserves both neighbors" {
+    let frame = b"[abc]"
+    let failed = try decode_into("4B6d7!", mut frame[1..4])
+    assert failed.error()? == Error.InvalidCharacter { byte: '!', at: 5 }
+    assert std.bytes.eq(frame, "[Kmc]")
+    decode_into("4B6d70", mut frame[1..4])?
+    assert std.bytes.eq(frame, "[Kmp]")
+}

@@ -39,3 +39,34 @@ test "33 byte field preserves every pair and rejects adjacent lengths" {
 test "65 byte field preserves every pair and rejects adjacent lengths" {
     exact_field<[u8; 65]>(65)?
 }
+
+test "a malformed final digit preserves the last byte of a 32 byte field" {
+    let digits = b"00112233445566778899aAbBcCdDeEfFfFeEdDcCbBaA9988776655443322110g"
+    let out: [u8; 32] = [0x5a; 32]
+    let untouched: [u8; 32] = [0x5a; 32]
+    let odd = try decode_into(digits[1..64], mut out)
+    assert odd.error()? == Error.OddLength
+    assert std.bytes.eq(out, untouched)
+    let short = try decode_into(digits, mut out[0..31])
+    assert short.error()? == Error.InvalidLength
+    assert std.bytes.eq(out, untouched)
+
+    let invalid = Error.InvalidCharacter { byte: 'g', at: 63 }
+    let partial = try decode_into(digits, mut out)
+    assert partial.error()? == invalid
+    let rejected = try from_hex<[u8; 32]>(digits)
+    assert rejected.error()? == invalid
+    let expected: [u8; 32] = [0; 32]
+    for i in 0..16 {
+        expected[i] = (17 * i).to_u8()
+        expected[31 - i] = expected[i]
+    }
+    assert std.bytes.eq(out[0..31], expected[0..31])
+    assert out[31] == 0x5a
+
+    digits[63] = '0'
+    decode_into(digits, mut out)?
+    let field = from_hex<[u8; 32]>(digits)?
+    assert std.bytes.eq(out, expected) && std.bytes.eq(field, expected)
+    assert to_hex(field) == "00112233445566778899aabbccddeeffffeeddccbbaa99887766554433221100"
+}
