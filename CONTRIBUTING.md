@@ -35,6 +35,28 @@ Follow the [Blood authoring reference](https://github.com/anomalyco/blood/blob/d
 
 From the owning package or workspace root, run `blood test` as you work. Finish with `blood check` and `blood lint`, and run `blood build` for affected binaries.
 
+### Linux CI
+
+[Blood CI](.github/workflows/blood.yml) checks the pull request merge commit on
+GitHub-hosted Ubuntu. Owner-triggered pushes to this repository’s `main` run
+the same library checks on a self-hosted Linux x86-64 runner. Each job verifies
+the Blood release archive, fetches the packages pinned in each lock and runs
+offline with a fresh store per library or workspace.
+
+The [suite runner](.github/ci/check.py) checks, lints and runs native tests in
+every library root. Efferent, Graft and Perfusion also run their deterministic
+fixtures on the VM. CI runs the Tetramer demo, Porta and Serotype catalogs,
+and Perfusion frame recovery. Other standalone examples remain manual.
+
+Pull requests also test `crossmatch.provider` with Ubuntu’s OpenSSL development
+headers. The main runner does not guarantee those headers. Both routes use
+[Carmine’s display-free tests](libraries/carmine/README.md#platform-boundaries);
+the desktop counter and native window tests require a working graphics backend
+and a compatible linker. Run nested Carmine host packages separately with
+their own platform dependencies, including Xvfb for X11 integration tests.
+[Tunica’s optional providers](libraries/tunica/README.md)
+and their integration fixtures require separate OpenSSL 4 or ngtcp2 setups.
+
 ## Open a pull request
 
 Keep each pull request focused on one change. Link the issue it addresses and explain how the change affects callers. Submit unrelated cleanup separately.
