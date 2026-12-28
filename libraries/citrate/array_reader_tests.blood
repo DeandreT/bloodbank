@@ -182,6 +182,44 @@ test "the default reader still requires the separator before each name" {
     assert feed.pulls == 12
 }
 
+test "split snow with a missing comma commits only in early mode" {
+    // ArrayFeed returns one byte per read, including the three bytes of 雪.
+    let feed = ArrayFeed { data: "[\"雪\" 2]" }
+    let early = ArrayReader.before_separator(5, 1)
+    assert next_name(mut early, mut feed)? == .Some("雪")
+    assert early.index() == 1 && early.offset() == 6 && feed.pulls == 6
+    let deferred = name_error(mut early, mut feed)?
+    assert deferred.kind == .Syntax && deferred.offset == 7
+    assert deferred.line == 1 && deferred.column == 8
+    assert next_name(mut early, mut feed)?.is_none()
+    assert early.index() == 1 && early.offset() == 7
+    assert feed.at == 8 && feed.pulls == 8
+
+    let other = ArrayFeed { data: "[\"雪\" 2]" }
+    let normal = ArrayReader.new(5, 1)
+    let immediate = name_error(mut normal, mut other)?
+    assert immediate.kind == .Syntax && immediate.offset == 7
+    assert immediate.line == 1 && immediate.column == 8
+    assert next_name(mut normal, mut other)?.is_none()
+    assert normal.index() == 0 && normal.offset() == 7
+    assert other.at == 8 && other.pulls == 8
+}
+
+test "split snow followed by a comma commits once before EOF in both modes" {
+    for early in [true, false] {
+        let feed = ArrayFeed { data: "[\"雪\"," }
+        let reader = if early { ArrayReader.before_separator(5, 1) } else { ArrayReader.new(5, 1) }
+        assert next_name(mut reader, mut feed)? == .Some("雪")
+        let stop: u64 = if early { 6 } else { 7 }
+        assert reader.index() == 1 && reader.offset() == stop && feed.pulls == stop
+        let e = name_error(mut reader, mut feed)?
+        assert e.kind == .Eof && e.offset == 7 && e.line == 1 && e.column == 8
+        assert feed.at == 7 && feed.pulls == 8
+        assert next_name(mut reader, mut feed)?.is_none()
+        assert reader.index() == 1 && reader.offset() == 7 && feed.pulls == 8
+    }
+}
+
 test "the last pull checks the closing bracket and trailing whitespace" {
     let feed = ArrayFeed { data: "[\"a\", \"b\"] \n" }
     let reader = ArrayReader.before_separator(3, 1)
