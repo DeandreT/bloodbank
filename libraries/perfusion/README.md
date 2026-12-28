@@ -229,6 +229,11 @@ closes the accepted peer itself. For nonblocking writes, keep one
 `PendingWrite` across retries; wait for writability after backpressure.
 `read_exact` leaves a partial prefix in the buffer. `read_until` consumes
 any partial frame on timeout. Use blocking sockets for `relay` and `duplex`.
+For a resumable frame, keep one `PendingRead` on the same nonblocking stream.
+Call `step` with a fresh token after cancellation or a renewed deadline after
+expiry. `finish` returns the complete frame. After `EarlyEof`, take the saved
+prefix with `PendingRead.into_partial`.
+
 Use `std.sys.bind_udp` for datagrams. Drain piped child output before waiting
 if it could fill a pipe; close or abort each child. Install signal watchers
 before starting workers and close on the owning thread.
@@ -244,6 +249,22 @@ host support. `blocking` requires native thread support; the VM and Wasm return
 an unsupported-operation error.
 
 ## Run the test suites
+
+The [frame recovery example](../../examples/perfusion/frames/recovery_tests.blood)
+uses Perfusion as a separate package with simulated sockets and a virtual clock.
+From the repository root, stage the example in an empty directory. The workspace
+supplies the toolchain pin for both packages.
+
+```sh
+demo=$(mktemp -d)
+cp -R examples/perfusion/frames examples/perfusion/workspace.blood "$demo/"
+mkdir "$demo/perfusion"
+for file in channel host net tasks time topic; do
+    cp "libraries/perfusion/$file.blood" "$demo/perfusion/"
+done
+sed '/^    toolchain:/d' libraries/perfusion/package.blood > "$demo/perfusion/package.blood"
+(cd "$demo" && blood test frames/recovery_tests.blood --engine native)
+```
 
 From the package root, select the files for each engine explicitly:
 
