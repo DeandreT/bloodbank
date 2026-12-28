@@ -5,15 +5,48 @@ files, pipes and sockets. Calls that borrow a descriptor leave it open. Native
 errors carry the number in `std.os.Errno.code`. Child waits use `std.sys.IoError`.
 
 The package builds a small C11 bridge against Linux system headers. It requires
-the GNU userspace ABI, including `memfd_create`. Grant the dependency
-`allow_ffi: true` and declare `ffi: Ffi {}` in an application that provides
-`std.os.Libc`. Provide `cannula.Native` for pipe creation, descriptor metadata,
-volume statistics, variable-length polling, pending signals, process identity,
-limits, clocks and anonymous files.
+the GNU userspace ABI, including `memfd_create`. Provide `cannula.Native`
+for pipe creation, descriptor metadata, volume statistics, variable-length
+polling, pending signals, process identity, limits, clocks and anonymous files.
 
 ## Wait for a pipe
 
+Save this as `package.blood`:
+
 ```blood
+Package {
+    name: "pipe_example"
+    toolchain: "0.0.23"
+    src: "."
+    entry: "pipe_example.main"
+    caps: [.Process]
+    ffi: Ffi {}
+    deps: [
+        Dep {
+            name: "cannula"
+            source: .Git {
+                url: "https://github.com/DeandreT/bloodbank.git"
+                rev: "48a9859ac1d3a4a259ac824f7308f42b5fb95236"
+                path: "libraries/cannula"
+            }
+            caps: [.Process]
+            allow_ffi: true
+        }
+    ]
+}
+```
+
+The compiler checks the downloaded package's child operations, which use
+`std.sys.Process`. Allow `.Process` in the app and grant it to Cannula even
+when you only use pipes. `allow_ffi` permits Cannula's C bridge. The app
+declares `ffi: Ffi {}` to provide `std.os.Libc`. At runtime this example
+provides only `cannula.Native` and `std.os.Libc`.
+
+Save this as `main.blood` beside `package.blood`:
+
+```blood
+namespace pipe_example
+
 pub fn main() fails { std.os.Errno } {
     provide { cannula.Native, std.os.Libc } {
         let (reader, writer) = cannula.pipe2(cannula.O_CLOEXEC | cannula.O_NONBLOCK)?
