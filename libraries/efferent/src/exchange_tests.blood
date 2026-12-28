@@ -452,3 +452,297 @@ test "oversized heads and excessive informational responses have finite limits" 
     interim.push_bytes(b"HTTP/1.1 204 No Content\r\n\r\n")
     assert (try read_fixture(interim, 8, 1024)).err() == .Some(Error.Transport)
 }
+
+test "a fragmented HTTP/1.1 404 completes before explicit status conversion" {
+    let local = Client.new().loopback(.Post, "http://127.0.0.1/tiles/7")?
+    let upload = Upload.raw("text/plain")?
+    let step: u64 = 0
+    let chunks: u64 = 0
+    let body: Vec<u8> = []
+    let reply = local.exchange_h1(move upload, { _ask => .Err(Error.Transport) }, { phase, _frame =>
+        step += 1
+        if step == 1 && phase == .Write {
+            .Ok(.Some(std.bytes.of_str("HTTP/1.1 40")))
+        } else if step == 2 && phase == .Headers {
+            let part = std.bytes.of_str("4 Not Found\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\n")
+            part.push_bytes([0, 255])
+            .Ok(.Some(move part))
+        } else if step == 3 && phase == .Body {
+            .Ok(.Some([128, 1]))
+        } else { .Err(Error.Transport) }
+    }) { head, bytes =>
+        if head.status != 404 || head.headers.get("content-type") != .Some("application/octet-stream") { false }
+        else {
+            chunks += 1
+            body.push_bytes(bytes)
+            true
+        }
+    }?
+    assert step == 3 && chunks == 2 && reply.received == 4
+    assert reply.head.status == 404 && !reply.head.is_success()
+    assert reply.head.headers.get("Content-Type") == .Some("application/octet-stream")
+    assert std.bytes.eq(body, [0, 255, 128, 1])
+    assert (try reply.head.error_for_status()).err() == .Some(Error.Status(404))
+    assert reply.head.status == 404 && std.bytes.eq(body, [0, 255, 128, 1])
+}
+
+test "a local 404 keeps its owned body readable after status conversion" {
+    let local = Client.new().loopback(.Get, "http://127.0.0.1/labels/7")?
+    let fields = http.ClientHeaders.new()
+    fields.set("Content-Type", "text/plain; charset=iso-8859-1")?
+    let reply = local.send { _wire =>
+        .Ok(LocalReply { status: 404, headers: fields.clone(), body: [99, 97, 102, 233] })
+    }?
+    assert reply.head.status == 404
+    assert reply.head.headers.get("content-type") == .Some("text/plain; charset=iso-8859-1")
+    assert reply.text()? == "café"
+    assert (try reply.head.error_for_status()).err() == .Some(Error.Status(404))
+    assert std.bytes.eq(reply.body, [99, 97, 102, 233])
+    assert reply.text()? == "café"
+}
+
+test "a streamed POST sends one chunk before a bodyless receipt GET" {
+    let local = Client.new().loopback(.Post, "http://127.0.0.1/send")?
+    let upload = Upload.raw("text/plain")?
+    let pulls: u64 = 0
+    let writes: u64 = 0
+    let gets: u64 = 0
+    let reply = local.send_h1_follow_303(move upload, { _ask =>
+        pulls += 1
+        .Ok(Chunk { data: [97, 98], done: true })
+    }, { phase, frame =>
+        writes += 1
+        if phase != .Write { .Err(Error.Transport) }
+        else if writes == 1 && std.bytes.starts_with(frame, b"POST /send HTTP/1.1\r\n") { .Ok(.None) }
+        else if writes == 2 && std.bytes.eq(frame, b"2\r\nab\r\n") { .Ok(.None) }
+        else if writes == 3 && std.bytes.eq(frame, b"0\r\n\r\n") {
+            .Ok(.Some(std.bytes.of_str("HTTP/1.1 303 See Other\r\nLocation: /receipt\r\nContent-Length: 1\r\n\r\nx")))
+        } else { .Err(Error.Transport) }
+    }) { wire =>
+        gets += 1
+        if wire.method != .Get || wire.url != "http://127.0.0.1/receipt" ||
+            !(wire.body is .Empty) || wire.headers.len() != 0 {
+            .Err(Error.Transport)
+        } else { .Ok(LocalReply { status: 200, body: [111, 107] }) }
+    }?
+    assert pulls == 1
+    assert writes == 3
+    assert gets == 1
+    assert reply.head.status == 200
+    assert reply.head.method == .Get
+    assert reply.head.redirects == 1
+    assert reply.text()? == "ok"
+}
+
+test "a streamed 307 and a disabled 303 preserve the POST reply without replay" {
+    for code in [307u16, 303u16] {
+        let policy = Policy { redirects: if code == 307 { 1 } else { 0 } }
+        let local = Client.new(move policy).loopback(.Post, "http://127.0.0.1/send")?
+        let upload = Upload.raw("text/plain")?
+        let pulls: u64 = 0
+        let writes: u64 = 0
+        let reply = local.send_h1_follow_303(move upload, { _ask =>
+            pulls += 1
+            .Ok(Chunk { data: [97, 98], done: true })
+        }, { _phase, _frame =>
+            writes += 1
+            if writes < 3 { .Ok(.None) }
+            else { .Ok(.Some(std.bytes.of_str("HTTP/1.1 $code Redirect\r\nLocation: /receipt\r\nContent-Length: 1\r\n\r\nx"))) }
+        }) { _wire => .Err(Error.Transport) }?
+        assert pulls == 1
+        assert writes == 3
+        assert reply.head.status == code
+        assert reply.head.method == .Post
+        assert reply.head.redirects == 0
+        assert reply.head.headers.get("Location") == .Some("/receipt")
+        assert reply.text()? == "x"
+    }
+}
+
+test "the ordinary local exchange returns a POST 303 directly" {
+    let local = Client.new().loopback(.Post, "http://127.0.0.1/send")?
+    let upload = Upload.raw("text/plain")?
+    let writes: u64 = 0
+    let reply = local.exchange_h1(move upload, { _ask =>
+        .Ok(Chunk { data: [97, 98], done: true })
+    }, { _phase, _frame =>
+        writes += 1
+        if writes < 3 { .Ok(.None) }
+        else { .Ok(.Some(std.bytes.of_str("HTTP/1.1 303 See Other\r\nLocation: /receipt\r\nContent-Length: 0\r\n\r\n"))) }
+    }) { _head, _bytes => false }?
+    assert writes == 3
+    assert reply.head.status == 303
+    assert reply.head.redirects == 0
+}
+
+test "a local receipt rejects another port and ambiguous locations before a GET" {
+    for value in ["http://127.0.0.1:8081/receipt", "/receipt\r\nLocation: /second"] {
+        let client = Client.new(Policy { cross_origin: true })
+        let local = client.loopback(.Post, "http://127.0.0.1:8080/send")?
+        let upload = Upload.raw("text/plain")?
+        let calls: u64 = 0
+        let result = try local.send_h1_follow_303(move upload, { _ask => .Err(Error.Transport) },
+            { _phase, _frame =>
+                .Ok(.Some(std.bytes.of_str("HTTP/1.1 303 See Other\r\nLocation: $value\r\nContent-Length: 0\r\n\r\n")))
+            }) { _wire =>
+                calls += 1
+                .Err(Error.Transport)
+            }
+        assert result.err() == .Some(Error.Redirect)
+        assert calls == 0
+    }
+}
+
+test "the receipt response is final and keeps the byte limit" {
+    for limit in [1u64, 0u64] {
+        let client = Client.new(Policy { max_response_bytes: limit })
+        let local = client.loopback(.Post, "http://127.0.0.1/send")?
+        let upload = Upload.raw("text/plain")?
+        let fields = http.ClientHeaders.new()
+        fields.set("Location", "/again")?
+        let calls: u64 = 0
+        let result = try local.send_h1_follow_303(move upload, { _ask => .Err(Error.Transport) },
+            { _phase, _frame =>
+                .Ok(.Some(std.bytes.of_str("HTTP/1.1 303 See Other\r\nLocation: /receipt\r\nContent-Length: 0\r\n\r\n")))
+            }) { _wire =>
+                calls += 1
+                .Ok(LocalReply { status: 303, headers: fields.clone(), body: [120] })
+            }
+        assert calls == 1
+        if limit == 0 { assert result.err() == .Some(Error.TooLarge) }
+        else {
+            let reply = result?
+            assert reply.head.status == 303
+            assert reply.head.redirects == 1
+            assert reply.head.headers.get("Location") == .Some("/again")
+        }
+    }
+}
+
+test "a streamed upload writes one bare receipt GET and reads a split reply" {
+    let policy = Policy { max_upload_bytes: 2, max_response_bytes: 2 }
+    let client = Client.new(move policy).with_default("https://pine.invalid", "Authorization", "Bearer sample")?
+    let local = client.loopback(.Post, "http://127.0.0.1:8080/send")?
+    let upload = Upload.raw("text/plain")?
+    let pulls: u64 = 0
+    let writes: u64 = 0
+    let steps: u64 = 0
+    let reply = local.send_h1_follow_303_bytes(move upload, { _ask =>
+        pulls += 1
+        .Ok(Chunk { data: [97, 98], done: true })
+    }, { phase, frame =>
+        writes += 1
+        if phase != .Write { .Err(Error.Transport) }
+        else if writes == 1 && std.bytes.starts_with(frame, b"POST /send HTTP/1.1\r\n") { .Ok(.None) }
+        else if writes == 2 && std.bytes.eq(frame, b"2\r\nab\r\n") { .Ok(.None) }
+        else if writes == 3 && std.bytes.eq(frame, b"0\r\n\r\n") {
+            .Ok(.Some(std.bytes.of_str("HTTP/1.1 303 See Other\r\nLocation: /receipt?ticket=7#stub\r\nContent-Length: 1\r\n\r\nx")))
+        } else { .Err(Error.Transport) }
+    }) { phase, frame =>
+        steps += 1
+        if steps == 1 && phase == .Write &&
+            std.bytes.eq(frame, b"GET /receipt?ticket=7 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n") {
+            .Ok(.Some(std.bytes.of_str("HTTP/1.1 20")))
+        } else if steps == 2 && phase == .Headers && frame.len() == 0 {
+            .Ok(.Some(std.bytes.of_str("0 OK\r\nContent-Length: 2\r\nX-Tag: blue\r\n\r\no")))
+        } else if steps == 3 && phase == .Body && frame.len() == 0 {
+            .Ok(.Some([107]))
+        } else { .Err(Error.Transport) }
+    }?
+    assert pulls == 1
+    assert writes == 3
+    assert steps == 3
+    assert reply.head.method == .Get
+    assert reply.head.url == "http://127.0.0.1:8080/receipt?ticket=7"
+    assert reply.head.redirects == 1
+    assert reply.head.status == 200
+    assert reply.head.headers.get("X-Tag") == .Some("blue")
+    assert reply.text()? == "ok"
+}
+
+test "disabled and ineligible receipt redirects never touch the second byte script" {
+    for code in [303u16, 307u16] {
+        let client = Client.new(Policy { redirects: if code == 303 { 0 } else { 1 } })
+        let local = client.loopback(.Post, "http://127.0.0.1/send")?
+        let upload = Upload.raw("text/plain")?
+        let calls: u64 = 0
+        let reply = local.send_h1_follow_303_bytes(move upload, { _ask => .Err(Error.Transport) },
+            { _phase, _frame =>
+                .Ok(.Some(std.bytes.of_str("HTTP/1.1 $code Redirect\r\nLocation: /receipt\r\nContent-Length: 1\r\n\r\nx")))
+            }) { _phase, _frame =>
+                calls += 1
+                .Err(Error.Transport)
+            }?
+        assert calls == 0
+        assert reply.head.status == code
+        assert reply.head.redirects == 0
+        assert reply.text()? == "x"
+    }
+}
+
+test "duplicate and cross-origin locations fail before a receipt write" {
+    for location in ["/a\r\nlocation: /b", "http://127.0.0.1:8081/receipt"] {
+        let client = Client.new(Policy { cross_origin: true })
+        let local = client.loopback(.Post, "http://127.0.0.1:8080/send")?
+        let upload = Upload.raw("text/plain")?
+        let calls: u64 = 0
+        let result = try local.send_h1_follow_303_bytes(move upload, { _ask => .Err(Error.Transport) },
+            { _phase, _frame =>
+                .Ok(.Some(std.bytes.of_str("HTTP/1.1 303 See Other\r\nLocation: $location\r\nContent-Length: 0\r\n\r\n")))
+            }) { _phase, _frame =>
+                calls += 1
+                .Err(Error.Transport)
+            }
+        assert result.err() == .Some(Error.Redirect)
+        assert calls == 0
+    }
+}
+
+test "a second 303 ends the local byte exchange" {
+    let local = Client.new().loopback(.Post, "http://[::1]:8080/send")?
+    let upload = Upload.raw("text/plain")?
+    let calls: u64 = 0
+    let reply = local.send_h1_follow_303_bytes(move upload, { _ask => .Err(Error.Transport) },
+        { _phase, _frame =>
+            .Ok(.Some(std.bytes.of_str("HTTP/1.1 303 See Other\r\nLocation: /receipt\r\nContent-Length: 0\r\n\r\n")))
+        }) { phase, frame =>
+            calls += 1
+            if phase == .Write && std.bytes.eq(frame, b"GET /receipt HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n") {
+                .Ok(.Some(std.bytes.of_str("HTTP/1.1 303 See Other\r\nLocation: /again\r\nContent-Length: 0\r\n\r\n")))
+            } else { .Err(Error.Transport) }
+        }?
+    assert calls == 1
+    assert reply.head.redirects == 1
+    assert reply.head.status == 303
+    assert reply.head.headers.get("Location") == .Some("/again")
+}
+
+test "a truncated or oversized receipt fails without another write" {
+    for limit in [2u64, 1u64] {
+        let client = Client.new(Policy { max_response_bytes: limit })
+        let local = client.loopback(.Post, "http://127.0.0.1/send")?
+        let upload = Upload.raw("text/plain")?
+        let writes: u64 = 0
+        let reads: u64 = 0
+        let result = try local.send_h1_follow_303_bytes(move upload, { _ask => .Err(Error.Transport) },
+            { _phase, _frame =>
+                .Ok(.Some(std.bytes.of_str("HTTP/1.1 303 See Other\r\nLocation: /receipt\r\nContent-Length: 0\r\n\r\n")))
+            }) { phase, _frame =>
+                if phase == .Write {
+                    writes += 1
+                    .Ok(.Some(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no")))
+                } else {
+                    reads += 1
+                    .Ok(.Some([]))
+                }
+            }
+        assert writes == 1
+        if limit == 2 {
+            assert reads == 1
+            assert result.err() == .Some(Error.Transport)
+        } else {
+            assert reads == 0
+            assert result.err() == .Some(Error.TooLarge)
+        }
+    }
+}

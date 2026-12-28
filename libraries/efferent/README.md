@@ -468,8 +468,32 @@ pub fn one_hop(move request: efferent.Request) -> efferent.Response
 Only eligible redirects reach the callback. Zero allowed hops disables it.
 An exhausted hop budget or a forbidden destination still fails. Callback
 time counts against the total timeout. Following applies the same method,
-body and credential rules as `send`. One-shot streaming exchanges always
-return redirects directly.
+body and credential rules as `send`. One-shot streaming exchanges return
+redirects directly by default.
+
+**Read a local receipt after a streamed POST**
+
+Use `local.send_h1_follow_303(move upload, next, io, respond)` to opt in.
+`next` and `io` work as in `exchange_h1`. The method buffers the reply
+under the response limit and returns a `Response` without trailers. After
+a complete POST reply with status 303 and one valid Location, `respond`
+receives a fresh `http.ClientRequest` as in `Loopback.send`. This GET has
+no body or upload headers. Each response has its own byte limit.
+
+Zero allowed hops, absent Location, other methods and other statuses
+(including 307) return the first response. Invalid or duplicate locations
+and origin changes fail with `Error.Redirect` even with `cross_origin`.
+The GET response is final. The method never restarts the producer.
+This option is in-process only.
+
+For a byte exchange on both legs, call
+`local.send_h1_follow_303_bytes(move upload, next, io, receipt_io)`.
+Use a separate local script for `receipt_io`. It receives one `Write`
+with the complete HTTP/1.1 GET and Host field, then `Headers` or `Body`
+reads as needed. The target includes the query and omits the fragment.
+Use percent escapes for spaces and non-ASCII bytes in the request target.
+The same redirect rules and per-response limits apply. A failed receipt
+ends the call without retrying either request. No socket is opened.
 
 Use `stream_redirects_until` to consume the selected response incrementally.
 The decision callback sees the same history as `send_redirects`. For example,
