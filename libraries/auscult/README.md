@@ -411,6 +411,20 @@ when needed. Each selected destination runs observer, formatter and writer
 in that order. Ordinary `std.Log` still has separate enable and emit calls.
 `refilter` parses strictly before changing the installed global filter.
 
+## Reload during a child visit
+
+Run `blood test reload_tests.blood` from this directory for a
+[two-destination example](reload_tests.blood). A batch visits an item twice.
+During the first visit, the application raises the summary threshold from
+Info to Warn. Both destinations still receive the matching exit callback.
+The next visit calls only the detail destination, even after an invalid
+filter update.
+
+The warning inside the first visit already uses the new policy. Both
+destinations receive its numeric count, but only detail sees the item's
+fields. The example also checks that a disabled Trace event skips its
+builder and that each visit restores the batch context.
+
 ## Import a span across turns
 
 Choose a stable numeric source and a logical ID unique within that source.
