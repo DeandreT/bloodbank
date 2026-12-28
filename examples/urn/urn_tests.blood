@@ -1,0 +1,36 @@
+namespace urn
+
+test "only the prefix changes under strict parsing" {
+    let mixed = "UrN:UuId:7aD302Be-E591-4c68-93Af-10bC62D8f547"
+    let lower = "urn:uuid:7aD302Be-E591-4c68-93Af-10bC62D8f547"
+    let scanned = std.bytes.of_str(mixed)
+    let normalized = std.bytes.of_str(lower)
+    let id = antigen.parse(mixed)?
+    assert id.text() == "7ad302be-e591-4c68-93af-10bc62d8f547"
+    assert antigen.parse_ascii(scanned)? == id
+    assert (try antigen.parse_strict(mixed)).err() == .Some(.Wrapper)
+    assert (try antigen.parse_ascii_strict(scanned)).err() == .Some(.Wrapper)
+    assert antigen.parse(lower)? == id && antigen.parse_strict(lower)? == id
+    assert antigen.parse_ascii(normalized)? == id && antigen.parse_ascii_strict(normalized)? == id
+
+    let network: [u8; 16] = [
+        0x7a, 0xd3, 0x02, 0xbe, 0xe5, 0x91, 0x4c, 0x68,
+        0x93, 0xaf, 0x10, 0xbc, 0x62, 0xd8, 0xf5, 0x47,
+    ]
+    let encoded = id.bytes()
+    for i in 0..16 { assert encoded[i] == network[i] }
+    assert antigen.Id.from_bytes(network) == id
+    assert antigen.Id.from_slice(encoded)? == id
+    assert antigen.NonNil.parse(mixed)?.id() == id
+}
+
+test "required identifiers distinguish nil from invalid input" {
+    let zero = "00000000-0000-0000-0000-000000000000"
+    let malformed = "00000000-0000-0000-0000-00000000000z"
+    assert antigen.parse(zero)?.is_nil()
+    assert (try antigen.NonNil.parse(zero)).err() == .Some(.Nil)
+    assert (try antigen.NonNil.parse(malformed)).err() == .Some(.Digit)
+    let short = [0u8; 15]
+    assert (try antigen.Id.from_slice(short)).err() == .Some(.Length)
+    assert (try antigen.Encoding.Fixed.decode_non_nil(short)).err() == .Some(.Length)
+}
