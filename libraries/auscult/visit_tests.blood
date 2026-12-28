@@ -1,0 +1,203 @@
+namespace auscult
+
+priv layer KilnVisits(reg: Registry): ScopeObserver needs { std.sys.Stdio } {
+    fn on_enter(destination: Destination, frame: Frame) {
+        let path = reg.scope()
+        assert path[path.len() - 1].context == frame.context
+        std.sys.Stdio.eprintln("+${destination.channel} ${frame.name}")
+    }
+    fn on_exit(destination: Destination, frame: Frame) {
+        std.sys.Stdio.eprintln("-${destination.channel} ${frame.name}")
+    }
+}
+
+priv fn kiln_config(channel: str) -> Config {
+    let config = Config.new()
+    config.add(channel, Filter.at(.Info), Format { style: .Json, timestamp: false })
+    config
+}
+
+priv fn reject_glaze() -> bool fails { std.Overflow } {
+    fail std.Overflow {}
+}
+
+priv layer FinalExit(reg: Registry, previous: std.log.SpanContext,
+    exiting: std.sync.Channel<bool>, resume: std.sync.Channel<bool>): ScopeObserver {
+    fn on_enter(_destination: Destination, _frame: Frame) {}
+    fn on_exit(destination: Destination, _frame: Frame) {
+        // Destinations exit in reverse order. Only the last one waits.
+        if destination.index == 0 {
+            let path = reg.scope()
+            assert path.len() == 1 && path[0].context == previous
+            assert exiting.try_send(true).is_ok()
+            assert resume.recv_timeout(5_000_000_000).is_ok()
+        }
+    }
+}
+
+test "successful inspection restores the bench and holds the firing through the last exit" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = kiln_config("floor")
+    config.add("studio", Filter.at(.Info), Format {})
+    reg.install(config)?
+    let exiting = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move exiting)
+    let resume = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move resume)
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, Capture(1), Ignore, Builtin, Subscriber(reg) } {
+        let shift = std.Log.span("shift")
+        defer std.log.Span.end(move shift)
+        let sender = reg.scope()[0].context
+        let ctx = reg.open_source(SourceKey { source: 8, id: 4 }, .None, .Info, "kiln", "firing", []).get()?
+        let result = reg.lend(ctx, |permit: VisitPermit| -> bool {
+            let done = false
+            scope {
+                let worker = fork {
+                    let bench = std.Log.span("bench")
+                    defer std.log.Span.end(move bench)
+                    let previous = reg.scope()[0].context
+                    assert previous != sender
+                    let success = false
+                    provide { FinalExit(reg, previous, exiting, resume) } {
+                        let inspected = reg.visit(permit, || -> u64 {
+                            let live = reg.scope()
+                            assert live.len() == 1 && live[0].context == ctx
+                            42
+                        })
+                        success = (inspected ?? 0) == 42
+                    }
+                    let restored = reg.scope()
+                    success && restored.len() == 1 && restored[0].context == previous
+                }
+                assert exiting.recv_timeout(5_000_000_000).is_ok()
+                let path = reg.scope()
+                assert path.len() == 1 && path[0].context == sender
+                assert !reg.close_source(ctx, .Ok, [])
+                assert resume.try_send(true).is_ok()
+                done = std.tasks.Task.join_ok(move worker)
+            }
+            done
+        })
+        assert result ?? false
+        assert reg.close_source(ctx, .Ok, [])
+        assert !reg.close_source(ctx, .Ok, [])
+        assert reg.scope()[0].context == sender
+    }
+}
+
+test "a kiln operator lends the live firing to a separate inspection job" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let config = kiln_config("floor")
+    config.add("studio", Filter.at(.Info), Format {})
+    reg.install(config)?
+    let glaze = Extension.new<u64>(reg)
+    let entered = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move entered)
+    let proceed = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move proceed)
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, Capture(4), Ignore, Builtin, Subscriber(reg) } {
+        let parent = reg.open_source(SourceKey { source: 8, id: 1 }, .None, .Info, "kiln", "series", [])
+        let firing = reg.open_source(SourceKey { source: 8, id: 2 }, parent, .Info, "kiln", "firing", [.Uint("heat", 620)])
+        let path = reg.scope(firing)
+        assert path.len() == 2
+        let root = path[0].context
+        let ctx = path[1].context
+        assert glaze.put(reg, ctx, 73)?
+        assert reg.close_source(root, .Ok, [])
+        let lent = reg.lend(ctx, |permit: VisitPermit| -> bool {
+            assert !reg.close_source(ctx, .Ok, [])
+            assert reg.record(ctx, [.Uint("heat", 980)])
+            let finished = false
+            scope {
+                let worker = fork {
+                    let paired = false
+                    provide { std.sys.Stdio.Capture, KilnVisits(reg) } {
+                        let local = std.Log.span("bench")
+                        defer std.log.Span.end(move local)
+                        assert reg.in_scope(ctx, || -> bool { true }).is_none()
+                        let failed = try reg.visit(permit, || -> bool {
+                            assert entered.try_send(true).is_ok()
+                            assert proceed.recv_timeout(5_000_000_000).is_ok()
+                            let live = reg.scope()
+                            assert live.len() == 2 && live[0].context == root && live[1].context == ctx
+                            assert live[1].fields[0].encoded() == "980"
+                            assert (glaze.get(reg, ctx)? ?? 0) == 73
+                            assert !glaze.put(reg, ctx, 17)?
+                            assert !reg.record(ctx, [.Uint("heat", 0)])
+                            assert !reg.close_source(ctx, .Ok, [])
+                            assert reg.visit(permit, || -> bool { true }).is_none()
+                            assert reg.emit_lazy(.Info, "kiln", .Ambient, firing, || -> Payload {
+                                Payload.new("forbidden", [])
+                            }) == 0
+                            assert (try reg.reload(kiln_config("inspection"))).is_ok()
+                            std.Log.info("inspect")
+                            assert reg.emit_lazy(.Info, "kiln", .Ambient, .None, || -> Payload {
+                                Payload.new("cool", [])
+                            }) == 1
+                            reject_glaze()?
+                        })
+                        assert failed.is_err()
+                        assert reg.scope().len() == 1 && reg.scope()[0].name == "bench"
+                        assert reg.visit(permit, || -> bool { true }).is_none()
+                        paired = std.sys.Stdio.Capture.stderr_text()? == "+floor firing\n+studio firing\n-studio firing\n-floor firing\n"
+                    }
+                    paired
+                }
+                assert entered.recv_timeout(5_000_000_000).is_ok()
+                assert reg.scope().is_empty()
+                assert !reg.close_source(ctx, .Ok, [])
+                assert proceed.try_send(true).is_ok()
+                finished = match std.tasks.Task.join(move worker) {
+                    .Ok(matched) => matched,
+                    .Err(_) => false,
+                }
+            }
+            finished
+        })
+        assert lent ?? false
+        assert (glaze.get(reg, ctx)? ?? 0) == 73
+        assert reg.close_source(ctx, .Ok, [])
+        assert !reg.close_source(ctx, .Ok, [])
+        let lines = Records.drain()
+        assert lines.len() == 2
+        for line in lines {
+            assert line.channel == "inspection"
+            assert line.text.contains("\"heat\":980")
+        }
+    }
+}
+
+test "unclaimed and spent permits cannot enter a later firing" {
+    let reg = Registry.new()
+    defer Registry.close(move reg)
+    let other = Registry.new()
+    defer Registry.close(move other)
+    reg.install(kiln_config("floor"))?
+    let key = SourceKey { source: 8, id: 3 }
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, Capture(1), Ignore, Builtin, KilnVisits(reg), Subscriber(reg) } {
+        let local = std.Log.span("bench")
+        defer std.log.Span.end(move local)
+        let bench = reg.scope()[0].context
+        assert reg.park(bench)
+        assert reg.lend(bench, |_: VisitPermit| -> bool { true }).is_none()
+        let ctx = reg.open_source(key, .None, .Info, "kiln", "bisque", []).get()?
+        let stale = reg.lend(ctx, |permit: VisitPermit| -> VisitPermit { permit }).get()?
+        let abandoned = try reg.lend(ctx, |_: VisitPermit| -> bool { reject_glaze()? })
+        assert abandoned.is_err()
+        let spent = reg.lend(ctx, |permit: VisitPermit| -> VisitPermit {
+            assert reg.visit(stale, || -> bool { true }).is_none()
+            assert other.visit(permit, || -> bool { true }).is_none()
+            assert reg.visit(permit, || -> bool { true }) ?? false
+            assert reg.scope().is_empty()
+            permit
+        }).get()?
+        assert reg.close_source(ctx, .Ok, [])
+        let fresh = reg.open_source(key, .None, .Info, "kiln", "glaze", []).get()?
+        assert fresh != ctx
+        assert reg.visit(stale, || -> bool { true }).is_none()
+        assert reg.visit(spent, || -> bool { true }).is_none()
+        assert reg.close_source(fresh, .Ok, [])
+    }
+}
