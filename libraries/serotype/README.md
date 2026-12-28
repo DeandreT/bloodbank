@@ -96,6 +96,64 @@ Only wide tokens preserve the original number spelling. Ordinary values
 use the native cases and compact formatting. The binary codec rejects wide
 numbers. Exhaustive matches on `Value` must cover `.Wide`.
 
+### Run an in-memory catalog
+
+The [catalog application](catalog/items.blood) sends two HTTP requests
+through `http.App` without opening a socket. `TestReq.body_json` sets the
+content type and copies the supplied bytes. The handler passes
+`req.body_bytes()` straight to Serotype so escaped duplicates and aliases
+reach the schema together.
+
+- `POST /items/check` accepts `id` or `itemId`, emits `itemId`, defaults
+  missing `tags` to `[]` and omits an absent `note`. Malformed JSON gets
+  400. Unknown fields, duplicate names and `tags: null` get 422.
+- `POST /items/review` adds a `reviewed` tag. Open decoding keeps extra
+  values in order, including repeated names and the original spelling of
+  numbers beyond the range of `u64`.
+
+From `libraries/serotype`, set `STAGE` to a fresh absolute directory outside
+any Blood project. The example uses Blood 0.0.23's `http` package and
+its standard capability grants. Only the executable writes to stdout.
+The workspace owns the toolchain pin and resolves batch paths from its root.
+
+```sh
+set -eu
+: "${STAGE:?choose a fresh workspace directory}"
+mkdir "$STAGE"
+mkdir "$STAGE/serotype" "$STAGE/catalog"
+cp ./*.blood "$STAGE/serotype/"
+sed '/^    toolchain: "0.0.23"$/d; s|"\*|"serotype/*|g' package.blood > "$STAGE/serotype/package.blood"
+cp catalog/*.blood "$STAGE/catalog/"
+cp catalog/package.lock "$STAGE/"
+cat > "$STAGE/workspace.blood" <<'EOF'
+Workspace {
+    toolchain: "0.0.23"
+    members: ["serotype", "catalog"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+EOF
+cd "$STAGE"
+blood pkg fetch
+export BLOOD_OFFLINE=1
+blood check
+blood test catalog/items_tests.blood --frozen
+blood lint --frozen
+blood build catalog.main --frozen -o ./demo
+./demo
+```
+
+With the locked packages already cached, skip `blood pkg fetch`. The
+program prints the status and body of each response:
+
+```text
+200 {"itemId":27,"tags":[]}
+200 {"itemId":27,"lot":18446744073709551617,"tags":["reviewed"]}
+```
+
 ## Custom types and variants
 
 ```blood

@@ -1,0 +1,48 @@
+namespace catalog
+
+test "checking an item canonicalizes its id, defaults tags and omits an absent note" {
+    let minimal = post("/items/check", r#"{"id":7}"#)
+    assert minimal.status == 200
+    assert minimal.body == std.bytes.of_str(r#"{"itemId":7,"tags":[]}"#)
+    let response = post("/items/check", r#"{"id":27}"#)
+    assert response.status == 200
+    assert response.header("content-type") is .Some(value) && value == "application/json"
+    assert response.body_text()? == r#"{"itemId":27,"tags":[]}"#
+}
+
+test "checking an item keeps supplied tags and a note" {
+    let input = r#"{"itemId":27,"tags":["tools"],"note":"brass"}"#
+    let response = post("/items/check", input)
+    assert response.status == 200 && response.body == std.bytes.of_str(input)
+}
+
+test "both handlers see duplicate names before any fields are discarded" {
+    for path in ["/items/check", "/items/review"] {
+        assert post(path, r#"{"id":7,"i\u0064":8}"#).status == 422
+        assert post(path, r#"{"itemId":27,"item\u0049d":28}"#).status == 422
+        assert post(path, r#"{"id":27,"itemId":28}"#).status == 422
+    }
+}
+
+test "review keeps the lot and price tokens around a modified list" {
+    let input = r#"{"id":7,"lot":1234567890123456789012345,"tags":[],"price":1.200e+20}"#
+    let response = post("/items/review", input)
+    assert response.status == 200
+    let expected = r#"{"itemId":7,"lot":1234567890123456789012345,"tags":["reviewed"],"price":1.200e+20}"#
+    assert response.body == std.bytes.of_str(expected)
+}
+
+test "syntax errors and invalid records have distinct statuses" {
+    assert post("/items/check", r#"{"id":27,"#).status == 400
+    assert post("/items/check", r#"{"id":27,"tags":null}"#).status == 422
+    assert post("/items/check", r#"{"id":"27"}"#).status == 422
+    assert post("/items/check", r#"{"id":27,"lot":9}"#).status == 422
+}
+
+test "review appends a tag without reformatting or reordering extra values" {
+    let input = r#"{"lot":18446744073709551617,"id":27,"mass":9.00719925474099300e+15,"tags":["tools"],"lot":2}"#
+    let response = post("/items/review", input)
+    assert response.status == 200
+    assert response.header("content-type") is .Some(value) && value == "application/json"
+    assert response.body_text()? == r#"{"lot":18446744073709551617,"itemId":27,"mass":9.00719925474099300e+15,"tags":["tools","reviewed"],"lot":2}"#
+}

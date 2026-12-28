@@ -1,0 +1,70 @@
+namespace catalog
+
+@derive(serotype.Serialize, serotype.Deserialize, serotype.RecordSchema)
+priv struct Item {
+    @serotype.Serialize(rename: "itemId", alias: "id")
+    pub id: u64
+    @serotype.Serialize(defaulted)
+    pub tags: Vec<str>
+    @serotype.Serialize(omit_none)
+    pub note: Option<str>
+}
+
+priv fn reject(error: serotype.JsonError) -> http.Response {
+    match error.kind {
+        .Syntax => http.Response.status(400),
+        .Limit => http.Response.status(413),
+        .Data => http.Response.status(422),
+        .Range => http.Response.status(422),
+    }
+}
+
+priv fn check_item(body: [u8]) -> http.Response {
+    let item = serotype.decode_strict<Item>(body) catch { e => return reject(e) }
+    let json = serotype.encode_json_bytes(item) catch {
+        serotype.JsonError { .. } => return http.Response.status(500)
+    }
+    http.Response.bytes(200, move json).with_content_type("application/json")
+}
+
+priv fn mark_reviewed(body: [u8]) -> http.Response {
+    let item = serotype.decode_open_schema<Item>(body) catch { e => return reject(e) }
+    item.fields.tags.push("reviewed")
+    let json = serotype.encode_open(item) catch {
+        serotype.JsonError { .. } => return http.Response.status(500)
+    }
+    http.Response.text(200, move json).with_content_type("application/json")
+}
+
+priv layer Catalog: http.App {
+    fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.add(.Post, "/items/check", 0)?
+        routes.add(.Post, "/items/review", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        match req.route_id() {
+            0 => check_item(req.body_bytes()),
+            1 => mark_reviewed(req.body_bytes()),
+            _ => http.Response.status(404),
+        }
+    }
+}
+
+priv fn post(path: str, body: str) -> http.TestRes {
+    provide { Catalog } {
+        http.call_req(http.TestReq.post(path).body_json(body))
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    let checked = post("/items/check", r#"{"id":27}"#)
+    let reviewed = post("/items/review", r#"{"id":27,"lot":18446744073709551617}"#)
+    provide { std.sys.Host } {
+        for response in [move checked, move reviewed] {
+            let body = response.body_text()?
+            std.sys.Stdio.write_out("${response.status} $body\n")?
+        }
+    }
+}
