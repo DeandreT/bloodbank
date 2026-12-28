@@ -1,10 +1,31 @@
 # Parse a parcel link without host permissions
 
-Use Blood 0.0.23. Copy `package.blood.in` to `package.blood` beside the two Blood files. Replace each `<URL>` and `<REV>` with the same Bloodbank Git URL and full commit containing all three 0.2.0 packages. Keep the grants for older pins until you migrate their code and update the lock.
+Use Blood 0.0.23. Copy `parcel.blood`, `parcel_tests.blood` and `package.blood.in` from this example into a separate directory. Keep the two `.blood` files identical for both runs. Only the dependency pins, grants and generated lock change.
 
 `parcel.read("https://example.org/p?id=00010203-0405-4607-8809-0a0b0c0d0e0f&data=-_8")?` returns a typed UUID and the bytes `[251, 255]`. Porta parses the query, Antigen parses the identifier and Globin decodes unpadded URL-safe Base64. The example accepts either field order and rejects duplicates. It never opens the link. Use URL-safe Base64 because a literal `+` in a query decodes to a space.
 
-Run `blood pkg lock`, `blood pkg fetch`, then `blood test --frozen --engine native parcel_tests.blood`. The package and each dependency use `caps: []`.
+## Run the same tests before and after
+
+Use the same Bloodbank Git URL in all three `<URL>` slots. Use the full commit ID in all three `<REV>` slots, keeping the paths `libraries/antigen`, `libraries/globin` and `libraries/porta`.
+
+1. **Before:** copy `package.blood.in` to `package.blood`. Pin `999149b605041cfd871db9f5e7b34002102363ae` and set the application and dependency grants to the **Before** column below. Run the commands below and save the lock for comparison.
+2. **After:** start again from `package.blood.in`. In a Bloodbank checkout containing this example and all three 0.2.0 manifests, run `git rev-parse HEAD`. Pin that full commit at the same URL. Leave all four `caps: []` declarations as supplied. Run the same commands and review the new lock for the selected commit and all three package hashes.
+
+| `caps` location | Before | After |
+| --- | --- | --- |
+| `Package` for `parcel` | `[.Random, .Clock, .Stdio, .Net]` | `[]` |
+| `Dep` for `antigen` | `[.Random, .Clock]` | `[]` |
+| `Dep` for `globin` | `[.Stdio]` | `[]` |
+| `Dep` for `porta` | `[.Net]` | `[]` |
+
+```sh
+blood pkg lock
+blood pkg fetch
+blood check --frozen
+blood test --frozen --engine native parcel_tests.blood
+```
+
+Both tests should pass in each run. The first checks the exact unpadded encoding `-_8` and the lowercase hyphenated identifier, changes `/draft` to `/p`, appends both form fields and reads the resulting URL back. The second checks rejected inputs. The older grants cover the dependencies' declared permissions even though this code uses only data operations.
 
 ## Move host operations into the application
 
