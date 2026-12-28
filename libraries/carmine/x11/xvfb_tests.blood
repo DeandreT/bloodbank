@@ -1,0 +1,446 @@
+namespace carmine.x11
+
+@derive(Copy)
+priv struct Model {
+    count: u64
+    repaints: u64 = 0
+    veto: bool = true
+    parent_closes: u64 = 0
+    child_closes: u64 = 0
+    exits: u64 = 0
+}
+
+priv fn create(f: carmine.Frame) -> Result<Model, carmine.Error> {
+    .Ok(Model { count: f.storage.value<u64>("count") ?? 0 })
+}
+
+impl carmine.App<u64> for Model {
+    fn update(mut m: Model, event: carmine.Event<u64>, mut f: carmine.Frame) {
+        match event {
+            .Message(n) => m.count += n
+            .Repaint => m.repaints += 1
+            .ChildClose => {
+                m.child_closes += 1
+                if m.veto { f.child.cancel_close() }
+            }
+            .Close => {
+                m.parent_closes += 1
+                if m.veto { f.cancel_close() }
+            }
+            .Save => f.storage.put_value("count", m.count)
+            .Exit => m.exits += 1
+            _ => {}
+        }
+    }
+
+    fn draw(m: Model, _f: carmine.Frame, mut v: ui.View<carmine.Event<u64>>) {
+        v.text("count", "Count: ${m.count}", ui.StyleId.none())
+        v.key(.F { n: 6 }, ui.Mods {}, .Message(1))
+    }
+}
+
+impl carmine.ChildView<u64> for Model {
+    fn draw_child(m: Model, _f: carmine.Frame, mut v: ui.View<carmine.Event<u64>>) {
+        v.text("total", "Total: ${m.count}", ui.StyleId.none())
+        v.key(.F { n: 6 }, ui.Mods {}, .Message(7))
+    }
+}
+
+priv fn options() -> carmine.Options {
+    carmine.Options {
+        platform: .Headless, title: "Readback"
+        viewport: ui.app.WindowSpec.standard(320.0, 180.0)
+    }
+}
+
+// Check glyph ink and background independently of the chosen system font.
+priv fn ink(image: carmine.glx.Image) -> bool {
+    if image.rgba.len() != image.width * image.height * 4 { return false }
+    let dark = false
+    let light = false
+    let pixels = image.width * image.height
+    for i in 0..pixels {
+        let red = image.rgba[4 * i]
+        if red < 80u8 { dark = true }
+        if red > 160u8 { light = true }
+        if light && dark { return true }
+    }
+    false
+}
+
+priv fn changed(a: carmine.glx.Image, b: carmine.glx.Image) -> bool {
+    if a.width != b.width || a.height != b.height { return false }
+    for i in 0..a.rgba.len() {
+        if a.rgba[i] != b.rgba[i] { return true }
+    }
+    false
+}
+
+test "Xvfb projects both scenes and routes X events through one persistent model" {
+    provide { carmine.glx.Native } {
+        let d = carmine.glx.Display.open(320, 180, .AssignedXvfb)?
+        defer d.close()
+        let h = carmine.start<Model, u64>(options(), carmine.Storage.new(), 10, create)?
+        assert h.frame.child.show("Total", 240.0, 120.0)
+        let r = carmine.Windowless.open(move h)?
+        let first = pump(mut d, mut r, 10)?
+        assert first is .Some(_)
+        assert r.host.state.repaints == 1
+        r.host.frame.request_repaint(5)
+        d.request(.Child, .Focus)?
+        d.request(.Child, .Function(6))?
+        let second = pump(mut d, mut r, 15)?
+        assert second is .Some(_)
+        assert r.focused() == .Child
+        assert r.host.state.count == 7
+        assert r.host.state.repaints == 2
+        if first is .Some(a) && second is .Some(b) {
+            assert ink(a.parent) && ink(b.parent)
+            assert changed(a.parent, b.parent)
+            assert a.child is .Some(_) && b.child is .Some(_)
+            if a.child is .Some(left) && b.child is .Some(right) {
+                assert ink(left) && ink(right)
+                assert changed(left, right)
+            }
+        }
+        d.request(.Child, .Resize { width: 256, height: 144 })?
+        d.request(.Parent, .Focus)?
+        d.request(.Parent, .Function(6))?
+        let resized = pump(mut d, mut r, 16)?
+        assert r.host.frame.child.window.w == 256.0
+        assert r.host.frame.window.w == 320.0
+        assert r.host.state.count == 8
+        assert r.focused() == .Parent
+        assert resized is .Some(_)
+        if resized is .Some(frame) {
+            assert frame.child is .Some(_)
+            if frame.child is .Some(image) {
+                assert image.width == 256 && image.height == 144 && ink(image)
+            }
+        }
+        // A live press must change both focus owners before a later FocusOut.
+        d.request(.Child, .Down { x: 4, y: 4 })?
+        let pressed = pump(mut d, mut r, 16)?
+        assert pressed is .Some(_)
+        assert r.focused() == .Child && d.has_focus(.Child)
+        d.request(.Parent, .Down { x: 4, y: 4 })?
+        let returned = pump(mut d, mut r, 16)?
+        assert returned is .Some(_)
+        assert r.focused() == .Parent && d.has_focus(.Parent)
+        d.request(.Child, .Close)?
+        d.request(.Parent, .Close)?
+        let vetoed = pump(mut d, mut r, 17)?
+        assert vetoed is .Some(_)
+        assert r.count() == 2 && r.host.state.exits == 0
+        assert r.host.state.child_closes == 1 && r.host.state.parent_closes == 1
+        r.host.state.veto = false
+        assert d.has_focus(.Parent)
+        d.request(.Child, .Close)?
+        d.request(.Child, .Down { x: 4, y: 4 })?
+        let alone = pump(mut d, mut r, 18)?
+        assert alone is .Some(_)
+        assert r.count() == 1
+        assert r.focused() == .Parent && d.has_focus(.Parent)
+        assert r.host.state.child_closes == 2 && r.host.state.count == 8
+        d.request(.Parent, .Close)?
+        let closed = pump(mut d, mut r, 19)?
+        assert closed is .None
+        assert r.host.frame.saves == 1 && r.host.state.exits == 1
+        let again = pump(mut d, mut r, 20)?
+        assert again is .None
+        assert r.host.frame.saves == 1 && r.host.state.exits == 1
+        let snapshot = std.json.encode(r.host.frame.storage)
+        let storage = std.json.decode<carmine.Storage>(snapshot)?
+        let restored = carmine.start<Model, u64>(options(), move storage, 21, create)?
+        assert restored.state.count == 8
+        restored.finish()
+    }
+}
+
+priv fn invalid_open() needs { carmine.glx.Native } fails { carmine.glx.Error } {
+    let d = carmine.glx.Display.open(0, 64, .AssignedXvfb)?
+    d.close()
+}
+
+test "Xvfb releases GLX ownership on failed initialization and explicit close" {
+    provide { carmine.glx.Native } {
+        let refused = try invalid_open()
+        assert refused is .Err(.NoContext)
+        let first = carmine.glx.Display.open(64, 64, .AssignedXvfb)?
+        let bad = try first.request(.Parent, .Resize { width: 0, height: 10 })
+        first.close()
+        assert bad is .Err(.Window)
+        let second = carmine.glx.Display.open(64, 64, .AssignedXvfb)?
+        defer second.close()
+        second.child(.Visible { width: 64, height: 64 })?
+        second.child(.Hidden)?
+        let hidden = try second.request(.Child, .Focus)
+        assert hidden is .Err(.Window)
+        second.request(.Parent, .Focus)?
+        assert second.has_focus(.Parent)
+        second.begin(.Parent)?
+        let rect = carmine.glx.Geometry {
+            x: 0.0, y: 0.0, w: 64.0, h: 64.0
+            cx: 0.0, cy: 0.0, cw: 64.0, ch: 64.0, alpha: 1.0
+        }
+        let bytes: Vec<u8> = [65u8, 0u8, 66u8]
+        let nul = try second.text(.Parent, rect, bytes.view_of())
+        assert nul is .Err(.Paint)
+        second.text(.Parent, rect, bytes.view_of()[2..3])?
+        assert ink(second.present(.Parent)?)
+    }
+}
+
+priv fn clipped_frame(
+    mut d: carmine.glx.Display, text: bool, clip: ui.Rect,
+) -> carmine.glx.Image needs { carmine.glx.Native } fails { carmine.glx.Error } {
+    // The primitive lies entirely beyond the original 64 by 48 drawable.
+    let at = ui.Rect { x: 80.0, y: 56.0, w: 72.0, h: 24.0 }
+    let rect = geometry(at, clip, 1.0)
+    d.begin(.Parent)?
+    if text {
+        let letters: Vec<u8> = [72u8, 72u8, 72u8, 72u8, 72u8, 72u8]
+        d.text(.Parent, rect, letters.view_of())?
+    } else {
+        d.fill(.Parent, rect)?
+    }
+    d.present(.Parent)?
+}
+
+test "Xvfb clips fills and glyphs to the resized back buffer" {
+    provide { carmine.glx.Native } {
+        let d = carmine.glx.Display.open(64, 48, .AssignedXvfb)?
+        defer d.close()
+        d.begin(.Parent)?
+        let initial = d.present(.Parent)?
+        assert initial.width == 64 && initial.height == 48
+        d.request(.Parent, .Resize { width: 160, height: 96 })?
+        d.begin(.Parent)?
+        let clear = d.present(.Parent)?
+        assert clear.width == 160 && clear.height == 96
+        let middle = ui.Rect { x: 96.0, y: 56.0, w: 24.0, h: 24.0 }
+        let invalid = ui.Rect { x: 120.0, y: 56.0, w: -24.0, h: 24.0 }
+        for kind in 0..2 {
+            let text = kind == 1
+            let full = clipped_frame(mut d, text, ui.Rect.zero())?
+            let empty = clipped_frame(mut d, text, ui.engine.empty_clip())?
+            let partial = clipped_frame(mut d, text, middle)?
+            let rejected = clipped_frame(mut d, text, invalid)?
+            assert full.width == 160 && full.height == 96
+            assert empty.width == 160 && empty.height == 96
+            assert partial.width == 160 && partial.height == 96
+            assert rejected.width == 160 && rejected.height == 96
+            assert !changed(clear, empty) && !changed(clear, rejected)
+            assert changed(clear, partial) && changed(partial, full)
+            if text { assert ink(full) && ink(partial) }
+            for y in 0..96 {
+                for x in 0..160 {
+                    let inside = x >= 96 && x < 120 && y >= 56 && y < 80
+                    let base = (y * 160 + x) * 4
+                    for channel in 0..4 {
+                        let i = base + channel
+                        let expected = if inside { full.rgba[i] } else { clear.rgba[i] }
+                        assert partial.rgba[i] == expected
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Xvfb replaces the child drawable before routing queued events and verifies swaps" {
+    provide { carmine.glx.Native } {
+        let d = carmine.glx.Display.open(280, 180, .AssignedXvfb)?
+        defer d.close()
+        let opts = options()
+        opts.viewport = ui.app.WindowSpec.standard(280.0, 180.0)
+        let h = carmine.start<Model, u64>(move opts, carmine.Storage.new(), 10, create)?
+        assert h.frame.show_child_saved("a", "A", 320.0, 240.0)
+        let r = carmine.Windowless.open(move h)?
+        let initial = pump(mut d, mut r, 10)?
+        assert initial is .Some(_)
+        let parent = d.swapped(.Parent)?
+        let first = d.swapped(.Child)?
+        let session = r.child_session()
+        assert parent.swaps == 1 && first.swaps == 1 && session != 0
+        d.request(.Child, .Focus)?
+        d.request(.Child, .Function(6))?
+        r.host.frame.request_repaint_for(.Child, 1)
+        let edited = pump(mut d, mut r, 11)?
+        assert edited is .Some(_)
+        assert r.host.state.count == 7 && r.targeted_invalidations(.Child) == 1
+        assert d.swapped(.Child)?.swaps == 2
+        d.request(.Child, .Resize { width: 296, height: 212 })?
+        r.host.frame.child.hide()
+        let hidden = pump(mut d, mut r, 12)?
+        assert hidden is .Some(_)
+        if hidden is .Some(frame) { assert frame.child.is_none() }
+        assert r.host.frame.show_child_saved("a", "Renamed", 200.0, 150.0)
+        let shown = pump(mut d, mut r, 13)?
+        assert shown is .Some(_)
+        if shown is .Some(frame) {
+            assert frame.child is .Some(_)
+            if frame.child is .Some(image) {
+                assert image.width == 296 && image.height == 212 && ink(image)
+            }
+        }
+        let retained = d.swapped(.Child)?
+        assert r.host.frame.child.window.w == 296.0 && r.host.frame.child.window.h == 212.0
+        assert retained.window == first.window && retained.swaps == 3
+        assert r.child_session() == session && r.targeted_invalidations(.Child) == 1
+        r.host.frame.request_repaint_for(.Child, 2)
+        d.request(.Parent, .Focus)?
+        d.request(.Child, .Resize { width: 260, height: 160 })?
+        d.request(.Child, .Focus)?
+        d.request(.Child, .Function(6))?
+        d.request(.Child, .Close)?
+        assert r.host.frame.show_child_saved("b", "B", 200.0, 150.0)
+        let replacement = pump(mut d, mut r, 14)?
+        assert replacement is .Some(_)
+        let second = d.swapped(.Child)?
+        assert second.window != first.window && second.swaps == 1
+        assert r.child_session() != session && r.child_session() != 0
+        assert r.host.state.child_closes == 0 && r.host.state.count == 7
+        assert r.focused() == .Parent && !d.has_focus(.Child)
+        assert r.host.frame.child.window.w == 200.0 && r.host.frame.child.window.h == 150.0
+        assert r.declaration(.Child)?.contains("Total: 7")
+        assert r.declaration(.Parent)?.contains("Count: 7")
+        d.request(.Child, .Focus)?
+        d.request(.Child, .Function(6))?
+        let updated = pump(mut d, mut r, 15)?
+        assert updated is .Some(_)
+        assert r.targeted_invalidations(.Child) == 0 && r.host.state.count == 14
+        assert r.host.state.repaints == 1 && r.host.state.exits == 0
+        if replacement is .Some(a) && updated is .Some(b) {
+            assert changed(a.parent, b.parent)
+            assert a.child is .Some(_) && b.child is .Some(_)
+            if a.child is .Some(left) && b.child is .Some(right) {
+                assert left.width == 200 && left.height == 150 && ink(left)
+                assert ink(right) && changed(left, right)
+            }
+        }
+        let next = d.swapped(.Child)?
+        assert next.window == second.window && next.swaps == 2
+        r.host.frame.child.dispose()
+        assert r.host.frame.show_child_saved("b", "B", 200.0, 150.0)
+        let reopened = pump(mut d, mut r, 16)?
+        assert reopened is .Some(_)
+        let third = d.swapped(.Child)?
+        assert third.window != second.window && third.swaps == 1
+        let last = d.swapped(.Parent)?
+        assert last.window == parent.window && last.swaps == 7
+        assert r.host.state.count == 14 && r.host.frame.window.w == 280.0
+        r.host.finish()
+        assert r.host.state.exits == 1 && r.host.frame.storage.value<u64>("count")? == 14
+    }
+}
+
+@derive(Copy)
+priv struct Switcher {
+    armed: bool = false
+    paints: u64 = 0
+    switched: bool = false
+    messages: u64 = 0
+    closes: u64 = 0
+    veto: bool = false
+}
+
+priv fn switcher(_f: carmine.Frame) -> Result<Switcher, carmine.Error> { .Ok(Switcher {}) }
+
+impl carmine.App<u64> for Switcher {
+    fn update(mut m: Switcher, event: carmine.Event<u64>, mut f: carmine.Frame) {
+        match event {
+            .Repaint => {
+                if m.armed {
+                    m.paints += 1
+                    if m.paints == 1 {
+                        f.request_repaint()
+                    } else if m.paints == 2 {
+                        m.switched = f.show_child_saved("b", "B", 200.0, 150.0)
+                    }
+                }
+            }
+            .ChildClose => {
+                m.closes += 1
+                if m.veto { f.child.cancel_close() }
+            }
+            .Message(n) => m.messages += n
+            _ => {}
+        }
+    }
+
+    fn draw(m: Switcher, _f: carmine.Frame, mut v: ui.View<carmine.Event<u64>>) {
+        v.text("parent", "Parent: ${m.messages}", ui.StyleId.none())
+        v.key(.F { n: 6 }, ui.Mods {}, .Message(1))
+    }
+}
+
+impl carmine.ChildView<u64> for Switcher {
+    fn draw_child(m: Switcher, f: carmine.Frame, mut v: ui.View<carmine.Event<u64>>) {
+        v.text("child", "${f.child.title}: ${m.messages}", ui.StyleId.none())
+        v.key(.F { n: 6 }, ui.Mods {}, .Message(7))
+    }
+}
+
+test "Xvfb drops child close and key events retired inside their delivery turn" {
+    provide { carmine.glx.Native } {
+        for scenario in 0..2 {
+            let d = carmine.glx.Display.open(280, 180, .AssignedXvfb)?
+            defer d.close()
+            let opts = options()
+            opts.viewport = ui.app.WindowSpec.standard(280.0, 180.0)
+            let h = carmine.start<Switcher, u64>(move opts, carmine.Storage.new(), 10, switcher)?
+            assert h.frame.show_child_saved("a", "A", 320.0, 240.0)
+            let r = carmine.Windowless.open(move h)?
+            assert pump(mut d, mut r, 10)? is .Some(_)
+            d.request(.Child, .Focus)?
+            assert pump(mut d, mut r, 11)? is .Some(_)
+            assert r.focused() == .Child && d.has_focus(.Child)
+            let a = d.swapped(.Child)?
+            let parent = d.swapped(.Parent)?
+            let serial = r.child_session()
+            assert serial != 0 && d.poll()?.is_none()
+            if scenario == 0 { d.request(.Child, .Close)? }
+            else { d.request(.Child, .Function(6))? }
+            r.host.state.armed = true
+            r.host.frame.request_repaint()
+            let replaced = pump(mut d, mut r, 12)?
+            assert replaced is .Some(_)
+            assert r.host.state.paints == 2 && r.host.state.switched
+            assert r.host.state.closes == 0 && r.host.state.messages == 0
+            assert r.host.frame.child.is_open() && r.host.frame.child.is_visible()
+            assert r.host.frame.child.title == "B" && r.focused() == .Parent
+            assert r.host.frame.child.window.w == 200.0 && r.host.frame.child.window.h == 150.0
+            assert r.child_session() != 0 && r.child_session() != serial
+            assert r.declaration(.Child)?.contains("B: 0")
+            if replaced is .Some(frame) {
+                assert frame.child is .Some(_)
+                if frame.child is .Some(image) {
+                    assert image.width == 200 && image.height == 150 && ink(image)
+                }
+            }
+            let b = d.swapped(.Child)?
+            assert b.window != a.window && b.swaps == 1
+            assert d.swapped(.Parent)?.window == parent.window
+            d.request(.Child, .Focus)?
+            d.request(.Child, .Function(6))?
+            assert pump(mut d, mut r, 13)? is .Some(_)
+            assert r.focused() == .Child && r.host.state.messages == 7
+            assert r.declaration(.Child)?.contains("B: 7")
+            r.host.state.veto = true
+            d.request(.Child, .Close)?
+            assert pump(mut d, mut r, 14)? is .Some(_)
+            assert r.host.state.closes == 1 && r.host.frame.child.is_visible()
+            assert d.swapped(.Child)?.window == b.window
+            r.host.state.veto = false
+            d.request(.Child, .Close)?
+            let alone = pump(mut d, mut r, 15)?
+            assert alone is .Some(_)
+            if alone is .Some(frame) { assert frame.child.is_none() }
+            assert r.host.state.closes == 2 && !r.host.frame.child.is_open()
+            assert r.child_session() == 0 && r.host.state.paints == 2
+            assert d.swapped(.Parent)?.window == parent.window
+            r.host.finish()
+        }
+    }
+}
