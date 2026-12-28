@@ -336,6 +336,39 @@ Overlapping declarations, repeated known fields and undeclared typed output
 are errors. The record owns its retained values. Input and output use the
 same size and nesting limits as `decode_json_bytes` and `encode_json`.
 
+### Try a lighting scene
+
+The [lighting package](lighting/scene_tests.blood) reads an adjacent `dim`
+command and edits a scene through the public codecs. Save and reopen the
+scene between edits to see how `gain` keeps its original spelling. The
+scene accepts `brightness` as an alias for `level`. An omitted `zones`
+list starts empty; an explicit `null` fails at `.zones`.
+
+From `libraries/serotype`, set `STAGE` to a fresh absolute directory outside
+any Blood project. The workspace owns the toolchain pin and resolves batch
+patterns from its root, so prefix the staged library's patterns with `serotype/`.
+
+```sh
+set -eu
+: "${STAGE:?choose a fresh workspace directory}"
+mkdir "$STAGE"
+mkdir "$STAGE/serotype" "$STAGE/lighting"
+cp ./*.blood "$STAGE/serotype/"
+sed '/^    toolchain: "0.0.23"$/d; s|"\*|"serotype/*|g' package.blood > "$STAGE/serotype/package.blood"
+cp lighting/*.blood "$STAGE/lighting/"
+cat > "$STAGE/workspace.blood" <<'EOF'
+Workspace {
+    toolchain: "0.0.23"
+    members: ["serotype", "lighting"]
+}
+EOF
+cd "$STAGE"
+export BLOOD_OFFLINE=1
+blood test lighting/scene_tests.blood
+blood check
+blood lint
+```
+
 ## Signed object keys
 
 Use `serotype.decode_json<serotype.SignedMap<str>>(text)` for an object

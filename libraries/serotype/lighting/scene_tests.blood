@@ -1,0 +1,59 @@
+namespace lighting
+
+@derive(Copy, serotype.Serialize, serotype.Deserialize)
+@serotype.Serialize(tag: "action", content: "body")
+priv enum Command {
+    @serotype.Serialize(rename: "dim")
+    SetLevel(u8)
+}
+
+test "a dim command accepts the body first and writes the action first" {
+    let command = serotype.decode_json<Command>(r#"{"body":7,"action":"dim"}"#)?
+    assert command is .SetLevel(level) && level == 7
+    assert serotype.encode_json(command)? == r#"{"action":"dim","body":7}"#
+}
+
+test "a string cannot supply the dim level" {
+    let result = try serotype.decode_json<Command>(r#"{"body":"7","action":"dim"}"#)
+    assert result is .Err(e) && e.kind == .Data && e.detail.path == ".body"
+}
+
+@derive(serotype.Serialize, serotype.Deserialize, serotype.RecordSchema)
+priv struct Scene {
+    @serotype.Serialize(alias: "brightness")
+    pub level: u8
+    @serotype.Serialize(defaulted)
+    pub zones: Vec<str>
+}
+
+test "two saved level changes preserve the calibration token" {
+    let input = r#"{"brightness":2,"gain":1.200e+02,"zones":["stage"]}"#
+    let scene = serotype.decode_open_schema<Scene>(input)?
+    assert scene.fields.level == 2
+    scene.fields.level = 7
+    let saved = serotype.encode_open(scene)?
+    assert saved == r#"{"level":7,"gain":1.200e+02,"zones":["stage"]}"#
+
+    let reopened = serotype.decode_open_schema<Scene>(saved)?
+    assert reopened.fields.level == 7
+    reopened.fields.level = 4
+    assert serotype.encode_open(reopened)? == r#"{"level":4,"gain":1.200e+02,"zones":["stage"]}"#
+}
+
+test "escaped names and aliases cannot assign a second level" {
+    for input in [r#"{"level":2,"lev\u0065l":3}"#, r#"{"brightness":2,"level":3}"#] {
+        let result = try serotype.decode_open_schema<Scene>(input)
+        assert result is .Err(e) && e.kind == .Data && e.detail.path == ".level" && e.detail.message == "duplicate field"
+    }
+}
+
+test "missing zones default to an empty list" {
+    let scene = serotype.decode_open_schema<Scene>(r#"{"level":2}"#)?
+    assert scene.fields.zones.is_empty()
+    assert serotype.encode_open(scene)? == r#"{"level":2,"zones":[]}"#
+}
+
+test "explicit null is invalid for the zones list" {
+    let result = try serotype.decode_open_schema<Scene>(r#"{"level":2,"zones":null}"#)
+    assert result is .Err(e) && e.kind == .Data && e.detail.path == ".zones"
+}
