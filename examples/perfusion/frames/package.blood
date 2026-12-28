@@ -1,0 +1,11 @@
+Package {
+    name: "frames"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    test_deps: [
+        Dep {
+            name: "perfusion"
+            caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio]
+        }
+    ]
+}
