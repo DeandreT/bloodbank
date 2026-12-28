@@ -557,6 +557,70 @@ test "bound log steps keep their destination across yield and child failure" {
     assert caller.counts().emitted == 2 && caller.counts().opened == 0
 }
 
+test "bound polls skip disabled fields and restore the ambient log after a child fails" {
+    let bound = Probe.new()
+    defer bound.close()
+    let ambient = Probe.new()
+    defer ambient.close()
+    let gate = Switch.new(true)
+    defer gate.close()
+    let owner = LogAdapter.new(2)
+    defer owner.close()
+    let caller = LogAdapter.new(1)
+    defer caller.close()
+    provide { Context.Local, Capture(bound, gate), Subscriber.Log(owner) } {
+        let target = PressTarget.new(bound, gate)
+        let task = owner.bind(move target, site(.Info, "press", "sheet"), [], 0u64, .Root)
+        let original = task.id()
+        assert original.is_some()
+        provide { Capture(ambient, gate), Subscriber.Log(caller) } {
+            let first: Result<Option<u64>, Jam> = try task.poll_with({ turn, ctx => advance_sheet(mut turn, ctx)? })
+            assert first is .Ok(.None) && Context.current().is_none()
+            assert bound.snapshot().rows.len() == 2 && ambient.snapshot().rows.is_empty()
+            gate.set(false)
+            let waiting: Option<u64> = task.poll_with { turn, ctx =>
+                assert turn == 1 && Context.current() == original
+                ctx.event_lazy(site(.Debug, "press", "waiting"), .Current) {
+                    assert false
+                    []
+                }
+                .None
+            }
+            assert waiting.is_none() && Context.current().is_none()
+            assert bound.snapshot().rows.len() == 2 && ambient.snapshot().rows.is_empty()
+            gate.set(true)
+            let last: Result<Option<u64>, Jam> = try task.poll_with({ turn, ctx => advance_sheet(mut turn, ctx)? })
+            assert last.is_err() && Context.current().is_none()
+            event(site(.Warn, "queue", "idle"), [])
+            let (steps, destination) = task.close_with_target()
+            destination.close()
+            assert steps == 2
+        }
+        let seen = bound.snapshot()
+        assert seen.rows.len() == 5 && seen.live == 0 && seen.ends == 3
+        assert seen.rows[0].metadata.name == "sheet" && seen.rows[2].metadata.name == "sheet"
+        assert seen.rows[1].metadata.name == "loaded" && seen.rows[1].find("step") is .Some(.Unsigned(1))
+        assert seen.rows[3].metadata.name == "fold" && seen.rows[4].metadata.name == "folded"
+        assert seen.rows[4].find("step") is .Some(.Unsigned(2))
+        if original is .Some(id) {
+            for index in [0u64, 2u64] {
+                if seen.rows[index].find("venogram.id") is .Some(.Unsigned(n)) { assert n == id.number() } else { assert false }
+            }
+            for index in [1u64, 3u64] {
+                if seen.rows[index].find("venogram.parent") is .Some(.Unsigned(n)) { assert n == id.number() } else { assert false }
+            }
+        } else { assert false }
+        if seen.rows[3].find("venogram.id") is .Some(.Unsigned(child)) {
+            if seen.rows[4].find("venogram.parent") is .Some(.Unsigned(n)) { assert n == child } else { assert false }
+        } else { assert false }
+    }
+    let idle = ambient.snapshot()
+    assert idle.rows.len() == 1 && idle.rows[0].metadata.name == "idle"
+    assert idle.rows[0].find("venogram.parent").is_none() && idle.rows[0].find("downstream.parent").is_none()
+    let counts = owner.counts()
+    assert counts.entered == 4 && counts.exited == 4 && counts.emitted == 2 && counts.live == 0
+}
+
 @derive(Copy)
 priv struct SilentPress {}
 
