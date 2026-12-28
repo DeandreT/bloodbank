@@ -1,0 +1,5 @@
+Package {
+    name: "scanner"
+    caps: []
+    deps: [Dep { name: "venogram", caps: [] }]
+}

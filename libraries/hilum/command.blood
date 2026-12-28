@@ -292,8 +292,35 @@ priv fn group_notes(c: Command, scope: cli.CmdId) -> str {
     notes
 }
 
+// Blood 0.0.23 emits the same literal-word loop for options and positionals.
+// Match the raw prefix first, then quote the reply for insertion by Readline.
+// Skip the comment and single-quoted metadata, including embedded newlines
+// and the escaped apostrophe between adjacent quoted fragments.
+priv fn bash_replies(script: str) -> str {
+    let append = "[[ \"$$cand\" == \"$$cur\"* ]] && COMPREPLY+=( \"$$cand\" )"
+    let quoted = "[[ \"$$cand\" == \"$$cur\"* ]] && printf -v cand '%q' \"$$cand\" && COMPREPLY+=( \"$$cand\" )"
+    let out = ""
+    let start = script.find("\n") ?? script.len()
+    out.push(script[0..start])
+    while start < script.len() {
+        let end = std.bytes.find_byte(script, start, script.len(), 39u8)
+        let code = script[start..end].clone()
+        out.push(code.replace(append, quoted))
+        if end == script.len() { break }
+        let close = std.bytes.find_byte(script, end + 1, script.len(), 39u8)
+        start = if close == script.len() { close } else { close + 1 }
+        if start + 2 <= script.len() && script.byte(start) == 92u8 && script.byte(start + 1) == 39u8 {
+            start += 2
+        }
+        out.push(script[end..start])
+    }
+    out
+}
+
 pub fn Command.complete(c: Command, shell: cli.Shell) -> str {
-    cli.complete(c.spec, shell)
+    let script = cli.complete(c.spec, shell)
+    if shell is .Bash { return bash_replies(script) }
+    script
 }
 
 /// Apply terminal emphasis after wrapping. Completion scripts remain byte-for-byte intact.

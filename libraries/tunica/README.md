@@ -26,7 +26,7 @@ only that backend can set `caps: []`.
 ```blood
 Dep {
     name: "tunica.native"
-    source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "18ea1a46f94702c5d33b9d1a18c681278c72ab75", path: "libraries/tunica/native" }
+    source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "4d36b0447c0169cefee16edc7aa4a858abd9e149", path: "libraries/tunica/native" }
     caps: []
     allow_ffi: true
 }
@@ -54,9 +54,13 @@ client credentials with `Connection.server_only` using the server's chain
 and key. Both client constructors verify the server's chain against explicit
 trust anchors and check the expected DNS name or IP address.
 
-Native streams require one exact ALPN token by default. Set `allow_absent: true`
-on each endpoint that permits no selection. With that flag, an empty `protocol`
-omits the offer or disables selection. Conflicting nonempty tokens still fail.
+Native streams require ALPN selection by default. Keep `protocol` for one
+exact token or use `protocols` for an ordered list. The server selects the
+first token in its own list that the client also offers. Set `allow_absent: true`
+on each endpoint that permits no selection. With that flag, leaving both
+fields empty omits the offer or disables selection. Disjoint nonempty lists
+still fail even when both endpoints allow absence.
+
 QUIC requires one negotiated ALPN value.
 
 Stream I/O has 4 KiB queues in each direction and a 16 KiB pending write.

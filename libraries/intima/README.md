@@ -149,12 +149,37 @@ package builds `native.c` for capacity, poll sets and Linux affinity.
 `walk_at`, `open_path_at`, `capacity`, poll sets, `duplicate`, `identity`, `limits`, `thread_id`
 and `yield_now` fail with `ENOSYS` outside these operating systems. `fifo_at`,
 `affinity` and `rename_noreplace_at` fail with `ENOSYS` outside Linux.
-Supply `std.os.Libc` at the application
-boundary for descriptor operations. Supply `intima.Unix` for `identity`,
+
+Use this standalone `package.blood` for the `inspect` example:
+
+```blood
+Package {
+    name: "example"
+    toolchain: "0.0.23"
+    src: "."
+    caps: [.Clock, .Random]
+    ffi: Ffi {}
+    deps: [
+        Dep {
+            name: "intima"
+            source: .Git {
+                url: "https://github.com/DeandreT/bloodbank.git"
+                rev: "48a9859ac1d3a4a259ac824f7308f42b5fb95236"
+                path: "libraries/intima"
+            }
+            caps: [.Clock, .Random]
+            allow_ffi: true
+        }
+    ]
+}
+```
+
+Keep both capabilities for descriptor-only use. Leave out Intima’s `test_caps`.
+The application declares `ffi: Ffi {}` because it provides `std.os.Libc`
+for descriptor operations. `allow_ffi` authorizes Intima’s native code.
+Supply `intima.Unix` for `identity`,
 `limits`, `thread_id`, `yield_now`, `fifo_at`, `rename_noreplace_at`,
-`capacity`, `affinity` and poll sets. An application using native
-bindings needs `ffi: Ffi {}` and must grant `allow_ffi: true` to the dependency.
-Grant `.Clock` and `.Random` for the corresponding services.
+`capacity`, `affinity` and poll sets.
 
 ```blood
 pub fn descriptor_budget() -> intima.Limits needs { intima.Unix } fails { std.os.Errno } {

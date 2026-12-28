@@ -6,9 +6,10 @@ and a draw function declares
 the view. The same model can run in a desktop window, on a browser surface,
 or under an explicit clock in a test.
 
-Use Blood 0.0.23 with the checked-in package lock. The portable runner needs
-no display, OS window handle, or graphics device. Select these tests from
-the package root:
+Use Blood 0.0.23 with the checked-in package lock. At runtime the portable
+runner needs no display, OS window handle, or graphics device. On Linux,
+check the [build environment](#platform-boundaries) before running these
+portable tests from the package root:
 
 ```sh
 blood test host_tests.blood storage_tests.blood windowless_tests.blood --engine native
@@ -24,20 +25,43 @@ blood test native_integration_tests.blood --engine native
 
 ## Consumer permissions
 
-Carmine includes file-backed storage. Set `caps: [.Fs]` on the application
-and its `carmine` dependency. For a Git dependency, also set
-`allow_ffi: true` on the `carmine` edge. When importing `ui` directly,
-set `allow_ffi: true` and `allow_callbacks: ["blood_ui_live_relayout_cb"]`
-on `ui`. Approve indirect native dependencies in the root manifest
-(`workspace.blood` for a workspace):
+This standalone `package.blood` uses `carmine` and the official `ui` package
+as direct dependencies. Only `ui` receives callback permission.
 
 ```blood
-grants: [
-    Grant { via: ["carmine", "ui.app"], allow_ffi: true }
-    Grant { via: ["carmine", "ui.web"], allow_ffi: true }
-]
+Package {
+    name: "desk"
+    toolchain: "0.0.23"
+    src: "."
+    caps: [.Fs]
+    deps: [
+        Dep {
+            name: "carmine"
+            source: .Git {
+                url: "https://github.com/DeandreT/bloodbank.git"
+                rev: "48a9859ac1d3a4a259ac824f7308f42b5fb95236"
+                path: "libraries/carmine"
+            }
+            caps: [.Fs]
+            allow_ffi: true
+        }
+        Dep {
+            name: "ui"
+            source: .Blood
+            caps: []
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        }
+    ]
+    grants: [
+        Grant { via: ["carmine", "ui.app"], allow_ffi: true }
+        Grant { via: ["carmine", "ui.web"], allow_ffi: true }
+    ]
+}
 ```
 
+Provide `std.sys.Fs` for file-backed storage. In a workspace, put `grants`
+in `workspace.blood`.
 For each directly imported `ui.app` or `ui.web`, put `allow_ffi: true`
 on its dependency and omit its indirect grant. Refresh the consumer lock
 after changing permissions. A headless application can use `Storage.new()`
@@ -218,6 +242,11 @@ flush `h.frame.storage` when `h.frame.saves` changes.
 
 ## Embed a child window
 
+For an opt-in Linux x86-64 alternative, the [X11 workspace adapter](glx/README.md)
+presents `Windowless` scenes in two top-level X windows using GLX and Cairo.
+It requires an explicit display owner and pump. It doesn't change `run`,
+`next_pair`, the default renderer or the meaning of `.OpenGl`.
+
 Call `frame.show_child_saved("tools", "Tools", 280.0, 160.0)` to remember
 one child size independently of the parent. Saving or accepting a child
 close records the size when `persist` and `remember_size` are enabled.
@@ -286,12 +315,33 @@ clock, rendering and local storage. Serialize `Storage` with `std.json`.
 
 ## Platform boundaries
 
-The Blood 0.0.23 Linux desktop path has a known link constraint: the external
-UI dependency emits `.deplibs` inline assembly while the compiler disables
-GNU assembly. Native offscreen handles also require a working wgpu backend.
-Use `Windowless` on this configuration. `run`, `run_file`, `next`,
-`next_pair`, and the desktop counter require a platform where the native
-backend builds and initializes. A failed native open remains an error.
+On Linux, native builds and tests compile the downloaded `ui` package's C
+sources even when the application uses only `Windowless`. For portable
+tests, use a minimal Linux build image without the optional desktop, text
+and WebGPU development headers. `ui` selects its headless stubs at compile
+time when its header checks fail. A missing display alone has no effect on
+those checks.
+
+The following header sets enable optional code independently:
+
+- **Window system:** `wayland-client.h`, `xcb/xcb.h`, `xkbcommon/xkbcommon.h`
+  and `xkbcommon/xkbcommon-keysyms.h`.
+- **Text:** `fontconfig/fontconfig.h`, `ft2build.h`, `hb.h` and `hb-ft.h`.
+- **WebGPU:** `webgpu/webgpu.h` and `webgpu/wgpu.h`.
+
+On Linux ELF targets, a complete set enables code that uses
+`UI_LINUX_DEP_LIB` to emit `.deplibs` records. Blood 0.0.23 disables GNU
+inline assembly for downloaded C sources, so Clang rejects that macro
+during compilation, before linking or opening a window. For a headless
+build, check that each set lacks at least one header on the compiler's
+include path.
+
+The headless stubs support `Windowless` sessions. `run`, `run_file`,
+`next`, `next_pair`, the desktop counter and native integration tests
+require a working native UI backend. Even `Runner.open_headless` uses
+native offscreen handles and needs a working wgpu backend. A failed
+native open remains an error.
+
 Explicit `.OpenGl` selection fails
 with `.UnsupportedRenderer`. There is no direct graphics context, screenshot
 API, arbitrary window hierarchy, automatic system-theme listener, native

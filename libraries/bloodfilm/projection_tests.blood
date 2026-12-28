@@ -246,6 +246,8 @@ test "editing an owned context updates rendering and skips text with the same va
     }
     assert changed
     assert r.alternate() == "relay: relay 7: closed"
+    let projected: Option<str> = r.project { text => Option.Some(text.clone()) }
+    assert projected.get()? == "relay 7"
     let absent = r.visit_mut({ _item, depth => depth == 2 }) { mut value =>
         value.push(" unexpected")
     }
@@ -535,6 +537,127 @@ test "finding a noncopyable context borrows it without rendering" {
 
 priv fn render_count(x: CountedMessage) -> u64 {
     x.calls.load(.Relaxed)
+}
+
+priv struct Sample {
+    priv name: str,
+    priv renders: std.sync.Atomic<u64>,
+}
+
+impl std.Show for Sample {
+    fn show(x: Self, mut out: str) {
+        let _ = x.renders.fetch_add(1u64, .Relaxed)
+        out.push(x.name)
+    }
+}
+
+priv fn sample(move name: str) -> Sample {
+    Sample { name, renders: std.sync.Atomic.new<u64>(0) }
+}
+
+priv fn sample_render_count(item: Sample) -> u64 {
+    item.renders.load(.Relaxed)
+}
+
+priv fn sample_report() -> Report<Sample> {
+    let r = Report.new(sample("root")).typed_context(sample("inner")).context("outer")
+    r.typed_context(sample("outer")).attach("site", "west").context("inner").capture() { .Some("sample trace") }
+}
+
+test "projection and recovery borrow noncopyable samples without rendering" {
+    let r = sample_report()
+    let first: Option<str> = r.project { item => .Some(item.name.clone()) }
+    assert first.get()? == "outer"
+    let seen: Vec<str> = []
+    let miss: Result<str, Report<Sample>> = r.recover { item =>
+        seen.push(item.name.clone())
+        assert item.renders.load(.Relaxed) == 0
+        Option.None
+    }
+    assert seen == ["outer", "inner", "root"]
+    let saved = miss.err().get()?
+    assert saved.len() == 5
+    assert saved.attachments()[0].depth == 3
+    assert saved.attachments()[0].value == "west"
+    assert saved.backtrace() is .Some("sample trace")
+    let recovered: Result<str, Report<Sample>> = saved.recover { item =>
+        if item.name == "inner" { .Some(item.name.clone()) } else { .None }
+    }
+    assert recovered.ok().get()? == "inner"
+}
+
+test "projection and editing select the newest sample before the first rendering" {
+    let r = sample_report()
+    let first: Option<str> = r.project { item => .Some(item.name.clone()) }
+    assert first.get()? == "outer"
+    let edited = r.visit_mut({ _item, _depth => true }) { mut item =>
+        item.name.push("-edited")
+    }
+    assert edited
+    let missed = r.visit_mut({ item, _depth => item.name == "absent" }) { mut item =>
+        item.name.push("-unexpected")
+    }
+    assert !missed
+    assert r.attachments().len() == 1
+    assert r.attachments()[0].depth == 3
+    assert r.attachments()[0].label == "site" && r.attachments()[0].value == "west"
+    assert r.backtrace() is .Some("sample trace")
+    let newest = r.find_typed { _item => true }.get()?
+    assert newest.name == "outer-edited"
+    assert sample_render_count(newest) == 0
+    assert r.chain() == ["inner", "outer-edited", "outer", "inner", "root"]
+    assert sample_render_count(newest) == 1
+}
+
+test "recovery and extraction stop at the newest acceptable sample" {
+    let calls: u64 = 0
+    let recovered: Result<str, Report<Sample>> = sample_report().recover { item =>
+        calls += 1
+        Option.Some(item.name.clone())
+    }
+    assert calls == 1
+    assert recovered.ok().get()? == "outer"
+
+    let visits: u64 = 0
+    let extracted = sample_report().extract { _item =>
+        visits += 1
+        true
+    }
+    assert visits == 1
+    let owner = extracted.ok().get()?
+    assert sample_render_count(owner) == 0
+    let name = move owner.name
+    name.push("-taken")
+    assert name == "outer-taken"
+}
+
+test "editing and extracting a noncopyable sample preserve its owner across misses" {
+    let r = sample_report()
+    let depths: Vec<u64> = []
+    let edited = r.visit_mut({ item, depth =>
+        depths.push(depth)
+        item.name == "inner"
+    }) { mut item =>
+        item.name.push(" with an owned description")
+    }
+    assert edited && depths == [3, 1]
+    let miss = r.extract { _item => false }
+    let saved = miss.err().get()?
+    assert saved.len() == 5
+    assert saved.attachments()[0].label == "site"
+    assert saved.attachments()[0].value == "west"
+    assert saved.backtrace() is .Some("sample trace")
+    let seen: Vec<str> = []
+    let hit = saved.extract { item =>
+        seen.push(item.name.clone())
+        assert item.renders.load(.Relaxed) == 0
+        item.name.starts_with("inner")
+    }
+    assert seen == ["outer", "inner with an owned description"]
+    let selected = hit.ok().get()?
+    let name = move selected.name
+    name.push("!")
+    assert name == "inner with an owned description!"
 }
 
 priv fn is_load(slot: Layer<Layer<Load, Block>, str>) -> bool {
