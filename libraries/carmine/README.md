@@ -6,9 +6,10 @@ and a draw function declares
 the view. The same model can run in a desktop window, on a browser surface,
 or under an explicit clock in a test.
 
-Use Blood 0.0.23 with the checked-in package lock. The portable runner needs
-no display, OS window handle, or graphics device. Select these tests from
-the package root:
+Use Blood 0.0.23 with the checked-in package lock. At runtime the portable
+runner needs no display, OS window handle, or graphics device. On Linux,
+check the [build environment](#platform-boundaries) before running these
+portable tests from the package root:
 
 ```sh
 blood test host_tests.blood storage_tests.blood windowless_tests.blood --engine native
@@ -314,12 +315,33 @@ clock, rendering and local storage. Serialize `Storage` with `std.json`.
 
 ## Platform boundaries
 
-The Blood 0.0.23 Linux desktop path has a known link constraint: the external
-UI dependency emits `.deplibs` inline assembly while the compiler disables
-GNU assembly. Native offscreen handles also require a working wgpu backend.
-Use `Windowless` on this configuration. `run`, `run_file`, `next`,
-`next_pair`, and the desktop counter require a platform where the native
-backend builds and initializes. A failed native open remains an error.
+On Linux, native builds and tests compile the downloaded `ui` package's C
+sources even when the application uses only `Windowless`. For portable
+tests, use a minimal Linux build image without the optional desktop, text
+and WebGPU development headers. `ui` selects its headless stubs at compile
+time when its header checks fail. A missing display alone has no effect on
+those checks.
+
+The following header sets enable optional code independently:
+
+- **Window system:** `wayland-client.h`, `xcb/xcb.h`, `xkbcommon/xkbcommon.h`
+  and `xkbcommon/xkbcommon-keysyms.h`.
+- **Text:** `fontconfig/fontconfig.h`, `ft2build.h`, `hb.h` and `hb-ft.h`.
+- **WebGPU:** `webgpu/webgpu.h` and `webgpu/wgpu.h`.
+
+On Linux ELF targets, a complete set enables code that uses
+`UI_LINUX_DEP_LIB` to emit `.deplibs` records. Blood 0.0.23 disables GNU
+inline assembly for downloaded C sources, so Clang rejects that macro
+during compilation, before linking or opening a window. For a headless
+build, check that each set lacks at least one header on the compiler's
+include path.
+
+The headless stubs support `Windowless` sessions. `run`, `run_file`,
+`next`, `next_pair`, the desktop counter and native integration tests
+require a working native UI backend. Even `Runner.open_headless` uses
+native offscreen handles and needs a working wgpu backend. A failed
+native open remains an error.
+
 Explicit `.OpenGl` selection fails
 with `.UnsupportedRenderer`. There is no direct graphics context, screenshot
 API, arbitrary window hierarchy, automatic system-theme listener, native
