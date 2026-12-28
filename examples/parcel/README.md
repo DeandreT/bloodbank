@@ -21,6 +21,7 @@ Use the same Bloodbank Git URL in all three `<URL>` slots. Use the full commit I
 ```sh
 blood pkg lock
 blood pkg fetch
+blood check
 blood check --frozen
 blood test --frozen --engine native parcel_tests.blood
 ```
