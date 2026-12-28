@@ -42,12 +42,15 @@ pub service StreamHandler {
     fn run(name: str, req: http.Request, ctx: Context, mut flow: Transfer) fails { StreamError }
 }
 
+@derive(Copy)
+priv enum ReplyMode { Pending, Chunked, NoContent }
+
 pub struct Transfer {
     priv conn: http.Conn,
     priv config: http.Config,
     priv remaining: u64,
     priv done: bool,
-    priv started: bool = false,
+    priv reply: ReplyMode = .Pending,
     priv failed: bool = false,
     priv form: FormCursor = FormCursor {},
 }
@@ -122,22 +125,42 @@ pub fn Transfer.start_head(mut flow: Transfer, head: StreamHead)
     if flow.failed { fail .InvalidState }
     flow.failed = true
     let status = head.status
-    if flow.started || status < 200 || status > 599 || status == 204 || status == 205 || status == 304 {
+    if !(flow.reply is .Pending) || status < 200 || status > 599 || status == 204 || status == 205 || status == 304 {
         fail .InvalidState
     }
     let tx = encode_head(head, true, "")?
-    flow.started = true
+    flow.reply = .Chunked
+    flush(tx)?
+    flow.failed = false
+}
+
+priv fn input_complete(flow: Transfer) -> bool {
+    flow.done && (!flow.form.opened || flow.form.complete)
+}
+
+/// Send a final 204 after consuming the request. No response body or chunk framing follows.
+pub fn Transfer.finish_no_content(mut flow: Transfer, move fields: Vec<(str, str)> = [])
+    needs { StreamWire } fails { StreamError } {
+    if flow.failed { fail .InvalidState }
+    flow.failed = true
+    if !(flow.reply is .Pending) { fail .InvalidState }
+    if !input_complete(flow) { fail .Incomplete }
+    let tx = encode_head(StreamHead { status: 204, fields: move fields }, false, "")?
+    flow.reply = .NoContent
     flush(tx)?
     flow.failed = false
 }
 
 priv fn ensure_started(mut flow: Transfer) needs { StreamWire } fails { StreamError } {
-    if !flow.started { flow.start(200, "application/octet-stream")? }
+    if flow.reply is .Pending { flow.start(200, "application/octet-stream")? }
 }
 
 /// Flush each bounded frame fully before accepting further input from the handler.
 pub fn Transfer.write(mut flow: Transfer, bytes: [u8]) needs { StreamWire } fails { StreamError } {
-    if flow.failed { fail .InvalidState }
+    if flow.failed || flow.reply is .NoContent {
+        flow.failed = true
+        fail .InvalidState
+    }
     if bytes.len() > flow.remaining {
         flow.failed = true
         fail .OutputLimit
@@ -189,7 +212,8 @@ priv fn run_transfer(name: str, req: http.Request, ctx: Context, mut flow: Trans
     StreamHandler.run(name, req, ctx, mut flow)?
     if flow.failed { fail .InvalidState }
     if StreamWire.cancelled() { fail .Cancelled }
-    if !flow.done || (flow.form.opened && !flow.form.complete) { fail .Incomplete }
+    if !input_complete(flow) { fail .Incomplete }
+    if flow.reply is .NoContent { return }
     ensure_started(mut flow)?
     let tx = std.bytes.Bytes.new()
     http.encode_final_chunk(mut tx)
@@ -246,7 +270,7 @@ priv fn serve_transfer(router: Router, max_output: u64)
     let ctx = Context { meta: http.RequestMeta {}, path: "" }
     transfer_one(router, mut ctx, mut flow) catch {
         StreamError.Refused(status) => {
-            if !flow.started && status >= 400 && status <= 599 {
+            if flow.reply is .Pending && status >= 400 && status <= 599 {
                 let head = StreamHandler.rejection(status, ctx)
                 if head.status < 400 || head.status > 599 { fail .InvalidState }
                 let tx = encode_head(head, false, ctx.allow)?

@@ -19,13 +19,16 @@ code on the direct dependency. For a workspace member, use:
 Dep { name: "crossmatch.provider", caps: [], allow_ffi: true }
 ```
 
-The revision below is a basic example. If you use additional APIs, pin a
-commit that contains them.
-
-For Git, add this field to the `crossmatch.provider` entry:
+For Git, use this dependency entry for both examples below. The pinned
+revision includes `DigestSink.open` and `Algorithm.stream`.
 
 ```blood
-source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "18ea1a46f94702c5d33b9d1a18c681278c72ab75", path: "libraries/crossmatch/provider" }
+Dep {
+    name: "crossmatch.provider"
+    source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "f356f395500879da3299852de77d7aad31a45742", path: "libraries/crossmatch/provider" }
+    caps: []
+    allow_ffi: true
+}
 ```
 
 For an indirect dependency, grant `allow_ffi: true` on the full `Grant.via`

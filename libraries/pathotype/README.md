@@ -80,8 +80,13 @@ test "inspect the original seat after rendering" {
 
 `Error.report` borrows the error and returns an owned `Report`. The application
 keeps the typed value and can match or move its fields. `pathotype.display(e)`
-returns the outer message. Add `pathotype.Display` to generate `std.Show` on a
-concrete type for `"$e"`. Omit it if you implement `Show` yourself.
+returns the outer message. Derived errors skip hidden causes during display.
+Transparent wrappers delegate display to their source. A plain source
+placeholder reuses the source message, even when repeated in the template.
+Handwritten `Error` implementations use the current report message by default
+and can override `outer_message` to avoid building a report for display.
+Add `pathotype.Display` to generate `std.Show` on a concrete type for `"$e"`.
+Omit it if you implement `Show` yourself.
 
 ## Messages and sources
 
