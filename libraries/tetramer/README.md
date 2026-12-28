@@ -53,7 +53,8 @@ assert tetramer.to_hex_upper(reading) == "FF008A"
 
 `ToHex.hex_bytes` borrows a value's bytes in wire order. `FromHex.from_hex`
 constructs the requested type. Both traits support `Vec<u8>`, `std.bytes.Bytes`
-and byte arrays of length **0, 1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 32, 48 or 64**.
+and byte arrays of length **0, 1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 28, 32, 33,
+48, 64 or 65**.
 `ToHex` also accepts a borrowed `[u8]`. Use `decode_into` for other array
 widths. Each fixed conversion decodes into a local array and returns it only
 on success. A two-byte destination rejects `"af"` with `InvalidLength`.
