@@ -73,6 +73,85 @@ test "broadcast stores no permit and leaves an existing single permit intact" {
     assert closed
 }
 
+priv fn prepared_closed(move pending: PreparedWait) -> bool {
+    try {
+        PreparedWait.wait(move pending)?
+        false
+    } catch {
+        std.sync.ChannelClosed {} => true,
+        std.tasks.Cancelled {} => false,
+    }
+}
+
+test "prepared broadcasts reach each earlier wait without taking a single permit" {
+    let n = Notify.new()
+    defer Notify.release(move n)
+    let waiter = n.waiter()
+    let first = waiter.prepare()
+    let second = waiter.prepare()
+    assert n.notify_one()
+    assert n.notify_all() == 0
+    let late = waiter.prepare()
+    n.close()
+    assert n.notify_all() == 0
+    PreparedWait.wait(move first)?
+    PreparedWait.wait(move second)?
+    assert n.try_wait()
+    assert !n.try_wait()
+    assert prepared_closed(move late)
+}
+
+test "abandoning a preparation neither registers nor reserves a permit" {
+    let n = Notify.new()
+    defer Notify.release(move n)
+    let waiter = n.waiter()
+    assert n.notify_one()
+    let _ = waiter.prepare()
+    assert n.try_wait()
+    let _ = waiter.prepare()
+    assert n.notify_all() == 0
+    assert !n.try_wait()
+    let next = waiter.prepare()
+    assert n.notify_one()
+    PreparedWait.wait(move next)?
+    assert !n.try_wait()
+    n.close()
+    let after = waiter.prepare()
+    assert n.notify_all() == 0
+    assert prepared_closed(move after)
+}
+
+@timeout(ms: 3000)
+test "native prepared wait reports cancellation and leaves no registration" {
+    provide { std.tasks.PoolTasks } {
+        let n = Notify.new()
+        defer Notify.release(move n)
+        let waiter = n.waiter()
+        let ready = std.sync.WaitFlag.new()
+        scope {
+            let group = std.tasks.scope_token()
+            let worker = fork {
+                let pending = waiter.prepare()
+                ready.notify_all()
+                try {
+                    PreparedWait.wait(move pending)?
+                    false
+                } catch {
+                    std.tasks.Cancelled {} => true,
+                    std.sync.ChannelClosed {} => false,
+                }
+            }
+            assert ready.wait_cancel(.None)
+            group.cancel()
+            let cancelled = std.tasks.Task.join_ok(move worker)
+            assert group.is_cancelled()
+            assert cancelled
+        }
+        assert n.notify_all() == 0
+        assert !n.try_wait()
+    }
+}
+
 test "semaphore budget expires without running the callback and restores on failure" {
     let gate = std.sync.Semaphore.new(2)
     let immediate = std.time.Duration { ns: 0 }
