@@ -14,7 +14,7 @@ add just two direct dependencies:
 
 - `afferent` from `https://github.com/DeandreT/bloodbank.git` using `.Git`,
   with `path` set to `libraries/afferent` and `rev` set to
-  `ce2d220b36122ce5d2f73e6d020672a4f565b293`.
+  `b106c63d963b828921580e8dcd6cd10e97a01d57`.
 - `http` from `.Blood`, which selects the official `v0.0.23` release.
 
 Set `caps` separately on the application, the `afferent` dependency and
@@ -32,8 +32,10 @@ Your application supplies the `Handlers` layer for routing and the HTTP
 services needed to serve requests.
 
 Run `blood pkg lock` in the application directory. Review and commit
-the application’s `package.lock`. Populate the cache with `blood pkg fetch`
-before running `blood check --frozen`, which cannot download missing packages.
+the application’s `package.lock`. Run `blood pkg fetch` to cache the
+dependencies, then `blood check` to initialize the compiler store.
+Use `blood check --frozen` to verify the same revision without downloading
+missing packages.
 
 ## A small application
 

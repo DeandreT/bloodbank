@@ -14,7 +14,7 @@ add just two direct dependencies:
 
 - `efferent` from `https://github.com/DeandreT/bloodbank.git` using `.Git`,
   with `path` set to `libraries/efferent` and `rev` set to
-  `6d2fe9cc51dd788b17568d9e7352cb7c44bf5e18`.
+  `b106c63d963b828921580e8dcd6cd10e97a01d57`.
 - `http` from `.Blood`, which selects the official `v0.0.23` release.
 
 Set `caps` separately on the application, the `efferent` dependency and
@@ -33,8 +33,10 @@ indirectly. Keep the `http` → `tls` grant. Your application supplies
 `http.Client` and `std.sys.Clock` when sending requests.
 
 Run `blood pkg lock` in the application directory. Review and commit
-the application’s `package.lock`. Populate the cache with `blood pkg fetch`
-before running `blood check --frozen`, which cannot download missing packages.
+the application’s `package.lock`. Run `blood pkg fetch` to cache the
+dependencies, then `blood check` to initialize the compiler store.
+Use `blood check --frozen` to verify the same revision without downloading
+missing packages.
 
 ## Make an offline request
 
