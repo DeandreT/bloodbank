@@ -224,6 +224,56 @@ test "cancelling a pending flush preserves acceptance and a concurrent input wak
     assert d.flushes == 2 && d.finishes == 1
 }
 
+priv struct FlushJob {
+    priv sink: Sink<u64>,
+    priv output: Recorder,
+    priv value: u64,
+}
+
+priv fn flush_job(value: u64) -> FlushJob fails { Error } {
+    let sink = Sink.new<u64>(1)?
+    assert sink.feed(value).is_none()
+    FlushJob { sink: move sink, output: Recorder { open: true, draining: true, values: [] }, value }
+}
+
+impl Runnable<u64> for FlushJob {
+    fn resume(mut job: Self, _wake: Registration) -> Turn<u64> fails { Error } {
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let done = job.sink.flush(mut job.output, stop)?
+        assert job.output.values == [job.value] && job.sink.len() == 0
+        if !done {
+            assert job.output.flushes == 1
+            // Ready on the next resume, even if a stale wake caused it.
+            job.output.draining = false
+            return .Idle
+        }
+        assert job.output.flushes == 2
+        .Item(job.value)
+    }
+}
+
+test "cancelling a parked flush leaves its replacement asleep until its own wake" {
+    let queue: WakeQueue<FlushJob, u64> = WakeQueue.new(1)?
+    defer WakeQueue.close(move queue)
+    let old = admit(mut queue, flush_job(65)?)?
+    defer Registration.close(move old)
+    assert queue.poll()? is .Idle && queue.polls() == 1
+    assert old.abort()
+    let cancelled = try queue.poll()
+    assert cancelled == .Err(.Aborted)
+    assert queue.len() == 0 && queue.polls() == 1
+
+    let current = admit(mut queue, flush_job(66)?)?
+    defer Registration.close(move current)
+    assert queue.poll()? is .Idle && queue.polls() == 2
+    assert !old.wake()
+    assert queue.poll()? is .Idle && queue.len() == 1 && queue.polls() == 2
+    assert current.wake()
+    assert queue.poll()? == .Item(66) && queue.polls() == 3
+    assert queue.poll()? is .End
+}
+
 test "a refused forward item is recoverable exactly once" {
     let stop = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move stop)
