@@ -1,5 +1,11 @@
 namespace carmine
 
+test "parent-only snapshots still load without a saved child" {
+    let saved = std.json.decode<Storage>("{\"values\":{},\"width\":720,\"height\":540}")?
+    assert saved.width == 720.0 && saved.height == 540.0
+    assert saved.child_size.is_none()
+}
+
 test "snapshots retain Unicode, empty strings, and overwritten typed settings" {
     provide { std.sys.MemFs } {
         let s = load("prefs.json")?

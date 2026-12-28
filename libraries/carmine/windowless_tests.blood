@@ -100,3 +100,110 @@ test "windowless file snapshots restore without display or wall clock" {
         assert !restored.frame.child.is_open()
     }
 }
+
+test "tagged resize follows the child while shortcuts require current focus and session" {
+    let r = Windowless.open(fresh()?)?
+    assert r.host.frame.child.show("Tools", 240.0, 160.0)
+    assert r.step(10, .Focus(.Child))
+    let tag = r.child_session()
+    assert tag != 0
+    assert r.step(11, .Focus(.Parent))
+    assert r.step_from(12, .Input(.Resize { width: 308.0, height: 196.0 }), .Some(tag))
+    assert r.focused() == .Parent && r.host.frame.window.focused
+    assert r.host.frame.window.w == 800.0 && r.host.frame.window.h == 600.0
+    assert r.host.frame.child.window.w == 308.0 && r.host.frame.child.window.h == 196.0
+    assert r.panes[0].session.scene.slab.v.vw == 800.0 && r.panes[0].session.scene.slab.v.vh == 600.0
+    assert r.panes[1].session.scene.slab.v.vw == 308.0 && r.panes[1].session.scene.slab.v.vh == 196.0
+    let parent_key = ui.Input.Key { key: .F { n: 5 } }
+    let child_key = ui.Input.Key { key: .F { n: 6 } }
+    assert r.step_from(13, .Input(parent_key.clone()), .Some(tag))
+    assert r.step_from(14, .Input(child_key.clone()), .Some(tag))
+    assert r.host.state.count == 0
+    assert r.step(15, .Input(move parent_key))
+    assert r.host.state.count == 1
+    assert r.step_from(16, .Close(.Child), .Some(tag))
+    assert r.host.frame.child.show("New tools", 210.0, 130.0)
+    assert r.step(17, .Focus(.Child))
+    let next = r.child_session()
+    assert next != 0 && next != tag
+    assert r.step_from(18, .Input(child_key.clone()), .Some(tag))
+    assert r.host.state.count == 1
+    assert r.step_from(19, .Input(move child_key), .Some(next))
+    assert r.host.state.count == 8
+    assert !r.step(20, .Close(.Parent))
+}
+
+test "saved child settings survive controller recreation independently of the parent" {
+    provide { std.sys.MemFs } {
+        let r = Windowless.open(fresh()?)?
+        assert r.host.frame.show_child_saved("tools", "Tools", 240.0, 160.0)
+        assert r.step(10, .Tick)
+        r.resize(.Parent, 704.0, 528.0)
+        r.resize(.Child, 312.0, 188.0)
+        r.host.save()
+        r.host.frame.storage.flush("views.json")?
+        assert !r.step(11, .Close(.Parent))
+        for mode in 0..4 {
+            let opts = fixture()
+            if mode == 1 { opts.remember_size = false }
+            if mode == 2 { opts.persist = false }
+            let h = start_file<Probe, u64>("views.json", move opts, 20, restore)?
+            let reopened = Windowless.open(move h)?
+            assert !reopened.host.frame.child.is_open()
+            let key = if mode == 3 { "other" } else { "tools" }
+            assert reopened.host.frame.show_child_saved(key, "Renamed", 200.0, 140.0)
+            assert reopened.step(20, .Tick)
+            if mode == 0 {
+                assert reopened.host.frame.child.window.w == 312.0 && reopened.host.frame.child.window.h == 188.0
+            } else {
+                assert reopened.host.frame.child.window.w == 200.0 && reopened.host.frame.child.window.h == 140.0
+            }
+            if mode == 0 || mode == 3 {
+                assert reopened.host.frame.window.w == 704.0 && reopened.host.frame.window.h == 528.0
+            } else {
+                assert reopened.host.frame.window.w == 800.0 && reopened.host.frame.window.h == 600.0
+            }
+            assert !reopened.step(21, .Close(.Parent))
+        }
+    }
+}
+
+test "a reopened child uses saved size but rejects its previous session's close" {
+    let r = Windowless.open(fresh()?)?
+    assert r.host.frame.show_child_saved("tools", "Tools", 180.0, 120.0)
+    assert r.step(10, .Focus(.Child))
+    let old = r.child_session()
+    assert old != 0
+    r.resize(.Parent, 720.0, 540.0)
+    r.resize(.Child, 280.0, 160.0)
+    assert r.focused() == .Child
+    assert r.step_from(11, .Close(.Child), .Some(old))
+    assert r.count() == 1 && r.host.state.child_closes == 1
+    assert r.host.frame.show_child_saved("tools", "Tools again", 100.0, 100.0)
+    assert r.step_from(12, .Close(.Child), .Some(old))
+    let current = r.child_session()
+    assert current != 0 && current != old && r.host.state.child_closes == 1
+    assert r.panes[0].session.scene.slab.v.vw == 720.0
+    assert r.panes[0].session.scene.slab.v.vh == 540.0
+    assert r.panes[1].session.scene.slab.v.vw == 280.0
+    assert r.panes[1].session.scene.slab.v.vh == 160.0
+    assert r.step_from(13, .Close(.Child), .Some(current))
+    assert r.host.state.child_closes == 2 && r.child_session() == 0
+    assert !r.step(14, .Close(.Parent))
+}
+
+test "child replacement cancels only the retired repaint" {
+    let r = Windowless.open(fresh()?)?
+    assert r.host.frame.show_child_saved("left", "Tools", 160.0, 120.0)
+    assert r.step(10, .Focus(.Child))
+    let original = r.child_session()
+    r.host.frame.request_repaint_for(.Child, 1)
+    r.host.frame.request_repaint_for(.Parent, 2)
+    assert r.host.frame.show_child_saved("right", "Tools", 220.0, 140.0)
+    assert r.host.frame.deadline() == .Some(12)
+    assert r.step(12, .Tick)
+    assert r.child_session() != original && r.focused() == .Parent
+    assert r.targeted_invalidations(.Parent) == 1
+    assert r.targeted_invalidations(.Child) == 0
+    assert !r.step(13, .Close(.Parent))
+}

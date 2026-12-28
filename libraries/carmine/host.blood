@@ -52,6 +52,8 @@ pub struct Frame {
     pub updates: u64 = 0
     pub saves: u64 = 0
     priv repaint_ns: Option<u64> = .None
+    priv parent_ns: Option<u64> = .None
+    priv parent_pending: bool = false
     priv saved_ns: u64
     priv closing: bool = false
     priv closed: bool = false
@@ -69,6 +71,34 @@ pub fn Frame.cancel_close(mut f: Frame) { f.closing = false }
 pub fn Frame.close_requested(f: Frame) -> bool { f.closing }
 pub fn Frame.is_closed(f: Frame) -> bool { f.closed }
 
+priv fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    if x <= y { a } else { b }
+}
+
+/// Invalidate one open pane at its earliest requested time without a model update.
+pub fn Frame.request_repaint_for(mut f: Frame, id: WindowId, after_ns: u64 = 0) {
+    if f.closed { return }
+    let due = Option<u64>.Some(std.u64.saturating_add(f.now_ns, after_ns))
+    if id == .Parent {
+        f.parent_ns = earlier(f.parent_ns, due)
+    } else if f.child.is_open() {
+        f.child.repaint_ns = earlier(f.child.repaint_ns, due)
+    }
+}
+
+priv fn take_target(mut f: Frame, id: WindowId) -> bool {
+    if id == .Parent {
+        let pending = f.parent_pending
+        f.parent_pending = false
+        return pending
+    }
+    let pending = f.child.repaint_pending
+    f.child.repaint_pending = false
+    pending
+}
+
 priv fn next_save(f: Frame) -> Option<u64> {
     if !f.options.persist || f.options.save_interval_ns == 0 || f.saved_ns == std.u64.MAX {
         return .None
@@ -79,9 +109,8 @@ priv fn next_save(f: Frame) -> Option<u64> {
 /// Earliest absolute monotonic deadline, including periodic save work.
 pub fn Frame.deadline(f: Frame) -> Option<u64> {
     if f.closed { return .None }
-    let .Some(save) = next_save(f) else { return f.repaint_ns }
-    if f.repaint_ns is .Some(at) && at < save { return .Some(at) }
-    .Some(save)
+    let panes = earlier(f.parent_ns, f.child.repaint_ns)
+    earlier(panes, earlier(f.repaint_ns, next_save(f)))
 }
 
 /// The model handles events without retaining borrows of the frame or message.
@@ -149,6 +178,7 @@ pub fn Host.save<S: App<M>, M>(mut h: Host<S, M>) {
     if h.frame.closed || !h.frame.options.persist { return }
     App.update(mut h.state, Event<M>.Save, mut h.frame)
     if h.frame.options.remember_size {
+        remember_child(mut h.frame)
         h.frame.storage.width = h.frame.window.w
         h.frame.storage.height = h.frame.window.h
     }
@@ -164,6 +194,8 @@ pub fn Host.finish<S: App<M>, M>(mut h: Host<S, M>) {
     h.frame.closed = true
     h.frame.closing = false
     h.frame.repaint_ns = .None
+    h.frame.parent_ns = .None
+    h.frame.parent_pending = false
     App.update(mut h.state, Event<M>.Exit, mut h.frame)
 }
 
@@ -203,7 +235,10 @@ pub fn Host.dispatch<S: App<M>, M>(mut h: Host<S, M>, now_ns: u64, event: Event<
     }
     h.frame.updates += 1
     App.update(mut h.state, event, mut h.frame)
-    if h.frame.child.close_requested() { h.frame.child.dispose() }
+    if h.frame.child.close_requested() {
+        remember_child(mut h.frame)
+        h.frame.child.dispose()
+    }
     if h.frame.closing {
         h.finish()
         return false
@@ -216,9 +251,20 @@ pub fn Host.dispatch<S: App<M>, M>(mut h: Host<S, M>, now_ns: u64, event: Event<
 pub fn Host.tick<S: App<M>, M>(mut h: Host<S, M>, now_ns: u64) -> bool {
     if h.frame.closed { return false }
     if now_ns > h.frame.now_ns { h.frame.now_ns = now_ns }
+    let targeted = false
+    if h.frame.parent_ns is .Some(at) && at <= h.frame.now_ns {
+        h.frame.parent_ns = .None
+        h.frame.parent_pending = true
+        targeted = true
+    }
+    if h.frame.child.repaint_ns is .Some(at) && at <= h.frame.now_ns {
+        h.frame.child.repaint_ns = .None
+        h.frame.child.repaint_pending = true
+        targeted = true
+    }
     if h.frame.repaint_ns is .Some(at) && at <= h.frame.now_ns {
         return h.dispatch(now_ns, .Repaint)
     }
     if next_save(h.frame) is .Some(at) && at <= h.frame.now_ns { h.save() }
-    false
+    targeted
 }

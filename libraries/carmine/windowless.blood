@@ -11,6 +11,7 @@ pub enum Turn {
 priv struct Pane<M> {
     session: ui.Session<Event<M>>
     shell: ui.FakeShell = ui.FakeShell {}
+    targeted: u64 = 0
 }
 
 priv const ROOT_SESSION: u64 = 1
@@ -54,6 +55,20 @@ priv fn pane_index(id: WindowId) -> u64 {
 pub fn Windowless.count<S, M>(r: Windowless<S, M>) -> u64 { r.panes.len() }
 pub fn Windowless.focused<S, M>(r: Windowless<S, M>) -> WindowId { r.focused }
 
+/// Scene identity within this host. Zero means no current child scene.
+/// A hidden child keeps its identity until disposal.
+pub fn Windowless.child_session<S, M>(r: Windowless<S, M>) -> u64 {
+    if r.host.frame.child.retired || r.panes.len() < 2 { return 0 }
+    r.panes[1].session.window
+}
+
+/// Explicit per-pane invalidations in this session, independent of presentations.
+pub fn Windowless.targeted_invalidations<S, M>(r: Windowless<S, M>, id: WindowId) -> u64 {
+    let ix = pane_index(id)
+    if ix >= r.panes.len() { return 0 }
+    r.panes[ix].targeted
+}
+
 /// Counts produced by actual layout and presentation to the in-memory backend.
 pub fn Windowless.output<S, M>(r: Windowless<S, M>, id: WindowId) -> Option<ui.FakeShell> {
     let ix = pane_index(id)
@@ -72,6 +87,11 @@ priv fn reconcile<S: App<M>, M>(mut r: Windowless<S, M>) {
     if r.host.frame.is_closed() {
         r.panes.clear()
         return
+    }
+    if r.host.frame.child.retired {
+        r.panes.truncate(1)
+        r.focused = .Parent
+        r.host.frame.child.retired = false
     }
     if r.host.frame.child.is_open() {
         if r.panes.len() == 1 {
@@ -123,7 +143,10 @@ priv fn route<S: App<M> + ChildView<M>, M: std.Clone + std.Storable>(mut r: Wind
 priv fn present<S: App<M> + ChildView<M>, M: std.Storable>(mut r: Windowless<S, M>, rebuild: bool) {
     let panes = std.mem.take(mut r.panes)
     for pane in mut panes {
-        if rebuild { pane.session.invalidate() }
+        let id: WindowId = if pane.session.window == ROOT_SESSION { .Parent } else { .Child }
+        let targeted = take_target(mut r.host.frame, id)
+        if targeted { pane.targeted = std.u64.saturating_add(pane.targeted, 1) }
+        if rebuild || targeted { pane.session.invalidate() }
         if pane.session.window == ROOT_SESSION || r.host.frame.child.is_visible() {
             let shell = pane.shell
             let _ = pane.session.scene.step(r, mut shell, ui.OutlineText {})
@@ -134,14 +157,62 @@ priv fn present<S: App<M> + ChildView<M>, M: std.Storable>(mut r: Windowless<S, 
     r.panes = move panes
 }
 
+/// Resize a specific surface without transferring keyboard focus.
+pub fn Windowless.resize<S: App<M> + ChildView<M>, M: std.Clone + std.Storable>(
+    mut r: Windowless<S, M>, id: WindowId, width: f32, height: f32,
+) {
+    let ix = pane_index(id)
+    if ix >= r.panes.len() || !valid_dimension(width) || !valid_dimension(height) { return }
+    let now = r.host.frame.now_ns
+    let info = if id == .Child { r.host.frame.child.window } else { r.host.frame.window }
+    info.w = width
+    info.h = height
+    if id == .Child {
+        let _ = r.host.dispatch(now, .ChildWindow(info))
+    } else {
+        let _ = r.host.dispatch(now, .Window(info))
+    }
+    if !r.host.frame.is_closed() { route(mut r, ix, .Resize { width, height }) }
+}
+
 /// Drive the focused scene through the official input router. Returns false on shutdown.
 pub fn Windowless.step<S: App<M> + ChildView<M>, M: std.Clone + std.Storable>(
     mut r: Windowless<S, M>, now_ns: u64, turn: Turn,
+) -> bool {
+    r.step_from(now_ns, turn, .None)
+}
+
+/// For events tied to a child drawable, supply the session observed at poll.
+/// Repaint and focus callbacks may retire that scene before input dispatch.
+pub fn Windowless.step_from<S: App<M> + ChildView<M>, M: std.Clone + std.Storable>(
+    mut r: Windowless<S, M>, now_ns: u64, turn: Turn, expected_child: Option<u64>,
 ) -> bool {
     let _ = r.host.tick(now_ns)
     reconcile(mut r)
     if r.host.frame.is_closed() { return false }
     let now = r.host.frame.now_ns
+    let current = match expected_child {
+        .None => true
+        .Some(session) => session != 0 && r.child_session() == session && r.host.frame.child.is_visible()
+    }
+    if current { dispatch_turn(mut r, now, turn, expected_child.is_some()) }
+    reconcile(mut r)
+    if r.host.frame.is_closed() { return false }
+    for ix in 0..r.panes.len() {
+        if ix == 0 || r.host.frame.child.is_visible() {
+            route(mut r, ix, .Tick { now_ns: now })
+        }
+    }
+    reconcile(mut r)
+    let rebuild = r.presented_updates != r.host.frame.updates
+    present(mut r, rebuild)
+    r.presented_updates = r.host.frame.updates
+    !r.host.frame.is_closed()
+}
+
+priv fn dispatch_turn<S: App<M> + ChildView<M>, M: std.Clone + std.Storable>(
+    mut r: Windowless<S, M>, now: u64, turn: Turn, child_input: bool,
+) {
     match turn {
         .Tick => {}
         .Focus(id) => {
@@ -155,37 +226,13 @@ pub fn Windowless.step<S: App<M> + ChildView<M>, M: std.Clone + std.Storable>(
             }
         }
         .Input(ev) => {
-            let ix = pane_index(r.focused)
-            let child = r.focused == .Child
-            let accept = !(ev is .Tick { .. })
+            let id: WindowId = if child_input { .Child } else { r.focused }
+            let ix = pane_index(id)
             if ev is .Resize { width, height } {
-                accept = valid_dimension(width) && valid_dimension(height)
-                if accept {
-                    let info = if child { r.host.frame.child.window } else { r.host.frame.window }
-                    info.w = width
-                    info.h = height
-                    if child {
-                        let _ = r.host.dispatch(now, .ChildWindow(info))
-                    } else {
-                        let _ = r.host.dispatch(now, .Window(info))
-                    }
-                }
-            }
-            if accept && ix < r.panes.len() && !r.host.frame.is_closed() {
+                r.resize(id, width, height)
+            } else if id == r.focused && !(ev is .Tick { .. }) && ix < r.panes.len() && !r.host.frame.is_closed() {
                 route(mut r, ix, ev)
             }
         }
     }
-    reconcile(mut r)
-    if r.host.frame.is_closed() { return false }
-    for ix in 0..r.panes.len() {
-        if ix == 0 || r.host.frame.child.is_visible() {
-            route(mut r, ix, .Tick { now_ns: now })
-        }
-    }
-    reconcile(mut r)
-    let rebuild = r.presented_updates != r.host.frame.updates
-    present(mut r, rebuild)
-    r.presented_updates = r.host.frame.updates
-    !r.host.frame.is_closed()
 }
