@@ -513,6 +513,30 @@ test "multiple typed frames map in insertion order without touching plain text" 
     assert result.ok().get()? == "slot 8"
 }
 
+priv struct CountedMessage { calls: std.sync.Atomic<u64> }
+
+impl std.Show for CountedMessage {
+    fn show(x: Self, mut out: str) {
+        let _ = x.calls.fetch_add(1u64, .Relaxed)
+        out.push("counted")
+    }
+}
+
+test "finding a noncopyable context borrows it without rendering" {
+    let root = CountedMessage { calls: std.sync.Atomic.new<u64>(0u64) }
+    let step = CountedMessage { calls: std.sync.Atomic.new<u64>(0u64) }
+    let r = Report.new(move root).typed_context(move step).context("top")
+    let found = r.find_typed { _item => true }.get()?
+    assert render_count(found) == 0
+    assert r.chain() == ["top", "counted", "counted"]
+    assert render_count(found) == 1
+    assert r.wrap("outer").chain() == ["outer", "top", "counted", "counted"]
+}
+
+priv fn render_count(x: CountedMessage) -> u64 {
+    x.calls.load(.Relaxed)
+}
+
 priv fn is_load(slot: Layer<Layer<Load, Block>, str>) -> bool {
     match slot {
         .Inner(item) => item is .Inner,

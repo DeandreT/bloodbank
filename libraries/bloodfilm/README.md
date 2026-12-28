@@ -106,6 +106,37 @@ the existing frames into a wider type in linear time. Further wraps nest
 variants. Projection uses explicit type composition without runtime type
 inspection or automatic discovery of source fields.
 
+## Borrow a matching slot
+
+`find_typed` follows the same order as `project` and returns a view of the
+first matching slot. For example, wrap a row failure with a `Sheet`, then
+add a batch label. The sheet is now inside `Inner` and then `Outer`:
+
+```blood
+pub fn sheet_number(r: bloodfilm.Report<bloodfilm.Layer<bloodfilm.Layer<BadRow, Sheet>, str>>) -> Option<u64> {
+    let found = r.find_typed { slot =>
+        match slot {
+            .Inner(item) => item is .Outer,
+            .Outer(_) => false,
+        }
+    }
+    if found is .Some(slot) {
+        if slot is .Inner(item) {
+            if item is .Outer(sheet) { return .Some(sheet.number) }
+        }
+    }
+    .None
+}
+```
+
+The original row is inside `Inner` and then `Inner`. The view borrows the
+report. A miss returns `None`. The search skips text frames and embedded
+sources.
+
+To wrap only on failure, use `bloodfilm.with_layer(move result) { "batch 7" }`
+when the error is already a report. Success skips the builder. Neither
+`with_layer` nor `find_typed` formats the values.
+
 ## Take ownership of a slot
 
 Use `extract` when a handler needs the original buffer. Its predicate
