@@ -182,3 +182,26 @@ Tests use private temporary directories and local socket pairs. The test-only
 `.Process` grant lets one fixture spawn `/bin/sh -c 'exit 7'` in a private
 directory with an empty environment and null streams. No external network
 service or changes to process limits are required.
+
+## Retry a competing publication on Linux
+
+The [publication test](examples/publication/move_tests.blood) keeps a file open
+across a collision and a retry to the same name. From `libraries/intima/`,
+run it as a separate package with Blood 0.0.23. The temporary workspace
+owns the toolchain pin and uses a copy of the library.
+
+```sh
+(
+set -e
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/intima"
+cp fs.blood io.blood unix.blood native.c "$work/intima/"
+sed '/^[[:space:]]*toolchain:/d' package.blood > "$work/intima/package.blood"
+cp -R examples/publication "$work/publication"
+echo 'Workspace { toolchain: "0.0.23", members: ["intima", "publication"] }' > "$work/workspace.blood"
+cd "$work"
+blood pkg lock
+blood test --engine native publication/move_tests.blood
+)
+```

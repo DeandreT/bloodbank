@@ -1,0 +1,42 @@
+namespace publication
+
+@target(os: "linux")
+test "retry the same destination while the staging descriptor stays open" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, intima.Unix } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = intima.directory(temp.path(), .No)?
+        defer std.os.DirFd.close_quiet(move root)
+        intima.mkdir_at(root, "pending", 448)?
+        let pending = intima.directory_at(root, "pending", .No)?
+        defer std.os.DirFd.close_quiet(move pending)
+        let mode = intima.Open { access: .ReadWrite, creation: .Exclusive }
+        let file = intima.open_at(pending, "draft", mode)?
+        defer std.os.close_quiet(move file)
+        intima.write_all(file.borrow(), "new")?
+        let staged = intima.metadata(file.borrow())?
+
+        std.sys.write_text(temp.join("report")?, "old")?
+        let original = intima.metadata_at(root, "report", .No)?
+        assert original.inode != staged.inode
+        let conflict = try intima.rename_noreplace_at(pending, "draft", root, "report")
+        assert conflict is .Err(e) && e.code == std.os.EEXIST
+        let draft = intima.metadata_at(pending, "draft", .No)?
+        let existing = intima.metadata_at(root, "report", .No)?
+        assert draft.device == staged.device && draft.inode == staged.inode
+        assert existing.device == original.device && existing.inode == original.inode
+        assert std.sys.Fs.read_text(temp.join("pending/draft")?)? == "new"
+        assert std.sys.Fs.read_text(temp.join("report")?)? == "old"
+
+        intima.unlink_at(root, "report", .Entry)?
+        intima.rename_noreplace_at(pending, "draft", root, "report")?
+        let missing = try intima.metadata_at(pending, "draft", .No)
+        assert missing is .Err(e) && e.code == std.os.ENOENT
+        let published = intima.metadata_at(root, "report", .No)?
+        assert published.device == staged.device && published.inode == staged.inode
+        assert std.sys.Fs.read_text(temp.join("report")?)? == "new"
+        let bytes: [u8; 3] = [0, 0, 0]
+        assert intima.read_at(file.borrow(), mut bytes, 0)? == 3
+        assert std.bytes.eq(bytes, "new")
+    }
+}

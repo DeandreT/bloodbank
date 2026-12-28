@@ -1,0 +1,75 @@
+namespace styptic
+
+priv fn publish_with_limit(root: str, full: bool) needs { std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError } {
+    let dir = std.path.OsPath.from_str(root).join_path(raw_name([0xff]))
+    std.sys.Fs.create_dir_mode_os(dir, 448)?
+    let first = dir.join_path(raw_name([0xfe]))
+    let last = dir.join_path(raw_name([0xfd]))
+    let old: Vec<u8> = [0x08]
+    let data: Vec<u8> = [0x07]
+    let other: Vec<u8> = [0x10]
+    std.sys.Fs.write_os(first, old)?
+    let original = std.sys.Fs.stat_os(first)?.file_id()
+    assert original is .Some(_)
+    let reserved: Option<std.sys.FileId> = .None
+    if full {
+        std.sys.Fs.write_os(last, other)?
+        reserved = std.sys.Fs.stat_os(last)?.file_id()
+    }
+
+    let opts = Options { prefix: "draft", random_chars: 0 }
+    let (entry, fd) = opts.named_in_os(dir)?
+    let source = entry.path()
+    let staged = {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        errdefer { let _ = OsEntry.close_quiet(move entry) }
+        std.sys.Fs.write_all(fd, data)?
+        let id = std.sys.Fs.stat_fd(fd)?.file_id()
+        assert id is .Some(_) && id != original
+        let collision = try entry.persist_new_os(first)
+        assert collision is .Err(std.sys.IoError { kind: .Exists, .. })
+        assert entry.path() == source
+        if full {
+            let exhausted = try entry.persist_new_os(last)
+            assert exhausted is .Err(std.sys.IoError { kind: .Exists, .. })
+            assert std.sys.Fs.stat_os(source)?.file_id() == id
+            assert std.sys.Fs.read_os(source)? == data
+        } else {
+            assert entry.persist_new_os(last)? == .None
+            assert entry.path() == last
+        }
+        id
+    }
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        OsEntry.close(move entry)?
+    }
+    std.sys.Fs.close(move fd)?
+    assert !std.sys.Fs.exists_os(source)?
+    assert std.sys.Fs.stat_os(first)?.file_id() == original
+    assert std.sys.Fs.read_os(first)? == old
+    if full {
+        assert reserved is .Some(_)
+        assert std.sys.Fs.stat_os(last)?.file_id() == reserved
+        assert std.sys.Fs.read_os(last)? == other
+    } else {
+        assert std.sys.Fs.stat_os(last)?.file_id() == staged
+        assert std.sys.Fs.read_os(last)? == data
+    }
+    std.sys.Fs.remove_os(first)?
+    std.sys.Fs.remove_os(last)?
+    // Removing the directory also checks that no extra staging names remain.
+    std.sys.Fs.remove_os(dir)?
+}
+
+@target(os: "linux", os: "macos")
+test "byte publication preserves identity after retry and removes exhausted drafts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Fixed } {
+        assert std.path.host_flavor() is .Posix
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        publish_with_limit(temp.path(), false)?
+        publish_with_limit(temp.path(), true)?
+    }
+}
