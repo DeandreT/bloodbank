@@ -54,6 +54,61 @@ test "external mode still validates names and preceding options" {
     assert stop(c, ["--unknown", "plugin"]).kind is .Error { err: .UnknownFlag { .. } }
 }
 
+test "inherited options are validated before forwarding an external command's POSIX words" {
+    let c = Command.new(cli.Header { name: "runner" })
+    c.arg(cli.ROOT_CMD, Arg { id: "jobs", scope: .Global, parser: .Unsigned { low: 1 } })
+    let run = c.sub(cli.ROOT_CMD, "run", [], "Run a tool")
+    c.children(run, .Required, ChildOptions { external: true })
+
+    let high = std.bytes.Bytes.new()
+    high.push_byte(255)
+    let low = std.bytes.Bytes.new()
+    low.push_byte(128)
+    let args: Vec<std.bytes.Bytes> = [
+        bytes_of("run"), bytes_of("--jobs"), bytes_of("3"), bytes_of("tool"),
+        bytes_of("--x"), high, bytes_of("--"), low,
+    ]
+    let m = c.parse_bytes(args.view_of())?
+    assert m.read<u16>(cli.ROOT_CMD, "jobs")? == 3
+    let .Some(ext) = m.external else { fail cli.refuse("expected external tool") }
+    assert ext.parent == run && ext.name == "tool"
+    assert ext.tail.is_empty() && ext.byte_tail.len() == 4
+    for i in 0..ext.byte_tail.len() {
+        assert std.bytes.eq(ext.byte_tail[i].view_of(), args[i + 4].view_of())
+    }
+
+    let words: Vec<std.bytes.Bytes> = [
+        bytes_of("run"), bytes_of("--jobs=2"), bytes_of("tool"), bytes_of("--help"), bytes_of("-h"),
+    ]
+    let forwarded = c.parse_bytes(words.view_of())?
+    let .Some(child) = forwarded.external else { fail cli.refuse("expected forwarded help") }
+    assert child.tail == ["--help", "-h"]
+    let bad = path_error(c, [bytes_of("run"), bytes_of("--jobs=bad"), bytes_of("tool"), bytes_of("--help")])?
+    assert bad.code == 2 && bad.kind is .Error { err: .InvalidValue { .. } }
+    let help = path_error(c, [bytes_of("run"), bytes_of("--help")])?
+    assert help.code == 0 && help.kind is .Help { .. }
+}
+
+test "a range terminator stops parsing values before an external byte tail" {
+    let c = relay_command()
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "include", range: .Some(CountRange { max: 4 }), terminator: ";",
+    })
+    let args: Vec<std.bytes.Bytes> = [
+        bytes_of("--include"), bytes_of("src;lib"), bytes_of(";"), bytes_of("compile"),
+        opaque_path(";"), bytes_of(";"), bytes_of("--label"), bytes_of(""),
+    ]
+    let m = c.parse_bytes(args.view_of())?
+    assert m.values(cli.ROOT_CMD, "include") == ["src;lib"]
+    let .Some(ext) = m.external else { fail cli.refuse("expected external command") }
+    assert ext.name == "compile"
+    assert ext.tail.is_empty()
+    assert ext.byte_tail.len() == 4
+    for i in 0..ext.byte_tail.len() {
+        assert std.bytes.eq(ext.byte_tail[i].view_of(), args[i + 4].view_of())
+    }
+}
+
 priv fn argument_batches(min: u8) -> Command {
     let c = Command.new(cli.Header { name: "batch" })
     c.arg(cli.ROOT_CMD, Arg {

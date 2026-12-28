@@ -1,0 +1,92 @@
+namespace frames
+
+test "resume the same frame after cancellation and renew at the next frame boundary" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.PoolTasks,
+    } {
+        let (sender, stream) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move sender)
+        defer std.sys.Net.close_quiet(move stream)
+        std.sys.Net.set_nonblocking(stream, true)?
+        let first = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move first)
+        let live = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move live)
+        let end = perfusion.Deadline.after(10)?
+        let frame = perfusion.PendingRead.new(4, 4)?
+        std.sys.Net.send(sender, "AB")?
+        assert frame.step(stream, end, first.token())? == 2
+        std.sys.Net.send(sender, "CDxy")?
+        first.cancel()
+        let cancelled = try {
+            let _ = frame.step(stream, end, first.token())?
+            false
+        } catch {
+            std.tasks.Cancelled {} => true,
+            _ => ?,
+        }
+        assert cancelled && frame.received() == 2
+        assert std.sys.Net.readable(stream)? == 4
+        assert frame.step(stream, end, live.token())? == 2
+        match perfusion.PendingRead.finish(move frame) {
+            .Ok(bytes) => assert bytes.to_str()? == "ABCD",
+            .Err(_) => assert false,
+        }
+
+        let next = perfusion.PendingRead.new(2, 4)?
+        std.sim.Env.advance_ns(10)
+        assert std.sys.Clock.now() == end.ns
+        let expired = try {
+            let _ = next.step(stream, end, live.token())?
+            false
+        } catch {
+            std.tasks.Timeout {} => true,
+            _ => ?,
+        }
+        assert expired && next.received() == 0
+        assert std.sys.Net.readable(stream)? == 2
+        assert next.step(stream, perfusion.Deadline.after(10)?, live.token())? == 2
+        match perfusion.PendingRead.finish(move next) {
+            .Ok(bytes) => assert bytes.to_str()? == "xy",
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "a truncated frame keeps its prefix and never receives again" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.tasks.PoolTasks,
+    } {
+        let (sender, stream) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move sender)
+        defer std.sys.Net.close_quiet(move stream)
+        std.sys.Net.set_nonblocking(stream, true)?
+        let live = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move live)
+        let end = perfusion.Deadline.after(10)?
+        let frame = perfusion.PendingRead.new(4, 4)?
+        std.sys.Net.send(sender, "AB")?
+        std.sys.Net.shutdown_write(sender)?
+        assert frame.step(stream, end, live.token())? == 2
+        for attempt in 0..3 {
+            if attempt == 1 {
+                // Any further receive would now fail with a connection reset.
+                std.sim.Env.set_net_faults(std.sim.NetFaults { reset_one_in: 1 })
+            }
+            let before = std.sim.Env.draws().len()
+            let truncated = try {
+                let _ = frame.step(stream, end, live.token())?
+                false
+            } catch {
+                perfusion.EarlyEof { received } => received == 2,
+                _ => ?,
+            }
+            assert truncated
+            if attempt > 0 { assert std.sim.Env.draws().len() == before }
+        }
+        let prefix = perfusion.PendingRead.into_partial(move frame)
+        assert prefix.to_str()? == "AB"
+    }
+}

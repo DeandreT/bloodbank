@@ -75,3 +75,28 @@ test "watch snapshots acknowledge the newest version independently of broadcast 
     let invalid = try feed.snapshot(3)
     assert invalid.is_err()
 }
+
+test "watch readers acknowledge repeated values independently across eviction and close" {
+    let feed = Topic.new<str>(2, 1)?
+    defer Topic.release(move feed)
+    feed.publish("ready")?
+    assert feed.snapshot(0)? is .Value { value: "ready" }
+    assert feed.snapshot(1)? is .Value { value: "ready" }
+
+    feed.publish("ready")?
+    assert feed.changed(0)?
+    assert feed.changed(0)?
+    assert feed.snapshot(0)? is .Value { value: "ready" }
+    assert feed.snapshot(0)? is .Pending
+
+    feed.publish("busy")?
+    feed.publish("ready")?
+    assert feed.snapshot(0)? is .Value { value: "ready" }
+    feed.close()
+    assert !feed.changed(0)?
+    assert feed.snapshot(0)? is .Closed
+    assert feed.changed(1)?
+    assert feed.snapshot(1)? is .Value { value: "ready" }
+    assert !feed.changed(1)?
+    assert feed.snapshot(1)? is .Closed
+}
