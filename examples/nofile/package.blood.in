@@ -1,0 +1,5 @@
+Package {
+    name: "nofile"
+    entry: "nofile.main"
+    deps: [Dep { name: "cannula", allow_ffi: true }]
+}
