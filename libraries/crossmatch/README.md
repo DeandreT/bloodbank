@@ -108,6 +108,18 @@ preserves the input and destination on `OutputSize` and starts an empty
 message on success. `finalize_into` consumes the stream even on a width
 error. Neither method writes outside the supplied slice.
 
+## Feed a writer from short reads
+
+The [scripted reader example](reader_tests.blood) opens a `DigestSink` by
+name and writes only the bytes returned by each successful read. The reader
+returns `a`, reports an interruption, returns `bc`, then signals EOF. The
+loop retries the interrupted read without writing the previous buffer again.
+The result matches a single call to `Algorithm.digest_into` with `abc`.
+
+A permanent error stops the loop immediately. The caller still owns the
+sink, so it can inspect the digest of the accepted prefix `a`. Discard that
+partial result when the application requires a complete message.
+
 ## Limits
 
 The backend determines acceleration and message length limits. Keep each

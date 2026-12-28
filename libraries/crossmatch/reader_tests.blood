@@ -1,0 +1,72 @@
+namespace crossmatch
+
+@derive(Copy)
+priv enum ReadError { Interrupted, Permanent }
+
+@derive(Copy)
+priv struct ScriptedReader {
+    priv calls: u64 = 0,
+    priv second: ReadError,
+}
+
+priv fn ScriptedReader.read(mut reader: ScriptedReader, mut buf: [u8; 4]) -> u64 fails { ReadError } {
+    reader.calls += 1
+    match reader.calls {
+        1 => {
+            buf[0] = 'a'
+            1
+        }
+        2 => fail reader.second
+        3 => {
+            buf[0] = 'b'
+            buf[1] = 'c'
+            2
+        }
+        _ => 0
+    }
+}
+
+priv fn feed(mut reader: ScriptedReader, mut sink: DigestSink) fails { ReadError } {
+    let buf: [u8; 4] = [0; 4]
+    loop {
+        let n = reader.read(mut buf) catch {
+            ReadError.Interrupted => continue
+            _ => ?
+        }
+        if n == 0 { return }
+        let written = sink.write(buf[0..n])
+        assert written == n
+    }
+}
+
+priv fn check_message(move sink: DigestSink, algorithm: Algorithm, message: [u8]) fails { OutputSize } {
+    let stream = DigestSink.into_stream(move sink)
+    assert stream.algorithm() == algorithm
+    let n = algorithm.output_size()
+    let actual: [u8; 64] = [0; 64]
+    let expected: [u8; 64] = [0; 64]
+    stream.finalize_into(mut actual[0..n])?
+    algorithm.digest_into(message, mut expected[0..n])?
+    assert std.bytes.eq(actual[0..n], expected[0..n])
+}
+
+test "interrupted short reads reach EOF without duplicating bytes" {
+    for name in ["SHA-256", "SHA-384", "SHA-512"] {
+        let reader = ScriptedReader { second: .Interrupted }
+        let sink = DigestSink.open(name)?
+        feed(mut reader, mut sink)?
+        assert reader.calls == 4
+        check_message(move sink, Algorithm.parse(name)?, "abc")?
+    }
+}
+
+test "a permanent read error leaves only the accepted prefix" {
+    for name in ["SHA-256", "SHA-384", "SHA-512"] {
+        let reader = ScriptedReader { second: .Permanent }
+        let sink = DigestSink.open(name)?
+        let result = try feed(mut reader, mut sink)
+        assert result is .Err(.Permanent)
+        assert reader.calls == 2
+        check_message(move sink, Algorithm.parse(name)?, "a")?
+    }
+}
