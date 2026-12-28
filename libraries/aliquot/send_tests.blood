@@ -1,0 +1,69 @@
+namespace aliquot
+
+priv enum PortError { WouldBlock(str), Closed }
+
+priv struct Port {
+    priv bytes: Vec<u8> = [],
+    priv calls: u64 = 0,
+}
+
+priv fn Port.accept(mut p: Port, src: [u8]) -> Result<u64, PortError> {
+    p.calls += 1
+    if p.calls == 2 { return .Err(.WouldBlock("outbox blocked after ${p.bytes.len()} bytes")) }
+    let n = if p.calls == 3 { 1 } else { src.len() }
+    p.bytes.push_bytes(src[..n])
+    .Ok(n)
+}
+
+priv fn blocked(move outcome: Result<u64, SendError<PortError>>) -> bool {
+    let .Err(err) = move outcome else { return false }
+    let .Sink(cause) = move err else { return false }
+    let .WouldBlock(message) = move cause else { return false }
+    message == "outbox blocked after 2 bytes"
+}
+
+test "a reader resumes a rejected repeated chunk and then its short suffix" {
+    let input = Cursor.chain("ab", "ab")
+    let reader = input.into_reader()
+    let port = Port {}
+    assert blocked(reader.try_send_with({ src => port.accept(src) }))
+    assert reader.remaining() == 2 && std.bytes.eq(port.bytes, "ab")
+    assert reader.try_send_with({ src => port.accept(src) }) is .Ok(1)
+    assert reader.remaining() == 1 && std.bytes.eq(port.bytes, "aba")
+    assert reader.try_send_with({ src => port.accept(src) }) is .Ok(1)
+    assert reader.try_send_with({ src => port.accept(src) }) is .Ok(0)
+    assert port.calls == 4 && std.bytes.eq(port.bytes, "abab")
+}
+
+test "a borrowed window skips empty chunks and retries at the first unsent byte" {
+    let parts: Vec<Vec<u8>> = [[], [0, 97, 98], [], [97, 98, 0], []]
+    let runs = Runs.new(parts)?
+    let at: u64 = 1
+    let window = runs.window(at, 4)?
+    let port = Port {}
+    assert blocked(window.try_pump(mut at, { src => port.accept(src) }))
+    assert at == 3 && std.bytes.eq(port.bytes, "ab")
+    assert window.try_pump(mut at, { src => port.accept(src) }) is .Ok(1)
+    assert at == 4 && std.bytes.eq(port.bytes, "aba")
+    assert window.try_pump(mut at, { src => port.accept(src) }) is .Ok(1)
+    assert window.try_pump(mut at, { src => port.accept(src) }) is .Ok(0)
+    assert at == 5 && port.calls == 4 && std.bytes.eq(port.bytes, "abab")
+}
+
+test "zero stops both transfers and an overreport never consumes the offered run" {
+    let input = Cursor.chain("x", "yz")
+    let reader = input.into_reader()
+    let parts: Vec<Vec<u8>> = [[], [120], [], [121, 122], []]
+    let runs = Runs.new(parts)?
+    let at: u64 = 0
+    assert reader.try_send_with<PortError>({ _ => .Ok(0) }) is .Ok(0)
+    assert runs.try_pump<PortError>(mut at, { _ => .Ok(0) }) is .Ok(0)
+    assert at == 0 && reader.remaining() == 3
+    let a = reader.try_send_with<PortError>({ src => .Ok(if src.len() == 1 { 1 } else { 3 }) })
+    let b = runs.try_pump<PortError>(mut at, { src => .Ok(if src.len() == 1 { 1 } else { 3 }) })
+    assert a is .Err(.InvalidRange) && b is .Err(.InvalidRange)
+    assert at == 1 && reader.remaining() == 2
+    at = 4
+    let bad = runs.try_pump<PortError>(mut at, { _ => .Err(.Closed) })
+    assert bad is .Err(.InvalidRange) && at == 4
+}

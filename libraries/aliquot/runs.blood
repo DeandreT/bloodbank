@@ -55,7 +55,13 @@ pub fn Runs.vectors(r: Runs, at: u64, max_runs: u64, visit: |[u8]| -> ()) -> u64
 
 /// Stop at the first short write. Completed runs stay committed on a later error.
 pub fn Runs.pump(r: Runs, mut at: u64, write: |[u8]| -> Result<u64, Error>) -> u64 fails { Error } {
-    let remaining = r.remaining(at)?
+    sent(r.try_pump(mut at, { src => write(src) }))?
+}
+
+/// Preserve the sink's error. Retry at the same absolute offset after a zero-acceptance failure.
+pub fn Runs.try_pump<E>(r: Runs, mut at: u64,
+    write: |[u8]| -> Result<u64, E> from {}) -> Result<u64, SendError<E>> from {} {
+    let .Ok(remaining) = try r.remaining(at) else { return .Err(.InvalidRange) }
     let start = at
     let skip = at
     for part in r.parts {
@@ -65,14 +71,13 @@ pub fn Runs.pump(r: Runs, mut at: u64, write: |[u8]| -> Result<u64, Error>) -> u
             continue
         }
         let n = std.num.min(remaining, part.len() - skip)
-        let used = write(part.view_range(skip, skip + n))?
-        if used > n { fail .InvalidRange }
+        let used = accepted(part.view_range(skip, skip + n), write)?
         at += used
         if used < n { break }
         remaining -= used
         skip = 0
     }
-    at - start
+    .Ok(at - start)
 }
 
 pub fn Runs.read(r: Runs, mut at: u64, mut dst: [u8]) -> u64 fails { Error } {
