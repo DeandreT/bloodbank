@@ -1,0 +1,28 @@
+namespace catalog
+
+test "only an explicit reports selection changes the host" {
+    let page = page_url()?
+    let before = page.as_str().to_owned()
+    assert (try page.set_host(.Some("new.example:reports"))) is .Err(porta.Error.InvalidComponent)
+    assert page.as_str() == before
+
+    select_reports(mut page, "new.example:reports")?
+    assert page.as_str() == "https://new.example:8443/a%2Fb?tag=a+b&tag=%2B#top"
+    let fields = page.query_pairs()
+    assert fields.len() == 2
+    assert fields[0].key == "tag" && fields[0].value == "a b"
+    assert fields[1].key == "tag" && fields[1].value == "+"
+
+    let invalid: Vec<str> = [
+        "east.example", "east.example:", "east.example:Reports", "east.example:other",
+        "east.example:443", "east.example:443:reports", "east.example:reports:reports",
+        ":reports", "east..example:reports", "East.example:reports", "é.example:reports",
+        "192.0.2.4:reports", "[::1]:reports", "user@east.example:reports",
+        "east.example/a:reports", "east.example?q:reports", "east.example#x:reports",
+    ]
+    for target in invalid {
+        let saved = page.as_str().to_owned()
+        assert (try select_reports(mut page, target)).is_err()
+        assert page.as_str() == saved
+    }
+}

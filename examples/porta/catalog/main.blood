@@ -1,0 +1,33 @@
+namespace catalog
+
+// The catalog accepts only lowercase ASCII letters and digits in each label.
+priv fn select_reports(mut page: porta.Url, target: str) fails { porta.Error } {
+    let parts = target.split(":")
+    if parts.len() != 2 || parts[1] != "reports" { fail .InvalidComponent }
+    let name = parts[0]
+    for label in name.split(".") {
+        if label.is_empty() { fail .InvalidComponent }
+        for c in label.chars() {
+            if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9') { fail .InvalidComponent }
+        }
+    }
+    let .Domain(domain) = porta.parse_host(name)? else { fail .InvalidComponent }
+    if domain != name { fail .InvalidComponent }
+    page.set_host(.Some(domain))?
+}
+
+priv fn page_url() -> porta.Url fails { std.Malformed } {
+    porta.parse("https://old.example:8443/a%2Fb?tag=a+b&tag=%2B#top")?
+}
+
+pub fn main() fails { std.Malformed, porta.Error, std.sys.IoError } {
+    let page = page_url()?
+    let target = "new.example:reports"
+    let before = page.as_str().to_owned()
+    assert (try page.set_host(.Some(target.clone()))) is .Err(porta.Error.InvalidComponent)
+    assert page.as_str() == before
+    select_reports(mut page, target)?
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("${page.as_str()}\n")?
+    }
+}
