@@ -1,0 +1,54 @@
+namespace nofile
+
+priv fn emit() -> u8 needs { cannula.Native, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+    let before = cannula.getrlimit(cannula.RLIMIT_NOFILE)?
+    if before.rlim_cur <= 256 { return 1 }
+    let target = before.rlim_cur - 1
+    cannula.set_nofile_soft(target)?
+    let after = cannula.getrlimit(cannula.RLIMIT_NOFILE)?
+    if after.rlim_cur != target || after.rlim_max != before.rlim_max || after.rlim_cur >= after.rlim_max {
+        return 1
+    }
+    let out: Vec<u8> = [0, 65]
+    let err: Vec<u8> = [255, 128]
+    std.sys.Stdio.write_out(out)?
+    std.sys.Stdio.write_err_bytes(err)?
+    7
+}
+
+priv fn capture(limit: u64) -> cannula.BinaryOutput
+    needs { std.sys.Process } fails { std.sys.IoError, cannula.CaptureLimit }
+{
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    command.args.push("emit")
+    let raw = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    let child = cannula.Child.take(move raw)
+    cannula.Child.collect_bytes(move child, limit)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.os.Errno, std.sys.IoError, cannula.CaptureLimit }
+{
+    provide { cannula.Native } {
+        if std.sys.Env.arg(0) is .Some(mode) {
+            if mode == "emit" { return emit()? }
+            return 1
+        }
+        let before = cannula.getrlimit(cannula.RLIMIT_NOFILE)?
+        let output = capture(2)?
+        assert output.status == cannula.WaitStatus.Exited(7)
+        assert output.stdout.len() == 2 && output.stdout[0] == 0 && output.stdout[1] == 65
+        assert output.stderr.len() == 2 && output.stderr[0] == 255 && output.stderr[1] == 128
+        let overflow = try {
+            capture(1)?
+            false
+        } catch {
+            cannula.CaptureLimit { limit, .. } => limit == 1,
+            _ => ?,
+        }
+        assert overflow
+        let after = cannula.getrlimit(cannula.RLIMIT_NOFILE)?
+        assert after.rlim_cur == before.rlim_cur && after.rlim_max == before.rlim_max
+        0
+    }
+}
