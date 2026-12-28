@@ -606,6 +606,24 @@ pub fn LogBound.poll_with<S, D: ?Discard, R>(mut bound: LogBound<S, D>,
     poll_log(bound.ctx, mut bound.task, step)?
 }
 
+/// Take the event site and report a failed step before leaving the bound span. The mapper borrows
+/// the error only when the destination accepts the event.
+pub fn LogBound.poll_report<S, D: ?Discard + LogTarget, R, X>(mut bound: LogBound<S, D>,
+    move metadata: Metadata, fields: (X) -> Vec<Field> from {},
+    step: (mut S, LogPoll<D>) -> Result<Option<R>, X> from {})
+    -> Result<Option<R>, X> from {} needs { Context } {
+    provide { Track(bound.ctx.adapter) } {
+        let previous = Context.replace(bound.task.scope.id())
+        defer leave(bound.task.scope, previous)
+        notify(bound.task.scope, .Enter, [])
+        let outcome = step(mut bound.task.state, bound.ctx)
+        if outcome is .Err(reason) {
+            bound.ctx.event_lazy(metadata, .Current) { fields(reason) }
+        }
+        move outcome
+    }
+}
+
 /// Close the span and recover both the final state and the original destination.
 pub fn LogBound.close_with_target<S, D: ?Discard>(move bound: LogBound<S, D>) -> (S, D) {
     let LogBound { ctx, task } = move bound
