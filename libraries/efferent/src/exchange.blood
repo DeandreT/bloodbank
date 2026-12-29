@@ -106,6 +106,20 @@ pub fn Loopback.exchange_h1(
     paired_h1(move request, move upload, ContinueGate {}, { => 0 }, next, io, consume)?
 }
 
+/// Run a local HTTP/1.1 exchange while keeping a caller-defined producer error.
+pub fn Loopback.try_exchange_h1<E>(
+    move local: Loopback, move upload: Upload,
+    next: u64 -> Result<Chunk, E> from {},
+    io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
+    consume: (Head, [u8]) -> bool,
+) -> Result<Exchange, UploadError<E>> from {} {
+    let cause: Option<E> = .None
+    let outcome = try local.exchange_h1(move upload, { ask =>
+        adapt_producer(ask, mut cause, next)
+    }, io, consume)
+    upload_outcome(move outcome, move cause)
+}
+
 /// Buffer the local reply and optionally call a responder once for a same-origin GET.
 pub fn Loopback.send_h1_follow_303(
     move local: Loopback, move upload: Upload, next: u64 -> Result<Chunk, Error>,
@@ -192,6 +206,20 @@ pub fn Loopback.exchange_h1_continue(
     paired_h1(move request, move upload, gate, { => std.sys.Clock.now() }, next, io, consume)?
 }
 
+/// Wait for 100 Continue before pulling, preserving the producer's own error.
+pub fn Loopback.try_exchange_h1_continue<E>(
+    move local: Loopback, move upload: Upload,
+    next: u64 -> Result<Chunk, E> from {},
+    io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
+    consume: (Head, [u8]) -> bool,
+) -> Result<Exchange, UploadError<E>> from {} needs { std.sys.Clock } {
+    let cause: Option<E> = .None
+    let outcome = try local.exchange_h1_continue(move upload, { ask =>
+        adapt_producer(ask, mut cause, next)
+    }, io, consume)
+    upload_outcome(move outcome, move cause)
+}
+
 priv fn exchange_step(
     stream: http.TlsStream, phase: Phase, bytes: [u8], total: u64,
     timeout: http.ClientTimeout, mut header_deadline: Option<u64>,
@@ -230,12 +258,36 @@ pub fn Request.exchange_h1(
     tls_exchange(move r, move stream, move upload, false, next, consume)?
 }
 
+/// Own a fresh TLS stream while keeping a caller-defined producer error separate from client failures.
+pub fn Request.try_exchange_h1<E>(
+    move r: Request, move stream: http.TlsStream, move upload: Upload,
+    next: u64 -> Result<Chunk, E> from {}, consume: (Head, [u8]) -> bool,
+) -> Result<Exchange, UploadError<E>> from {} needs { http.Tls, std.sys.Clock } {
+    let cause: Option<E> = .None
+    let outcome = try r.exchange_h1(move stream, move upload, { ask =>
+        adapt_producer(ask, mut cause, next)
+    }, consume)
+    upload_outcome(move outcome, move cause)
+}
+
 /// Own the TLS connection and require an explicit 100 before sending the body.
 pub fn Request.exchange_h1_continue(
     move r: Request, move stream: http.TlsStream, move upload: Upload,
     next: u64 -> Result<Chunk, Error>, consume: (Head, [u8]) -> bool,
 ) -> Exchange needs { http.Tls, std.sys.Clock } fails { Error } {
     tls_exchange(move r, move stream, move upload, true, next, consume)?
+}
+
+/// Own the TLS stream and wait for 100 Continue before pulling from the typed producer.
+pub fn Request.try_exchange_h1_continue<E>(
+    move r: Request, move stream: http.TlsStream, move upload: Upload,
+    next: u64 -> Result<Chunk, E> from {}, consume: (Head, [u8]) -> bool,
+) -> Result<Exchange, UploadError<E>> from {} needs { http.Tls, std.sys.Clock } {
+    let cause: Option<E> = .None
+    let outcome = try r.exchange_h1_continue(move stream, move upload, { ask =>
+        adapt_producer(ask, mut cause, next)
+    }, consume)
+    upload_outcome(move outcome, move cause)
 }
 
 priv fn tls_exchange(

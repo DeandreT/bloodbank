@@ -75,3 +75,16 @@ pub fn Loopback.write_h1(
     let Loopback { request } = move local
     write_request_chunks(move request, move upload, next, write)?
 }
+
+/// Feed one HTTP/1.1 request locally while keeping a caller-defined producer error.
+pub fn Loopback.try_write_h1<E>(
+    move local: Loopback, move upload: Upload,
+    next: u64 -> Result<Chunk, E> from {},
+    write: [u8] -> Result<(), Error>,
+) -> Result<(), UploadError<E>> from {} {
+    let cause: Option<E> = .None
+    let outcome = try local.write_h1(move upload, { ask =>
+        adapt_producer(ask, mut cause, next)
+    }, write)
+    upload_outcome(move outcome, move cause)
+}

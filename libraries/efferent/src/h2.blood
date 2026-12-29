@@ -245,3 +245,16 @@ pub fn Request.upload_h2(
     r.wire.headers.set("Content-Type", upload.media) catch { err => fail .Header }
     exchange_h2(r.wire, r.policy.max_response_bytes, mut upload, false, next, consume)?
 }
+
+/// Upload over HTTP/2 while keeping a caller-defined producer error separate from client failures.
+pub fn Request.try_upload_h2<E>(
+    move r: Request, move upload: Upload,
+    next: u64 -> Result<Chunk, E> from {}, consume: (Head, [u8]) -> bool,
+) -> Result<Head, UploadError<E>> from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let cause: Option<E> = .None
+    let outcome = try r.upload_h2(move upload, { ask =>
+        adapt_producer(ask, mut cause, next)
+    }, consume)
+    upload_outcome(move outcome, move cause)
+}

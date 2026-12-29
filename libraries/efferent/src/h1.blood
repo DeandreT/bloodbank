@@ -99,3 +99,15 @@ pub fn Request.write_h1(
         try write_tls_frame(stream, bytes, total, idle_ms)
     }?
 }
+
+/// Send only while keeping a caller-defined producer error separate from client failures.
+pub fn Request.try_write_h1<E>(
+    move r: Request, stream: http.TlsStream, move upload: Upload,
+    next: u64 -> Result<Chunk, E> from {},
+) -> Result<(), UploadError<E>> from {} needs { http.Tls, std.sys.Clock } {
+    let cause: Option<E> = .None
+    let outcome = try r.write_h1(stream, move upload, { ask =>
+        adapt_producer(ask, mut cause, next)
+    })
+    upload_outcome(move outcome, move cause)
+}

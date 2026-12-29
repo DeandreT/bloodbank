@@ -6,6 +6,13 @@ pub struct Chunk {
     pub done: bool = false,
 }
 
+/// Separate a caller-supplied producer error from Efferent's own failures.
+@derive(Copy)
+pub enum UploadError<E> {
+    Client(Error),
+    Producer(E),
+}
+
 /// An optional buffered prefix, one producer and an optional MIME terminator.
 pub struct Upload {
     priv media: str,
@@ -86,4 +93,27 @@ priv fn pull_upload(mut upload: Upload, credit: i64, next: u64 -> Result<Chunk, 
         }
     }
     .Some(upload_piece(upload.suffix, mut upload.offset, ask, true))
+}
+
+priv fn adapt_producer<E>(
+    ask: u64, mut cause: Option<E>, next: u64 -> Result<Chunk, E> from {},
+) -> Result<Chunk, Error> {
+    match move next(ask) {
+        .Ok(piece) => .Ok(move piece),
+        .Err(err) => {
+            cause = .Some(move err)
+            .Err(Error.Cancelled)
+        },
+    }
+}
+
+priv fn upload_outcome<T, E>(move outcome: Result<T, Error>, move cause: Option<E>)
+    -> Result<T, UploadError<E>> from {} {
+    match move cause {
+        .Some(err) => .Err(.Producer(move err)),
+        .None => match move outcome {
+            .Ok(value) => .Ok(move value),
+            .Err(err) => .Err(.Client(err)),
+        },
+    }
 }
