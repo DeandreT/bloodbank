@@ -1,0 +1,6 @@
+Package {
+    name: "trails"
+    src: "."
+    caps: [.Env, .Stdio]
+    deps: [Dep { name: "hilum", caps: [.Env] }]
+}

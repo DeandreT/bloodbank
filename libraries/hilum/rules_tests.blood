@@ -145,7 +145,7 @@ test "generated completion scripts quote spaces and apostrophes for each shell" 
     assert bash.contains("'sky blue'")
     assert bash.contains("'bee'\\''s'")
     assert bash.contains("'red'")
-    assert bash.contains("[[ \"$$cand\" == \"$$cur\"* ]] && printf -v cand '%q' \"$$cand\" && COMPREPLY+=( \"$$cand\" )")
+    assert bash.contains(r#"printf -v cand '%q' "$cand" && COMPREPLY+=( "$cand" )"#)
     let usage = stop(c, ["--completions", "bash"])
     assert usage.kind is .Completion { shell: .Bash }
     assert usage.code == 0 && usage.message == bash
@@ -157,6 +157,18 @@ test "generated completion scripts quote spaces and apostrophes for each shell" 
     assert fish == cli.complete(c.spec, .Fish)
     assert fish.contains("sky\\\\ blue")
     assert fish.contains("bee\\\\\\'s")
+}
+
+test "Bash matches escaped spaces for option and positional choices through both entry points" {
+    let c = Command.new(cli.Header { name: "ramble" })
+    c.arg(cli.ROOT_CMD, Arg { id: "trail", parser: .Choices { names: ["cedar grove", "cedar ridge"] } })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "gate", positional: true, parser: .Choices { names: ["lake east", "lake west"] },
+    })
+    let script = c.complete(.Bash)
+    let matcher = r#"[[ "$cand" == "$cur"* || "$cand" == "${cur//\\ / }"* ]]"#
+    assert script.split(matcher).len() >= 3
+    assert stop(c, ["--completions", "bash"]).message == script
 }
 
 test "a literal choice containing the Bash reply statement stays intact" {
