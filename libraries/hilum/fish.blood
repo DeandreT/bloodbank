@@ -6,20 +6,36 @@ priv fn fish_literal(word: str) -> str {
     "'$escaped'"
 }
 
+// Hidden options still consume values. Keep their spellings out of the
+// visible script text and candidate lists. This is not a secrecy boundary.
+priv fn fish_lookup_word(word: str, hidden: bool) -> str {
+    if !hidden { return fish_literal(word) }
+    let bytes: [u8] = word
+    let hex = std.enc.hex_str(bytes)
+    let out = ""
+    for i in 0..word.len() {
+        out.push("\\X")
+        out.push(hex[i * 2..i * 2 + 2])
+    }
+    out
+}
+
 // Blood 0.0.26 uses the same first-operand guard for root positional hints
 // and root commands. Fish's built-in guard counts separate option values.
 priv fn fish_replies(c: Command, script: str) -> str {
     let program = c.spec.command_name(cli.ROOT_CMD)
     let target = fish_literal(program).replace("\n", "\\n")
-    let head = "\ncomplete -c $target -n "
+    let root = "\ncomplete -c $target"
+    let head = "$root -n "
     let guard = "${head}'__fish_use_subcommand'"
     if !script.contains(guard) { return script.clone() }
     let names = ""
     let counts = ""
+    let attached = ""
+    let entries = script.clone()
     for f in c.fields {
         let a = f.arg
-        if f.scope != cli.ROOT_CMD || a.positional || a.hidden { continue }
-        if !takes_text(a) || !a.default_missing.is_empty() { continue }
+        if f.scope != cli.ROOT_CMD || a.positional || !takes_text(a) { continue }
         let long = if a.long.is_empty() { cli.internal.kebab_name(a.id) } else { a.long.clone() }
         let tokens: Vec<str> = ["--$long"]
         if !a.short.is_empty() { tokens.push("-${a.short}") }
@@ -27,17 +43,31 @@ priv fn fish_replies(c: Command, script: str) -> str {
             if alias.starts_with("-") || alias.starts_with("+") { tokens.push(alias.clone()) }
             else { tokens.push("--$alias") }
         }
+        let primary = ""
         for token in tokens {
             if c.spec.find_option(cli.ROOT_CMD, token) is .Some(key) && key == f.key {
-                names.push(" ${fish_literal(token)}")
-                counts.push(" ${a.arity}")
+                names.push(" ${fish_lookup_word(token, a.hidden)}")
+                if a.default_missing.is_empty() { counts.push(" ${a.arity}") }
+                else { counts.push(" 0") }
+                let more = std.u64.saturating_sub(a.arity.to_u64(), 1)
+                attached.push(" $more")
+                if a.default_missing.is_empty() || a.hidden || token.starts_with("+") { continue }
+                let spelling = if token.starts_with("--") { " -l ${fish_literal(token[2..token.len()])}" }
+                    else if token.len() > 1 && std.text.decode_char(token, 1).len + 1 == token.len() {
+                        " -s ${fish_literal(token[1..token.len()])}"
+                    } else { " -o ${fish_literal(token[1..token.len()])}" }
+                if token == "--$long" { primary.push(spelling) }
+                if token == "-${a.short}" { primary = "$spelling$primary" }
+                entries = fish_optional(entries, root, guard, spelling)
             }
         }
+        if !primary.is_empty() { entries = fish_optional(entries, root, guard, primary) }
     }
-    if names.is_empty() { return script.clone() }
+    if names.is_empty() && !script.contains("$guard -a") { return script.clone() }
     let bytes: [u8] = program
     let helper = "__hilum_before_operand_${std.enc.hex_str(bytes)}"
     let out = "function $helper\n    set -l names$names\n    set -l counts$counts\n"
+    out.push("    set -l attached$attached\n")
     out.push(r#"    set -l left 0
     set -l ended 0
     for word in (commandline -opc)[2..-1]
@@ -52,7 +82,7 @@ priv fn fish_replies(c: Command, script: str) -> str {
         else if string match -q -- '--*' "$word"
             set -l parts (string split -m 1 = -- "$word")
             if set -l index (contains -i -- "$parts[1]" $names)
-                set left (math $counts[$index] - 1)
+                set left $attached[$index]
             end
         else if test "$word" != -; and string match -q -- '-*' "$word"
             set -l units (string split '' -- "$word")
@@ -62,7 +92,7 @@ priv fn fish_replies(c: Command, script: str) -> str {
                 if set -l index (contains -i -- "-$unit" $names)
                     set left $counts[$index]
                     if test $remaining -gt 0
-                        set left (math $left - 1)
+                        set left $attached[$index]
                     end
                     break
                 end
@@ -71,12 +101,24 @@ priv fn fish_replies(c: Command, script: str) -> str {
             return 1
         end
     end
-    test $left -eq 0; or test (count $argv) -gt 0
+    if test $ended = 1
+        contains -- positional $argv
+    else
+        test $left -eq 0; or contains -- named $argv
+    end
 end
 "#)
     // Named entries must still offer the value currently being typed.
-    let hints = script.replace("$guard -f", "${head}'$helper' -f")
-    let children = hints.replace("$guard -a", "${head}'$helper' -a")
+    let hints = entries.replace("$guard -f", "${head}'$helper positional' -f")
+    let children = hints.replace("$guard -a", "${head}'$helper child' -a")
     out.push(children.replace(guard, "${head}'$helper named'"))
     out
+}
+
+// Fish -r claims the next word even when the condition allows positionals.
+// Only the exact root declaration for an optional value loses that marker.
+priv fn fish_optional(script: str, root: str, guard: str, spelling: str) -> str {
+    let flat = "$root$spelling"
+    let scoped = "$guard$spelling"
+    script.replace("$flat -r -d ", "$flat -d ").replace("$scoped -r -d ", "$scoped -d ")
 }

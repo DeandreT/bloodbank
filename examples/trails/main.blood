@@ -8,9 +8,18 @@ priv fn map_choices() -> str {
     c.arg(cli.ROOT_CMD, hilum.Arg { id: "verbose", short: "v", action: .Count })
     c.arg(cli.ROOT_CMD, hilum.Arg { id: "size", arity: 2 })
     c.arg(cli.ROOT_CMD, hilum.Arg {
+        id: "sheet", short: "s", aliases: ["folio"], arity: 2, action: .Append, default_missing: "local",
+    })
+    c.arg(cli.ROOT_CMD, hilum.Arg { id: "archive", hidden: true, help: "Choose an archive" })
+    c.arg(cli.ROOT_CMD, hilum.Arg {
         id: "map", positional: true, parser: .Choices { names: ["harbor map", "pilot's chart"] },
     })
-    c.complete(.Fish)
+    let shelf = hilum.Command.new(cli.Header { name: "shelf" })
+    shelf.arg(cli.ROOT_CMD, hilum.Arg { id: "edition" })
+    let _ = shelf.sub(cli.ROOT_CMD, "print", ["p"], "Print a copy")
+    let script = c.complete(.Fish)
+    script.push(shelf.complete(.Fish))
+    script
 }
 
 pub fn main() fails { std.sys.IoError } {

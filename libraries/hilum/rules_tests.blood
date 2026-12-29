@@ -180,8 +180,9 @@ test "Fish skips named values before the first operand through both completion p
         id: "map", positional: true, parser: .Choices { names: ["harbor map", "pilot's chart"] },
     })
     let script = c.complete(.Fish)
-    assert script.contains("set -l names '--page-size' '-s' '--size'\n")
-    assert script.contains("set -l counts 2 2 2\n")
+    assert script.contains("set -l names '--page-size' '-s' '--size' '--style'\n")
+    assert script.contains("set -l counts 2 2 2 0\n")
+    assert script.contains("set -l attached 1 1 1 0\n")
     assert !script.contains("__fish_use_subcommand")
     assert stop(c, ["--completions", "fish"]).message == script
     assert c.complete(.Zsh) == cli.complete(c.spec, .Zsh)
@@ -195,7 +196,29 @@ test "Fish keeps child conditions and literal option descriptions intact" {
     let script = c.complete(.Fish)
     assert script.contains("reader\\'s __fish_use_subcommand")
     assert script.contains("__fish_seen_subcommand_from print p")
+    assert script.contains(" child' -a 'print'")
     assert !script.contains("set -l names '--edition' '--copies'")
+}
+
+test "Fish separates bare defaults from attached pairs and keeps hidden options out of suggestions" {
+    let c = Command.new(cli.Header { name: "atlasbook" })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "sheet", short: "s", aliases: ["folio"], arity: 2, action: .Append, default_missing: "local",
+    })
+    c.arg(cli.ROOT_CMD, Arg { id: "archive", hidden: true, help: "Choose an archive" })
+    c.arg(cli.ROOT_CMD, Arg { id: "map", positional: true, parser: .Choices { names: ["harbor"] } })
+    let args: Vec<str> = ["--sheet=a", "b", "--archive", "old", "--sheet", "harbor"]
+    let m = c.parse(args)?
+    assert m.value_groups(cli.ROOT_CMD, "sheet") == [["a", "b"], ["local"]]
+    assert m.values(cli.ROOT_CMD, "map") == ["harbor"]
+    let script = c.complete(.Fish)
+    assert script.contains("set -l counts 0 0 0 1\n")
+    assert script.contains("set -l attached 1 1 1 0\n")
+    assert script.contains(" -s 's' -l 'sheet' -d ")
+    assert script.contains(" -l 'folio' -d ")
+    assert !script.contains("archive")
+    assert script.contains(" positional' -f")
+    assert stop(c, ["--completions", "fish"]).message == script
 }
 
 test "a literal choice containing the Bash reply statement stays intact" {
