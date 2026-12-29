@@ -150,6 +150,43 @@ pub fn advance(mut driver: tunica.native.Pump, input: [u8]) -> (u64, tunica.nati
   `.Truncated` from clean closure. On fatal failure `collect()` can stage
   a pending alert. Cancel by consuming the pump with `close()` at any point.
 
+### Write a whole buffer
+
+After handshake and output drainage, call `driver.begin_write(mut data)?`
+once. On success the pump takes the `std.bytes.Bytes` allocation and leaves
+`data` empty. On refusal the caller keeps it. Limit the size of the buffer
+you give the pump: it retains that allocation until completion or cancellation.
+An empty buffer needs one `write_step()` and submits no plaintext.
+
+```blood
+namespace sample
+
+// Call once to start. Resume with driver.write_step(), even after a short write.
+pub fn start_write(mut driver: tunica.native.Pump, mut data: std.bytes.Bytes)
+    -> tunica.native.Progress needs { tunica.native.Provider } fails { tunica.native.Error } {
+    driver.begin_write(mut data)?
+    driver.write_step()?
+}
+```
+
+`driver.submitted()` counts plaintext copied into the session since the last
+successful `begin_write`. For 16,385 bytes it starts at 16,384. Each step
+queues at most one more prefix and attempts at most one flush. The last byte
+can be submitted while its output is still pending.
+
+Inspect `output()` after each step. Call `sent(n)` only for bytes accepted
+by the transport. On `.NeedOutput`, resume after making room; on `.NeedInput`,
+send pending output and feed incoming bytes before retrying. Bound `.Again`
+retries as above. Resume the same pump with `write_step()` until `.Done`:
+all plaintext has been submitted, flushed and its output acknowledged locally.
+Only the peer can confirm receipt. Keep any further transport flush separate.
+
+While active, another `begin_write`, `submit` or ordinary `step` fails with
+`.State`. After `.Done` use the pump normally; `write_step` without an active
+write fails with `.State`. On fatal failure use `collect()` for pending output
+as above. `close()` cancels the write and consumes the session. It discards
+the unsent remainder and cannot retract bytes already handed to the transport.
+
 ## Drive the transport
 
 1. Call `handshake()` on each side. After every operation, drain ciphertext

@@ -884,3 +884,100 @@ test "cancel a pump with a partially written handshake" {
         assert driver.output().len() == available - 1
     }
 }
+
+priv fn write_byte(i: u64) -> u8 {
+    if i == 16384 { return 255 }
+    ((i * 37 + i / 256) % 251).to_u8()
+}
+
+test "whole write resumes a blocked prefix and waits for the last transport byte" {
+    provide { tunica.native.Provider, Lab } {
+        let Pair { client, server } = pair(one_way())?
+        defer server.close()
+        let driver = ready_pump(move client, mut server)?
+        defer driver.close()
+        let data = std.bytes.Bytes.with_capacity(16385)
+        for i in 0..16385 { data.push_byte(write_byte(i)) }
+        driver.begin_write(mut data)?
+        assert data.is_empty() && driver.submitted() == 16384
+        assert driver.write_step()? == .NeedOutput
+        let first = driver.output().len()
+        assert first > 1 && server.feed(driver.output()[0..1])? == 1
+        driver.sent(1)?
+        driver.sent(0)?
+        assert (try driver.sent(first)) is .Err(.State)
+        assert driver.write_step()? == .NeedOutput && driver.output().len() == first - 1
+        assert driver.submitted() == 16384
+
+        let received: u64 = 0
+        let part: [u8; 257] = [0; 257]
+        for _ in 0..512 {
+            let state = driver.write_step()?
+            assert state == .NeedOutput
+            let size = driver.output().len()
+            if driver.submitted() == 16385 {
+                assert size > 1
+                let used = server.feed(driver.output()[0..size - 1])?
+                assert used == size - 1
+                driver.sent(used)?
+                break
+            }
+            assert driver.submitted() == 16384 && size > 0
+            let n = if size > 97 { 97 } else { size }
+            let used = server.feed(driver.output()[0..n])?
+            driver.sent(used)?
+            let (progress, count) = server.read(mut part)?
+            assert progress == .NeedInput || progress == .Done
+            for j in 0..count { assert part[j] == write_byte(received + j) }
+            received += count
+        }
+        assert driver.submitted() == 16385 && driver.output().len() == 1
+        assert driver.write_step()? == .NeedOutput
+        assert (try driver.submit("replace")) is .Err(.State)
+        // A one-byte transport buffer can accept the tail before the peer sees it.
+        let last: [u8; 1] = [driver.output()[0]]
+        driver.sent(1)?
+        assert (try driver.begin_write(mut data)) is .Err(.State)
+        assert driver.write_step()? == .Done
+        assert driver.submitted() == 16385 && driver.output().is_empty()
+        assert received < 16385 && server.feed(last)? == 1
+        for _ in 0..128 {
+            let (state, count) = server.read(mut part)?
+            if state == .NeedInput { break }
+            assert state == .Done && count > 0
+            for j in 0..count { assert part[j] == write_byte(received + j) }
+            received += count
+        }
+        assert received == 16385
+        let (waiting, extra) = server.read(mut part)?
+        assert waiting == .NeedInput && extra == 0
+        driver.begin_write(mut data)?
+        assert driver.submitted() == 0 && driver.write_step()? == .Done
+        assert driver.output().is_empty()
+    }
+}
+
+test "whole write refuses overlap without taking the replacement and cancels with output" {
+    provide { tunica.native.Provider, Lab } {
+        let Pair { client, server } = pair(one_way())?
+        defer server.close()
+        let driver = ready_pump(move client, mut server)?
+        defer driver.close()
+        let data = std.bytes.Bytes.zeroed(16385)
+        let replacement = std.bytes.Bytes.new()
+        replacement.push_byte(91)
+        assert (try driver.write_step()) is .Err(.State)
+        driver.begin_write(mut data)?
+        assert (try driver.begin_write(mut replacement)) is .Err(.State)
+        assert replacement.len() == 1 && replacement.view_of()[0] == 91
+        assert (try driver.submit("other")) is .Err(.State)
+        let out: [u8; 1] = [0; 1]
+        assert (try driver.step(.Flush, mut out)) is .Err(.State)
+        assert (try driver.step(.Shutdown, mut out)) is .Err(.State)
+        assert driver.write_step()? == .NeedOutput
+        let n = driver.output().len()
+        assert n > 1 && server.feed(driver.output()[0..1])? == 1
+        driver.sent(1)?
+        assert driver.submitted() == 16384 && driver.output().len() == n - 1
+    }
+}
