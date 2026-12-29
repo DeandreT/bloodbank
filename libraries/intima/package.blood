@@ -6,7 +6,7 @@ Package {
     test_caps: [.Env, .Fs, .Scheduler, .Process]
     ffi: Ffi {
         symbols: [
-            "getrlimit", "getppid", "pthread_self", "sched_yield", "mkfifoat", "renameat2",
+            "getrlimit", "getppid", "pthread_self", "sched_yield", "mkfifoat", "renameat2", "pipe2",
             "intima_capacity", "intima_affinity", "intima_poll",
         ]
         linux: Link { c_sources: ["native.c"], c_flags: ["-std=c11"] }
