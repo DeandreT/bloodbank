@@ -66,54 +66,65 @@ priv fn upload_piece(data: [u8], mut offset: u64, ask: u64, final_piece: bool) -
     Chunk { data: move bytes, done: final_piece && stop == data.len() }
 }
 
-/// None means wait for a WINDOW_UPDATE. Pull at most once per writable step.
+// Client failures unwind through `fails { Error }`. A producer stop carries its
+// value through normal returns, so the engine releases its writer or stream first.
+priv enum UploadFlow<T, E> {
+    Done(T),
+    Stopped(E),
+}
+
+// The legacy callback has no result ceiling. Move its concrete, owned result
+// across this boundary before returning it from a producer with `from {}`.
+priv fn owned_pull(move result: Result<Chunk, Error>) -> Result<Chunk, Error> from {} {
+    move result
+}
+
+priv fn legacy_upload<T>(move flow: UploadFlow<T, Error>) -> T fails { Error } {
+    match move flow {
+        .Done(value) => move value,
+        .Stopped(err) => fail err,
+    }
+}
+
+priv fn upload_result<T, E>(move outcome: Result<UploadFlow<T, E>, Error>) -> Result<T, UploadError<E>> {
+    match move outcome {
+        .Ok(.Done(value)) => .Ok(move value),
+        .Ok(.Stopped(err)) => .Err(.Producer(move err)),
+        .Err(err) => .Err(.Client(err)),
+    }
+}
+
 priv fn pull_upload(mut upload: Upload, credit: i64, next: u64 -> Result<Chunk, Error>) -> Option<Chunk> fails { Error } {
-    if credit <= 0 { return .None }
+    let flow = pull_flow<Error>(mut upload, credit, { ask => owned_pull(next(ask)) })?
+    legacy_upload(move flow)?
+}
+
+/// None means wait for a WINDOW_UPDATE. Pull at most once per writable step.
+priv fn pull_flow<E>(mut upload: Upload, credit: i64, next: u64 -> Result<Chunk, E> from {})
+    -> UploadFlow<Option<Chunk>, E> from {} fails { Error } {
+    if credit <= 0 { return .Done(.None) }
     let ask = std.num.min<u64>(credit.to_u64(), 16_384)
     if !upload.producer_done && upload.offset < upload.prefix.len() {
         let piece = upload_piece(upload.prefix, mut upload.offset, ask, upload.delimiter.is_empty())
         upload.limit -= piece.data.len()
-        return .Some(move piece)
+        return .Done(.Some(move piece))
     }
     if !upload.producer_done {
-        let piece = match next(ask) {
+        let piece = match move next(ask) {
             .Ok(value) => move value,
-            .Err(err) => fail err,
+            .Err(err) => return .Stopped(move err),
         }
         if piece.data.len() > ask || piece.data.len() > upload.limit - upload.suffix.len() { fail .TooLarge }
         if piece.data.is_empty() && !piece.done { fail .Transport }
         check_delimiter(mut upload, piece.data)?
         upload.limit -= piece.data.len()
-        if !piece.done || upload.suffix.is_empty() { return .Some(move piece) }
+        if !piece.done || upload.suffix.is_empty() { return .Done(.Some(move piece)) }
         upload.producer_done = true
         upload.offset = 0
         if !piece.data.is_empty() {
             piece.done = false
-            return .Some(move piece)
+            return .Done(.Some(move piece))
         }
     }
-    .Some(upload_piece(upload.suffix, mut upload.offset, ask, true))
-}
-
-priv fn adapt_producer<E>(
-    ask: u64, mut cause: Option<E>, next: u64 -> Result<Chunk, E> from {},
-) -> Result<Chunk, Error> {
-    match move next(ask) {
-        .Ok(piece) => .Ok(move piece),
-        .Err(err) => {
-            cause = .Some(move err)
-            .Err(Error.Cancelled)
-        },
-    }
-}
-
-priv fn upload_outcome<T, E>(move outcome: Result<T, Error>, move cause: Option<E>)
-    -> Result<T, UploadError<E>> {
-    match move cause {
-        .Some(err) => .Err(.Producer(move err)),
-        .None => match move outcome {
-            .Ok(value) => .Ok(move value),
-            .Err(err) => .Err(.Client(err)),
-        },
-    }
+    .Done(.Some(upload_piece(upload.suffix, mut upload.offset, ask, true)))
 }

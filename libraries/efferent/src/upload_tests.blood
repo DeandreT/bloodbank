@@ -802,11 +802,12 @@ priv fn open_h2_peer(plan: H2Plan) -> H2Peer
 }
 
 priv fn run_h2_ledger(plan: H2Plan, max_upload_bytes: u64, kind: u8) -> H2Observed<LedgerError>
+    needs { std.tasks.Tasks }
     fails { std.os.Errno, std.sys.IoError, Error, tls.CertWriteError, tls.CertRejected, tls.ServerConfigError } {
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
         std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, http.DnsLookup,
-        std.sys.TlsRoots.Test, std.tasks.PoolTasks,
+        std.sys.TlsRoots.Test,
     } {
         std.sim.Env.seed(4109)
         std.sim.ClockCtrl.set_wall_base(1_000_000_000)
@@ -880,11 +881,12 @@ priv fn run_h2_ledger(plan: H2Plan, max_upload_bytes: u64, kind: u8) -> H2Observ
 }
 
 priv fn run_h2_error(plan: H2Plan, producer_cancel: bool) -> H2Observed<Error>
+    needs { std.tasks.Tasks }
     fails { std.os.Errno, std.sys.IoError, Error, tls.CertWriteError, tls.CertRejected, tls.ServerConfigError } {
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
         std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, http.DnsLookup,
-        std.sys.TlsRoots.Test, std.tasks.PoolTasks,
+        std.sys.TlsRoots.Test,
     } {
         std.sim.Env.seed(4117)
         std.sim.ClockCtrl.set_wall_base(1_000_000_000)
@@ -943,7 +945,7 @@ priv fn run_h2_error(plan: H2Plan, producer_cancel: bool) -> H2Observed<Error>
 
 test "H2 upload preserves owned non-Copy producer errors and resets the stream without replay" {
     let H2Observed { outcome, pulls, bodies, ready, received, sample, ended, reset_code } =
-        run_h2_ledger(.ObserveReset, 16_777_216, 0)?
+        provide { std.tasks.PoolTasks } { run_h2_ledger(.ObserveReset, 16_777_216, 0)? }
     assert is_corrupt(move outcome, 2, "checksum mismatch", [0xca, 0xfe])
     assert ready && pulls == 2 && bodies == 0
     assert received == 2 && std.bytes.eq(sample, b"ab")
@@ -952,39 +954,39 @@ test "H2 upload preserves owned non-Copy producer errors and resets the stream w
 
 test "H2 upload separates same-variant Cancelled, peer reset and chunk contracts" {
     let H2Observed { outcome: o1, pulls: p1, bodies: b1, ready: rd1, received: rx1, ended: e1, reset_code: rs1, .. } =
-        run_h2_error(.ObserveReset, true)?
+        provide { std.tasks.PoolTasks } { run_h2_error(.ObserveReset, true)? }
     assert is_producer_error(move o1, Error.Cancelled)
     assert rd1 && p1 == 2 && b1 == 0 && rx1 == 2 && !e1 && rs1 == .Some(8)
 
     let H2Observed { outcome: o2, pulls: p2, bodies: b2, ready: rd2, ended: e2, .. } =
-        run_h2_error(.ReplyBody, false)?
+        provide { std.tasks.PoolTasks } { run_h2_error(.ReplyBody, false)? }
     assert is_client(move o2, Error.Cancelled)
     assert rd2 && p2 == 1 && b2 == 1 && e2
 
     let H2Observed { outcome: o3, pulls: p3, ready: rd3, ended: e3, .. } =
-        run_h2_ledger(.PeerReset, 16_777_216, 1)?
+        provide { std.tasks.PoolTasks } { run_h2_ledger(.PeerReset, 16_777_216, 1)? }
     assert is_client(move o3, Error.Transport)
     assert rd3 && p3 == 1 && e3
 
     let H2Observed { outcome: o4, pulls: p4, ready: rd4, reset_code: rs4, .. } =
-        run_h2_ledger(.ObserveReset, 16_777_216, 2)?
+        provide { std.tasks.PoolTasks } { run_h2_ledger(.ObserveReset, 16_777_216, 2)? }
     assert is_client(move o4, Error.Transport)
     assert rd4 && p4 == 1 && rs4 == .Some(8)
 
     let H2Observed { outcome: o5, pulls: p5, ready: rd5, reset_code: rs5, .. } =
-        run_h2_ledger(.ObserveReset, 2, 3)?
+        provide { std.tasks.PoolTasks } { run_h2_ledger(.ObserveReset, 2, 3)? }
     assert is_client(move o5, Error.TooLarge)
     assert rd5 && p5 == 1 && rs5 == .Some(8)
 }
 
 test "H2 upload stops before a failing pull on early refusal and completes normally otherwise" {
     let H2Observed { outcome: o6, pulls: p6, bodies: b6, received: rx6, ended: e6, .. } =
-        run_h2_ledger(.EarlyRefusal, 16_777_216, 4)?
+        provide { std.tasks.PoolTasks } { run_h2_ledger(.EarlyRefusal, 16_777_216, 4)? }
     let .Ok(early_head) = move o6 else { fail Error.Transport }
     assert early_head.status == 413 && p6 == 4 && b6 == 0 && rx6 == 65_535 && !e6
 
     let H2Observed { outcome: o7, pulls: p7, bodies: b7, received: rx7, sample: s7, ended: e7, .. } =
-        run_h2_ledger(.ReplyEmpty, 16_777_216, 5)?
+        provide { std.tasks.PoolTasks } { run_h2_ledger(.ReplyEmpty, 16_777_216, 5)? }
     let .Ok(ok_head) = move o7 else { fail Error.Transport }
     assert ok_head.status == 204 && p7 == 2 && b7 == 0 && rx7 == 3 && std.bytes.eq(s7, b"abc") && e7
 }

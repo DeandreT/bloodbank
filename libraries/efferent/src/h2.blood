@@ -124,10 +124,11 @@ priv fn cancel_h2(mut socket: http.H2Socket, id: u32, total: u64)
 }
 
 /// One stream per connection. No retry or redirect can re-enter the producer.
-priv fn exchange_h2(
+priv fn exchange_h2<E>(
     wire: http.ClientRequest, limit: u64, mut upload: Upload, empty: bool,
-    next: u64 -> Result<Chunk, Error>, consume: (Head, [u8]) -> bool,
-) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    next: u64 -> Result<Chunk, E> from {}, consume: (Head, [u8]) -> bool,
+) -> UploadFlow<Head, E> from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { Error } {
     let url = http.parse_url(wire.url) catch { http.BadUrl { .. } => fail .Url }
     if !(url.scheme is .Https) { fail .Url }
@@ -153,7 +154,15 @@ priv fn exchange_h2(
         let available = if sending { socket.send_credit(id) } else { 0 }
         let credit = h2_pull_credit(available, mut probe)
         if credit > 0 {
-            if pull_upload(mut upload, credit, next)? is .Some(piece) {
+            let pulled = pull_flow(mut upload, credit, next)?
+            let available_piece = match move pulled {
+                .Stopped(err) => {
+                    cancel_h2(mut socket, id, total)
+                    return .Stopped(move err)
+                },
+                .Done(value) => move value,
+            }
+            if available_piece is .Some(piece) {
                 if std.sys.Clock.now() >= total { fail .Timeout(.Total) }
                 socket.send_data(id, piece.data, piece.done) catch { err => fail .Transport }
                 flush_h2(mut socket, std.num.min(total, idle), h2_timeout_phase(total, idle, .Idle))?
@@ -204,7 +213,7 @@ priv fn exchange_h2(
     }
     if sending { cancel_h2(mut socket, id, total) }
     if std.sys.Clock.now() >= total { fail .Timeout(.Total) }
-    head
+    .Done(move head)
 }
 
 /// Require HTTP/2 over authenticated TLS, using an already built request.
@@ -219,7 +228,9 @@ pub fn Request.stream_h2(move r: Request, consume: (Head, [u8]) -> bool) -> Head
     }
     let empty = prefix.is_empty()
     let upload = Upload { media: "", prefix, limit: r.policy.max_upload_bytes }
-    exchange_h2(r.wire, r.policy.max_response_bytes, mut upload, empty, { _ask => .Err(Error.Transport) }, consume)?
+    let flow = exchange_h2<Error>(r.wire, r.policy.max_response_bytes, mut upload, empty,
+        { _ask => .Err(Error.Transport) }, consume)?
+    legacy_upload(move flow)?
 }
 
 pub fn Request.send_h2(move r: Request) -> Response
@@ -239,6 +250,16 @@ pub fn Request.upload_h2(
     next: u64 -> Result<Chunk, Error>, consume: (Head, [u8]) -> bool,
 ) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { Error } {
+    let flow = upload_h2_flow<Error>(move r, move upload, { ask => owned_pull(next(ask)) }, consume)?
+    legacy_upload(move flow)?
+}
+
+priv fn upload_h2_flow<E>(
+    move r: Request, move upload: Upload,
+    next: u64 -> Result<Chunk, E> from {}, consume: (Head, [u8]) -> bool,
+) -> UploadFlow<Head, E> from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
     if !(r.wire.body is .Empty) { fail .Header }
     upload.limit = std.num.min(upload.limit, r.policy.max_upload_bytes)
     if upload.prefix.len() > upload.limit || upload.suffix.len() > upload.limit - upload.prefix.len() { fail .TooLarge }
@@ -252,9 +273,6 @@ pub fn Request.try_upload_h2<E>(
     next: u64 -> Result<Chunk, E> from {}, consume: (Head, [u8]) -> bool,
 ) -> Result<Head, UploadError<E>> from {}
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    let cause: Option<E> = .None
-    let outcome = try r.upload_h2(move upload, { ask =>
-        adapt_producer(ask, mut cause, next)
-    }, consume)
-    upload_outcome(move outcome, move cause)
+    let outcome = try upload_h2_flow(move r, move upload, next, consume)
+    upload_result(move outcome)
 }
