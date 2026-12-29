@@ -33,7 +33,7 @@ pub struct Zipped<A, B, T, U> {
     priv b: Vec<U>,
 }
 
-impl<A: Source<T>, B: Source<U>, T: Payload, U: Payload> Source<(T, U)> for Zipped<A, B, T, U> {
+impl<A: Source<T>, B: Source<U>, T: Payload + std.Storable, U: Payload + std.Storable> Source<(T, U)> for Zipped<A, B, T, U> {
     fn pull(mut s: Self) -> Poll<(T, U)> fails { Error } {
         if s.a.is_empty() {
             let step = s.left.poll()?
@@ -66,7 +66,7 @@ impl<A: Source<T>, B: Source<U>, T: Payload, U: Payload> Source<(T, U)> for Zipp
     }
 }
 
-pub fn Stream.zip<A: Source<T>, B: Source<U>, T: Payload, U: Payload>(
+pub fn Stream.zip<A: Source<T>, B: Source<U>, T: Payload + std.Storable, U: Payload + std.Storable>(
     move left: Stream<A, T>, move right: Stream<B, U>
 ) -> Stream<Zipped<A, B, T, U>, (T, U)> {
     stream(Zipped { left, right, a: [], b: [] })
@@ -118,7 +118,7 @@ pub struct Chunks<S, T> {
     priv tail: Vec<T>,
 }
 
-impl<S: Source<T>, T: Payload> Source<Vec<T>> for Chunks<S, T> {
+impl<S: Source<T>, T: Payload + std.Storable> Source<Vec<T>> for Chunks<S, T> {
     fn pull(mut s: Self) -> Poll<Vec<T>> fails { Error } {
         while s.tail.len() < s.size {
             let step = s.input.poll()?
@@ -135,7 +135,7 @@ impl<S: Source<T>, T: Payload> Source<Vec<T>> for Chunks<S, T> {
     }
 }
 
-pub fn Stream.chunks<S: Source<T>, T: Payload>(move input: Stream<S, T>, size: u64)
+pub fn Stream.chunks<S: Source<T>, T: Payload + std.Storable>(move input: Stream<S, T>, size: u64)
     -> Stream<Chunks<S, T>, Vec<T>> fails { Error } {
     if size == 0 { fail .InvalidLimit }
     stream(Chunks { input, size, tail: [] })

@@ -162,7 +162,7 @@ impl ByteSink for Buffer {
     }
 }
 
-impl ByteSink for std.bytes.Writer {
+impl ByteSink for Vec<u8> {
     fn write_some(mut sink: Self, src: [u8]) -> u64 fails { Error } {
         sink.push_bytes(src)
         src.len()

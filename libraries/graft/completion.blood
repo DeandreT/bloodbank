@@ -106,7 +106,7 @@ pub fn Subscription.close<T: std.Portable>(move sub: Subscription<T>) {
     release_completion(move cell)
 }
 
-priv fn publish<T: Payload + std.Portable>(cell: std.sync.Shared<std.sync.Mutex<Completion<T>>>,
+priv fn publish<T: Payload + std.Portable + std.Storable>(cell: std.sync.Shared<std.sync.Mutex<Completion<T>>>,
     outcome: Result<T, Error>) {
     std.sync.Shared.with_mutex(cell, |mut state: Completion<T>| {
         if state.outcome.is_none() {
@@ -126,7 +126,7 @@ priv fn publish<T: Payload + std.Portable>(cell: std.sync.Shared<std.sync.Mutex<
 }
 
 /// A terminal result is published once. Later polls see the empty driver.
-pub fn SharedJob.poll<J: Runnable<T>, T: Payload + std.Portable>(mut s: SharedJob<J, T>)
+pub fn SharedJob.poll<J: Runnable<T>, T: Payload + std.Portable + std.Storable>(mut s: SharedJob<J, T>)
     -> Turn<()> fails { Error } {
     let attempt = try s.driver.poll()
     match move attempt {
@@ -147,7 +147,7 @@ pub fn SharedJob.poll<J: Runnable<T>, T: Payload + std.Portable>(mut s: SharedJo
 }
 
 /// Closing a pending owner wakes its subscribers with Aborted.
-pub fn SharedJob.close<J, T: Payload + std.Portable>(move s: SharedJob<J, T>) {
+pub fn SharedJob.close<J, T: Payload + std.Portable + std.Storable>(move s: SharedJob<J, T>) {
     let SharedJob { driver, cell } = move s
     WakeQueue.close(move driver)
     publish(cell, Result<T, Error>.Err(.Aborted))

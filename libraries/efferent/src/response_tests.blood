@@ -1,5 +1,14 @@
 namespace efferent
 
+test "a private address refusal is a connection error without retry" {
+    let error = http.ClientError.Request {
+        method: .Get, url: "https://pine.invalid/",
+        kind: .PrivateAddress { host: "pine.invalid", addr: "127.0.0.1" },
+    }
+    assert classify(error) is .Connect
+    assert !http.is_retryable_error(error)
+}
+
 test "redirect decisions observe the visited chain and keep a stopped reply" {
     provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let first = http.ClientHeaders.new()

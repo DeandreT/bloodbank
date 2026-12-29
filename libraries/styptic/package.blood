@@ -1,6 +1,6 @@
 Package {
     name: "styptic"
     src: "."
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     caps: [.Fs, .Env, .Random]
 }

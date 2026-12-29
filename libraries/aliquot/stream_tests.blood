@@ -88,7 +88,7 @@ test "rejected and overreported runs stay available for another sink" {
     let invalid = try reader.send_with({ src => .Ok(src.len() + 1) })
     assert invalid.is_err()
     assert reader.remaining() == 7
-    let writer = std.bytes.Writer.new()
+    let writer = Vec.new<u8>()
     assert reader.send_to(mut writer)? == 7
     assert std.bytes.eq(writer.view_of(), "payload")
     assert reader.remaining() == 0
