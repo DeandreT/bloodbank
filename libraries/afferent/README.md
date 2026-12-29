@@ -406,9 +406,50 @@ owns the transport and must clean up a refused handoff.
 from a caller-managed HTTP/2 connection. Send its result with
 `socket.respond(stream_id, move response)?`. This adapter uses the in-memory
 HTTP exchange and its header limits. It requires UTF-8 field values and
-rejects trailers and CONNECT. The caller manages TLS, protocol negotiation,
-stream assembly and flow control. The socket host for `stream_one` and
-upgrades uses HTTP/1.1.
+rejects trailers and CONNECT with 501. The caller manages TLS, protocol
+negotiation, stream assembly and flow control. The socket host for `stream_one`
+and upgrades uses HTTP/1.1.
+
+To opt into request trailers on complete buffered `http.H2Message` requests,
+call `app.respond_h2_with_trailers(message)` (or pass an explicit `http.Config`).
+It uses the same routing, middleware, JSON extraction, body limits, HEAD
+handling and response shaping as `respond_h2`, while keeping `respond_h2`
+strictly 501 on trailers. Validated request trailers arrive in wire order with
+duplicates intact on `ctx.trailers` (`Vec<(str, str)>`). Trailers never enter
+`req.header(...)`, routing metadata or credentials, and never carry over
+between requests.
+
+```blood
+fn handle(name: str, req: http.Request, ctx: afferent.Context)
+    -> http.Outcome fails { http.Answered } {
+    if name == "submit" {
+        let reading = afferent.json<Reading>(req)?
+        let digest = ""
+        for field in ctx.trailers {
+            if field.0 == "content-digest" {
+                digest.clear()
+                digest.push(field.1)
+            }
+        }
+        let reply = http.Response.json(201, reading)
+        if !digest.is_empty() { return .Reply(reply.with_header("X-Digest", digest)) }
+        return .Reply(move reply)
+    }
+    fail afferent.reject(404)
+}
+```
+
+Before dispatch, `respond_h2_with_trailers` rejects malformed trailers (non-UTF-8
+bytes, empty or uppercase names, pseudo-headers, invalid tokens, control bytes
+or leading/trailing spaces or tabs) and forbidden framing, routing,
+authentication, modifier or payload-control trailer fields with 400. Trailer
+count and total field-list bytes (32 plus name and value length per field) are
+bounded by the smaller of `config.max_headers` / `config.max_head` and
+`http.H2_MAX_FIELDS` / `http.H2_MAX_LIST`; exceeding either returns 431 before
+dispatch. The request head and trailers use separate field counts and byte budgets.
+CONNECT stays 501, and length, Host/`:authority` and 413 checks
+remain unchanged. See [h2_tests.blood](h2_tests.blood) for buffered HTTP/2
+examples.
 
 For incremental uploads, open `http.H2Conn` in streaming mode. Pass the
 first validated request HEADERS to `router.start_h2(head, move handler)?`
