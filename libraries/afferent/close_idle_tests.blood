@@ -211,8 +211,8 @@ priv layer WaitingNote(app: Router, state: std.sync.Mutex<IdlePeer>,
 }
 
 priv fn run_waiting_note(app: Router, state: view std.sync.Mutex<IdlePeer>,
-    group: std.sync.Shared<std.sync.Mutex<Drain>>) -> Result<(), StreamError> {
-    provide { std.sys.Clock.Test, WaitingNote(app, state, group) } {
+    group: std.sync.Shared<std.sync.Mutex<Drain>>) -> Result<(), StreamError> needs { std.sys.Clock } {
+    provide { WaitingNote(app, state, group) } {
         serve_note(app, state, group, true)
     }
 }
@@ -221,7 +221,7 @@ test "a draining writer cannot admit an idle peer in the same group" {
     let app = note_router()?
     let state = std.sync.Mutex.new(IdlePeer {})
     let group = Drain.open()
-    let result = run_waiting_note(app, state, group)
+    let result = provide { std.sys.Clock.Test } { run_waiting_note(app, state, group) }
     let left = active_streams(group)
     std.sync.Shared.release_mutex(move group)
     let s = state.into_inner()
@@ -230,12 +230,11 @@ test "a draining writer cannot admit an idle peer in the same group" {
     assert s.ends == 1 && s.live_at_end == 1 && left == 0
 }
 
-priv fn check_read_rollback(state: view std.sync.Mutex<IdlePeer>,
-    group: std.sync.Shared<std.sync.Mutex<Drain>>) {
+priv fn check_read_rollback(group: std.sync.Shared<std.sync.Mutex<Drain>>)
+    needs { StreamWire, std.sys.Clock } {
     let dst = std.bytes.Bytes.new()
     dst.push_bytes([0u8, 255u8, 13u8, 42u8])
-    provide { std.sys.Clock.Test, NoteWire(state, group, .Received),
-              CloseIdle(group), Supervised(group, 10_000_000) } {
+    provide { CloseIdle(group), Supervised(group, 10_000_000) } {
         let began = StreamWire.begin()
         assert began
         assert !StreamWire.cancelled()
@@ -251,10 +250,15 @@ priv fn check_read_rollback(state: view std.sync.Mutex<IdlePeer>,
     }
 }
 
+priv fn rollback_wire(state: view std.sync.Mutex<IdlePeer>,
+    group: std.sync.Shared<std.sync.Mutex<Drain>>) needs { std.sys.Clock } {
+    provide { NoteWire(state, group, .Received) } { check_read_rollback(group) }
+}
+
 test "shutdown rolls back the first read without changing the destination prefix" {
     let state = std.sync.Mutex.new(IdlePeer {})
     let group = Drain.open()
-    check_read_rollback(state, group)
+    provide { std.sys.Clock.Test } { rollback_wire(state, group) }
     let left = active_streams(group)
     std.sync.Shared.release_mutex(move group)
     let s = state.into_inner()

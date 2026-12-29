@@ -111,11 +111,15 @@ priv fn check_hook_denial(trace: view std.sync.Mutex<str>) fails { RouteError, h
     assert (try router.start_h2(second, HookProbe { trace })) is .Err(.Refused(401))
 }
 
+priv fn release_hook_trace(move trace: std.sync.Mutex<str>) {
+    let _ = trace.into_inner()
+}
+
 test "HTTP/2 wrapped routes deny by default and unwind only admitted hooks" {
     let trace = std.sync.Mutex.new<str>("")
-    let result = try check_hook_denial(trace)
+    errdefer release_hook_trace(move trace)
+    check_hook_denial(trace)?
     let events = trace.into_inner()
-    result?
     assert events == "+outer+middle+deny!middle!outer"
 }
 
@@ -143,10 +147,11 @@ priv fn check_hook_completion(done: view std.sync.Mutex<str>, stopped: view std.
 test "HTTP/2 finish and reset leave hooks once in reverse order with the terminal result" {
     let done = std.sync.Mutex.new<str>("")
     let stopped = std.sync.Mutex.new<str>("")
-    let result = try check_hook_completion(done, stopped)
+    errdefer release_hook_trace(move done)
+    errdefer release_hook_trace(move stopped)
+    check_hook_completion(done, stopped)?
     let finished = done.into_inner()
     let cancelled = stopped.into_inner()
-    result?
     assert finished == "+outer+inner:auth:data:finish-inner-outer"
     assert cancelled == "+outer+inner:auth:cancel!inner!outer"
 }
