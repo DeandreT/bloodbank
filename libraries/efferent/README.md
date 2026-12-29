@@ -14,7 +14,7 @@ add just two direct dependencies:
 
 - `efferent` from `https://github.com/DeandreT/bloodbank.git` using `.Git`,
   with `path` set to `libraries/efferent` and `rev` set to
-  `02d1f5fa036264ffe552bdfaf46d8118ed8c0aa4`.
+  `26699aaeca6e10750d2b1c7a228c5a239535608b`.
 - `http` from `.Blood`, which selects the official `v0.0.23` release.
 
 Set `caps` separately on the application, the `efferent` dependency and
@@ -376,9 +376,16 @@ the known stream and connection credits. Both start at 65,535 bytes.
 The first pull can precede processing the peer's SETTINGS.
 
 Efferent flushes each piece before pulling again. A flush does not confirm
-peer receipt. While credit remains, Efferent can pull again before reading
-a final reply. Once it reads a 413 it stops pulling, but the producer may
-already have supplied several chunks. Efferent never replays them.
+peer receipt. After an informational response such as 103, if the upload
+has credit, Efferent flushes queued control frames under the normal deadline
+and checks buffered HTTP/2 input once before pulling again. A complete
+terminal 413 there stops the upload without another producer call. If the
+input is empty or the frame is incomplete, Efferent can use available
+credit without waiting for more input.
+
+Credit alone can still trigger a pull before Efferent reads a final reply
+from the network. Once Efferent reads a 413 it stops pulling. It never
+replays earlier chunks.
 
 Return `Chunk { data, done: true }` on the last call, including an empty
 final chunk for an empty source. Return `.Err(efferent.Error.Cancelled)`
