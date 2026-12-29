@@ -29,6 +29,9 @@ priv struct Entry {
     rank: u64,
     started: u64 = 0,
     visits: u64 = 0,
+    pending: Option<u64> = .None,
+    guest: Option<u64> = .None,
+    guest_rank: u64 = 0,
     opening: bool = false,
     active: bool,
     children: u64,
@@ -105,6 +108,10 @@ priv fn resolve(state: State, explicit: Option<std.log.SpanContext>) -> Option<s
     for entry in state.entries {
         if entry.active && entry.owner == id && entry.rank > highest {
             highest = entry.rank
+            current = .Some(entry.frame.context)
+        }
+        if entry.guest_rank > highest && entry.guest == .Some(id) {
+            highest = entry.guest_rank
             current = .Some(entry.frame.context)
         }
     }
@@ -360,11 +367,49 @@ pub shareable service ScopeObserver {
     fn on_exit(destination: Destination, frame: Frame);
 }
 
-priv struct Visit { previous: u64, frame: Frame, destinations: Vec<Destination> }
+/// Copies refer to one admission. Only the issuing registry can redeem it.
+@derive(Copy)
+pub struct VisitPermit { priv registry_id: u64, priv context: std.log.SpanContext, priv ticket: u64 }
 
-priv fn start_visit(mut state: State, ctx: std.log.SpanContext) -> Option<Visit> {
+priv fn expire(registry: Registry, permit: VisitPermit) {
+    std.sync.Shared.with_mutex<State, ()>(registry.cell, |mut state: State| -> () {
+        if locate(state, permit.context) is .Some(i) {
+            if state.entries[i].pending == .Some(permit.ticket) {
+                state.entries[i].pending = .None
+            }
+        }
+    })
+}
+
+/// Lend one parked imported span. Unclaimed permission ends with the body.
+pub fn Registry.lend<R: ?Discard>(registry: Registry, ctx: std.log.SpanContext,
+    body: (VisitPermit) -> R from { body } fails E) -> Option<R> fails E {
+    let issued = std.sync.Shared.with_mutex<State, Option<VisitPermit>>(registry.cell, |mut state: State| -> Option<VisitPermit> {
+        let .Some(i) = locate(state, ctx) else { return .None }
+        if !writable(state.entries[i]) || state.entries[i].frame.source.is_none() { return .None }
+        if state.entries[i].opening || state.entries[i].visits != 0 || state.entries[i].pending.is_some() { return .None }
+        let ticket = std.sync.next_unique_id()
+        state.entries[i].pending = .Some(ticket)
+        .Some(VisitPermit { registry_id: state.id, context: ctx, ticket })
+    })
+    let .Some(permit) = issued else { return .None }
+    defer expire(registry, permit)
+    .Some(body(permit)?)
+}
+
+priv struct Visit { previous: u64, delegated: bool, frame: Frame, destinations: Vec<Destination> }
+
+priv fn start_visit(mut state: State, ctx: std.log.SpanContext, permit: Option<VisitPermit>) -> Option<Visit> {
     let i = locate(state, ctx)?
-    if !state.entries[i].active || state.entries[i].owner != owner() { return .None }
+    if !state.entries[i].active { return .None }
+    if permit is .Some(pass) {
+        if pass.registry_id != state.id || state.entries[i].pending != .Some(pass.ticket) { return .None }
+        state.entries[i].pending = .None
+        state.entries[i].guest = .Some(owner())
+        state.entries[i].guest_rank = std.sync.next_unique_id()
+    } else if state.entries[i].owner != owner() {
+        return .None
+    }
     let frame = state.entries[i].frame.clone()
     let path = ancestry(state, .Some(ctx))
     let destinations: Vec<Destination> = []
@@ -373,14 +418,19 @@ priv fn start_visit(mut state: State, ctx: std.log.SpanContext) -> Option<Visit>
     }
     if frame.source.is_some() { state.entries[i].visits += 1 }
     let previous = state.entries[i].rank
-    state.entries[i].rank = std.sync.next_unique_id()
-    .Some(Visit { previous, frame, destinations })
+    if permit.is_none() { state.entries[i].rank = std.sync.next_unique_id() }
+    .Some(Visit { previous, delegated: permit.is_some(), frame, destinations })
 }
 
 priv fn end_visit(registry: Registry, visit: Visit) needs { ScopeObserver } {
     std.sync.Shared.with_mutex<State, ()>(registry.cell, |mut state: State| -> () {
         if locate(state, visit.frame.context) is .Some(i) {
-            state.entries[i].rank = visit.previous
+            if visit.delegated {
+                state.entries[i].guest = .None
+                state.entries[i].guest_rank = 0
+            } else {
+                state.entries[i].rank = visit.previous
+            }
         }
     })
     let i = visit.destinations.len()
@@ -401,7 +451,21 @@ priv fn end_visit(registry: Registry, visit: Visit) needs { ScopeObserver } {
 pub fn Registry.in_scope<R: ?Discard>(registry: Registry, ctx: std.log.SpanContext,
     body: || -> R from { body } fails E) -> Option<R> needs { ScopeObserver } fails E {
     let selected = std.sync.Shared.with_mutex<State, Option<Visit>>(registry.cell, |mut state: State| -> Option<Visit> {
-        start_visit(mut state, ctx)
+        start_visit(mut state, ctx, .None)
+    })
+    let .Some(visit) = selected else { return .None }
+    defer end_visit(registry, visit)
+    for destination in visit.destinations {
+        ScopeObserver.on_enter(destination, visit.frame)
+    }
+    .Some(body()?)
+}
+
+/// Enter the live frame once on this job, without acquiring write or close rights.
+pub fn Registry.visit<R: ?Discard>(registry: Registry, permit: VisitPermit,
+    body: || -> R from { body } fails E) -> Option<R> needs { ScopeObserver } fails E {
+    let selected = std.sync.Shared.with_mutex<State, Option<Visit>>(registry.cell, |mut state: State| -> Option<Visit> {
+        start_visit(mut state, permit.context, .Some(permit))
     })
     let .Some(visit) = selected else { return .None }
     defer end_visit(registry, visit)
@@ -702,7 +766,9 @@ pub fn Registry.emit_lazy(registry: Registry, level: std.log.Level, target: str,
     let selected = std.sync.Shared.with_mutex<State, Option<Plan>>(registry.cell, |mut state: State| -> Option<Plan> {
         if policy_interest(state.config, level, target) == .Denied { return .None }
         let context = selected_context(state, ctx, mode)
-        if context is .Some(span) {
+        // Implicit contexts come only from this job's active stack. Explicit
+        // contexts still need their own authorization, even inside a visit.
+        if ctx is .Some(span) {
             let .Some(i) = locate(state, span) else { return .None }
             if !writable(state.entries[i]) { return .None }
         }
@@ -774,7 +840,7 @@ pub fn Registry.close_source(registry: Registry, ctx: std.log.SpanContext, statu
     let selected = std.sync.Shared.with_mutex<State, Option<Vec<Pending>>>(registry.cell, |mut state: State| -> Option<Vec<Pending>> {
         let .Some(i) = locate(state, ctx) else { return .None }
         if !writable(state.entries[i]) || state.entries[i].frame.source.is_none() { return .None }
-        if state.entries[i].opening || state.entries[i].visits != 0 { return .None }
+        if state.entries[i].opening || state.entries[i].visits != 0 || state.entries[i].pending.is_some() { return .None }
         let start = state.entries[i].started
         let elapsed = if now > start { now - start } else { 0u64 }
         .Some(finish(mut state, ctx, status, fields, time, elapsed))
