@@ -111,6 +111,13 @@ test "HTTP/2 reads a buffered refusal after early hints before using renewed cre
     assert client.active() == 0
 }
 
+test "HTTP/2 attributes the earlier deadline and gives total priority on ties" {
+    assert h2_timeout_phase(10, 20, .Idle) is .Total
+    assert h2_timeout_phase(20, 10, .Idle) is .Idle
+    assert h2_timeout_phase(10, 10, .Idle) is .Total
+    assert h2_timeout_phase(20, 10, .Header) is .Header
+}
+
 test "HTTP/2 resumes after an empty or partial probe and preserves real timeouts" {
     let probe = true
     assert h2_event(.Timeout, .Idle, mut probe)?.is_none()

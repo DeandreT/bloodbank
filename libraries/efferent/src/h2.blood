@@ -97,6 +97,10 @@ priv fn h2_event(move poll: http.H2Poll, phase: http.TimeoutPhase, mut probe: bo
     }
 }
 
+priv fn h2_timeout_phase(total: u64, due: u64, phase: http.TimeoutPhase) -> http.TimeoutPhase {
+    if total <= due { .Total } else { phase }
+}
+
 priv fn flush_h2(mut socket: http.H2Socket, deadline: u64, phase: http.TimeoutPhase)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     if std.sys.Clock.now() >= deadline { fail .Timeout(phase) }
@@ -141,7 +145,7 @@ priv fn exchange_h2(
     let idle = until(std.sys.Clock.now(), wire.timeout.idle_ms)
     let headers_due = until(std.sys.Clock.now(), wire.timeout.headers_ms)
     let probe = false
-    flush_h2(mut socket, std.num.min(total, idle), .Idle)?
+    flush_h2(mut socket, std.num.min(total, idle), h2_timeout_phase(total, idle, .Idle))?
     loop {
         let now = std.sys.Clock.now()
         if now >= total { fail .Timeout(.Total) }
@@ -152,7 +156,7 @@ priv fn exchange_h2(
             if pull_upload(mut upload, credit, next)? is .Some(piece) {
                 if std.sys.Clock.now() >= total { fail .Timeout(.Total) }
                 socket.send_data(id, piece.data, piece.done) catch { err => fail .Transport }
-                flush_h2(mut socket, std.num.min(total, idle), .Idle)?
+                flush_h2(mut socket, std.num.min(total, idle), h2_timeout_phase(total, idle, .Idle))?
                 idle = until(std.sys.Clock.now(), wire.timeout.idle_ms)
                 sending = !piece.done
                 if !sending { headers_due = until(std.sys.Clock.now(), wire.timeout.headers_ms) }
@@ -161,7 +165,7 @@ priv fn exchange_h2(
         }
         let waiting_head = !sending && head.status == 0
         let due = if waiting_head { headers_due } else { idle }
-        let phase: http.TimeoutPhase = if total <= due { .Total } else if waiting_head { .Header } else { .Idle }
+        let phase = h2_timeout_phase(total, due, if waiting_head { .Header } else { .Idle })
         if now >= due { fail .Timeout(phase) }
         let poll = poll_h2(mut socket, std.num.min(total, due), phase, probe)?
         let .Some(event) = h2_event(move poll, phase, mut probe)? else { continue }
