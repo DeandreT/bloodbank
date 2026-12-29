@@ -1,0 +1,10 @@
+Package {
+    name: "serum"
+    toolchain: "0.0.26"
+    src: "."
+    caps: []
+    batches: [
+        Batch { name: "serum", include: ["*.blood"], exclude: ["*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["*_tests.blood"] }
+    ]
+}

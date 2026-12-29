@@ -1,0 +1,36 @@
+namespace serum
+
+/// The caller classifies the message before mapping its decoded fields.
+@derive(Copy, Eq)
+pub enum Kind { Ordinary, RpcControl }
+
+pub struct Fields {
+    pub kind: Kind
+    pub correlation: Option<str> = .None
+    pub causation: Option<str> = .None
+    pub parent: Option<str> = .None
+}
+
+pub struct Delivery {
+    pub correlation: Option<str>
+    pub causation: Option<str>
+    pub parent: Option<str>
+}
+
+@derive(Copy, Show)
+pub enum Error { UnsupportedRpcControl }
+
+/// Only an absent parent inherits the causation identifier.
+pub fn delivery(fields: Fields) -> Delivery fails { Error } {
+    if fields.kind == .RpcControl { fail .UnsupportedRpcControl }
+    let parent = if fields.parent.is_none() {
+        fields.causation.clone()
+    } else {
+        fields.parent.clone()
+    }
+    Delivery {
+        correlation: fields.correlation.clone()
+        causation: fields.causation.clone()
+        parent: move parent
+    }
+}

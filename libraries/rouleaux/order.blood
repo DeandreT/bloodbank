@@ -1,0 +1,66 @@
+namespace rouleaux
+
+/// Item numbers are local to a group. Enqueue order comes from the input slice.
+@derive(Copy, Eq, Show)
+pub struct Key {
+    pub group: u64
+    pub item: u64
+}
+
+/// Use a fresh generation for every assignment, even to the same owner.
+@derive(Copy, Eq, Show)
+pub struct Lease {
+    pub owner: u64
+    pub generation: u64
+    pub expires: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Entry {
+    pub key: Key
+    pub due: u64 = 0
+    pub lease: Option<Lease> = .None
+    pub done: bool = false
+}
+
+/// Select the earliest due, unheld group head in enqueue order.
+pub fn select(entries: [Entry], now: u64) -> Option<Key> {
+    let seen: Set<u64> = Set.new()
+    for entry in entries {
+        if entry.done { continue }
+        // A waiting head still occupies its group's place.
+        if !seen.insert(entry.key.group) { continue }
+        if entry.due > now { continue }
+        if entry.lease is .Some(lease) {
+            if now < lease.expires { continue }
+        }
+        return .Some(entry.key)
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Completion {
+    Allowed
+    NotHead
+    NotDue
+    Unleased
+    Superseded
+    Expired
+}
+
+/// Check a fresh snapshot. The caller must commit against that same snapshot.
+pub fn check_completion(entries: [Entry], key: Key, held: Lease, now: u64) -> Completion {
+    for entry in entries {
+        if entry.done || entry.key.group != key.group { continue }
+        if entry.key != key { return .NotHead }
+        if entry.due > now { return .NotDue }
+        let .Some(current) = entry.lease else { return .Unleased }
+        if current.owner != held.owner || current.generation != held.generation {
+            return .Superseded
+        }
+        if now >= current.expires { return .Expired }
+        return .Allowed
+    }
+    .NotHead
+}

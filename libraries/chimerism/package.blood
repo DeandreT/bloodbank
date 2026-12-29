@@ -1,0 +1,6 @@
+Package {
+    name: "chimerism"
+    toolchain: "0.0.26"
+    src: "."
+    caps: []
+}

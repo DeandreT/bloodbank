@@ -1,0 +1,160 @@
+namespace leukogram
+
+test "combine checks and read results in selection order" {
+    let plan = merge(["tide", "wind"], ["wind", "rain"])?
+    assert plan.names == ["tide", "wind", "rain"]
+    assert plan.overlap == ["wind"]
+    let report = reconcile(plan.names, [
+        Outcome { name: "rain", status: .Pass },
+        Outcome { name: "wind", status: .Pass },
+        Outcome { name: "tide", status: .Pass },
+    ])?
+    assert report.complete() && report.all_passed()
+    assert report.passed == plan.names
+}
+
+test "overlap follows the left order even when the right reverses it" {
+    let plan = merge(["wave", "fog", "sun"], ["sun", "dew", "wave", "hail"])?
+    assert plan.names == ["wave", "fog", "sun", "dew", "hail"]
+    assert plan.overlap == ["wave", "sun"]
+}
+
+test "the earliest repeat on the left takes precedence over the right" {
+    let result = try merge(["zenith", "arc", "zenith", "arc", "zenith"], ["dusk", "dusk"])
+    let .Err(e) = result else { assert false; return }
+    assert e == Duplicate { side: .Left, first: 0, repeated: 2 }
+}
+
+test "a shared name can still repeat within the right list" {
+    let result = try merge(["reed"], ["leaf", "reed", "root", "reed"])
+    let .Err(e) = result else { assert false; return }
+    assert e == Duplicate { side: .Right, first: 1, repeated: 3 }
+}
+
+test "empty and identical selections preserve their inputs" {
+    let names: Vec<str> = ["orbit", "axis"]
+    assert merge([], names)?.names == names
+    assert merge(names, [])?.names == names
+    assert merge([], [])?.overlap.is_empty()
+    let plan = merge(names, names)?
+    assert plan.names == names && plan.overlap == names
+}
+
+test "ambiguous expectations fail before observations receive credit" {
+    let result = try reconcile(["cape", "bay", "bay"], [Outcome { name: "cape", status: .Pass }])
+    let .Err(e) = result else { assert false; return }
+    assert e == Duplicate { side: .Expected, first: 1, repeated: 2 }
+}
+
+test "two identical passes cannot replace a missing result" {
+    let report = reconcile(["north", "south"], [
+        Outcome { name: "north", status: .Pass },
+        Outcome { name: "north", status: .Pass },
+    ])?
+    assert !report.complete() && !report.all_passed()
+    assert report.duplicates == ["north"]
+    assert report.missing == ["south"]
+    assert report.passed.is_empty() && report.unexpected.is_empty()
+}
+
+test "an unexpected pass earns no credit even when totals match" {
+    let report = reconcile(["port", "starboard"], [
+        Outcome { name: "port", status: .Pass },
+        Outcome { name: "stern", status: .Pass },
+    ])?
+    assert !report.complete() && !report.all_passed()
+    assert report.passed == ["port"]
+    assert report.unexpected == ["stern"]
+    assert report.missing == ["starboard"]
+    assert report.duplicates.is_empty()
+}
+
+test "complete coverage can include failures and skips" {
+    let report = reconcile(["west", "east", "south", "north"], [
+        Outcome { name: "north", status: .Fail },
+        Outcome { name: "south", status: .Skip },
+        Outcome { name: "east", status: .Pass },
+        Outcome { name: "west", status: .Fail },
+    ])?
+    assert report.complete() && !report.all_passed()
+    assert report.failed == ["west", "north"]
+    assert report.skipped == ["south"]
+    assert report.passed == ["east"]
+}
+
+test "one skip prevents success even alongside a pass" {
+    let report = reconcile(["oar", "sail"], [
+        Outcome { name: "oar", status: .Skip },
+        Outcome { name: "sail", status: .Pass },
+    ])?
+    assert report.complete() && !report.all_passed()
+    assert report.skipped == ["oar"]
+}
+
+test "one failure prevents success even alongside a pass" {
+    let report = reconcile(["lens", "mirror"], [
+        Outcome { name: "mirror", status: .Pass },
+        Outcome { name: "lens", status: .Fail },
+    ])?
+    assert report.complete() && !report.all_passed()
+    assert report.failed == ["lens"]
+}
+
+test "extra observations invalidate an otherwise passing selection" {
+    let report = reconcile(["mist"], [
+        Outcome { name: "mist", status: .Pass },
+        Outcome { name: "haze", status: .Pass },
+    ])?
+    assert report.passed == ["mist"] && report.missing.is_empty()
+    assert report.unexpected == ["haze"]
+    assert !report.complete() && !report.all_passed()
+}
+
+test "conflicting and unknown repeats are independent of arrival order" {
+    let expected: Vec<str> = ["pine", "oak", "fir", "elm"]
+    let rows: Vec<Outcome> = [
+        Outcome { name: "yew", status: .Fail },
+        Outcome { name: "oak", status: .Pass },
+        Outcome { name: "ash", status: .Skip },
+        Outcome { name: "oak", status: .Fail },
+        Outcome { name: "yew", status: .Pass },
+        Outcome { name: "fir", status: .Pass },
+        Outcome { name: "oak", status: .Skip },
+    ]
+    let report = reconcile(expected, rows)?
+    let reversed = [rows[rows.len() - 1 - i].clone() for i in 0..rows.len()]
+    assert report == reconcile(expected, reversed)?
+    assert report.duplicates == ["oak", "yew"]
+    assert report.unexpected == ["ash", "yew"]
+    assert report.missing == ["pine", "elm"]
+    assert report.passed == ["fir"]
+    assert report.failed.is_empty() && report.skipped.is_empty()
+    assert !report.complete() && !report.all_passed()
+}
+
+test "exact names preserve Unicode, spacing, case and literal punctuation" {
+    let plan = merge(["雪", "É", "é", "a/b"], ["雪", "é", "é ", "a", "b", ""])?
+    assert plan.overlap == ["雪"]
+    assert plan.names == ["雪", "É", "é", "a/b", "é", "é ", "a", "b", ""]
+    let report = reconcile(plan.names, [
+        Outcome { name: "雪", status: .Pass },
+        Outcome { name: "é", status: .Fail },
+        Outcome { name: "", status: .Skip },
+        Outcome { name: "a/b", status: .Pass },
+    ])?
+    assert report.passed == ["雪", "a/b"]
+    assert report.failed == ["é"]
+    assert report.skipped == [""]
+    assert report.missing == ["É", "é", "é ", "a", "b"]
+}
+
+test "empty coverage never claims a passing run" {
+    let empty = reconcile([], [])?
+    assert empty.complete() && !empty.all_passed()
+    assert empty.passed.is_empty()
+    let absent = reconcile(["dawn", "dusk"], [])?
+    assert !absent.complete() && absent.missing == ["dawn", "dusk"]
+    let extra = reconcile([], [Outcome { name: "noon", status: .Pass }])?
+    assert !extra.complete() && !extra.all_passed()
+    assert extra.unexpected == ["noon"] && extra.passed.is_empty()
+}

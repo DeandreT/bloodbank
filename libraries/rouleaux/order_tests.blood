@@ -1,0 +1,106 @@
+namespace rouleaux
+
+test "a retry holds only its group" {
+    let first = Key { group: 17, item: 1 }
+    let second = Key { group: 17, item: 2 }
+    let other = Key { group: 42, item: 1 }
+    let entries = [Entry { key: first, due: 20 }, Entry { key: second }, Entry { key: other }]
+    assert select(entries, 19) == .Some(other)
+    assert select(entries, 20) == .Some(first)
+
+    let lease = Lease { owner: 8, generation: 3, expires: 30 }
+    entries[0].lease = .Some(lease)
+    assert select(entries, 21) == .Some(other)
+    assert check_completion(entries, first, lease, 21) is .Allowed
+    entries[0].done = true
+    assert select(entries, 21) == .Some(second)
+}
+
+test "ready heads follow enqueue order regardless of numbers and due times" {
+    let a = Key { group: 90, item: 8 }
+    let b = Key { group: 2, item: 1 }
+    let c = Key { group: 90, item: 3 }
+    let entries = [Entry { key: a, due: 10 }, Entry { key: b }, Entry { key: c }]
+    assert select(entries, 10) == .Some(a)
+    entries[0].done = true
+    assert select(entries, 10) == .Some(b)
+    entries[1].done = true
+    assert select(entries, 10) == .Some(c)
+    entries[2].done = true
+    assert select(entries, 10).is_none()
+    assert select([], 10).is_none()
+}
+
+test "all heads held until the first lease expires" {
+    let a = Key { group: 7, item: 1 }
+    let b = Key { group: 9, item: 1 }
+    let lease = Lease { owner: 4, generation: 5, expires: 12 }
+    let entries = [
+        Entry { key: a, lease: .Some(lease) },
+        Entry { key: Key { group: 7, item: 2 } },
+        Entry { key: b, lease: .Some(Lease { owner: 6, generation: 9, expires: 15 }) },
+    ]
+    assert select(entries, 11).is_none()
+    assert check_completion(entries, a, lease, 11) is .Allowed
+    assert select(entries, 12) == .Some(a)
+    assert check_completion(entries, a, lease, 12) is .Expired
+}
+
+test "an expired lease cannot bypass a retry deadline" {
+    let key = Key { group: 3, item: 7 }
+    let held = Lease { owner: 5, generation: 4, expires: 8 }
+    let entries = [Entry { key, due: 10, lease: .Some(held) }]
+    assert select(entries, 9).is_none()
+    assert select(entries, 10) == .Some(key)
+    entries[0].lease = .Some(Lease { expires: 14, ..held })
+    assert check_completion(entries, key, held, 9) is .NotDue
+    assert check_completion(entries, key, held, 10) is .Allowed
+}
+
+test "reassignment fences the old generation even for the same owner" {
+    let key = Key { group: 5, item: 2 }
+    let old = Lease { owner: 8, generation: 1, expires: 10 }
+    let fresh = Lease { owner: 8, generation: 2, expires: 17 }
+    let entries = [Entry { key, lease: .Some(old) }]
+    assert select(entries, 10) == .Some(key)
+    entries[0].lease = .Some(fresh)
+    assert check_completion(entries, key, old, 10) is .Superseded
+    assert check_completion(entries, key, fresh, 10) is .Allowed
+    assert select(entries, 10).is_none()
+}
+
+test "completion requires the exact current group head" {
+    let key = Key { group: 6, item: 1 }
+    let later = Key { group: 6, item: 2 }
+    let held = Lease { owner: 5, generation: 7, expires: 20 }
+    let entries = [Entry { key, due: 30 }, Entry { key: later, lease: .Some(held) }]
+    assert check_completion(entries, later, held, 10) is .NotHead
+    assert check_completion(entries, Key { group: 4, item: 2 }, held, 10) is .NotHead
+    assert check_completion(entries, Key { group: 6, item: 9 }, held, 10) is .NotHead
+    entries[0].done = true
+    assert check_completion(entries, later, held, 10) is .Allowed
+    entries[1].done = true
+    assert check_completion(entries, later, held, 10) is .NotHead
+}
+
+test "a missing lease and a different owner both refuse completion" {
+    let key = Key { group: 7, item: 1 }
+    let held = Lease { owner: 3, generation: 10, expires: 40 }
+    let entries = [Entry { key }]
+    assert check_completion(entries, key, held, 21) is .Unleased
+    entries[0].lease = .Some(Lease { owner: 4, ..held })
+    assert check_completion(entries, key, held, 21) is .Superseded
+}
+
+test "selection and completion leave the snapshot unchanged" {
+    let a = Key { group: 1, item: 4 }
+    let b = Key { group: 2, item: 4 }
+    let held = Lease { owner: 8, generation: 2, expires: 50 }
+    let entries = [Entry { key: a }, Entry { key: b, lease: .Some(held) }]
+    let before = entries
+    assert select(entries, 32) == .Some(a)
+    assert check_completion(entries, b, held, 32) is .Allowed
+    assert check_completion(entries, b, held, 50) is .Expired
+    assert select(entries, 32) == .Some(a)
+    assert entries == before
+}

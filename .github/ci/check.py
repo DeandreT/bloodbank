@@ -41,6 +41,10 @@ def test_groups(root):
         # The desktop integration and nested host packages need separate setups.
         yield "native", ["host_tests.blood", "storage_tests.blood", "windowless_tests.blood"]
         return
+    if name in {"apheresis", "chimerism", "leukogram", "pulsus", "rouleaux", "serum"}:
+        yield "native", []
+        yield "vm", []
+        return
     if name not in VM_TESTS:
         yield "native", []
         return
@@ -189,7 +193,7 @@ def verify(root, work, groups, entry=None, *, lock=False):
 
 def main():
     roots = sorted(p for p in LIBRARIES.iterdir() if p.is_dir())
-    if len(roots) < 26:
+    if len(roots) < 32:
         raise ValueError("incomplete library checkout")
     if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
         # Ubuntu's hosted image includes the OpenSSL development headers.

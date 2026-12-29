@@ -1,0 +1,24 @@
+namespace apheresis
+
+/// Keep the same identity for the lifetime of a record. All times share one scale.
+@derive(Copy, Eq)
+pub struct Entry {
+    pub id: u64,
+    pub available_at: u64,
+    pub held_until: Option<u64> = .None,
+}
+
+/// Both availability and hold expiry take effect at the stated instant.
+pub fn Entry.is_eligible(entry: Entry, now: u64) -> bool {
+    if entry.available_at > now { return false }
+    if entry.held_until is .Some(until) { return until <= now }
+    true
+}
+
+/// Return the first eligible index in the caller's order. No entry is reserved.
+pub fn first_eligible(entries: [Entry], now: u64) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].is_eligible(now) { return .Some(i) }
+    }
+    .None
+}
