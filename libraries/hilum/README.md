@@ -21,7 +21,7 @@ Package {
             name: "hilum"
             source: .Git {
                 url: "https://github.com/DeandreT/bloodbank.git"
-                rev: "22eb0a3ad3a3e80443380525ff7c48ea71a02592"
+                rev: "5e14f092a29e875f19bd83a6797b3dd69f4d5422"
                 path: "libraries/hilum"
             }
             caps: [.Env]
@@ -321,6 +321,9 @@ as one argument. Positional choices accept the same escaped spaces.
 For a `Command` in Fish, `atlasbook --format pocket har` can complete
 `harbor map` as the first positional choice. The root command counts fixed
 option values separately, including attached values and short options.
+With `default_missing`, a bare option takes no following word. For a pair,
+`--sheet=a b` consumes both values. Hidden options count when typed but
+aren't offered. `--` ends child selection and still allows a positional.
 Once a positional or child command appears, the root suggestions stop. Native
 help and completion use the underlying command declarations: they can list
 parent options marked local and do not express conditional rules or ranges.
