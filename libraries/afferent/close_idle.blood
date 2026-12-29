@@ -1,0 +1,48 @@
+namespace afferent
+
+priv fn release_read_flag(move started: std.sync.Atomic<bool>) {
+    let _ = std.sync.Atomic.into_inner(move started)
+}
+
+/// Install once per connection between a nonblocking wire and Supervised.
+/// Shutdown cancels a peer still waiting for its first positive read.
+/// The caller closes the socket after stream_one returns.
+pub layer CloseIdle(group: std.sync.Shared<std.sync.Mutex<Drain>>): StreamWire needs { StreamWire } {
+    let started: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    defer release_read_flag(move started)
+
+    fn begin() -> bool {
+        started.store(false, .Relaxed)
+        StreamWire.begin()
+    }
+
+    fn end() { StreamWire.end() }
+
+    fn cancelled() -> bool {
+        if StreamWire.cancelled() { return true }
+        if started.load(.Relaxed) { return false }
+        std.sync.Shared.with_mutex<Drain, bool>(group) { mut d => d.until.is_some() }
+    }
+
+    fn read(mut dst: std.bytes.Bytes, cap: u64) -> u64 fails { std.sys.IoError } {
+        let prior = dst.len()
+        let n = StreamWire.read(mut dst, cap)?
+        if n == 0 || started.load(.Relaxed) { return n }
+        // Serialize only the decision with shutdown, never the transport read.
+        let accepted = std.sync.Shared.with_mutex<Drain, bool>(group) { mut d =>
+            if d.until.is_some() { false } else {
+                started.store(true, .Relaxed)
+                true
+            }
+        }
+        if !accepted {
+            dst.truncate(prior)
+            fail std.sys.io(.TimedOut, "shutdown before first request byte")
+        }
+        n
+    }
+
+    fn write(tx: std.bytes.Bytes, offset: u64) -> u64 fails { std.sys.IoError } {
+        StreamWire.write(tx, offset)?
+    }
+}

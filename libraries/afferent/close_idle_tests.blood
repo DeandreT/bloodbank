@@ -1,0 +1,267 @@
+namespace afferent
+
+priv const IDLE_GET: str = "GET /note HTTP/1.1\r\nHost: notes.local\r\n\r\n"
+priv const IDLE_REPLY: str = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"
+
+@derive(Copy)
+priv enum StopAt { Waiting, Received, Partial, Writing, Deadline }
+
+priv struct IdlePeer {
+    priv reads: u64 = 0,
+    priv writes: u64 = 0,
+    priv ends: u64 = 0,
+    priv live_at_end: u64 = 0,
+    priv visits: str = "",
+    priv output: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn visit_idle(state: view std.sync.Mutex<IdlePeer>, event: str) {
+    std.sync.Mutex.with<IdlePeer, ()>(state) { mut s => s.visits.push(event) }
+}
+
+priv layer NoteHandler(state: std.sync.Mutex<IdlePeer>): StreamHandler needs { StreamWire } {
+    fn enter(_hook: str, _req: http.Request, mut _ctx: Context) fails { StreamError } {
+        visit_idle(state, "enter ")
+    }
+
+    fn run(_name: str, _req: http.Request, _ctx: Context, mut flow: Transfer) fails { StreamError } {
+        visit_idle(state, "run ")
+        flow.start(200, "text/plain")?
+        flow.write(b"ok")?
+    }
+
+    fn leave(_hook: str, _ctx: Context, completed: bool) {
+        visit_idle(state, if completed { "done" } else { "failed" })
+    }
+}
+
+priv layer NoteWire(state: std.sync.Mutex<IdlePeer>, group: std.sync.Shared<std.sync.Mutex<Drain>>,
+    stop: StopAt): StreamWire needs { std.sys.Clock } {
+    fn end() {
+        let live = active_streams(group)
+        std.sync.Mutex.with<IdlePeer, ()>(state) { mut s =>
+            s.ends += 1
+            s.live_at_end = live
+        }
+    }
+
+    fn read(mut dst: std.bytes.Bytes, cap: u64) -> u64 fails { std.sys.IoError } {
+        let attempt = std.sync.Mutex.with<IdlePeer, u64>(state) { mut s =>
+            s.reads += 1
+            s.reads
+        }
+        if cap < IDLE_GET.len() { fail std.sys.io(.Invalid, "head capacity") }
+        if stop is .Waiting && attempt == 1 {
+            shutdown(group, 5_000_000)
+            fail std.sys.io(.WouldBlock, "waiting for request")
+        }
+        if stop is .Partial {
+            if attempt == 1 {
+                dst.push_str("G")
+                return 1
+            }
+            if attempt == 2 {
+                shutdown(group, 5_000_000)
+                fail std.sys.io(.WouldBlock, "waiting for header tail")
+            }
+            dst.push_str(IDLE_GET[1..IDLE_GET.len()])
+            return IDLE_GET.len() - 1
+        }
+        dst.push_str(IDLE_GET)
+        // Data has arrived, but the wrapper has not received the read result yet.
+        if stop is .Received { shutdown(group, 5_000_000) }
+        IDLE_GET.len()
+    }
+
+    fn write(tx: std.bytes.Bytes, offset: u64) -> u64 fails { std.sys.IoError } {
+        let attempt = std.sync.Mutex.with<IdlePeer, u64>(state) { mut s =>
+            s.writes += 1
+            s.writes
+        }
+        if attempt == 2 && (stop is .Writing || stop is .Deadline) {
+            shutdown(group, if stop is .Deadline { 1_000_000 } else { 5_000_000 })
+            fail std.sys.io(.WouldBlock, "response pending")
+        }
+        let n = std.num.min(2u64, tx.len() - offset)
+        std.sync.Mutex.with<IdlePeer, ()>(state) { mut s =>
+            s.output.push_bytes(tx.view_range(offset, offset + n))
+        }
+        n
+    }
+}
+
+priv fn serve_note(app: Router, state: view std.sync.Mutex<IdlePeer>,
+    group: std.sync.Shared<std.sync.Mutex<Drain>>, close_idle: bool) -> Result<(), StreamError>
+    needs { StreamWire, std.sys.Clock } {
+    if close_idle {
+        provide { CloseIdle(group), Supervised(group, 10_000_000), NoteHandler(state) } {
+            try app.stream_one(2)
+        }
+    } else {
+        provide { Supervised(group, 10_000_000), NoteHandler(state) } {
+            try app.stream_one(2)
+        }
+    }
+}
+
+priv fn run_note(app: Router, state: view std.sync.Mutex<IdlePeer>,
+    group: std.sync.Shared<std.sync.Mutex<Drain>>, stop: StopAt, close_idle: bool)
+    -> Result<(), StreamError> needs { std.sys.Clock } {
+    provide { NoteWire(state, group, stop) } {
+        serve_note(app, state, group, close_idle)
+    }
+}
+
+priv fn note_peer(app: Router, group: std.sync.Shared<std.sync.Mutex<Drain>>, stop: StopAt,
+    close_idle: bool) -> (IdlePeer, Result<(), StreamError>) needs { std.sys.Clock } {
+    let state = std.sync.Mutex.new(IdlePeer {})
+    let result = run_note(app, state, group, stop, close_idle)
+    (state.into_inner(), move result)
+}
+
+priv fn note_router() -> Router fails { RouteError } {
+    let app = Router.new()
+    app.route(.Get, "/note", "note")?
+    app.wrap("observe")
+    move app
+}
+
+priv fn stop_note(stop: StopAt, close_idle: bool) -> (IdlePeer, Result<(), StreamError>) fails { RouteError } {
+    let app = note_router()?
+    let group = Drain.open()
+    let (s, result) = provide { std.sys.Clock.Test } { note_peer(app, group, stop, close_idle) }
+    let left = active_streams(group)
+    std.sync.Shared.release_mutex(move group)
+    if left != 0 || s.ends != 1 || s.live_at_end != 1 { return (move s, .Err(.InvalidState)) }
+    (move s, move result)
+}
+
+test "shutdown cancels a waiting socket before middleware or output" {
+    let (s, result) = stop_note(.Waiting, true)?
+    assert result is .Err(.Cancelled)
+    assert s.reads == 1 && s.visits.is_empty()
+    assert s.writes == 0 && s.output.is_empty()
+}
+
+test "shutdown wins while the first successful read is returning" {
+    let (s, result) = stop_note(.Received, true)?
+    assert result is .Err(.Cancelled)
+    assert s.reads == 1 && s.visits.is_empty()
+    assert s.writes == 0 && s.output.is_empty()
+}
+
+test "one accepted byte lets a partial request finish within grace" {
+    let (s, result) = stop_note(.Partial, true)?
+    assert result.is_ok() && s.reads == 3
+    assert s.visits == "enter run done"
+    assert s.output.to_str()? == IDLE_REPLY
+}
+
+test "shutdown preserves the exact response across blocked short writes" {
+    let (s, result) = stop_note(.Writing, true)?
+    assert result.is_ok() && s.writes > 2
+    assert s.visits == "enter run done"
+    assert s.output.to_str()? == IDLE_REPLY
+}
+
+test "grace expiry leaves only the accepted response prefix" {
+    let (s, result) = stop_note(.Deadline, true)?
+    assert result is .Err(.Cancelled) && s.writes == 2
+    assert s.visits == "enter run failed"
+    assert s.output.to_str()? == "HT"
+}
+
+test "ordinary supervision still accepts a first request during grace" {
+    let (s, result) = stop_note(.Waiting, false)?
+    assert result.is_ok() && s.reads == 2
+    assert s.visits == "enter run done"
+    assert s.output.to_str()? == IDLE_REPLY
+}
+
+// Hold one read open while another peer starts shutdown during its response.
+priv layer WaitingNote(app: Router, state: std.sync.Mutex<IdlePeer>,
+    group: std.sync.Shared<std.sync.Mutex<Drain>>): StreamWire needs { std.sys.Clock } {
+    fn read(mut _dst: std.bytes.Bytes, _cap: u64) -> u64 fails { std.sys.IoError } {
+        let first = std.sync.Mutex.with<IdlePeer, bool>(state) { mut s =>
+            s.reads += 1
+            s.reads == 1
+        }
+        if !first { fail std.sys.io(.Invalid, "unexpected retry") }
+        let (other, result) = note_peer(app, group, .Writing, true)
+        if result.is_ok() && other.ends == 1 && other.live_at_end == 2
+            && other.visits == "enter run done" && (other.output.to_str() ?? "") == IDLE_REPLY
+            && active_streams(group) == 1 {
+            visit_idle(state, "peer finished")
+        }
+        fail std.sys.io(.WouldBlock, "no request")
+    }
+
+    fn write(_tx: std.bytes.Bytes, _offset: u64) -> u64 fails { std.sys.IoError } {
+        visit_idle(state, "unexpected write")
+        fail std.sys.io(.Invalid, "idle response")
+    }
+
+    fn end() {
+        let live = active_streams(group)
+        std.sync.Mutex.with<IdlePeer, ()>(state) { mut s =>
+            s.ends += 1
+            s.live_at_end = live
+        }
+    }
+}
+
+priv fn run_waiting_note(app: Router, state: view std.sync.Mutex<IdlePeer>,
+    group: std.sync.Shared<std.sync.Mutex<Drain>>) -> Result<(), StreamError> needs { std.sys.Clock } {
+    provide { WaitingNote(app, state, group) } {
+        serve_note(app, state, group, true)
+    }
+}
+
+test "a draining writer cannot admit an idle peer in the same group" {
+    let app = note_router()?
+    let state = std.sync.Mutex.new(IdlePeer {})
+    let group = Drain.open()
+    let result = provide { std.sys.Clock.Test } { run_waiting_note(app, state, group) }
+    let left = active_streams(group)
+    std.sync.Shared.release_mutex(move group)
+    let s = state.into_inner()
+    assert result is .Err(.Cancelled)
+    assert s.reads == 1 && s.visits == "peer finished"
+    assert s.ends == 1 && s.live_at_end == 1 && left == 0
+}
+
+priv fn check_read_rollback(group: std.sync.Shared<std.sync.Mutex<Drain>>)
+    needs { StreamWire, std.sys.Clock } {
+    let dst = std.bytes.Bytes.new()
+    dst.push_bytes([0u8, 255u8, 13u8, 42u8])
+    provide { CloseIdle(group), Supervised(group, 10_000_000) } {
+        let began = StreamWire.begin()
+        assert began
+        assert !StreamWire.cancelled()
+        let result = try StreamWire.read(mut dst, IDLE_GET.len())
+        let timed_out = match move result {
+            .Err(err) => err.kind is .TimedOut,
+            .Ok(_) => false,
+        }
+        assert timed_out && StreamWire.cancelled()
+        assert dst.len() == 4
+        assert std.bytes.eq(dst.view_of(), [0u8, 255u8, 13u8, 42u8])
+        StreamWire.end()
+    }
+}
+
+priv fn rollback_wire(state: view std.sync.Mutex<IdlePeer>,
+    group: std.sync.Shared<std.sync.Mutex<Drain>>) needs { std.sys.Clock } {
+    provide { NoteWire(state, group, .Received) } { check_read_rollback(group) }
+}
+
+test "shutdown rolls back the first read without changing the destination prefix" {
+    let state = std.sync.Mutex.new(IdlePeer {})
+    let group = Drain.open()
+    provide { std.sys.Clock.Test } { rollback_wire(state, group) }
+    let left = active_streams(group)
+    std.sync.Shared.release_mutex(move group)
+    let s = state.into_inner()
+    assert s.reads == 1 && s.writes == 0 && s.output.is_empty()
+    assert s.ends == 1 && s.live_at_end == 1 && left == 0
+}
