@@ -18,10 +18,8 @@ pub fn Url.make_relative(base: Url, target: Url) -> Option<str> {
         return .None
     }
     let suffix = target.as_str()[target.position(.AfterPath)..target.as_str().len()].clone()
-    if base.path() == target.path() {
-        let fragment = target.as_str()[target.position(.AfterQuery)..target.as_str().len()].clone()
-        if resolves_to(base, fragment, target) { return .Some(move fragment) }
-        if resolves_to(base, suffix, target) { return .Some(move suffix) }
+    if base.path() == target.path() && resolves_to(base, suffix, target) {
+        return .Some(move suffix)
     }
     let source = path_fields(base)
     let dest = path_fields(target)
