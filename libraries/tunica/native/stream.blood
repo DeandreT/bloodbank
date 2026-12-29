@@ -237,11 +237,17 @@ pub fn Connection.close(move c: Connection) needs { Provider } {
 @derive(Copy, Eq, Show)
 pub enum Action { Handshake, Flush, Read, Shutdown }
 
+@derive(Copy, Eq)
+priv enum WritePhase { Idle, Flushing, Draining }
+
 /// Own a session and one unacknowledged ciphertext fragment. The caller owns
 /// the transport, its readiness notifications and any unconsumed input.
 pub linear struct Pump {
     priv session: Connection
     priv held: std.bytes.Bytes
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv submitted: u64 = 0
+    priv phase: WritePhase = .Idle
 }
 
 pub fn Pump.new(move session: Connection) -> Pump {
@@ -261,8 +267,42 @@ pub fn Pump.end_input(mut p: Pump) needs { Provider } fails { Error } {
 }
 
 pub fn Pump.submit(mut p: Pump, plaintext: [u8]) -> u64 needs { Provider } fails { Error } {
-    if !p.held.is_empty() { fail .State }
+    if p.phase != .Idle || !p.held.is_empty() { fail .State }
     p.session.queue(plaintext)?
+}
+
+/// Take the buffer only on success. A refusal leaves it with the caller.
+pub fn Pump.begin_write(mut p: Pump, mut plaintext: std.bytes.Bytes) needs { Provider } fails { Error } {
+    let n = p.submit(plaintext.view_of())?
+    p.data = std.mem.replace(mut plaintext, std.bytes.Bytes.new())
+    p.submitted = n
+    p.phase = if n == 0 { .Draining } else { .Flushing }
+}
+
+/// Plaintext accepted by queue for the current or last whole write.
+pub fn Pump.submitted(p: Pump) -> u64 { p.submitted }
+
+/// Submit at most one further prefix and attempt at most one flush.
+/// Done includes acknowledgment of the final output, not peer receipt.
+pub fn Pump.write_step(mut p: Pump) -> Progress needs { Provider } fails { Error } {
+    if p.phase == .Idle { fail .State }
+    if p.collect()? != 0 { return .NeedOutput }
+    if p.phase == .Draining {
+        if p.submitted == p.data.len() {
+            p.data = std.bytes.Bytes.new()
+            p.phase = .Idle
+            return .Done
+        }
+        let n = p.session.queue(p.data.view_range(p.submitted, p.data.len()))?
+        p.submitted += n
+        p.phase = .Flushing
+    }
+    let state = p.session.flush()?
+    if state == .Done { p.phase = .Draining }
+    let held = p.collect()?
+    if state != .Done { return state }
+    if held != 0 { return .NeedOutput }
+    .Again
 }
 
 /// Borrow until the next mutation. A blocked writer leaves the bytes in place.
@@ -287,6 +327,7 @@ pub fn Pump.collect(mut p: Pump) -> u64 needs { Provider } fails { Error } {
 /// Only Read uses the plaintext destination and returns a nonzero byte count.
 pub fn Pump.step(mut p: Pump, action: Action, mut plaintext: [u8]) -> (Progress, u64)
     needs { Provider } fails { Error } {
+    if p.phase != .Idle { fail .State }
     if p.collect()? != 0 { return (.NeedOutput, 0) }
     let result: (Progress, u64) = match action {
         .Handshake => (p.session.handshake()?, 0),
@@ -300,7 +341,8 @@ pub fn Pump.step(mut p: Pump, action: Action, mut plaintext: [u8]) -> (Progress,
 
 /// Cancel any operation or release a finished session. Does not send an alert.
 pub fn Pump.close(move p: Pump) needs { Provider } {
-    let Pump { session, held } = move p
+    let Pump { session, held, data, .. } = move p
+    data.zeroize()
     held.zeroize()
     session.close()
 }
