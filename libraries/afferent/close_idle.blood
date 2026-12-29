@@ -8,7 +8,7 @@ priv fn release_read_flag(move started: std.sync.Atomic<bool>) {
 /// Shutdown cancels a peer still waiting for its first positive read.
 /// The caller closes the socket after stream_one returns.
 pub layer CloseIdle(group: std.sync.Shared<std.sync.Mutex<Drain>>): StreamWire needs { StreamWire } {
-    let started = std.sync.Atomic.new(false)
+    let started: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     defer release_read_flag(move started)
 
     fn begin() -> bool {
