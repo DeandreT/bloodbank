@@ -809,7 +809,7 @@ priv layer H2TestEnv = {
 
 // Synchronize client sends only. The peer uses the underlying simulated network.
 priv fn synced_upload<E>(
-    writes: view std.sync.Channel<u64>, resume: view std.sync.Channel<bool>,
+    writes: std.sync.Channel<u64>, resume: std.sync.Channel<bool>,
     move request: Request, move upload: Upload,
     next: u64 -> Result<Chunk, E> from {}, consume: (Head, [u8]) -> bool,
 ) -> Result<Head, UploadError<E>> from {}
@@ -879,7 +879,9 @@ priv fn run_h2_ledger(plan: H2Plan, max_upload_bytes: u64, kind: u8) -> H2Observ
             serve_h2(mut peer, listener, writes, resume)?
             true
         } catch {
-            std.sys.IoError { .. } | tls.Error { .. } | http.H2Error { .. } | NotFound { .. } | std.Malformed { .. } => false,
+            tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. }
+            | tls.Error.Truncated { .. } | tls.Error.Io { .. } => false,
+            std.sys.IoError { .. } | http.H2Error { .. } | NotFound { .. } | std.Malformed { .. } => false,
         }
         let H2Peer { tls: connection, ready, received, sample, ended, reset_code, .. } = move peer
         connection.abort()
@@ -938,7 +940,9 @@ priv fn run_h2_error(plan: H2Plan, producer_cancel: bool) -> H2Observed<Error>
             serve_h2(mut peer, listener, writes, resume)?
             true
         } catch {
-            std.sys.IoError { .. } | tls.Error { .. } | http.H2Error { .. } | NotFound { .. } | std.Malformed { .. } => false,
+            tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. }
+            | tls.Error.Truncated { .. } | tls.Error.Io { .. } => false,
+            std.sys.IoError { .. } | http.H2Error { .. } | NotFound { .. } | std.Malformed { .. } => false,
         }
         let H2Peer { tls: connection, ready, received, sample, ended, reset_code, .. } = move peer
         connection.abort()
