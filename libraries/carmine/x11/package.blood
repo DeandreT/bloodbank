@@ -1,9 +1,28 @@
 Package {
     name: "carmine.x11"
+    toolchain: "0.0.23"
     caps: [.Fs]
     deps: [
-        Dep { name: "carmine", caps: [.Fs] }
-        Dep { name: "carmine.glx", allow_ffi: true }
+        Dep {
+            name: "carmine"
+            source: .Git {
+                url: "https://github.com/DeandreT/bloodbank.git"
+                rev: "655f5f1903cfc54707679b364472073713b4e989"
+                path: "libraries/carmine"
+            }
+            caps: [.Fs]
+            allow_ffi: true
+        }
+        Dep {
+            name: "carmine.glx"
+            source: .Git {
+                url: "https://github.com/DeandreT/bloodbank.git"
+                rev: "655f5f1903cfc54707679b364472073713b4e989"
+                path: "libraries/carmine/glx"
+            }
+            caps: []
+            allow_ffi: true
+        }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.web", source: .Blood, allow_ffi: true }
