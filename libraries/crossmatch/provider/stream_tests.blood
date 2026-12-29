@@ -81,7 +81,7 @@ test "provider width errors keep guards intact and leave reusable streams live" 
     }
 }
 
-priv fn produce<W: ByteWriter + ?Discard>(mut writer: W, mut counts: [u64; 3]) needs { OpenSsl } fails { Error } {
+priv fn produce<W: ByteWriter + std.Storable + ?Discard>(mut writer: W, mut counts: [u64; 3]) needs { OpenSsl } fails { Error } {
     counts[0] = write_bytes(mut writer, "a")?
     counts[1] = write_bytes(mut writer, "")?
     ByteWriter.flush(mut writer)

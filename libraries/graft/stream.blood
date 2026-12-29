@@ -90,7 +90,7 @@ pub struct Mapped<S, T, F, U> {
     priv op: F,
 }
 
-impl<S: Source<T>, T, F: Transform<T, U>, U> Source<U> for Mapped<S, T, F, U> {
+impl<S: Source<T>, T: std.Storable, F: Transform<T, U>, U> Source<U> for Mapped<S, T, F, U> {
     fn pull(mut s: Self) -> Poll<U> fails { Error } {
         let step = s.input.poll()?
         match move step {
@@ -101,7 +101,7 @@ impl<S: Source<T>, T, F: Transform<T, U>, U> Source<U> for Mapped<S, T, F, U> {
     }
 }
 
-pub fn Stream.map<S: Source<T>, T, F: Transform<T, U>, U>(move s: Stream<S, T>, move op: F)
+pub fn Stream.map<S: Source<T>, T: std.Storable, F: Transform<T, U>, U>(move s: Stream<S, T>, move op: F)
     -> Stream<Mapped<S, T, F, U>, U> {
     let source: Mapped<S, T, F, U> = Mapped { input: s, op }
     stream(move source)
@@ -116,7 +116,7 @@ pub struct Checked<S, T, F, U> {
     priv op: F,
 }
 
-impl<S: Source<T>, T, F: TryTransform<T, U>, U> Source<U> for Checked<S, T, F, U> {
+impl<S: Source<T>, T: std.Storable, F: TryTransform<T, U>, U> Source<U> for Checked<S, T, F, U> {
     fn pull(mut s: Self) -> Poll<U> fails { Error } {
         let step = s.input.poll()?
         match move step {
@@ -127,7 +127,7 @@ impl<S: Source<T>, T, F: TryTransform<T, U>, U> Source<U> for Checked<S, T, F, U
     }
 }
 
-pub fn Stream.try_map<S: Source<T>, T, F: TryTransform<T, U>, U>(move s: Stream<S, T>, move op: F)
+pub fn Stream.try_map<S: Source<T>, T: std.Storable, F: TryTransform<T, U>, U>(move s: Stream<S, T>, move op: F)
     -> Stream<Checked<S, T, F, U>, U> {
     let source: Checked<S, T, F, U> = Checked { input: s, op }
     stream(move source)
@@ -213,7 +213,7 @@ pub fn Stream.merge<A: Source<T>, B: Source<T>, T>(move left: Stream<A, T>, move
 }
 
 /// Accumulators live with the caller across pending steps and recoverable failures.
-pub fn Stream.fold<S: Source<T>, T, A>(mut s: Stream<S, T>, mut acc: A,
+pub fn Stream.fold<S: Source<T>, T: std.Storable, A>(mut s: Stream<S, T>, mut acc: A,
     reduce: (mut A, move T) -> Result<(), Error> from {}) -> bool fails { Error } {
     for i in 0..64 {
         let step = s.poll()?

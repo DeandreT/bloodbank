@@ -1,6 +1,6 @@
 # Hilum
 
-Hilum parses command lines in Blood 0.0.23. Pass `parse` and `update` the
+Hilum parses command lines in Blood 0.0.26. Pass `parse` and `update` the
 words **after** the executable name. Pass `parse_multicall` the complete
 argument vector, including the executable name. Parsing returns a value or
 raises `cli.Usage`. The caller decides what to print and when to exit.
@@ -13,7 +13,7 @@ Hilum in `Dep.caps`:
 ```blood
 Package {
     name: "app"
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     src: "."
     caps: [.Env]
     deps: [
@@ -21,7 +21,7 @@ Package {
             name: "hilum"
             source: .Git {
                 url: "https://github.com/DeandreT/bloodbank.git"
-                rev: "526e36958b850a2e49668267745bc32319190425"
+                rev: "29027aebbafd2363bd9f4ebf55b7121fbcb288be"
                 path: "libraries/hilum"
             }
             caps: [.Env]

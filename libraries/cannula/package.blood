@@ -1,6 +1,6 @@
 Package {
     name: "cannula"
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     src: "."
     ffi: Ffi {
         symbols: ["cannula_*"]

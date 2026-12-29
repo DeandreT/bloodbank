@@ -1,6 +1,6 @@
 # Bloodwood
 
-Bloodwood reads UTF-8 XML into an immutable tree. It needs Blood 0.0.23 and
+Bloodwood reads UTF-8 XML into an immutable tree. It needs Blood 0.0.26 and
 the official `xml` package. The library takes a string and uses no host
 capabilities. Run `blood pkg lock` to resolve dependencies, then `blood test`.
 

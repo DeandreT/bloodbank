@@ -1,6 +1,6 @@
 # porta
 
-Work with absolute URLs in Blood 0.0.23. Version 0.2.0 uses only the standard
+Work with absolute URLs in Blood 0.0.26. Version 0.2.0 uses only the standard
 library and requires no host capabilities.
 
 ## Add a direct dependency
@@ -11,7 +11,7 @@ Use the repository URL and a reviewed commit containing this version of
 ```blood
 Package {
     name: "catalog"
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     caps: []
     deps: [
         Dep {
@@ -240,7 +240,7 @@ can precede either joiner. A zero-width non-joiner can also separate joining
 letters in the contexts defined by RFC 5892. An RTL domain activates the
 RFC 5893 direction rules for all its nonempty labels.
 
-Blood 0.0.23 supplies Unicode 18.0 nontransitional UTS #46 mapping, NFC and
+Blood 0.0.26 supplies Unicode 18.0 nontransitional UTS #46 mapping, NFC and
 A-label validation. Direction, joining type and virama checks use Unicode
 17.0.0 properties and defaults. Characters first assigned later may have
 different properties. This policy does not apply ContextO checks, strict

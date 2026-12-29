@@ -1,6 +1,6 @@
 # Graft
 
-Graft composes lazy streams, one-result computations and bounded output queues in Blood 0.0.23. The root package uses the standard library.
+Graft composes lazy streams, one-result computations and bounded output queues in Blood 0.0.26. The root package uses the standard library.
 
 Keep `.Scheduler` in both `caps` lists in your standalone `package.blood`,
 even if you only pull streams:
@@ -8,7 +8,7 @@ even if you only pull streams:
 ```blood
 Package {
     name: "orchard"
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     src: "."
     caps: [.Scheduler]
     deps: [
@@ -16,7 +16,7 @@ Package {
             name: "graft"
             source: .Git {
                 url: "https://github.com/DeandreT/bloodbank.git"
-                rev: "48a9859ac1d3a4a259ac824f7308f42b5fb95236"
+                rev: "29027aebbafd2363bd9f4ebf55b7121fbcb288be"
                 path: "libraries/graft"
             }
             caps: [.Scheduler]
@@ -57,6 +57,12 @@ This finite input yields `[24, 27]`. `collect` appends to the caller's vector. `
 For external inputs, arrange notification before checking readiness and yield to the event loop on pending. Avoid spinning on an idle source. Reschedule promptly when an adapter yields for its work budget, including after 64 consecutive filter misses. Implement `graft.Source<T>` on the state and pass it to `unfold` for a stream or `lazy` for a single result. The trait declares `from {}` on `pull`; implementations inherit that promise.
 
 `map` takes a `Transform<T, U>`. For `try_map`, implement `TryTransform<T, U>` with `fn try_apply(mut op: Self, move value: T) -> U fails { graft.Error }`. Both consume the input, may update their own state, and return an independent value.
+
+Use `std.Storable` input items for `map`, `try_map`, `fold`, `then`,
+`zip` and `chunks`. A continuation's child state and the job states and
+results retained by `buffered` and `buffered_jobs` must also be storable.
+For example, convert a borrowed slice to an owned vector before passing
+it through these adapters.
 
 `items`, `ready` and buffered polling require `graft.Payload` outputs. Its `owned` method returns a value that can outlive the input. Graft supplies implementations for numeric values, booleans, unit, strings, pairs, vectors, options, results and `graft.Error`. Strings and vectors may allocate when an item leaves borrowed state. For a record, implement `Payload` on the record itself:
 
@@ -261,7 +267,7 @@ pub fn readings() -> graft.Poll<Vec<u64>> fails { graft.Error } {
 
 Drive the owner on `.Yield` or after waking an idle job. Its terminal turn is `.Item(())` or the original error, followed by `.End`. `read()` returns `.Pending` until publication; `wait(timeout_ns)` checks, parks and rechecks. Keep the driver running while another task waits. For a scoped task, bind `let reader = sub.reader()` before the fork and join before closing `sub`. Closing a subscription withdraws only that waiter. Closing an unfinished owner publishes `.Aborted`; completed subscriptions retain the cached result after owner close. Close each subscription, registration and owner exactly once.
 
-Outputs must implement `Payload` and `std.Portable`. The job stays local. The shared mutex protects the outcome and pending listeners. Publication and each successful read copy the payload under the lock, so keep `Payload.owned` short and avoid calling back into the same cell. Each pending subscriber uses one buffered notification channel. Registration takes amortized O(1); withdrawal and publication take O(number of pending listeners) plus payload copying. Late subscribers need no notification. The cache lives until the last owner or subscriber closes.
+Outputs must implement `Payload`, `std.Portable` and `std.Storable`. The job stays local. The shared mutex protects the outcome and pending listeners. Publication and each successful read copy the payload under the lock, so keep `Payload.owned` short and avoid calling back into the same cell. Each pending subscriber uses one buffered notification channel. Registration takes amortized O(1); withdrawal and publication take O(number of pending listeners) plus payload copying. Late subscribers need no notification. The cache lives until the last owner or subscriber closes.
 
 ## Run scoped work
 

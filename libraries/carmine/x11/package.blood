@@ -1,13 +1,13 @@
 Package {
     name: "carmine.x11"
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     caps: [.Fs]
     deps: [
         Dep {
             name: "carmine"
             source: .Git {
                 url: "https://github.com/DeandreT/bloodbank.git"
-                rev: "655f5f1903cfc54707679b364472073713b4e989"
+                rev: "83a98b7b88bad654423f62cd0312558a2e038f7c"
                 path: "libraries/carmine"
             }
             caps: [.Fs]
@@ -17,7 +17,7 @@ Package {
             name: "carmine.glx"
             source: .Git {
                 url: "https://github.com/DeandreT/bloodbank.git"
-                rev: "655f5f1903cfc54707679b364472073713b4e989"
+                rev: "83a98b7b88bad654423f62cd0312558a2e038f7c"
                 path: "libraries/carmine/glx"
             }
             caps: []

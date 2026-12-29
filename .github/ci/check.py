@@ -1,4 +1,4 @@
-"""Run from the repository root with Blood 0.0.23 on PATH."""
+"""Run from the repository root with Blood 0.0.26 on PATH."""
 
 import os
 from pathlib import Path
@@ -9,7 +9,7 @@ import tempfile
 
 
 LIBRARIES = Path("libraries")
-COMMIT = "f3fc22cb0beab5bef698feaf274a7d472deb61af"  # anomalyco/blood v0.0.23
+COMMIT = "5e39bf1df33b6f948a10ad29dc8060682bf0233d"  # anomalyco/blood v0.0.26
 VM_TESTS = {
     "efferent": ["src/fibers_tests.blood"],
     "graft": ["tasks_tests.blood"],
@@ -27,7 +27,7 @@ def prepare(root):
     count = original.count("LockedDep {")
     for field, value in (("url", "https://github.com/anomalyco/blood.git"), ("commit", COMMIT)):
         if not count or re.findall(rf'{field}:\s*"([^"]*)"', original) != [value] * count:
-            raise ValueError(f"expected Blood 0.0.23 dependencies in {lock}")
+            raise ValueError(f"expected Blood 0.0.26 dependencies in {lock}")
     print("blood pkg fetch", flush=True)
     subprocess.run(["blood", "pkg", "fetch"], cwd=root, check=True)
     if lock.read_text() != original:
@@ -65,7 +65,7 @@ def stage_example(name, source, root):
         if batched or not file.name.endswith("_tests.blood"):
             shutil.copy(file, member)
     manifest = member / "package.blood"
-    text = manifest.read_text().replace('    toolchain: "0.0.23"\n', "")
+    text = manifest.read_text().replace('    toolchain: "0.0.26"\n', "")
     if batched:
         text = text.replace('"*', f'"{name}/*')
     manifest.write_text(text)
@@ -90,7 +90,7 @@ def stage_example(name, source, root):
     if source.name == "catalog":
         (root / "catalog/package.lock").rename(root / "package.lock")
         (root / "workspace.blood").write_text("""Workspace {
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     members: ["serotype", "catalog"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
@@ -101,11 +101,54 @@ def stage_example(name, source, root):
 """)
     else:
         (root / "workspace.blood").write_text(
-            f'Workspace {{ toolchain: "0.0.23", members: ["{name}", "{app.name}"] }}\n'
+            f'Workspace {{ toolchain: "0.0.26", members: ["{name}", "{app.name}"] }}\n'
         )
 
 
-def verify(root, work, groups, entry=None):
+def stage_workspace(name, source, root):
+    """Match the source sets and grants in the standalone example guides."""
+    library = LIBRARIES / name
+    member = root / name
+    if source.name == "scanner":
+        shutil.copytree(source, root / "scanner")
+        shutil.copy(source.parent / "workspace.blood", root)
+        shutil.copytree(library, member)
+    elif source.name == "completions":
+        shutil.copytree(source, root / "completions")
+        member.mkdir()
+        for stem in ("channel", "group", "host", "net", "tasks", "time", "topic"):
+            shutil.copy(library / f"{stem}.blood", member)
+        (root / "workspace.blood").write_text("""Workspace {
+    toolchain: "0.0.26"
+    members: ["completions", "perfusion"]
+}
+""")
+    elif source.name == "urn":
+        member.mkdir()
+        for stem in ("id", "text", "field", "non_nil"):
+            shutil.copy(library / f"{stem}.blood", member)
+        (root / "urn").mkdir()
+        shutil.copy(source / "urn_tests.blood", root / "urn")
+        (root / "workspace.blood").write_text(
+            'Workspace { toolchain: "0.0.26", members: ["antigen", "urn"] }\n'
+        )
+        (member / "package.blood").write_text('Package { name: "antigen", src: ".", caps: [] }\n')
+        (root / "urn/package.blood").write_text("""Package {
+    name: "urn"
+    src: "."
+    caps: []
+    deps: [Dep { name: "antigen", source: .Path { path: "../antigen" }, caps: [] }]
+}
+""")
+        return
+    else:
+        return stage_example(name, source, root)
+
+    manifest = (library / "package.blood").read_text()
+    (member / "package.blood").write_text(manifest.replace('    toolchain: "0.0.26"\n', ""))
+
+
+def verify(root, work, groups, entry=None, *, lock=False):
     prepare(root)
     env = dict(os.environ, BLOOD_DB=str(work / "store"), BLOOD_OFFLINE="1")
 
@@ -113,15 +156,18 @@ def verify(root, work, groups, entry=None):
         print("blood", *args, flush=True)
         subprocess.run(["blood", *args], cwd=root, env=env, check=True)
 
+    if lock:
+        blood("pkg", "lock")
     # A fresh store needs an accepted snapshot before frozen commands.
     blood("check")
-    blood("check", "--frozen")
-    blood("lint", "--frozen")
+    frozen = ("--frozen", "--read-only-store")
+    blood("check", *frozen)
+    blood("lint", *frozen)
     for engine, targets in groups:
-        blood("test", "--frozen", "--engine", engine, *targets)
+        blood("test", *frozen, "--engine", engine, *targets)
     if entry:
         binary = work / "demo"
-        blood("build", entry, "--frozen", "-o", binary)
+        blood("build", entry, *frozen, "-o", binary)
         subprocess.run([binary], cwd=work, env=env, check=True)
 
 
@@ -135,6 +181,9 @@ def main():
     examples = {
         Path("examples/porta"): ("porta", "catalog/main_tests.blood", "catalog.main"),
         Path("examples/perfusion"): ("perfusion", "frames/recovery_tests.blood", None),
+        Path("examples/perfusion/completions"): ("perfusion", None, "completions.main"),
+        Path("examples/venogram/scanner"): ("venogram", "scanner/main_tests.blood", "scanner.main"),
+        Path("examples/urn"): ("antigen", "urn/urn_tests.blood", None),
         LIBRARIES / "serotype/catalog": ("serotype", "catalog/items_tests.blood", "catalog.main"),
         LIBRARIES / "serotype/lighting": ("serotype", "lighting/scene_tests.blood", None),
         LIBRARIES / "intima/examples/publication": ("intima", "publication/move_tests.blood", None),
@@ -155,8 +204,9 @@ def main():
                     name, target, entry = examples[path]
                     root = work / "workspace"
                     root.mkdir()
-                    stage_example(name, path, root)
-                    verify(root, work, [("native", [target])], entry)
+                    stage_workspace(name, path, root)
+                    groups = [] if target is None else [("native", [target])]
+                    verify(root, work, groups, entry, lock=path.name == "completions")
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             print(f"::error::{path}: {error}", flush=True)
             failures.append(str(path))

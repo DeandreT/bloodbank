@@ -1,6 +1,6 @@
 # cannula
 
-Linux x86-64 LP64 bindings for Blood 0.0.23. Use linear `std.os.Fd` owners for
+Linux x86-64 LP64 bindings for Blood 0.0.26. Use linear `std.os.Fd` owners for
 files, pipes and sockets. Calls that borrow a descriptor leave it open. Native
 errors carry the number in `std.os.Errno.code`. Child waits use `std.sys.IoError`.
 
@@ -16,7 +16,7 @@ Save this as `package.blood`:
 ```blood
 Package {
     name: "pipe_example"
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     src: "."
     entry: "pipe_example.main"
     caps: [.Process]
@@ -26,7 +26,7 @@ Package {
             name: "cannula"
             source: .Git {
                 url: "https://github.com/DeandreT/bloodbank.git"
-                rev: "48a9859ac1d3a4a259ac824f7308f42b5fb95236"
+                rev: "29027aebbafd2363bd9f4ebf55b7121fbcb288be"
                 path: "libraries/cannula"
             }
             caps: [.Process]
@@ -173,7 +173,7 @@ Read `output.status`, `output.stdout` and `output.stderr` even on a nonzero
 exit. Collection drains both streams together and includes bytes buffered by
 `wait_within`. It preserves each stream's order; it cannot reconstruct the
 order between streams. Invalid UTF-8 becomes replacement characters.
-Blood 0.0.23 caps each captured stream at `std.sys.MAX_CAPTURE_BYTES`
+Blood 0.0.26 caps each captured stream at `std.sys.MAX_CAPTURE_BYTES`
 (128 MiB of raw data). Exceeding the limit fails with an I/O error. Decoded
 strings and temporary buffers can require additional memory.
 

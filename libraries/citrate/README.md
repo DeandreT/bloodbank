@@ -1,6 +1,6 @@
 # Citrate
 
-Citrate reads, edits and writes UTF-8 JSON in Blood 0.0.23. It uses
+Citrate reads, edits and writes UTF-8 JSON in Blood 0.0.26. It uses
 `std.Json` for typed records and `std.json.Value` for owned trees. All
 entry points are in `citrate`. The package has no external dependencies
 and requests no host capabilities.
