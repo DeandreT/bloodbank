@@ -838,11 +838,12 @@ priv fn run_h2_ledger(plan: H2Plan, max_upload_bytes: u64, kind: u8) -> H2Observ
     defer std.sync.Channel.release(move writes)
     let resume = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move resume)
-    let request = h2_request(max_upload_bytes)?
-    let upload = Upload.raw("application/octet-stream")?
     let peer = open_h2_peer(plan)?
     scope {
-        let client: std.tasks.Task<H2Run<LedgerError>, std.tasks.NoError> = fork {
+        let client: std.tasks.Task<H2Run<LedgerError>, Error> = fork {
+            defer writes.close()
+            let request = h2_request(max_upload_bytes)?
+            let upload = Upload.raw("application/octet-stream")?
             let pulls: u64 = 0
             let bodies: u64 = 0
             let sent: u64 = 0
@@ -872,7 +873,6 @@ priv fn run_h2_ledger(plan: H2Plan, max_upload_bytes: u64, kind: u8) -> H2Observ
                 bodies += 1
                 true
             }
-            writes.close()
             H2Run<LedgerError> { outcome: move outcome, pulls, bodies }
         }
         let served = try {
@@ -886,7 +886,11 @@ priv fn run_h2_ledger(plan: H2Plan, max_upload_bytes: u64, kind: u8) -> H2Observ
         let H2Peer { tls: connection, ready, received, sample, ended, reset_code, .. } = move peer
         connection.abort()
         resume.close()
-        let run = std.tasks.Task.join_ok(move client)
+        let joined = std.tasks.Task.join(move client)
+        let run = match move joined {
+            .Ok(value) => move value,
+            .Err(err) => fail err,
+        }
         assert served
         let H2Run { outcome, pulls, bodies } = move run
         H2Observed<LedgerError> {
@@ -914,11 +918,12 @@ priv fn run_h2_error(plan: H2Plan, producer_cancel: bool) -> H2Observed<Error>
     defer std.sync.Channel.release(move writes)
     let resume = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move resume)
-    let request = h2_request(16_777_216)?
-    let upload = Upload.raw("application/octet-stream")?
     let peer = open_h2_peer(plan)?
     scope {
-        let client: std.tasks.Task<H2Run<Error>, std.tasks.NoError> = fork {
+        let client: std.tasks.Task<H2Run<Error>, Error> = fork {
+            defer writes.close()
+            let request = h2_request(16_777_216)?
+            let upload = Upload.raw("application/octet-stream")?
             let pulls: u64 = 0
             let bodies: u64 = 0
             let outcome = synced_upload<Error>(writes, resume, move request, move upload, { _ask =>
@@ -933,7 +938,6 @@ priv fn run_h2_error(plan: H2Plan, producer_cancel: bool) -> H2Observed<Error>
                 bodies += 1
                 false
             }
-            writes.close()
             H2Run<Error> { outcome: move outcome, pulls, bodies }
         }
         let served = try {
@@ -947,7 +951,11 @@ priv fn run_h2_error(plan: H2Plan, producer_cancel: bool) -> H2Observed<Error>
         let H2Peer { tls: connection, ready, received, sample, ended, reset_code, .. } = move peer
         connection.abort()
         resume.close()
-        let run = std.tasks.Task.join_ok(move client)
+        let joined = std.tasks.Task.join(move client)
+        let run = match move joined {
+            .Ok(value) => move value,
+            .Err(err) => fail err,
+        }
         assert served
         let H2Run { outcome, pulls, bodies } = move run
         H2Observed<Error> {
