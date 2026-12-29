@@ -66,6 +66,30 @@ and their integration fixtures require separate OpenSSL 4 or ngtcp2 setups.
 
 ## Open a pull request
 
-Keep each pull request focused on one change. Link the issue it addresses and explain how the change affects callers. Submit unrelated cleanup separately.
+Keep the [pull request](.github/pull_request_template.md) short and focused
+on one change. Use `Fixes #N` when it resolves the issue or `Part of #N`
+when work remains. Say what callers saw before, what they get now and why.
+Mention nearby behavior you deliberately left alone. Submit unrelated
+cleanup separately.
 
-Include a focused regression case for a bug fix. Update examples or documentation when behavior changes. Tell reviewers what you checked, which target you used, and what remains unverified.
+Name the affected libraries and targets. If callers need to change a call,
+handle a new failure or grant a capability, show how. Explain what happens
+to existing saved data or messages on the wire when a format changes.
+Include a focused regression case for a bug fix. Update examples or
+documentation when behavior changes.
+
+Use a small synthetic example to show what you checked on the current
+change. For a user-facing path, run the affected example or application
+and describe the setup, action and observed result. Name the target and
+relevant engine or provider. For example, a display-free Carmine test
+exercises the model; say which desktop backend you used to verify a window.
+
+For visible changes, attach current before-and-after screenshots from the
+running UI directly to the PR. Record interactions when a still image
+misses the behavior.
+For performance claims, compare the same workload on the same target
+before and after. Link longer evidence, and flag known problems and
+anything you couldn't verify.
+
+Check advisory findings against the current change and explain any
+disagreement. Maintainers decide what needs to change.
