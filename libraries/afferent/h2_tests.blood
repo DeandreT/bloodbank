@@ -384,7 +384,7 @@ test "trailer count and field-list bounds fail 431 before dispatch" {
     for i in 0..3 {
         over_count.trailers.push(http.H2Field.new("x-k", "$i"))
     }
-    let (oc_state, oc_reply) = h2_probe(app, over_count, tight)
+    let (oc_state, oc_reply) = h2_probe(app, over_count, http.Config { max_headers: 2 })
     assert h2_status(oc_reply)? == "431"
     assert oc_state.enters == 0 && oc_state.handles == 0 && oc_state.leaves == 0
 
@@ -409,12 +409,19 @@ test "trailer count and field-list bounds fail 431 before dispatch" {
     let (db_state, def_bytes_over) = h2_probe(app, over_default_bytes)
     assert h2_status(def_bytes_over)? == "431" && db_state.enters == 0
 
-    let wide = http.Config { max_headers: 256, max_head: 131_072 }
-    let over_h2_count = h2_msg("GET", "/check")
-    for i in 0..(http.H2_MAX_FIELDS + 1) {
-        over_h2_count.trailers.push(http.H2Field.new("x-k", "$i"))
+    let wide = http.Config {
+        max_headers: http.H2_MAX_FIELDS + 1,
+        max_head: http.H2_MAX_LIST + 1,
     }
-    let (h2c_state, h2c_reply) = h2_probe(app, over_h2_count, wide)
+    let at_h2_count = h2_msg("GET", "/check")
+    for i in 0..http.H2_MAX_FIELDS {
+        at_h2_count.trailers.push(http.H2Field.new("x-k", "$i"))
+    }
+    let (at_state, at_reply) = h2_probe(app, at_h2_count, wide)
+    assert h2_status(at_reply)? == "200" && at_state.handles == 1
+
+    at_h2_count.trailers.push(http.H2Field.new("x-k", "extra"))
+    let (h2c_state, h2c_reply) = h2_probe(app, at_h2_count, wide)
     assert h2_status(h2c_reply)? == "431" && h2c_state.enters == 0
 
     let at_h2_bytes = h2_msg("GET", "/check")

@@ -446,7 +446,8 @@ authentication, modifier or payload-control trailer fields with 400. Trailer
 count and total field-list bytes (32 plus name and value length per field) are
 bounded by the smaller of `config.max_headers` / `config.max_head` and
 `http.H2_MAX_FIELDS` / `http.H2_MAX_LIST`; exceeding either returns 431 before
-dispatch. CONNECT stays 501, and length, Host/`:authority` and 413 checks
+dispatch. The request head and trailers use separate field counts and byte budgets.
+CONNECT stays 501, and length, Host/`:authority` and 413 checks
 remain unchanged. See [h2_tests.blood](h2_tests.blood) for buffered HTTP/2
 examples.
 
