@@ -14,7 +14,7 @@ add just two direct dependencies:
 
 - `afferent` from `https://github.com/DeandreT/bloodbank.git` using `.Git`,
   with `path` set to `libraries/afferent` and `rev` set to
-  `ac371c8aedd11c5568ceef050015335db9e9641e`.
+  `c666303c084f0ea5b145a769966f6b85828ef570`.
 - `http` from `.Blood`, which selects the official `v0.0.26` release.
 
 Set `caps` separately on the application, the `afferent` dependency and
@@ -260,6 +260,48 @@ owns the listener and worker lifecycle. Cancellation is cooperative at I/O
 boundaries: a blocking socket needs its own timeout, and a handler that
 never returns or calls the wire cannot be interrupted here. Bytes already
 accepted by the transport cannot be withdrawn.
+
+#### Close idle sockets during shutdown
+
+For one HTTP/1.1 exchange per accepted socket, install `CloseIdle` between
+the nonblocking wire and `Supervised`. Give both layers the same `Drain`
+group. Create a fresh stack for each peer and install the handler inside
+it. This worker uses the `Relay` handler above and takes ownership of `fd`:
+
+```blood
+priv fn relay_on_wire(app: afferent.Router, group: std.sync.Shared<std.sync.Mutex<afferent.Drain>>)
+    needs { afferent.StreamWire, std.sys.Clock } fails { afferent.StreamError } {
+    provide { afferent.CloseIdle(group), afferent.Supervised(group, 10_000_000_000), Relay } {
+        app.stream_one(65536)?
+    }
+}
+
+pub fn relay_peer(app: afferent.Router, move fd: std.os.Fd,
+    group: std.sync.Shared<std.sync.Mutex<afferent.Drain>>)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, afferent.StreamError } {
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    provide { afferent.SocketWire(fd) } {
+        relay_on_wire(app, group)?
+    }
+}
+```
+
+Stop accepting connections and call `afferent.shutdown(group, grace_ns)`.
+If shutdown wins the group lock before the wire registers its first
+positive read, `stream_one` returns `Cancelled` at a cancellation check.
+The peer gets no HTTP response and reaches no middleware or handler. A read that
+returns bytes after shutdown loses this race, even if the peer sent them
+earlier. A registered byte, including a partial header, lets the exchange
+continue within grace. Use an authorization hook for a stricter cutoff.
+
+The worker closes its socket on return, including errors. Join workers
+before releasing their resources: `active_streams` counts exchanges and
+can reach zero before socket close. Cancellation is cooperative; the peer
+may observe EOF or a reset. `Supervised` alone retains its existing grace
+period for waiting peers. Buffered `Router.serve` is unchanged.
+
+#### Streaming reads and writes
 
 `read` clears its destination, decodes fixed-length or chunked input and
 returns false at completion. Reads and response frames are capped at 8 KiB.
