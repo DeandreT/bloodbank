@@ -50,20 +50,58 @@ priv fn dial_h2(url: http.Url, deadline: u64) -> http.H2Socket
     }
 }
 
-priv fn poll_h2(mut socket: http.H2Socket, deadline: u64, phase: http.TimeoutPhase) -> http.H2Poll
+priv fn poll_h2(mut socket: http.H2Socket, deadline: u64, phase: http.TimeoutPhase, probe: bool) -> http.H2Poll
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    try { socket.poll_stream(deadline)? } catch {
-        http.FetchError.Timeout {} => fail .Timeout(phase),
+    let read_due = deadline
+    if probe {
+        // poll_stream flushes before reading. Give queued control frames the real deadline.
+        flush_h2(mut socket, deadline, phase)?
+        read_due = std.sys.Clock.now()
+        if read_due >= deadline { fail .Timeout(phase) }
+    }
+    try { socket.poll_stream(read_due)? } catch {
+        // An empty probe returns H2Poll.Timeout. A thrown timeout here can be a
+        // failed reset write while reporting a stream error.
+        http.FetchError.Timeout {} => {
+            if probe { fail .Transport }
+            fail .Timeout(phase)
+        },
         http.FetchError.Cancelled {} => fail .Cancelled,
         http.H2Error { .. } => fail .Transport,
         err => fail .Transport,
     }
 }
 
-priv fn flush_h2(mut socket: http.H2Socket, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    if std.sys.Clock.now() >= deadline { fail .Timeout(.Idle) }
+// Withhold positive credit for one poll after a hint. Without credit the
+// ordinary blocking poll is still required.
+priv fn h2_pull_credit(credit: i64, mut probe: bool) -> i64 {
+    probe = probe && credit > 0
+    if probe { 0 } else { credit }
+}
+
+priv fn h2_event(move poll: http.H2Poll, phase: http.TimeoutPhase, mut probe: bool)
+    -> Option<http.H2StreamEvent> fails { Error } {
+    let probing = probe
+    probe = false
+    match move poll {
+        .Progress => .None,
+        .Timeout => {
+            if !probing { fail .Timeout(phase) }
+            .None
+        },
+        .Eof => fail .Transport,
+        .Event(value) => {
+            if value is .Informational { .. } { probe = true }
+            .Some(move value)
+        },
+    }
+}
+
+priv fn flush_h2(mut socket: http.H2Socket, deadline: u64, phase: http.TimeoutPhase)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if std.sys.Clock.now() >= deadline { fail .Timeout(phase) }
     socket.flush(deadline) catch {
-        http.FetchError.Timeout {} => fail .Timeout(.Idle),
+        http.FetchError.Timeout {} => fail .Timeout(phase),
         http.FetchError.Cancelled {} => fail .Cancelled,
         err => fail .Transport,
     }
@@ -102,17 +140,19 @@ priv fn exchange_h2(
     let seen: u64 = 0
     let idle = until(std.sys.Clock.now(), wire.timeout.idle_ms)
     let headers_due = until(std.sys.Clock.now(), wire.timeout.headers_ms)
-    flush_h2(mut socket, std.num.min(total, idle))?
+    let probe = false
+    flush_h2(mut socket, std.num.min(total, idle), .Idle)?
     loop {
         let now = std.sys.Clock.now()
         if now >= total { fail .Timeout(.Total) }
-        if sending {
-            if now >= idle { fail .Timeout(.Idle) }
-            let credit = socket.send_credit(id)
+        if sending && now >= idle { fail .Timeout(.Idle) }
+        let available = if sending { socket.send_credit(id) } else { 0 }
+        let credit = h2_pull_credit(available, mut probe)
+        if credit > 0 {
             if pull_upload(mut upload, credit, next)? is .Some(piece) {
                 if std.sys.Clock.now() >= total { fail .Timeout(.Total) }
                 socket.send_data(id, piece.data, piece.done) catch { err => fail .Transport }
-                flush_h2(mut socket, std.num.min(total, idle))?
+                flush_h2(mut socket, std.num.min(total, idle), .Idle)?
                 idle = until(std.sys.Clock.now(), wire.timeout.idle_ms)
                 sending = !piece.done
                 if !sending { headers_due = until(std.sys.Clock.now(), wire.timeout.headers_ms) }
@@ -123,13 +163,8 @@ priv fn exchange_h2(
         let due = if waiting_head { headers_due } else { idle }
         let phase: http.TimeoutPhase = if total <= due { .Total } else if waiting_head { .Header } else { .Idle }
         if now >= due { fail .Timeout(phase) }
-        let poll = poll_h2(mut socket, std.num.min(total, due), phase)?
-        let event = match move poll {
-            .Progress => continue,
-            .Timeout => fail .Timeout(phase),
-            .Eof => fail .Transport,
-            .Event(value) => move value,
-        }
+        let poll = poll_h2(mut socket, std.num.min(total, due), phase, probe)?
+        let .Some(event) = h2_event(move poll, phase, mut probe)? else { continue }
         match move event {
             .Headers { stream, headers, end_stream } => {
                 if stream != id || head.status != 0 { fail .Transport }

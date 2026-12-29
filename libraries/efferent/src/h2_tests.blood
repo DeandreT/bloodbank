@@ -74,6 +74,61 @@ test "HTTP/2 exchanges multipart DATA under a three-byte receive window" {
     assert client.active() == 0
 }
 
+test "HTTP/2 reads a buffered refusal after early hints before using renewed credit" {
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut tx)
+    let server = http.H2Conn.open(.Server, http.H2Config { mode: .Streaming, initial_stream_window: 1 }, mut rx)
+    let incoming: u64 = 0
+    let outgoing: u64 = 0
+    assert client.receive_stream(rx.view_of(), mut incoming, mut tx)?.is_none()
+    let r = Client.new().post("https://pine.invalid/parcel")?
+    let fields = request_fields(r.wire, http.parse_url(r.wire.url)?)?
+    let id = client.open_stream(move fields, false, mut tx)?
+    assert server.receive_stream(tx.view_of(), mut outgoing, mut rx)?.is_some()
+    client.send_data(id, b"a", false, mut tx)?
+    assert server.receive_stream(tx.view_of(), mut outgoing, mut rx)?.is_some()
+    assert client.send_credit(id) == 0
+    server.release_stream_capacity(id, 1, mut rx)?
+    server.send_headers(id, [http.H2Field.new(":status", "103")], false, mut rx)?
+    server.send_headers(id, [http.H2Field.new(":status", "413")], true, mut rx)?
+
+    let probe = false
+    let .Some(hint) = client.receive_stream(rx.view_of(), mut incoming, mut tx)? else { fail Error.Transport }
+    let first = h2_event(http.H2Poll.Event(move hint), .Idle, mut probe)?
+    assert first is .Some(.Informational { .. })
+    assert client.send_credit(id) == 1 && incoming < rx.len()
+    let upload = Upload.raw("application/octet-stream")?
+    let credit = h2_pull_credit(client.send_credit(id), mut probe)
+    let piece = pull_upload(mut upload, credit) { _ask => .Err(Error.Cancelled) }?
+    assert probe && piece.is_none()
+    let .Some(reply) = client.receive_stream(rx.view_of(), mut incoming, mut tx)? else { fail Error.Transport }
+    let last = h2_event(http.H2Poll.Event(move reply), .Idle, mut probe)?
+    let .Some(.Headers { stream, headers, end_stream }) = move last else { fail Error.Transport }
+    assert stream == id && end_stream && !probe
+    assert response_head(r.wire, headers)?.status == 413
+    client.cancel(id, mut tx)
+    assert client.active() == 0
+}
+
+test "HTTP/2 resumes after an empty or partial probe and preserves real timeouts" {
+    let probe = true
+    assert h2_event(.Timeout, .Idle, mut probe)?.is_none()
+    assert h2_pull_credit(1, mut probe) == 1 && !probe
+    let expired = try h2_event(.Timeout, .Idle, mut probe)
+    assert expired.err() == .Some(Error.Timeout(.Idle))
+    probe = true
+    assert h2_event(.Progress, .Idle, mut probe)?.is_none()
+    assert h2_pull_credit(1, mut probe) == 1 && !probe
+    probe = true
+    assert h2_pull_credit(0, mut probe) == 0 && !probe
+    let total = try h2_event(.Timeout, .Total, mut probe)
+    assert total.err() == .Some(Error.Timeout(.Total))
+    probe = true
+    let closed = try h2_event(.Eof, .Idle, mut probe)
+    assert closed.err() == .Some(Error.Transport)
+}
+
 test "HTTP/2 never indexes user headers and canonicalizes pseudo fields" {
     let r = Client.new().get("https://pine.invalid:8443/search#private")?.with_query("name", "a b").with_bearer("example")?
     let url = http.parse_url(r.wire.url)?
