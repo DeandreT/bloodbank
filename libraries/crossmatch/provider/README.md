@@ -1,6 +1,6 @@
 # crossmatch.provider
 
-This optional Blood 0.0.23 package uses OpenSSL EVP on Linux. It needs C11,
+This optional Blood 0.0.26 package uses OpenSSL EVP on Linux. It needs C11,
 OpenSSL 3 or newer development headers and a matching `libcrypto` at runtime.
 The bindings are experimental and unaudited. Do not use in production.
 
@@ -25,7 +25,7 @@ revision includes `DigestSink.open` and `Algorithm.stream`.
 ```blood
 Dep {
     name: "crossmatch.provider"
-    source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "f356f395500879da3299852de77d7aad31a45742", path: "libraries/crossmatch/provider" }
+    source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "29027aebbafd2363bd9f4ebf55b7121fbcb288be", path: "libraries/crossmatch/provider" }
     caps: []
     allow_ffi: true
 }

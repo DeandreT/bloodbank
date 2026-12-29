@@ -1,7 +1,7 @@
 # Aliquot
 
 Aliquot builds binary records and reads fields from contiguous or segmented input.
-It uses Blood 0.0.23, the standard library, and no host capabilities.
+It uses Blood 0.0.26, the standard library, and no host capabilities.
 
 ## Build a record
 
@@ -178,7 +178,7 @@ priv fn copy_range(
 }
 ```
 
-From `libraries/aliquot`, run `sh examples/buffered/run.sh` with Blood 0.0.23.
+From `libraries/aliquot`, run `sh examples/buffered/run.sh` with Blood 0.0.26.
 The script builds a temporary workspace and compiles this exact snippet into
 the [example](examples/buffered/main.blood) and its [tests](examples/buffered/main_tests.blood).
 The executable exits silently on success.
@@ -344,7 +344,7 @@ It advances only by the accepted count and stops on the first short write.
 A sink must accept nothing on failure and report at most the offered length.
 An error or invalid count leaves that run unread; earlier runs stay consumed.
 The sink is responsible for its own side effects. `Buffer`, `Writer`,
-`std.bytes.Bytes` and `std.bytes.Writer` implement `ByteSink`.
+`std.bytes.Bytes` and `Vec<u8>` implement `ByteSink`.
 
 For a scoped destination, call `reader.send_with({ src => try field.write(src) })?`
 inside `with_put_limit`. Each retry starts at the first unsent octet.

@@ -1,6 +1,6 @@
 # crossmatch
 
-Hash byte sequences in Blood 0.0.23. Each algorithm accepts a complete message
+Hash byte sequences in Blood 0.0.26. Each algorithm accepts a complete message
 or a stream of chunks and returns a fixed-size array of raw bytes.
 
 **Experimental and unaudited. Do not use in production.** All hashing runs in

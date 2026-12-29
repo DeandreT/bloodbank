@@ -1,7 +1,7 @@
 # Perfusion
 
 Perfusion coordinates scoped Blood tasks, deadlines, channels and streaming I/O.
-It uses the Blood **0.0.23** standard library. Applications choose the service
+It uses the Blood **0.0.26** standard library. Applications choose the service
 providers at their entry points. No external package or background singleton is
 required.
 
@@ -13,12 +13,12 @@ on both the application and the direct dependency:
 ```blood
 Package {
     name: "sample"
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio]
     deps: [
         Dep {
             name: "perfusion"
-            source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "a04a607ae5d7e9f4cf9de63d8bb61042a426ffd2", path: "libraries/perfusion" }
+            source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "29027aebbafd2363bd9f4ebf55b7121fbcb288be", path: "libraries/perfusion" }
             caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio]
         }
     ]
@@ -67,9 +67,10 @@ job must never depend on an index still waiting for a worker.
 ### Collect outcomes as jobs finish
 
 Use [`with_group`](../../examples/perfusion/completions/README.md) with a
-positive capacity and a concurrent `std.tasks.PoolTasks` provider. It starts
-one scoped worker per slot. Implement `GroupWorker.run_job` and
-`GroupController.collect` on the same shareable handler. Blood 0.0.23 trait
+positive capacity and a concurrent `std.tasks.PoolTasks` provider. Job
+inputs must implement both `std.Portable` and `std.Storable`. The group
+starts one scoped worker per slot. Implement `GroupWorker.run_job` and
+`GroupController.collect` on the same shareable handler. Blood 0.0.26 trait
 methods cannot declare service requirements. `collect` runs on the caller
 with exclusive access to the group. Each job returns a `Result`;
 the group delivers successes and failures in publication order. Keep an
@@ -203,7 +204,7 @@ the notifier, reserves no place for `notify_one` and needs no cleanup if you
 find work. Finish each iteration before the generation wraps (2^64 broadcasts).
 
 If cancellation interrupts a wait before it receives a signal, native tasks
-report `std.tasks.Cancelled`. In Blood 0.0.23 the deterministic VM reports
+report `std.tasks.Cancelled`. In Blood 0.0.26 the deterministic VM reports
 `std.sync.ChannelClosed` for that receive. Check the scope token to distinguish
 cancellation from ordinary closure. An already assigned signal still wins.
 

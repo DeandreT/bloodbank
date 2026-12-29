@@ -1,6 +1,6 @@
 # Collect a result while an older task waits
 
-With Blood 0.0.23, run these commands from the repository root to build a
+With Blood 0.0.26, run these commands from the repository root to build a
 separate consumer using the local Perfusion source:
 
 ```sh
@@ -13,7 +13,7 @@ done
 sed '/^    toolchain:/d' libraries/perfusion/package.blood > "$demo/perfusion/package.blood"
 cat > "$demo/workspace.blood" <<'EOF'
 Workspace {
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     members: ["completions", "perfusion"]
 }
 EOF

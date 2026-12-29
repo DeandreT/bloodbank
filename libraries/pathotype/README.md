@@ -1,6 +1,6 @@
 # pathotype
 
-Define typed failures in Blood 0.0.23. Derive messages, retain causes, and
+Define typed failures in Blood 0.0.26. Derive messages, retain causes, and
 choose which details to show at the boundary of an application. The library
 uses only the standard library.
 
@@ -12,7 +12,7 @@ recorded trace or captures one when the source has none. The source keeps
 its original trace or `None`. Only rendering `cannot load: read failed`
 calls the message formatter.
 
-Run both cases from the repository root with Blood 0.0.23. This installs
+Run both cases from the repository root with Blood 0.0.26. This installs
 the checked-out commit into a temporary package:
 
 ```sh
@@ -24,7 +24,7 @@ cp examples/pathotype/trace_tests.blood "$work/"
 cat > "$work/package.blood" <<EOF
 Package {
     name: "trace_example"
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     src: "."
     caps: []
     deps: [Dep { name: "pathotype", source: .Git { url: "file://$(git rev-parse --path-format=absolute --git-common-dir)", rev: "$(git rev-parse HEAD)", path: "libraries/pathotype" }, caps: [] }]
@@ -373,7 +373,7 @@ keep their report-based lookup. Keep chains finite and bounded in depth.
 
 ## Generic fields
 
-Blood 0.0.23 adds an `Error` bound to the type parameters of a generic
+Blood 0.0.26 adds an `Error` bound to the type parameters of a generic
 `@derive(pathotype.Error)`. This fits a generic cause such as
 `BatchFault<E: pathotype.Error + Discard>`. For a value used only in the
 message, implement the trait with the narrower `Show` bound:

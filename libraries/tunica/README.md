@@ -26,7 +26,7 @@ only that backend can set `caps: []`.
 ```blood
 Dep {
     name: "tunica.native"
-    source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "4d36b0447c0169cefee16edc7aa4a858abd9e149", path: "libraries/tunica/native" }
+    source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "29027aebbafd2363bd9f4ebf55b7121fbcb288be", path: "libraries/tunica/native" }
     caps: []
     allow_ffi: true
 }
@@ -35,7 +35,7 @@ Dep {
 ```blood
 Dep {
     name: "tunica.quic"
-    source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "18ea1a46f94702c5d33b9d1a18c681278c72ab75", path: "libraries/tunica/quic" }
+    source: .Git { url: "https://github.com/DeandreT/bloodbank.git", rev: "29027aebbafd2363bd9f4ebf55b7121fbcb288be", path: "libraries/tunica/quic" }
     caps: []
     allow_ffi: true
 }
@@ -74,7 +74,7 @@ sources or grants to an application.
 
 ## Default package
 
-Use Blood 0.0.23. Run `blood pkg lock` to resolve the release dependency,
+Use Blood 0.0.26. Run `blood pkg lock` to resolve the release dependency,
 then `blood test`. Set `caps: [.Clock, .Fs, .Random]` on the application
 and its `tunica` dependency. If you use `tls` types directly, add `tls` as
 an official dependency with `caps: [.Fs]`. If `tls` is only indirect, put

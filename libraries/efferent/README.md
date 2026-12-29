@@ -1,6 +1,6 @@
 # Efferent
 
-Efferent is a Blood 0.0.23 HTTPS client. Build a request, choose a response
+Efferent is a Blood 0.0.26 HTTPS client. Build a request, choose a response
 consumer and provide `http.Client` and `std.sys.Clock` at the call site.
 The same code runs against a live connection pool or an isolated responder.
 
@@ -9,13 +9,13 @@ and keep this client out of production.
 
 ## Install in a new standalone application
 
-In your application’s `package.blood`, pin `toolchain` to `0.0.23` and
+In your application’s `package.blood`, pin `toolchain` to `0.0.26` and
 add just two direct dependencies:
 
 - `efferent` from `https://github.com/DeandreT/bloodbank.git` using `.Git`,
   with `path` set to `libraries/efferent` and `rev` set to
-  `ef01bb8389ed9c9a5313fca133f207989fb3b263`.
-- `http` from `.Blood`, which selects the official `v0.0.23` release.
+  `29027aebbafd2363bd9f4ebf55b7121fbcb288be`.
+- `http` from `.Blood`, which selects the official `v0.0.26` release.
 
 Set `caps` separately on the application, the `efferent` dependency and
 the `http` dependency. Give each the same six permissions: `.Clock`,
@@ -35,8 +35,8 @@ indirectly. Keep the `http` → `tls` grant. Your application supplies
 Run `blood pkg lock` in the application directory. Review and commit
 the application’s `package.lock`. Run `blood pkg fetch` to cache the
 dependencies, then `blood check` to initialize the compiler store.
-Use `blood check --frozen` to verify the same revision without downloading
-missing packages.
+Use `blood check --frozen --read-only-store` to verify the same revision
+without downloading packages or changing the store.
 
 ## Make an offline request
 
@@ -613,7 +613,7 @@ stores and shared HTTP/2 connections are outside this API.
 
 ## Development
 
-Use Blood 0.0.23 with the locked official `http` and `tls` dependencies.
+Use Blood 0.0.26 with the locked official `http` and `tls` dependencies.
 Run both selections from `libraries/efferent/`:
 
 ```sh

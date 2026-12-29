@@ -6,7 +6,7 @@ and a draw function declares
 the view. The same model can run in a desktop window, on a browser surface,
 or under an explicit clock in a test.
 
-Use Blood 0.0.23 with the checked-in package lock. At runtime the portable
+Use Blood 0.0.26 with the checked-in package lock. At runtime the portable
 runner needs no display, OS window handle, or graphics device. On Linux,
 check the [build environment](#platform-boundaries) before running these
 portable tests from the package root:
@@ -31,7 +31,7 @@ as direct dependencies. Only `ui` receives callback permission.
 ```blood
 Package {
     name: "desk"
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     src: "."
     caps: [.Fs]
     deps: [
@@ -39,7 +39,7 @@ Package {
             name: "carmine"
             source: .Git {
                 url: "https://github.com/DeandreT/bloodbank.git"
-                rev: "48a9859ac1d3a4a259ac824f7308f42b5fb95236"
+                rev: "83a98b7b88bad654423f62cd0312558a2e038f7c"
                 path: "libraries/carmine"
             }
             caps: [.Fs]
@@ -85,7 +85,7 @@ mkdir "$work/carmine" "$work/counter"
 cp child.blood desktop.blood host.blood storage.blood web.blood windowless.blood "$work/carmine/"
 sed '/^[[:space:]]*toolchain:/d' package.blood > "$work/carmine/package.blood"
 cp examples/package.blood examples/counter.blood "$work/counter/"
-echo 'Workspace { toolchain: "0.0.23", members: ["carmine", "counter"] }' > "$work/workspace.blood"
+echo 'Workspace { toolchain: "0.0.26", members: ["carmine", "counter"] }' > "$work/workspace.blood"
 cd "$work"
 blood pkg lock
 blood run carmine.counter.main
@@ -330,7 +330,7 @@ The following header sets enable optional code independently:
 - **WebGPU:** `webgpu/webgpu.h` and `webgpu/wgpu.h`.
 
 On Linux ELF targets, a complete set enables code that uses
-`UI_LINUX_DEP_LIB` to emit `.deplibs` records. Blood 0.0.23 disables GNU
+`UI_LINUX_DEP_LIB` to emit `.deplibs` records. Blood 0.0.26 disables GNU
 inline assembly for downloaded C sources, so Clang rejects that macro
 during compilation, before linking or opening a window. For a headless
 build, check that each set lacks at least one header on the compiler's

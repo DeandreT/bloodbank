@@ -1,6 +1,6 @@
 # Capture bytes after lowering a child's soft limit
 
-Run this Linux example with Blood 0.0.23 and an inherited soft descriptor
+Run this Linux example with Blood 0.0.26 and an inherited soft descriptor
 limit above 256. From the Bloodbank root, stage a separate workspace:
 
 ```sh
@@ -14,7 +14,7 @@ cd "$work"
 cat > workspace.blood <<'EOF'
 Workspace {
     members: ["cannula", "nofile"]
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
 }
 EOF
 blood pkg lock

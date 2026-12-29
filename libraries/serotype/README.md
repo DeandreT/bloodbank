@@ -1,7 +1,7 @@
 # serotype
 
 Define how a Blood type maps to data once, then choose a format. The package
-uses Blood 0.0.23 and needs no host capabilities.
+uses Blood 0.0.26 and needs no host capabilities.
 
 ## A record in bytes
 
@@ -112,7 +112,7 @@ reach the schema together.
   numbers beyond the range of `u64`.
 
 From `libraries/serotype`, set `STAGE` to a fresh absolute directory outside
-any Blood project. The example uses Blood 0.0.23's `http` package and
+any Blood project. The example uses Blood 0.0.26's `http` package and
 its standard capability grants. Only the executable writes to stdout.
 The workspace owns the toolchain pin and resolves batch paths from its root.
 
@@ -122,12 +122,12 @@ set -eu
 mkdir "$STAGE"
 mkdir "$STAGE/serotype" "$STAGE/catalog"
 cp ./*.blood "$STAGE/serotype/"
-sed '/^    toolchain: "0.0.23"$/d; s|"\*|"serotype/*|g' package.blood > "$STAGE/serotype/package.blood"
+sed '/^    toolchain: "0.0.26"$/d; s|"\*|"serotype/*|g' package.blood > "$STAGE/serotype/package.blood"
 cp catalog/*.blood "$STAGE/catalog/"
 cp catalog/package.lock "$STAGE/"
 cat > "$STAGE/workspace.blood" <<'EOF'
 Workspace {
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     members: ["serotype", "catalog"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
@@ -140,9 +140,9 @@ cd "$STAGE"
 blood pkg fetch
 export BLOOD_OFFLINE=1
 blood check
-blood test catalog/items_tests.blood --frozen
-blood lint --frozen
-blood build catalog.main --frozen -o ./demo
+blood test catalog/items_tests.blood --frozen --read-only-store
+blood lint --frozen --read-only-store
+blood build catalog.main --frozen --read-only-store -o ./demo
 ./demo
 ```
 
@@ -412,11 +412,11 @@ set -eu
 mkdir "$STAGE"
 mkdir "$STAGE/serotype" "$STAGE/lighting"
 cp ./*.blood "$STAGE/serotype/"
-sed '/^    toolchain: "0.0.23"$/d; s|"\*|"serotype/*|g' package.blood > "$STAGE/serotype/package.blood"
+sed '/^    toolchain: "0.0.26"$/d; s|"\*|"serotype/*|g' package.blood > "$STAGE/serotype/package.blood"
 cp lighting/*.blood "$STAGE/lighting/"
 cat > "$STAGE/workspace.blood" <<'EOF'
 Workspace {
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     members: ["serotype", "lighting"]
 }
 EOF
