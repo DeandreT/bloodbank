@@ -95,7 +95,7 @@ def stage_example(name, source, root):
     shutil.copytree(source, app)
     if name == "aliquot":
         # Compile the same README function as examples/buffered/run.sh.
-        readme = (library / "README.md").read_text()
+        readme = (LIBRARIES / name / "README.md").read_text()
         marker = "<!-- retained-copy -->\n```blood\n"
         if readme.count(marker) != 1:
             raise ValueError("expected one retained-copy example")
