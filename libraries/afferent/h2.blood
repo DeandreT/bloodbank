@@ -59,8 +59,7 @@ priv fn h2_request_head(headers: Vec<http.H2Field>, complete_len: Option<u64>) -
 }
 
 /// Accept one complete message after the HTTP/2 connection has validated the stream.
-priv fn buffered_request(msg: http.H2Message) -> http.TestReq fails { http.Answered } {
-    if !msg.trailers.is_empty() { fail reject(501) }
+priv fn buffered_head(msg: http.H2Message) -> http.TestReq fails { http.Answered } {
     let head = h2_request_head(msg.headers, .Some(msg.body.len()))?
     let request = http.TestReq.new(head.method, head.path).host(head.authority)
     for field in head.fields {
@@ -71,27 +70,79 @@ priv fn buffered_request(msg: http.H2Message) -> http.TestReq fails { http.Answe
     request.body_bytes(msg.body)
 }
 
-/// Buffered endpoints only. The caller owns flow control, stream IDs, and the connection.
-pub fn Router.respond_h2(router: Router, message: http.H2Message, config: http.Config = http.Config {})
-    -> http.H2Message needs { Handlers } {
-    if message.body.len() > router.limit { return http.H2Message.response(413, b"") }
-    let req = buffered_request(message) catch {
-        http.Answered { answer } => return http.H2Message.response(answer.status, b""),
+priv const H2_FIELD_OVERHEAD: u64 = 32
+
+priv fn h2_request_trailers(trailers: Vec<http.H2Field>, config: http.Config)
+    -> Vec<(str, str)> fails { http.Answered } {
+    if trailers.is_empty() { return [] }
+    let max_fields = std.num.min(config.max_headers, http.H2_MAX_FIELDS)
+    let max_bytes = std.num.min(config.max_head, http.H2_MAX_LIST)
+    if trailers.len() > max_fields { fail reject(431) }
+    let total: u64 = 0
+    let out: Vec<(str, str)> = []
+    for field in trailers {
+        if H2_FIELD_OVERHEAD > max_bytes - total { fail reject(431) }
+        total += H2_FIELD_OVERHEAD
+        if field.name.len() > max_bytes - total { fail reject(431) }
+        total += field.name.len()
+        if field.value.len() > max_bytes - total { fail reject(431) }
+        total += field.value.len()
+        let name = std.text.from_utf8_slice(field.name) catch { std.Malformed { .. } => fail reject(400) }
+        let value = std.text.from_utf8_slice(field.value) catch { std.Malformed { .. } => fail reject(400) }
+        if !http.is_valid_header(name, value) || name != std.text.ascii_lower_str(name) {
+            fail reject(400)
+        }
+        if !value.is_empty() && (http.is_ows(value.byte(0)) || http.is_ows(value.byte(value.len() - 1))) {
+            fail reject(400)
+        }
+        if http.is_forbidden_trailer(field.name.view_of()) || name == "trailer" {
+            fail reject(400)
+        }
+        out.push((move name, move value))
     }
-    let reply = router.call(req, config)
+    out
+}
+
+priv fn h2_reply(method: http.Method, reply: http.TestRes) -> http.H2Message {
     if reply.error.is_some() { return http.H2Message.response(400, b"") }
     let response = http.H2Message.response(reply.status, reply.body)
-    if req.req_method() is .Head {
+    if method is .Head {
         response.headers.clear()
         response.headers.push(http.H2Field.new(":status", "${reply.status}"))
     }
     for field in reply.headers {
         let name = std.text.ascii_lower_str(field.0)
         if connection_header(name) || name == "trailer" || name == "te" { continue }
-        if name == "content-length" && !(req.req_method() is .Head) { continue }
+        if name == "content-length" && !(method is .Head) { continue }
         let item = http.H2Field.new(name, field.1)
         item.never_index = name == "set-cookie" || name == "authorization"
         response.headers.push(move item)
     }
     response
+}
+
+/// Buffered endpoints only. The caller owns flow control, stream IDs, and the connection.
+pub fn Router.respond_h2(router: Router, message: http.H2Message, config: http.Config = http.Config {})
+    -> http.H2Message needs { Handlers } {
+    if message.body.len() > router.limit { return http.H2Message.response(413, b"") }
+    if !message.trailers.is_empty() { return http.H2Message.response(501, b"") }
+    let req = buffered_head(message) catch {
+        http.Answered { answer } => return http.H2Message.response(answer.status, b""),
+    }
+    let reply = router.call(req, config)
+    h2_reply(req.req_method(), reply)
+}
+
+/// Opt into validated request trailers on complete buffered HTTP/2 messages.
+pub fn Router.respond_h2_with_trailers(router: Router, message: http.H2Message, config: http.Config = http.Config {})
+    -> http.H2Message needs { Handlers } {
+    if message.body.len() > router.limit { return http.H2Message.response(413, b"") }
+    let req = buffered_head(message) catch {
+        http.Answered { answer } => return http.H2Message.response(answer.status, b""),
+    }
+    let trailers = h2_request_trailers(message.trailers, config) catch {
+        http.Answered { answer } => return http.H2Message.response(answer.status, b""),
+    }
+    let reply = call_with_trailers(router, req, trailers, config)
+    h2_reply(req.req_method(), reply)
 }

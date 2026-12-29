@@ -34,6 +34,7 @@ pub struct Context {
     pub extensions: Map<str, str> = Map.new(),
     pub typed: Map<str, str> = Map.new(),
     pub allow: str = "",
+    pub trailers: Vec<(str, str)> = [],
 }
 
 pub fn Router.new() -> Router { Router {} }
@@ -305,10 +306,10 @@ priv fn invoke(pick: Selection, req: http.Request, ctx: Context) -> http.Outcome
     .Reply(http.Response.empty(pick.status))
 }
 
-/// Match the raw path before decoding. HTTP framing and HEAD suppression belong to the host.
-pub fn Router.dispatch(router: Router, req: http.Request, meta: http.RequestMeta) -> http.Outcome needs { Handlers } {
+priv fn dispatch_with_trailers(router: Router, req: http.Request, meta: http.RequestMeta,
+    move trailers: Vec<(str, str)>) -> http.Outcome needs { Handlers } {
     let path = std.text.from_utf8_slice(req.path()) catch { std.Malformed { .. } => return .Reply(http.Response.empty(400)) }
-    let ctx = Context { meta, path }
+    let ctx = Context { meta, path, trailers: move trailers }
     let pick = select_route(router, req.method(), mut ctx)
     let chain = pick.hooks.clone()
     for hook in router.hooks { chain.push(hook.clone()) }
@@ -337,6 +338,11 @@ pub fn Router.dispatch(router: Router, req: http.Request, meta: http.RequestMeta
         result = Handlers.leave(chain[i], ctx, move result)
     }
     result
+}
+
+/// Match the raw path before decoding. HTTP framing and HEAD suppression belong to the host.
+pub fn Router.dispatch(router: Router, req: http.Request, meta: http.RequestMeta) -> http.Outcome needs { Handlers } {
+    dispatch_with_trailers(router, req, meta, [])
 }
 
 // The HTTP host validates the target before calling handle. Its encoded-slash
@@ -380,13 +386,17 @@ priv fn admit_captures(mut builder: http.RouterBuilder, mut seen: Set<str>, rout
     if slots > 0 { admit_pattern(mut builder, mut seen, route.method, path)? }
 }
 
+priv fn admit_router(router: Router, mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+    let seen: Set<str> = Set.new()
+    for route in router.routes {
+        admit_captures(mut builder, mut seen, route)?
+    }
+}
+
 /// Host patterns control target admission. Dispatch always matches the original raw path.
 pub layer Host(router: Router): http.Exchange needs { Handlers } {
     fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
-        let seen: Set<str> = Set.new()
-        for route in router.routes {
-            admit_captures(mut builder, mut seen, route)?
-        }
+        admit_router(router, mut builder)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -395,6 +405,27 @@ pub layer Host(router: Router): http.Exchange needs { Handlers } {
 
     fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move conn: http.DetachedConn) -> Option<http.DetachedConn> {
         Handlers.upgraded(meta, flight, move conn)
+    }
+}
+
+priv layer TrailerHost(router: Router, trailers: Vec<(str, str)>): http.Exchange needs { Handlers } {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        admit_router(router, mut builder)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        dispatch_with_trailers(router, req, meta, trailers.clone())
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move conn: http.DetachedConn) -> Option<http.DetachedConn> {
+        Handlers.upgraded(meta, flight, move conn)
+    }
+}
+
+priv fn call_with_trailers(router: Router, req: http.TestReq, trailers: Vec<(str, str)>, config: http.Config)
+    -> http.TestRes needs { Handlers } {
+    provide { TrailerHost(router, trailers) } {
+        http.call_exchange(req, config)
     }
 }
 

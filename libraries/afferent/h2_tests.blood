@@ -1,0 +1,672 @@
+namespace afferent
+
+@derive(Copy, std.Json)
+priv struct H2Payload { pub count: u64 }
+
+@derive(std.Json)
+priv struct H2Summary {
+    pub zone: str,
+    pub id: u64,
+    pub count: u64,
+    pub head_digest: str,
+    pub trailers: str,
+}
+
+priv struct H2ProbeState {
+    priv enters: u64 = 0,
+    priv handles: u64 = 0,
+    priv leaves: u64 = 0,
+    priv log: str = "",
+    priv enter_trailers: str = "",
+}
+
+priv fn h2_format_trailers(trailers: Vec<(str, str)>) -> str {
+    let out = ""
+    let first = true
+    for field in trailers {
+        if !first { out.push("|") }
+        first = false
+        out.push(field.0)
+        out.push("=")
+        out.push(field.1)
+    }
+    out
+}
+
+priv fn h2_note_enter(state: view std.sync.Mutex<H2ProbeState>, hook: str, seen: str) {
+    std.sync.Mutex.with<H2ProbeState, ()>(state) { mut s =>
+        s.enters += 1
+        s.log.push("+$hook")
+        s.enter_trailers.clear()
+        s.enter_trailers.push(seen)
+    }
+}
+
+priv fn h2_note_handle(state: view std.sync.Mutex<H2ProbeState>, name: str) {
+    std.sync.Mutex.with<H2ProbeState, ()>(state) { mut s =>
+        s.handles += 1
+        s.log.push(":$name")
+    }
+}
+
+priv fn h2_note_leave(state: view std.sync.Mutex<H2ProbeState>, hook: str) {
+    std.sync.Mutex.with<H2ProbeState, ()>(state) { mut s =>
+        s.leaves += 1
+        s.log.push("-$hook")
+    }
+}
+
+priv layer H2Probe(state: std.sync.Mutex<H2ProbeState>): Handlers {
+    fn enter(name: str, req: http.Request, mut ctx: Context) fails { http.Answered } {
+        h2_note_enter(state, name, h2_format_trailers(ctx.trailers))
+        if name == "bearer" && req.bearer().is_none() { fail reject(401) }
+        if name == "apikey" {
+            let .Some(key) = req.header("x-api-key") else { fail reject(401) }
+            if key != "valid-key" { fail reject(403) }
+        }
+        let trace = ctx.extensions.get("trace") ?? ""
+        trace.push(name)
+        ctx.extensions.insert("trace", move trace)
+    }
+
+    fn leave(name: str, _ctx: Context, move result: http.Outcome) -> http.Outcome {
+        h2_note_leave(state, name)
+        match move result {
+            .Reply(answer) => {
+                let trace = answer.header("X-Exit") ?? ""
+                trace.push(name)
+                .Reply(answer.with_header("X-Exit", trace))
+            },
+            other => move other,
+        }
+    }
+
+    fn handle(name: str, req: http.Request, ctx: Context) -> http.Outcome fails { http.Answered } {
+        h2_note_handle(state, name)
+        let seen = h2_format_trailers(ctx.trailers)
+        if name == "submit" {
+            let payload = json<H2Payload>(req)?
+            let zone = ctx.param("zone")?
+            let id = ctx.number("id")?
+            let head_digest = req.header("x-digest") ?? ""
+            let summary = H2Summary {
+                zone: move zone,
+                id,
+                count: payload.count,
+                head_digest: move head_digest,
+                trailers: move seen,
+            }
+            return .Reply(http.Response.json(201, summary))
+        }
+        if name == "inspect" {
+            let from_head = req.header("x-tag") ?? "none"
+            let from_host = req.header("host") ?? ""
+            return .Reply(http.Response.ok("$from_host;$from_head;$seen")
+                .with_header("X-Seen", seen)
+                .with_added_header("Set-Cookie", "sid=1")
+                .with_header("Authorization", "Digest secret")
+                .with_header("Keep-Alive", "timeout=5")
+                .with_header("Proxy-Connection", "keep-alive")
+                .with_header("Trailer", "X-Tag")
+                .with_header("TE", "trailers")
+                .with_header("Upgrade", "h2c"))
+        }
+        if name == "head_only" {
+            return .Reply(http.Response.empty(202).with_header("X-Seen", seen))
+        }
+        if name == "no_content" {
+            return .Reply(http.Response.no_content()
+                .with_header("X-Seen", seen)
+                .with_header("Keep-Alive", "timeout=5")
+                .with_header("Trailer", "X-Tag"))
+        }
+        if name == "not_modified" {
+            return .Reply(http.Response.empty(304)
+                .with_header("ETag", "\"v1\"")
+                .with_header("X-Seen", seen))
+        }
+        if name == "reset_content" {
+            return .Reply(http.Response.empty(205).with_header("X-Seen", seen))
+        }
+        if name == "echo" {
+            let body = text(req)?
+            return .Reply(http.Response.ok("$body|$seen"))
+        }
+        .Reply(http.Response.ok(seen))
+    }
+}
+
+priv fn h2_run_probe(
+    app: Router, state: view std.sync.Mutex<H2ProbeState>,
+    message: http.H2Message, config: http.Config, allow_trailers: bool,
+) -> http.H2Message {
+    provide { H2Probe(state) } {
+        if allow_trailers { app.respond_h2_with_trailers(message, config) }
+        else { app.respond_h2(message, config) }
+    }
+}
+
+priv fn h2_probe(
+    app: Router, message: http.H2Message,
+    config: http.Config = http.Config {}, allow_trailers: bool = true,
+) -> (H2ProbeState, http.H2Message) {
+    let state = std.sync.Mutex.new(H2ProbeState {})
+    let reply = h2_run_probe(app, state, message, config, allow_trailers)
+    (state.into_inner(), move reply)
+}
+
+priv fn h2_msg(method: str, path: str, authority: str = "samples.local") -> http.H2Message {
+    http.H2Message { headers: [
+        http.H2Field.new(":method", method),
+        http.H2Field.new(":scheme", "https"),
+        http.H2Field.new(":authority", authority),
+        http.H2Field.new(":path", path),
+    ] }
+}
+
+priv fn h2_status(reply: http.H2Message) -> str fails { std.Malformed } {
+    assert !reply.headers.is_empty() && reply.headers[0].named(":status")
+    std.text.from_utf8_slice(reply.headers[0].value)?
+}
+
+priv fn h2_header(reply: http.H2Message, name: str) -> Option<str> fails { std.Malformed } {
+    for field in reply.headers {
+        if field.named(name) { return .Some(std.text.from_utf8_slice(field.value)?) }
+    }
+    .None
+}
+
+priv fn h2_never_index(reply: http.H2Message, name: str) -> Option<bool> {
+    for field in reply.headers {
+        if field.named(name) { return .Some(field.never_index) }
+    }
+    .None
+}
+
+priv fn h2_buffered_pair() -> (http.H2Conn, http.H2Conn) fails { http.H2Error } {
+    let cwire = std.bytes.Bytes.new()
+    let swire = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config {}, mut cwire)
+    let server = http.H2Conn.open(.Server, http.H2Config {}, mut swire)
+    let at: u64 = 0
+    assert server.receive(cwire.view_of(), mut at, mut swire)? is .None
+    cwire.clear()
+    at = 0
+    assert client.receive(swire.view_of(), mut at, mut cwire)? is .None
+    swire.clear()
+    at = 0
+    assert server.receive(cwire.view_of(), mut at, mut swire)? is .None
+    (move client, move server)
+}
+
+test "strict respond_h2 stays 501 while opt-in preserves JSON routing and trailer order" {
+    let child = Router.new()
+    child.route(.Post, "/items/{id}", "submit")?
+    let app = Router.new()
+    app.nest("/v1/{zone}", child)?
+    app.wrap("audit")
+
+    let req = h2_msg("POST", "/v1/north/items/42")
+    req.headers.push(http.H2Field.new("content-type", "application/json"))
+    req.headers.push(http.H2Field.new("content-length", "11"))
+    req.headers.push(http.H2Field.new("te", "trailers"))
+    req.headers.push(http.H2Field.new("trailer", "x-tag, x-digest"))
+    req.headers.push(http.H2Field.new("x-digest", "from-head"))
+    req.body.push_bytes(b"{\"count\":7}")
+    req.trailers.push(http.H2Field.new("x-tag", "first"))
+    req.trailers.push(http.H2Field.new("x-digest", "from-trailer"))
+    req.trailers.push(http.H2Field.new("x-tag", "second, third"))
+    req.trailers.push(http.H2Field.new("x-empty", ""))
+
+    let (strict_state, strict_reply) = h2_probe(app, req, http.Config {}, false)
+    assert h2_status(strict_reply)? == "501"
+    assert strict_reply.body.is_empty()
+    assert strict_state.enters == 0 && strict_state.handles == 0 && strict_state.leaves == 0
+
+    let (ok_state, ok_reply) = h2_probe(app, req)
+    assert h2_status(ok_reply)? == "201"
+    assert (h2_header(ok_reply, "x-exit")? ?? "") == "audit"
+    assert ok_state.enters == 1 && ok_state.handles == 1 && ok_state.leaves == 1
+    assert ok_state.log == "+audit:submit-audit"
+    let decoded = std.json.decode<H2Summary>(std.text.from_utf8_slice(ok_reply.body)?)?
+    assert decoded.zone == "north" && decoded.id == 42 && decoded.count == 7
+    assert decoded.head_digest == "from-head"
+    assert decoded.trailers == "x-tag=first|x-digest=from-trailer|x-tag=second, third|x-empty="
+    assert ok_state.enter_trailers == decoded.trailers
+
+    let empty = h2_msg("POST", "/v1/south/items/9")
+    empty.headers.push(http.H2Field.new("content-type", "application/json"))
+    empty.body.push_bytes(b"{\"count\":3}")
+    let (_, empty_reply) = h2_probe(app, empty)
+    assert h2_status(empty_reply)? == "201"
+    let empty_summary = std.json.decode<H2Summary>(std.text.from_utf8_slice(empty_reply.body)?)?
+    assert empty_summary.zone == "south" && empty_summary.id == 9 && empty_summary.count == 3
+    assert empty_summary.trailers.is_empty()
+
+    let bad_media = h2_msg("POST", "/v1/north/items/42")
+    bad_media.headers.push(http.H2Field.new("content-type", "text/plain"))
+    bad_media.body.push_bytes(b"{\"count\":7}")
+    bad_media.trailers.push(http.H2Field.new("x-tag", "ok"))
+    let (_, wrong_type) = h2_probe(app, bad_media)
+    assert h2_status(wrong_type)? == "415"
+}
+
+test "request trailers never supply credentials and auth hooks unwind cleanly" {
+    let app = Router.new()
+    app.route(.Get, "/secret", "inspect")?
+    app.wrap_routes("apikey")
+    app.wrap_routes("bearer")
+    app.wrap("audit")
+
+    let spoofed = h2_msg("GET", "/secret")
+    spoofed.headers.push(http.H2Field.new("authorization", "Bearer ok"))
+    spoofed.trailers.push(http.H2Field.new("x-api-key", "valid-key"))
+    let (denied_state, denied_reply) = h2_probe(app, spoofed)
+    assert h2_status(denied_reply)? == "401"
+    assert (h2_header(denied_reply, "x-exit")? ?? "") == "beareraudit"
+    assert denied_state.handles == 0 && denied_state.log == "+audit+bearer+apikey-bearer-audit"
+
+    let auth_trailers: Vec<(str, str)> = [
+        ("authorization", "Bearer ok"),
+        ("cookie", "sid=1"),
+        ("proxy-authorization", "Basic dXNlcjpwYXNz"),
+        ("proxy-authenticate", "Basic"),
+        ("set-cookie", "sid=2"),
+        ("www-authenticate", "Bearer"),
+    ]
+    let rejected: u64 = 0
+    for pair in auth_trailers {
+        let bad = h2_msg("GET", "/secret")
+        bad.trailers.push(http.H2Field.new(pair.0, pair.1))
+        let (st, res) = h2_probe(app, bad)
+        assert h2_status(res)? == "400"
+        assert st.enters == 0 && st.handles == 0 && st.leaves == 0
+        rejected += 1
+    }
+    assert rejected == auth_trailers.len()
+
+    let allowed = h2_msg("GET", "/secret")
+    allowed.headers.push(http.H2Field.new("authorization", "Bearer ok"))
+    allowed.headers.push(http.H2Field.new("x-api-key", "valid-key"))
+    allowed.trailers.push(http.H2Field.new("x-tag", "after"))
+    let (ok_state, ok_reply) = h2_probe(app, allowed)
+    assert h2_status(ok_reply)? == "200"
+    assert (h2_header(ok_reply, "x-exit")? ?? "") == "apikeybeareraudit"
+    assert ok_state.log == "+audit+bearer+apikey:inspect-apikey-bearer-audit"
+    assert std.text.from_utf8_slice(ok_reply.body)? == "samples.local;none;x-tag=after"
+}
+
+test "malformed and forbidden trailers fail 400 before dispatch" {
+    let app = Router.new()
+    app.route(.Post, "/echo", "echo")?
+    app.wrap("audit")
+
+    let malformed: Vec<http.H2Field> = [
+        http.H2Field { name: [0xffu8], value: [0x61u8] },
+        http.H2Field { name: [0x78u8], value: [0x80u8] },
+        http.H2Field.new("", "v"),
+        http.H2Field.new(":path", "/other"),
+        http.H2Field.new(":method", "GET"),
+        http.H2Field.new(":authority", "other.local"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("X-Digest", "abc"),
+        http.H2Field.new("x-Tag", "abc"),
+        http.H2Field.new("bad name", "abc"),
+        http.H2Field.new("x;tag", "abc"),
+        http.H2Field.new("x/tag", "abc"),
+        http.H2Field { name: [0x78u8], value: [0x61u8, 0x0du8, 0x62u8] },
+        http.H2Field { name: [0x78u8], value: [0x61u8, 0x0au8, 0x62u8] },
+        http.H2Field { name: [0x78u8], value: [0x61u8, 0x00u8, 0x62u8] },
+        http.H2Field { name: [0x78u8], value: [0x7fu8] },
+        http.H2Field { name: [0x78u8], value: [0x01u8] },
+        http.H2Field.new("x-note", " leading"),
+        http.H2Field.new("x-note", "trailing "),
+        http.H2Field.new("x-note", "\tleading"),
+        http.H2Field.new("x-note", "trailing\t"),
+        http.H2Field.new("x-note", " "),
+    ]
+    let bad_count: u64 = 0
+    for field in move malformed {
+        let msg = h2_msg("POST", "/echo")
+        msg.body.push_bytes(b"ok")
+        msg.trailers.push(move field)
+        let (st, reply) = h2_probe(app, msg)
+        assert h2_status(reply)? == "400"
+        assert st.enters == 0 && st.handles == 0 && st.leaves == 0
+        bad_count += 1
+    }
+    assert bad_count == 23
+
+    let forbidden: Vec<str> = [
+        "authorization", "cache-control", "connection", "content-encoding",
+        "content-language", "content-length", "content-location", "content-range",
+        "content-type", "cookie", "expect", "host", "if-match", "if-modified-since",
+        "if-none-match", "if-range", "if-unmodified-since", "keep-alive", "location",
+        "max-forwards", "proxy-authenticate", "proxy-authorization", "proxy-connection",
+        "range", "retry-after", "set-cookie", "te", "trailer", "transfer-encoding",
+        "upgrade", "vary", "www-authenticate",
+    ]
+    let forbidden_count: u64 = 0
+    for name in forbidden {
+        let msg = h2_msg("POST", "/echo")
+        msg.body.push_bytes(b"ok")
+        msg.trailers.push(http.H2Field.new("x-good", "1"))
+        msg.trailers.push(http.H2Field.new(name, "trailers"))
+        let (st, reply) = h2_probe(app, msg)
+        assert h2_status(reply)? == "400"
+        assert st.enters == 0 && st.handles == 0 && st.leaves == 0
+        forbidden_count += 1
+    }
+    assert forbidden_count == forbidden.len()
+}
+
+test "trailer count and field-list bounds fail 431 before dispatch" {
+    let app = Router.new()
+    app.route(.Get, "/check", "echo")?
+    app.wrap("audit")
+
+    let tight = http.Config { max_headers: 2, max_head: 96 }
+    let exact = h2_msg("GET", "/check")
+    exact.trailers.push(http.H2Field.new("x-a", std.text.repeat("a", 13)))
+    exact.trailers.push(http.H2Field.new("x-b", std.text.repeat("b", 13)))
+    let (ok_state, ok_reply) = h2_probe(app, exact, tight)
+    assert h2_status(ok_reply)? == "200" && ok_state.handles == 1
+
+    let over_bytes = h2_msg("GET", "/check")
+    over_bytes.trailers.push(http.H2Field.new("x-a", std.text.repeat("a", 13)))
+    over_bytes.trailers.push(http.H2Field.new("x-b", std.text.repeat("b", 14)))
+    let (ob_state, ob_reply) = h2_probe(app, over_bytes, tight)
+    assert h2_status(ob_reply)? == "431"
+    assert ob_state.enters == 0 && ob_state.handles == 0 && ob_state.leaves == 0
+
+    let over_count = h2_msg("GET", "/check")
+    for i in 0..3 {
+        over_count.trailers.push(http.H2Field.new("x-k", "$i"))
+    }
+    let (oc_state, oc_reply) = h2_probe(app, over_count, tight)
+    assert h2_status(oc_reply)? == "431"
+    assert oc_state.enters == 0 && oc_state.handles == 0 && oc_state.leaves == 0
+
+    let at_default = h2_msg("GET", "/check")
+    for i in 0..http.MAX_HEADERS {
+        at_default.trailers.push(http.H2Field.new("x-k", "$i"))
+    }
+    let (_, def_ok) = h2_probe(app, at_default)
+    assert h2_status(def_ok)? == "200"
+
+    at_default.trailers.push(http.H2Field.new("x-k", "extra"))
+    let (def_state, def_over) = h2_probe(app, at_default)
+    assert h2_status(def_over)? == "431" && def_state.enters == 0
+
+    let at_default_bytes = h2_msg("GET", "/check")
+    at_default_bytes.trailers.push(http.H2Field.new("x-big", std.text.repeat("a", http.MAX_HEAD - 37)))
+    let (_, def_bytes_ok) = h2_probe(app, at_default_bytes)
+    assert h2_status(def_bytes_ok)? == "200"
+
+    let over_default_bytes = h2_msg("GET", "/check")
+    over_default_bytes.trailers.push(http.H2Field.new("x-big", std.text.repeat("a", http.MAX_HEAD - 36)))
+    let (db_state, def_bytes_over) = h2_probe(app, over_default_bytes)
+    assert h2_status(def_bytes_over)? == "431" && db_state.enters == 0
+
+    let wide = http.Config { max_headers: 256, max_head: 131_072 }
+    let over_h2_count = h2_msg("GET", "/check")
+    for i in 0..(http.H2_MAX_FIELDS + 1) {
+        over_h2_count.trailers.push(http.H2Field.new("x-k", "$i"))
+    }
+    let (h2c_state, h2c_reply) = h2_probe(app, over_h2_count, wide)
+    assert h2_status(h2c_reply)? == "431" && h2c_state.enters == 0
+
+    let at_h2_bytes = h2_msg("GET", "/check")
+    at_h2_bytes.trailers.push(http.H2Field.new("x-big", std.text.repeat("z", http.H2_MAX_LIST - 37)))
+    let (_, h2b_ok) = h2_probe(app, at_h2_bytes, wide)
+    assert h2_status(h2b_ok)? == "200"
+
+    let over_h2_bytes = h2_msg("GET", "/check")
+    over_h2_bytes.trailers.push(http.H2Field.new("x-big", std.text.repeat("z", http.H2_MAX_LIST - 36)))
+    let (h2b_state, h2b_reply) = h2_probe(app, over_h2_bytes, wide)
+    assert h2_status(h2b_reply)? == "431" && h2b_state.enters == 0
+
+    let zero_msg = h2_msg("GET", "/check")
+    zero_msg.trailers.push(http.H2Field.new("x-a", "1"))
+    let (z_state, z_reply) = h2_probe(app, zero_msg, http.Config { max_headers: 0 })
+    assert h2_status(z_reply)? == "431" && z_state.enters == 0
+    let (zb_state, zb_reply) = h2_probe(app, zero_msg, http.Config { max_head: 0 })
+    assert h2_status(zb_reply)? == "431" && zb_state.enters == 0
+}
+
+test "length, host authority, 413 limits, CONNECT and cross-request isolation hold" {
+    let inner = Router.new()
+    inner.limit = 4
+    inner.route(.Post, "/small", "echo")?
+    let app = Router.new()
+    app.limit = 8
+    app.route(.Post, "/echo", "echo")?
+    app.route(.Get, "/inspect", "inspect")?
+    app.nest("/cap", inner)?
+    app.wrap("audit")
+
+    let mismatch_len = h2_msg("POST", "/echo")
+    mismatch_len.headers.push(http.H2Field.new("content-length", "3"))
+    mismatch_len.body.push_bytes(b"abcd")
+    mismatch_len.trailers.push(http.H2Field.new("x-tag", "len"))
+    let (len_state, len_reply) = h2_probe(app, mismatch_len)
+    assert h2_status(len_reply)? == "400" && len_state.enters == 0
+
+    let host_only = http.H2Message {
+        headers: [
+            http.H2Field.new(":method", "GET"),
+            http.H2Field.new(":scheme", "https"),
+            http.H2Field.new(":path", "/inspect"),
+            http.H2Field.new("host", "host-only.local"),
+        ],
+        trailers: [http.H2Field.new("x-tag", "ok")],
+    }
+    let (_, host_reply) = h2_probe(app, host_only)
+    assert h2_status(host_reply)? == "200"
+    assert std.text.from_utf8_slice(host_reply.body)? == "host-only.local;none;x-tag=ok"
+
+    let matched_host = h2_msg("GET", "/inspect", "Match.Local")
+    matched_host.headers.push(http.H2Field.new("host", "match.local"))
+    matched_host.trailers.push(http.H2Field.new("x-tag", "same"))
+    let (_, matched_reply) = h2_probe(app, matched_host)
+    assert h2_status(matched_reply)? == "200"
+
+    let conflict_host = h2_msg("GET", "/inspect", "one.local")
+    conflict_host.headers.push(http.H2Field.new("host", "two.local"))
+    conflict_host.trailers.push(http.H2Field.new("x-tag", "bad"))
+    let (ch_state, ch_reply) = h2_probe(app, conflict_host)
+    assert h2_status(ch_reply)? == "400" && ch_state.enters == 0
+
+    let no_host = http.H2Message {
+        headers: [
+            http.H2Field.new(":method", "GET"),
+            http.H2Field.new(":scheme", "https"),
+            http.H2Field.new(":path", "/inspect"),
+        ],
+        trailers: [http.H2Field.new("x-tag", "bad")],
+    }
+    let (nh_state, nh_reply) = h2_probe(app, no_host)
+    assert h2_status(nh_reply)? == "400" && nh_state.enters == 0
+
+    let over_router = h2_msg("POST", "/echo")
+    over_router.body.push_bytes(b"123456789")
+    over_router.trailers.push(http.H2Field.new("x-tag", "big"))
+    let (or_state, or_reply) = h2_probe(app, over_router)
+    assert h2_status(or_reply)? == "413" && or_state.enters == 0
+
+    let over_config = h2_msg("POST", "/echo")
+    over_config.body.push_bytes(b"123456")
+    over_config.trailers.push(http.H2Field.new("x-tag", "cfg"))
+    let (oc_state, oc_reply) = h2_probe(app, over_config, http.Config { max_body: 5 })
+    assert h2_status(oc_reply)? == "413" && oc_state.enters == 0
+    assert h2_header(oc_reply, "connection")?.is_none()
+
+    let over_route = h2_msg("POST", "/cap/small")
+    over_route.body.push_bytes(b"12345")
+    over_route.trailers.push(http.H2Field.new("x-tag", "route"))
+    let (rt_state, rt_reply) = h2_probe(app, over_route)
+    assert h2_status(rt_reply)? == "413"
+    assert rt_state.enters == 1 && rt_state.handles == 0 && rt_state.leaves == 1
+
+    let connect = http.H2Message {
+        headers: [
+            http.H2Field.new(":method", "CONNECT"),
+            http.H2Field.new(":authority", "tunnel.local:443"),
+        ],
+        trailers: [http.H2Field.new("x-tag", "nope")],
+    }
+    let (c1_state, c1_reply) = h2_probe(app, connect)
+    assert h2_status(c1_reply)? == "501" && c1_state.enters == 0
+    let (c2_state, c2_reply) = h2_probe(app, connect, http.Config {}, false)
+    assert h2_status(c2_reply)? == "501" && c2_state.enters == 0
+
+    let first = h2_msg("GET", "/inspect")
+    first.trailers.push(http.H2Field.new("x-tag", "alpha"))
+    let (_, r1) = h2_probe(app, first)
+    assert std.text.from_utf8_slice(r1.body)? == "samples.local;none;x-tag=alpha"
+
+    let second = h2_msg("GET", "/inspect")
+    second.trailers.push(http.H2Field.new("x-tag", "beta"))
+    let (_, r2) = h2_probe(app, second)
+    assert std.text.from_utf8_slice(r2.body)? == "samples.local;none;x-tag=beta"
+
+    let clean = h2_msg("GET", "/inspect")
+    let (_, r3) = h2_probe(app, clean)
+    assert std.text.from_utf8_slice(r3.body)? == "samples.local;none;"
+    let (_, r4) = h2_probe(app, clean, http.Config {}, false)
+    assert std.text.from_utf8_slice(r4.body)? == "samples.local;none;"
+
+    let state = std.sync.Mutex.new(H2ProbeState {})
+    let direct = h2_call_direct(app, state, http.TestReq.get("/inspect").host("samples.local"))
+    let _ = state.into_inner()
+    assert direct.body_text()? == "samples.local;none;"
+}
+
+priv fn h2_call_direct(app: Router, state: view std.sync.Mutex<H2ProbeState>, req: http.TestReq) -> http.TestRes {
+    provide { H2Probe(state) } {
+        app.call(req)
+    }
+}
+
+test "HEAD, selector, response edge cases and buffered H2Conn wire round-trip match" {
+    let app = Router.new()
+    app.route(.Get, "/inspect", "inspect")?
+    app.route(.Get, "/explicit", "inspect")?
+    app.route(.Head, "/explicit", "head_only")?
+    app.route(.Post, "/submit/{zone}/{id}", "submit")?
+    app.route(.Get, "/empty", "no_content")?
+    app.route(.Get, "/cached", "not_modified")?
+    app.route(.Get, "/reset", "reset_content")?
+
+    let head_implicit = h2_msg("HEAD", "/inspect")
+    head_implicit.trailers.push(http.H2Field.new("x-tag", "head-1"))
+    let (_, head_strict) = h2_probe(app, head_implicit, http.Config {}, false)
+    assert h2_status(head_strict)? == "501"
+    let (_, head_reply) = h2_probe(app, head_implicit)
+    let expected_body = "samples.local;none;x-tag=head-1"
+    assert h2_status(head_reply)? == "200"
+    assert head_reply.body.is_empty() && head_reply.trailers.is_empty()
+    assert (h2_header(head_reply, "content-length")? ?? "") == "${expected_body.len()}"
+    assert (h2_header(head_reply, "x-seen")? ?? "") == "x-tag=head-1"
+    assert h2_never_index(head_reply, "set-cookie") == .Some(true)
+    assert h2_never_index(head_reply, "authorization") == .Some(true)
+    assert h2_header(head_reply, "keep-alive")?.is_none()
+    assert h2_header(head_reply, "proxy-connection")?.is_none()
+    assert h2_header(head_reply, "trailer")?.is_none()
+    assert h2_header(head_reply, "te")?.is_none()
+    assert h2_header(head_reply, "upgrade")?.is_none()
+
+    let head_explicit = h2_msg("HEAD", "/explicit")
+    head_explicit.trailers.push(http.H2Field.new("x-tag", "head-2"))
+    let (_, exp_reply) = h2_probe(app, head_explicit)
+    assert h2_status(exp_reply)? == "202" && exp_reply.body.is_empty()
+    assert (h2_header(exp_reply, "x-seen")? ?? "") == "x-tag=head-2"
+
+    let no_content = h2_msg("GET", "/empty")
+    no_content.trailers.push(http.H2Field.new("x-tag", "nc"))
+    let (_, nc_reply) = h2_probe(app, no_content)
+    assert h2_status(nc_reply)? == "204" && nc_reply.body.is_empty()
+    assert h2_header(nc_reply, "content-length")?.is_none()
+    assert (h2_header(nc_reply, "x-seen")? ?? "") == "x-tag=nc"
+    assert h2_header(nc_reply, "keep-alive")?.is_none()
+    assert h2_header(nc_reply, "trailer")?.is_none()
+
+    let not_mod = h2_msg("GET", "/cached")
+    not_mod.trailers.push(http.H2Field.new("x-tag", "nm"))
+    let (_, nm_reply) = h2_probe(app, not_mod)
+    assert h2_status(nm_reply)? == "304" && nm_reply.body.is_empty()
+    assert h2_header(nm_reply, "content-length")?.is_none()
+    assert (h2_header(nm_reply, "etag")? ?? "") == "\"v1\""
+
+    let reset = h2_msg("GET", "/reset")
+    reset.trailers.push(http.H2Field.new("x-tag", "rs"))
+    let (_, rs_reply) = h2_probe(app, reset)
+    assert h2_status(rs_reply)? == "205" && rs_reply.body.is_empty()
+    assert (h2_header(rs_reply, "content-length")? ?? "") == "0"
+
+    let missing = h2_msg("GET", "/absent")
+    missing.trailers.push(http.H2Field.new("x-tag", "miss"))
+    let (_, miss_reply) = h2_probe(app, missing)
+    assert h2_status(miss_reply)? == "404"
+
+    let wrong = h2_msg("HEAD", "/submit/east/5")
+    wrong.trailers.push(http.H2Field.new("x-tag", "method"))
+    let (_, wrong_reply) = h2_probe(app, wrong)
+    assert h2_status(wrong_reply)? == "405" && wrong_reply.body.is_empty()
+    assert (h2_header(wrong_reply, "allow")? ?? "") == "POST"
+
+    let (client, server) = h2_buffered_pair()?
+    let cwire = std.bytes.Bytes.new()
+    let swire = std.bytes.Bytes.new()
+    let wire_post = h2_msg("POST", "/submit/west/7")
+    wire_post.headers.push(http.H2Field.new("content-type", "application/json"))
+    wire_post.headers.push(http.H2Field.new("te", "trailers"))
+    wire_post.body.push_bytes(b"{\"count\":19}")
+    wire_post.trailers.push(http.H2Field.new("x-digest", "sha256=ok"))
+    wire_post.trailers.push(http.H2Field.new("x-digest", "sha512=ok"))
+    let s1 = client.request(move wire_post, mut cwire)?
+
+    let wire_head = h2_msg("HEAD", "/inspect")
+    wire_head.trailers.push(http.H2Field.new("x-tag", "wire"))
+    let s2 = client.request(move wire_head, mut cwire)?
+
+    let at: u64 = 0
+    let .Some(.Message { stream: id1, message: m1 }) = server.receive(cwire.view_of(), mut at, mut swire)? else {
+        assert false
+        return
+    }
+    assert id1 == s1
+    let (_, ans1) = h2_probe(app, m1)
+    server.respond(id1, move ans1, mut swire)?
+
+    let .Some(.Message { stream: id2, message: m2 }) = server.receive(cwire.view_of(), mut at, mut swire)? else {
+        assert false
+        return
+    }
+    assert id2 == s2
+    let (_, ans2) = h2_probe(app, m2)
+    server.respond(id2, move ans2, mut swire)?
+
+    cwire.clear()
+    let rat: u64 = 0
+    let .Some(.Message { stream: r_id1, message: got1 }) = client.receive(swire.view_of(), mut rat, mut cwire)? else {
+        assert false
+        return
+    }
+    assert r_id1 == s1 && h2_status(got1)? == "201"
+    let wire_summary = std.json.decode<H2Summary>(std.text.from_utf8_slice(got1.body)?)?
+    assert wire_summary.zone == "west" && wire_summary.id == 7 && wire_summary.count == 19
+    assert wire_summary.trailers == "x-digest=sha256=ok|x-digest=sha512=ok"
+
+    let .Some(.Message { stream: r_id2, message: got2 }) = client.receive(swire.view_of(), mut rat, mut cwire)? else {
+        assert false
+        return
+    }
+    let expected_wire_head = "samples.local;none;x-tag=wire"
+    assert r_id2 == s2 && h2_status(got2)? == "200" && got2.body.is_empty()
+    assert (h2_header(got2, "content-length")? ?? "") == "${expected_wire_head.len()}"
+    assert (h2_header(got2, "x-seen")? ?? "") == "x-tag=wire"
+    assert h2_never_index(got2, "set-cookie") == .Some(true)
+    assert client.active() == 0 && server.active() == 0
+}
