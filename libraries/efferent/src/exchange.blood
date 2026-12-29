@@ -60,6 +60,16 @@ priv fn paired_h1(
     io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
     consume: (Head, [u8]) -> bool,
 ) -> Exchange fails { Error } {
+    let flow = paired_h1_flow<Error>(move r, move upload, gate, clock, { ask => owned_pull(next(ask)) }, io, consume)?
+    legacy_upload(move flow)?
+}
+
+priv fn paired_h1_flow<E>(
+    move r: Request, move upload: Upload, gate: ContinueGate, clock: () -> u64,
+    next: u64 -> Result<Chunk, E> from {},
+    io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
+    consume: (Head, [u8]) -> bool,
+) -> UploadFlow<Exchange, E> from {} fails { Error } {
     let state = reply_state(r.wire)
     if gate.enabled { state.header_budget = 65_536 }
     let early = false
@@ -74,11 +84,15 @@ priv fn paired_h1(
             },
         }
     }
-    if sent is .Err(err) {
-        if !early || err != .Cancelled { fail err }
+    match move sent {
+        .Ok(.Stopped(err)) => return .Stopped(move err),
+        .Ok(.Done(_)) => (),
+        .Err(err) => {
+            if !early || err != .Cancelled { fail err }
+        },
     }
     drain_h1(mut state, io, consume)?
-    finish_reply(move state)?
+    .Done(finish_reply(move state)?)
 }
 
 priv fn drain_h1(
@@ -104,6 +118,18 @@ pub fn Loopback.exchange_h1(
 ) -> Exchange fails { Error } {
     let Loopback { request } = move local
     paired_h1(move request, move upload, ContinueGate {}, { => 0 }, next, io, consume)?
+}
+
+/// Run a local HTTP/1.1 exchange while keeping a caller-defined producer error.
+pub fn Loopback.try_exchange_h1<E>(
+    move local: Loopback, move upload: Upload,
+    next: u64 -> Result<Chunk, E> from {},
+    io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
+    consume: (Head, [u8]) -> bool,
+) -> Result<Exchange, UploadError<E>> from {} {
+    let Loopback { request } = move local
+    let outcome = try paired_h1_flow(move request, move upload, ContinueGate {}, { => 0 }, next, io, consume)
+    upload_result(move outcome)
 }
 
 /// Buffer the local reply and optionally call a responder once for a same-origin GET.
@@ -192,6 +218,19 @@ pub fn Loopback.exchange_h1_continue(
     paired_h1(move request, move upload, gate, { => std.sys.Clock.now() }, next, io, consume)?
 }
 
+/// Wait for 100 Continue before pulling, preserving the producer's own error.
+pub fn Loopback.try_exchange_h1_continue<E>(
+    move local: Loopback, move upload: Upload,
+    next: u64 -> Result<Chunk, E> from {},
+    io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>,
+    consume: (Head, [u8]) -> bool,
+) -> Result<Exchange, UploadError<E>> from {} needs { std.sys.Clock } {
+    let Loopback { request } = move local
+    let gate = continue_gate(std.sys.Clock.now(), request.wire.timeout)
+    let outcome = try paired_h1_flow(move request, move upload, gate, { => std.sys.Clock.now() }, next, io, consume)
+    upload_result(move outcome)
+}
+
 priv fn exchange_step(
     stream: http.TlsStream, phase: Phase, bytes: [u8], total: u64,
     timeout: http.ClientTimeout, mut header_deadline: Option<u64>,
@@ -230,6 +269,15 @@ pub fn Request.exchange_h1(
     tls_exchange(move r, move stream, move upload, false, next, consume)?
 }
 
+/// Own a fresh TLS stream while keeping a caller-defined producer error separate from client failures.
+pub fn Request.try_exchange_h1<E>(
+    move r: Request, move stream: http.TlsStream, move upload: Upload,
+    next: u64 -> Result<Chunk, E> from {}, consume: (Head, [u8]) -> bool,
+) -> Result<Exchange, UploadError<E>> from {} needs { http.Tls, std.sys.Clock } {
+    let outcome = try tls_exchange_flow(move r, move stream, move upload, false, next, consume)
+    upload_result(move outcome)
+}
+
 /// Own the TLS connection and require an explicit 100 before sending the body.
 pub fn Request.exchange_h1_continue(
     move r: Request, move stream: http.TlsStream, move upload: Upload,
@@ -238,10 +286,28 @@ pub fn Request.exchange_h1_continue(
     tls_exchange(move r, move stream, move upload, true, next, consume)?
 }
 
+/// Own the TLS stream and wait for 100 Continue before pulling from the typed producer.
+pub fn Request.try_exchange_h1_continue<E>(
+    move r: Request, move stream: http.TlsStream, move upload: Upload,
+    next: u64 -> Result<Chunk, E> from {}, consume: (Head, [u8]) -> bool,
+) -> Result<Exchange, UploadError<E>> from {} needs { http.Tls, std.sys.Clock } {
+    let outcome = try tls_exchange_flow(move r, move stream, move upload, true, next, consume)
+    upload_result(move outcome)
+}
+
 priv fn tls_exchange(
     move r: Request, move stream: http.TlsStream, move upload: Upload, expect_continue: bool,
     next: u64 -> Result<Chunk, Error>, consume: (Head, [u8]) -> bool,
 ) -> Exchange needs { http.Tls, std.sys.Clock } fails { Error } {
+    let flow = tls_exchange_flow<Error>(move r, move stream, move upload, expect_continue,
+        { ask => owned_pull(next(ask)) }, consume)?
+    legacy_upload(move flow)?
+}
+
+priv fn tls_exchange_flow<E>(
+    move r: Request, move stream: http.TlsStream, move upload: Upload, expect_continue: bool,
+    next: u64 -> Result<Chunk, E> from {}, consume: (Head, [u8]) -> bool,
+) -> UploadFlow<Exchange, E> from {} needs { http.Tls, std.sys.Clock } fails { Error } {
     defer http.Tls.close(move stream)
     verify_h1(r, stream)?
     let timeout = r.wire.timeout
@@ -250,7 +316,7 @@ priv fn tls_exchange(
     let gate = if expect_continue { continue_gate(start, timeout) } else { ContinueGate {} }
     let header_deadline: Option<u64> = .None
     let first = expect_continue
-    let result = paired_h1(move r, move upload, gate, { => std.sys.Clock.now() }, next, { phase, bytes =>
+    let result = paired_h1_flow(move r, move upload, gate, { => std.sys.Clock.now() }, next, { phase, bytes =>
         let deadline = if first { gate.deadline } else { total }
         let step = try exchange_step(stream, phase, bytes, deadline, timeout, mut header_deadline)
         if first {
@@ -259,6 +325,11 @@ priv fn tls_exchange(
         }
         move step
     }, consume)?
-    if std.sys.Clock.now() >= total { fail .Timeout(.Total) }
-    result
+    match move result {
+        .Stopped(err) => .Stopped(move err),
+        .Done(reply) => {
+            if std.sys.Clock.now() >= total { fail .Timeout(.Total) }
+            .Done(move reply)
+        },
+    }
 }

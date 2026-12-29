@@ -7,34 +7,36 @@ priv fn write_frame(bytes: [u8], write: [u8] -> Result<(), Error>) fails { Error
     }
 }
 
-priv fn frame_upload(
+priv fn frame_upload<E>(
     mut tx: std.bytes.Bytes, move writer: http.ChunkWriter, mut upload: Upload,
-    next: u64 -> Result<Chunk, Error>, write: [u8] -> Result<(), Error>,
-) fails { Error } {
+    next: u64 -> Result<Chunk, E> from {}, write: [u8] -> Result<(), Error>,
+) -> UploadFlow<(), E> from {} fails { Error } {
     errdefer http.ChunkWriter.abort(move writer)
     write_frame(tx.view_of(), write)?
     loop {
         tx.clear()
-        let .Some(piece) = pull_upload(mut upload, 16_384, next)? else { fail .Transport }
+        let pulled = pull_flow(mut upload, 16_384, next)?
+        let piece = match move pulled {
+            .Done(.Some(value)) => move value,
+            .Done(.None) => fail .Transport,
+            .Stopped(err) => {
+                http.ChunkWriter.abort(move writer)
+                return .Stopped(move err)
+            },
+        }
         writer.write(mut tx, piece.data)
         if !tx.is_empty() { write_frame(tx.view_of(), write)? }
         if piece.done { break }
     }
     tx.clear()
     let _ = http.finish_chunks(mut tx, move writer, "")
+    .Done(())
 }
 
-priv fn write_request_chunks(
-    move r: Request, move upload: Upload, next: u64 -> Result<Chunk, Error>,
+priv fn write_h1_frames<E>(
+    move r: Request, move upload: Upload, expect_continue: bool, next: u64 -> Result<Chunk, E> from {},
     write: [u8] -> Result<(), Error>,
-) fails { Error } {
-    write_h1_frames(move r, move upload, false, next, write)?
-}
-
-priv fn write_h1_frames(
-    move r: Request, move upload: Upload, expect_continue: bool, next: u64 -> Result<Chunk, Error>,
-    write: [u8] -> Result<(), Error>,
-) fails { Error } {
+) -> UploadFlow<(), E> from {} fails { Error } {
     if !(r.wire.body is .Empty) || r.wire.headers.contains("Expect") { fail .Header }
     if expect_continue {
         r.wire.headers.set("Expect", "100-continue") catch { err => fail .Header }
@@ -53,8 +55,14 @@ priv fn write_h1_frames(
     let writer = http.begin_chunked_request(mut tx, r.wire.method, url, headers, false) catch {
         http.BadUrl { .. } => fail .Header,
     }
-    frame_upload(mut tx, move writer, mut upload, next, write)?
-    write_frame(tx.view_of(), write)?
+    let framed = frame_upload(mut tx, move writer, mut upload, next, write)?
+    match move framed {
+        .Stopped(err) => .Stopped(move err),
+        .Done(_) => {
+            write_frame(tx.view_of(), write)?
+            .Done(())
+        },
+    }
 }
 
 priv fn write_tls_frame(stream: http.TlsStream, bytes: [u8], total: u64, idle_ms: u64)
@@ -92,10 +100,26 @@ priv fn verify_h1(r: Request, stream: http.TlsStream) needs { http.Tls } fails {
 pub fn Request.write_h1(
     move r: Request, stream: http.TlsStream, move upload: Upload, next: u64 -> Result<Chunk, Error>,
 ) needs { http.Tls, std.sys.Clock } fails { Error } {
+    let flow = write_tls_upload<Error>(move r, stream, move upload, { ask => owned_pull(next(ask)) })?
+    legacy_upload(move flow)?
+}
+
+priv fn write_tls_upload<E>(
+    move r: Request, stream: http.TlsStream, move upload: Upload, next: u64 -> Result<Chunk, E> from {},
+) -> UploadFlow<(), E> from {} needs { http.Tls, std.sys.Clock } fails { Error } {
     verify_h1(r, stream)?
     let total = until(std.sys.Clock.now(), r.wire.timeout.total_ms)
     let idle_ms = r.wire.timeout.idle_ms
-    write_request_chunks(move r, move upload, next) { bytes =>
+    write_h1_frames(move r, move upload, false, next) { bytes =>
         try write_tls_frame(stream, bytes, total, idle_ms)
     }?
+}
+
+/// Send only while keeping a caller-defined producer error separate from client failures.
+pub fn Request.try_write_h1<E>(
+    move r: Request, stream: http.TlsStream, move upload: Upload,
+    next: u64 -> Result<Chunk, E> from {},
+) -> Result<(), UploadError<E>> from {} needs { http.Tls, std.sys.Clock } {
+    let outcome = try write_tls_upload(move r, stream, move upload, next)
+    upload_result(move outcome)
 }

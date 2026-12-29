@@ -394,6 +394,44 @@ credit after the consumer accepts the bytes. Fixed parts and
 framing count toward both the form limit and the request upload limit.
 An error during streaming can leave the peer with a partial upload.
 
+### Preserve a caller-defined producer error
+
+To preserve an upload producer's own error type `E`, use
+`Request.try_exchange_h1`, `Request.try_upload_h2`, `Loopback.try_exchange_h1`,
+`Request.try_write_h1` or `Loopback.try_write_h1`. For `Expect: 100-continue`,
+use `Request.try_exchange_h1_continue` or `Loopback.try_exchange_h1_continue`.
+Both wait for `100 Continue` before the first pull. A final response before
+consent skips the producer entirely. Each method accepts
+`next: u64 -> Result<efferent.Chunk, E> from {}` and returns
+`Result<_, efferent.UploadError<E>>`:
+
+- `.Err(.Producer(err))` preserves the exact owned value returned by `next`,
+  including non-`Copy` fields.
+- `.Err(.Client(err))` reports transport, TLS, timeout, cancellation, framing
+  and chunk-contract failures, even when `E` happens to be `efferent.Error`.
+
+```blood
+namespace example
+
+pub enum SourceError {
+    ReadFailed { offset: u64, detail: str },
+}
+
+pub fn upload_checked(move request: efferent.Request, move body: efferent.Upload)
+    -> Result<efferent.Head, efferent.UploadError<SourceError>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    request.try_upload_h2<SourceError>(move body, { _ask =>
+        .Err(SourceError.ReadFailed { offset: 0, detail: "corrupt block" })
+    }) { _head, _bytes => true }
+}
+```
+
+These methods preserve the same wire framing, early-response cutoff, stream
+cleanup and no-replay rules as their untyped counterparts.
+An HTTP/1.1 producer failure aborts without a terminating chunk and closes
+an owned `http.TlsStream`. On HTTP/2, Efferent attempts a reset before
+closing the connection. Both `Upload.raw` and `Multipart.stream_part` work here.
+
 ## Stream the response
 
 ```blood
@@ -617,7 +655,7 @@ Use Blood 0.0.26 with the locked official `http` and `tls` dependencies.
 Run both selections from `libraries/efferent/`:
 
 ```sh
-blood test src/h1_tests.blood src/h2_tests.blood src/request_tests.blood src/response_tests.blood src/exchange_tests.blood src/cookies_tests.blood --engine native
+blood test src/h1_tests.blood src/h2_tests.blood src/request_tests.blood src/response_tests.blood src/exchange_tests.blood src/cookies_tests.blood src/upload_tests.blood --engine native
 blood test src/fibers_tests.blood --engine vm
 ```
 
