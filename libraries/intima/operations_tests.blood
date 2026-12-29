@@ -1,0 +1,97 @@
+namespace intima
+
+@target(os: "linux")
+test "exchange swaps anchored byte names and leaves open handles alone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, Unix } {
+        let fixture = std.r#test.TempDir.with_prefix("intima-exchange")?
+        defer std.r#test.TempDir.close_quiet(move fixture)
+        let root = directory(fixture.path(), .No)?
+        defer std.os.DirFd.close_quiet(move root)
+        mkdir_at(root, "left", 448)?
+        mkdir_at(root, "right", 448)?
+        let left = directory_at(root, "left", .No)?
+        defer std.os.DirFd.close_quiet(move left)
+        let right = directory_at(root, "right", .No)?
+        defer std.os.DirFd.close_quiet(move right)
+        let raw: [u8; 2] = [255, 97]
+        let options = Open { access: .ReadWrite, creation: .Exclusive }
+        let a = open_at(left, raw, options)?
+        defer std.os.close_quiet(move a)
+        let b = open_at(right, "b", options)?
+        defer std.os.close_quiet(move b)
+        write_all(a.borrow(), "A")?
+        write_all(b.borrow(), "B")?
+        let first = metadata(a.borrow())?.inode
+        let second = metadata(b.borrow())?.inode
+        assert first != second
+        rename_at(root, "left", root, "moved")?
+        exchange_at(left, raw, right, "b")?
+        assert metadata_at(left, raw, .No)?.inode == second
+        assert metadata_at(right, "b", .No)?.inode == first
+        let buf: [u8; 1] = [0]
+        assert read_at(a.borrow(), mut buf, 0)? == 1
+        assert buf[0] == 65
+        assert read_at(b.borrow(), mut buf, 0)? == 1
+        assert buf[0] == 66
+
+        let missing = try exchange_at(left, raw, right, "absent")
+        assert missing is .Err(e) && e.code == std.os.ENOENT
+        let absent = try metadata_at(right, "absent", .No)
+        assert absent is .Err(e) && e.code == std.os.ENOENT
+        let bad_left = try exchange_at(left, "../right/b", right, "b")
+        assert bad_left is .Err(e) && e.code == std.os.EINVAL
+        let bad_right = try exchange_at(left, raw, right, "./b")
+        assert bad_right is .Err(e) && e.code == std.os.EINVAL
+        let nul: [u8; 2] = [98, 0]
+        let terminated = try exchange_at(left, raw, right, nul)
+        assert terminated is .Err(e) && e.code == std.os.EINVAL
+        assert metadata_at(left, raw, .No)?.inode == second
+        assert metadata_at(right, "b", .No)?.inode == first
+        unlink_at(left, raw, .Entry)?
+    }
+}
+
+priv fn pipe_flags_match(fd: std.os.BorrowedFd, nonblocking: bool) -> bool
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let descriptor = std.os.Libc.fcntl(fd.raw_fd(), 1, 0)? // Linux F_GETFD
+    let status = std.os.Libc.fcntl(fd.raw_fd(), std.os.F_GETFL, 0)?
+    (descriptor & std.os.FD_CLOEXEC) != 0 && ((status & std.os.O_NONBLOCK) != 0) == nonblocking
+}
+
+@target(os: "linux")
+test "blocking pipe creates two close-on-exec descriptors" {
+    provide { Unix, std.os.Libc } {
+        let (reader, writer) = pipe(.Yes)?
+        defer std.os.close_quiet(move reader)
+        defer std.os.close_quiet(move writer)
+        assert pipe_flags_match(reader.borrow(), false)?
+        assert pipe_flags_match(writer.borrow(), false)?
+    }
+}
+
+@target(os: "linux")
+test "nonblocking pipe drains buffered data after the last duplicate writer closes" {
+    provide { Unix, std.os.Libc } {
+        let (reader, writer) = pipe(.No)?
+        defer std.os.close_quiet(move reader)
+        let remaining = {
+            defer std.os.close_quiet(move writer)
+            assert pipe_flags_match(reader.borrow(), true)?
+            assert pipe_flags_match(writer.borrow(), true)?
+            assert metadata(reader.borrow())?.kind is .Fifo
+            duplicate(writer.borrow())?
+        }
+        let buf: [u8; 1] = [0]
+        let sent = {
+            defer std.os.close_quiet(move remaining)
+            assert pipe_flags_match(remaining.borrow(), true)?
+            let empty = try read(reader.borrow(), mut buf)
+            assert empty is .Err(e) && e.code == std.os.EAGAIN
+            write(remaining.borrow(), "z")?
+        }
+        assert sent == 1
+        assert read(reader.borrow(), mut buf)? == 1
+        assert buf[0] == 122
+        assert read(reader.borrow(), mut buf)? == 0
+    }
+}
