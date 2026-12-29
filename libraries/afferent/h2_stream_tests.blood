@@ -94,7 +94,7 @@ impl H2Handler for HookProbe {
     fn cancel(mut app: HookProbe) { app.note(":cancel") }
 }
 
-test "HTTP/2 wrapped routes deny by default and unwind only admitted hooks" {
+priv fn check_hook_denial(trace: view std.sync.Mutex<str>) fails { RouteError, http.H2Error, StreamError } {
     let router = Router.new()
     router.route(.Post, "/part", "upload")?
     router.wrap_routes("inner")
@@ -106,35 +106,49 @@ test "HTTP/2 wrapped routes deny by default and unwind only admitted hooks" {
     router.wrap("deny")
     router.wrap("middle")
     router.wrap("outer")
-    let trace = std.sync.Mutex.new<str>("")
     let _ = pair.open("/part", true)?
     let second = pair.next()?
     assert (try router.start_h2(second, HookProbe { trace })) is .Err(.Refused(401))
-    assert trace.into_inner() == "+outer+middle+deny!middle!outer"
 }
 
-test "HTTP/2 finish and reset leave hooks once in reverse order with the terminal result" {
+test "HTTP/2 wrapped routes deny by default and unwind only admitted hooks" {
+    let trace = std.sync.Mutex.new<str>("")
+    let result = try check_hook_denial(trace)
+    let events = trace.into_inner()
+    result?
+    assert events == "+outer+middle+deny!middle!outer"
+}
+
+priv fn check_hook_completion(done: view std.sync.Mutex<str>, stopped: view std.sync.Mutex<str>)
+    fails { RouteError, http.H2Error, StreamError } {
     let router = Router.new()
     router.route(.Post, "/part", "upload")?
     router.wrap_routes("inner")
     router.wrap("outer")
     let pair = H2Pair.new()?
-    let done = std.sync.Mutex.new<str>("")
     let a = pair.open("/part")?
     let first = router.start_h2(pair.next()?, HookProbe { trace: done })?
     pair.client.send_data(a, b"x", true, mut pair.requests)?
     assert first.receive(pair.next()?)? == 1
     assert (try first.receive(.Reset { stream: a, code: 8 })) is .Err(.Closed)
-    assert done.into_inner() == "+outer+inner:auth:data:finish-inner-outer"
 
-    let stopped = std.sync.Mutex.new<str>("")
     let b = pair.open("/part")?
     let second = router.start_h2(pair.next()?, HookProbe { trace: stopped })?
     pair.client.cancel(b, mut pair.requests)
     let reset = pair.next()?
     assert (try second.receive(move reset)) is .Err(.Cancelled)
     assert (try second.receive(.Trailers { stream: b, trailers: [] })) is .Err(.Closed)
-    assert stopped.into_inner() == "+outer+inner:auth:cancel!inner!outer"
+}
+
+test "HTTP/2 finish and reset leave hooks once in reverse order with the terminal result" {
+    let done = std.sync.Mutex.new<str>("")
+    let stopped = std.sync.Mutex.new<str>("")
+    let result = try check_hook_completion(done, stopped)
+    let finished = done.into_inner()
+    let cancelled = stopped.into_inner()
+    result?
+    assert finished == "+outer+inner:auth:data:finish-inner-outer"
+    assert cancelled == "+outer+inner:auth:cancel!inner!outer"
 }
 
 test "HTTP/2 delivers the first chunk before the sender can send the second" {
