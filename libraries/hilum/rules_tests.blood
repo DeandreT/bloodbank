@@ -171,6 +171,33 @@ test "Bash matches escaped spaces for option and positional choices through both
     assert stop(c, ["--completions", "bash"]).message == script
 }
 
+test "Fish skips named values before the first operand through both completion paths" {
+    let c = Command.new(cli.Header { name: "atlasbook" })
+    c.arg(cli.ROOT_CMD, Arg { id: "pageSize", short: "s", aliases: ["size"], arity: 2 })
+    c.arg(cli.ROOT_CMD, Arg { id: "verbose", short: "v", action: .Count })
+    c.arg(cli.ROOT_CMD, Arg { id: "style", default_missing: "plain" })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "map", positional: true, parser: .Choices { names: ["harbor map", "pilot's chart"] },
+    })
+    let script = c.complete(.Fish)
+    assert script.contains("set -l names '--page-size' '-s' '--size'\n")
+    assert script.contains("set -l counts 2 2 2\n")
+    assert !script.contains("__fish_use_subcommand")
+    assert stop(c, ["--completions", "fish"]).message == script
+    assert c.complete(.Zsh) == cli.complete(c.spec, .Zsh)
+}
+
+test "Fish keeps child conditions and literal option descriptions intact" {
+    let c = Command.new(cli.Header { name: "shelf" })
+    c.arg(cli.ROOT_CMD, Arg { id: "edition", help: "reader's __fish_use_subcommand" })
+    let child = c.sub(cli.ROOT_CMD, "print", ["p"], "Print a copy")
+    c.arg(child, Arg { id: "copies" })
+    let script = c.complete(.Fish)
+    assert script.contains("reader\\'s __fish_use_subcommand")
+    assert script.contains("__fish_seen_subcommand_from print p")
+    assert !script.contains("set -l names '--edition' '--copies'")
+}
+
 test "a literal choice containing the Bash reply statement stays intact" {
     let c = Command.new(cli.Header { name: "mixer" })
     let text = "[[ \"$$cand\" == \"$$cur\"* ]] && COMPREPLY+=( \"$$cand\" )"

@@ -321,6 +321,7 @@ priv fn bash_replies(script: str) -> str {
 pub fn Command.complete(c: Command, shell: cli.Shell) -> str {
     let script = cli.complete(c.spec, shell)
     if shell is .Bash { return bash_replies(script) }
+    if shell is .Fish { return fish_replies(c, script) }
     script
 }
 
