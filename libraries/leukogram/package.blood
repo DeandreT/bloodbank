@@ -1,0 +1,6 @@
+Package {
+    name: "leukogram"
+    toolchain: "0.0.26"
+    src: "."
+    caps: []
+}

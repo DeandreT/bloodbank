@@ -1,0 +1,84 @@
+namespace serum
+
+test "map decoded fields" {
+    let fields = Fields {
+        kind: .Ordinary
+        correlation: .Some("batch-42")
+        causation: .Some("scan-8")
+    }
+    let item = delivery(fields)?
+    assert item.correlation == .Some("batch-42")
+    assert item.causation == .Some("scan-8")
+    assert item.parent == .Some("scan-8")
+    assert fields.parent.is_none()
+}
+
+test "explicit parent wins and identifiers retain their exact text" {
+    let item = delivery(Fields {
+        kind: .Ordinary
+        correlation: .Some("  Café/Aa  ")
+        causation: .Some("scan-8")
+        parent: .Some("tray-5")
+    })?
+    assert item.correlation == .Some("  Café/Aa  ")
+    assert item.causation == .Some("scan-8")
+    assert item.parent == .Some("tray-5")
+}
+
+test "absent identifiers stay absent" {
+    let item = delivery(Fields { kind: .Ordinary })?
+    assert item.correlation.is_none()
+    assert item.causation.is_none()
+    assert item.parent.is_none()
+}
+
+test "parent stands alone and correlation never supplies a parent" {
+    let linked = delivery(Fields { kind: .Ordinary, parent: .Some("tray-5") })?
+    assert linked.parent == .Some("tray-5")
+    assert linked.causation.is_none()
+    let grouped = delivery(Fields { kind: .Ordinary, correlation: .Some("batch-42") })?
+    assert grouped.correlation == .Some("batch-42")
+    assert grouped.parent.is_none()
+}
+
+test "empty text is present for both precedence and fallback" {
+    let item = delivery(Fields {
+        kind: .Ordinary
+        correlation: .Some("")
+        causation: .Some("scan-8")
+        parent: .Some("")
+    })?
+    assert item.correlation == .Some("")
+    assert item.parent == .Some("")
+    let fallback = delivery(Fields { kind: .Ordinary, causation: .Some("") })?
+    assert fallback.parent == .Some("")
+}
+
+priv fn handle(item: Delivery, mut seen: Vec<Option<str>>) {
+    seen.push(item.parent.clone())
+}
+
+priv fn route(fields: Fields, mut seen: Vec<Option<str>>) fails { Error } {
+    let item = delivery(fields)?
+    handle(item, mut seen)
+}
+
+test "RPC controls never reach the ordinary handler even with complete identifiers" {
+    let seen: Vec<Option<str>> = []
+    let fields = Fields {
+        kind: .RpcControl
+        correlation: .Some("batch-42")
+        causation: .Some("scan-8")
+        parent: .Some("tray-5")
+    }
+    let refused = try route(fields, mut seen)
+    assert refused is .Err(.UnsupportedRpcControl)
+    assert seen.is_empty()
+    let bare = try route(Fields { kind: .RpcControl }, mut seen)
+    assert bare is .Err(.UnsupportedRpcControl)
+    assert seen.is_empty()
+    fields.kind = .Ordinary
+    route(fields, mut seen)?
+    assert seen.len() == 1
+    assert seen[0] == .Some("tray-5")
+}

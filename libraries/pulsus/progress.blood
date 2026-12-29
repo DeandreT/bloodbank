@@ -1,0 +1,52 @@
+namespace pulsus
+
+/// A snapshot of two cumulative counters on a caller-supplied timeline.
+@derive(Copy)
+pub struct Sample {
+    pub timestamp: u64,
+    pub generation: u64,
+    pub heartbeat: u64,
+    pub publications: u64,
+}
+
+/// Only samples from the same generation have a measurable delta.
+@derive(Copy, Eq)
+pub enum Progress {
+    Unknown,
+    Delta { heartbeat: u64, publications: u64 },
+}
+
+@derive(Copy)
+pub enum Error {
+    UnorderedTime,
+    HeartbeatRegressed,
+    PublicationsRegressed,
+}
+
+/// Require increasing timestamps even when the generation changes.
+pub fn compare(previous: Sample, current: Sample) -> Progress fails { Error } {
+    if current.timestamp <= previous.timestamp { fail .UnorderedTime }
+    if current.generation != previous.generation { return .Unknown }
+    if current.heartbeat < previous.heartbeat { fail .HeartbeatRegressed }
+    if current.publications < previous.publications { fail .PublicationsRegressed }
+    .Delta {
+        heartbeat: current.heartbeat - previous.heartbeat,
+        publications: current.publications - previous.publications,
+    }
+}
+
+/// Retains the last accepted sample from one stream.
+pub struct Observer {
+    priv previous: Sample,
+}
+
+pub fn Observer.new(first: Sample) -> Observer {
+    Observer { previous: first }
+}
+
+/// A generation change starts a new baseline. A rejected sample leaves it intact.
+pub fn Observer.observe(mut observer: Observer, current: Sample) -> Progress fails { Error } {
+    let progress = compare(observer.previous, current)?
+    observer.previous = current
+    progress
+}

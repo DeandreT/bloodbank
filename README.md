@@ -1,10 +1,10 @@
 # Bloodbank
 
-Bloodbank is a collection of 26 experimental libraries for Blood 0.0.26.
+Bloodbank is a collection of 32 experimental libraries for Blood 0.0.26.
 Choose each package independently. The cryptography and TLS implementations are
 unaudited and unsuitable for production.
 
-[Web and networking](#web-and-networking) · [Data formats](#data-formats) · [Bytes](#bytes) · [Applications](#applications) · [System I/O](#system-io) · [Diagnostics](#diagnostics) · [Native providers](#native-providers)
+[Web and networking](#web-and-networking) · [Data formats](#data-formats) · [Bytes](#bytes) · [Workflows](#workflows) · [Applications](#applications) · [System I/O](#system-io) · [Diagnostics](#diagnostics) · [Native providers](#native-providers)
 
 ## Add a dependency
 
@@ -49,6 +49,17 @@ Run `blood pkg lock` and review `package.lock`.
 | [Globin](libraries/globin/README.md) | Encode and decode Base64 text. | `libraries/globin` |
 | [Hematocrit](libraries/hematocrit/README.md) | Compress and decompress DEFLATE, zlib and gzip data. | `libraries/hematocrit` |
 | [Tetramer](libraries/tetramer/README.md) | Convert bytes to and from hexadecimal text. | `libraries/tetramer/lib` |
+
+## Workflows
+
+| Library | Use it to | Git path |
+| --- | --- | --- |
+| [Apheresis](libraries/apheresis/README.md) | Find the first eligible queue entry and recheck it before use. | `libraries/apheresis` |
+| [Chimerism](libraries/chimerism/README.md) | Find every partial write boundary consistent with the observed bytes. | `libraries/chimerism` |
+| [Leukogram](libraries/leukogram/README.md) | Merge ordered test selections and match results by name. | `libraries/leukogram` |
+| [Pulsus](libraries/pulsus/README.md) | Track heartbeat and publication progress independently. | `libraries/pulsus` |
+| [Rouleaux](libraries/rouleaux/README.md) | Keep retries in order while other groups continue working. | `libraries/rouleaux` |
+| [Serum](libraries/serum/README.md) | Preserve message correlation and validate RPC controls before delivery. | `libraries/serum` |
 
 ## Applications
 

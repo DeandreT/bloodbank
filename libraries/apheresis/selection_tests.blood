@@ -1,0 +1,67 @@
+namespace apheresis
+
+test "a print queue skips a held proof and a future edition" {
+    let prints: Vec<Entry> = [
+        Entry { id: 37, available_at: 4, held_until: .Some(58) },
+        Entry { id: 12, available_at: 23 },
+        Entry { id: 81, available_at: 46 },
+    ]
+    assert first_eligible(prints, 32) == .Some(1)
+    prints[1].held_until = .Some(39)
+    assert first_eligible(prints, 32).is_none()
+}
+
+test "availability and hold expiry are inclusive and independent" {
+    let open = Entry { id: 5, available_at: 17 }
+    assert !open.is_eligible(16)
+    assert open.is_eligible(17)
+    let held = Entry { id: 6, available_at: 17, held_until: .Some(24) }
+    assert !held.is_eligible(17)
+    assert !held.is_eligible(23)
+    assert held.is_eligible(24)
+    assert held.is_eligible(25)
+    let future = Entry { id: 7, available_at: 28, held_until: .Some(24) }
+    assert !future.is_eligible(24)
+    assert future.is_eligible(28)
+}
+
+test "input order wins over release time and identity without changing entries" {
+    let first = Entry { id: 93, available_at: 26, held_until: .Some(34) }
+    let second = Entry { id: 2, available_at: 8 }
+    let tied = Entry { id: 1, available_at: 26, held_until: .Some(34) }
+    let entries: Vec<Entry> = [first, second, tied]
+    assert first_eligible(entries, 33) == .Some(1)
+    assert first_eligible(entries, 34) == .Some(0)
+    assert entries == [first, second, tied]
+}
+
+test "empty input and timestamps at the limits" {
+    let empty: Vec<Entry> = []
+    assert first_eligible(empty, std.u64.MAX).is_none()
+    let entries: Vec<Entry> = [
+        Entry { id: 9, available_at: std.u64.MAX },
+        Entry { id: 3, available_at: 0, held_until: .Some(std.u64.MAX) },
+    ]
+    assert first_eligible(entries, std.u64.MAX - 1).is_none()
+    assert first_eligible(entries, std.u64.MAX) == .Some(0)
+    assert entries[1].is_eligible(std.u64.MAX)
+    let immediate = Entry { id: 4, available_at: 0, held_until: .Some(0) }
+    assert immediate.is_eligible(0)
+}
+
+priv fn still_matches(expected_id: u64, current: Option<Entry>, now: u64) -> bool {
+    let .Some(entry) = current else { return false }
+    entry.id == expected_id && entry.is_eligible(now)
+}
+
+test "a fresh indexed read must match the candidate and still be eligible" {
+    let proof = Entry { id: 48, available_at: 11 }
+    let entries: Vec<Entry> = [proof]
+    let index = first_eligible(entries, 14).get()?
+    let expected_id = entries[index].id
+    assert !still_matches(expected_id, .None, 15)
+    assert !still_matches(expected_id, .Some(Entry { id: 49, available_at: 11 }), 15)
+    assert !still_matches(expected_id, .Some(Entry { id: 48, available_at: 11, held_until: .Some(21) }), 15)
+    assert !still_matches(expected_id, .Some(Entry { id: 48, available_at: 19 }), 15)
+    assert still_matches(expected_id, .Some(proof), 15)
+}

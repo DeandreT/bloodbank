@@ -1,0 +1,65 @@
+namespace chimerism
+
+/// Inclusive bounds on the number of bytes taken from the replacement.
+@derive(Eq, Show, Copy)
+pub struct Cuts {
+    pub first: u64,
+    pub last: u64,
+}
+
+/// Byte offsets are zero-based across all accepted chunks and the current chunk.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    LengthMismatch,
+    LengthOverflow,
+    UnexpectedByte { at: u64 },
+    OutOfOrder { at: u64 },
+}
+
+/// Tracks one replacement prefix followed by one original suffix.
+pub struct Scan {
+    priv total: u64,
+    priv first: u64,
+    priv limit: u64,
+}
+
+pub fn Scan.new() -> Scan {
+    Scan { total: 0, first: 0, limit: std.u64.MAX }
+}
+
+/// Accept three aligned chunks together. Failure leaves the scan unchanged.
+pub fn Scan.push(mut s: Scan, original: [u8], replacement: [u8], seen: [u8]) fails { Error } {
+    let n = seen.len()
+    if original.len() != n || replacement.len() != n { fail .LengthMismatch }
+    if n > std.u64.MAX - s.total { fail .LengthOverflow }
+
+    let first = s.first
+    let limit = s.limit
+    for i in 0..n {
+        let at = s.total + i
+        if seen[i] != original[i] {
+            if seen[i] != replacement[i] { fail .UnexpectedByte { at } }
+            // A replacement-only byte must precede the cut.
+            if at >= limit { fail .OutOfOrder { at } }
+            first = at + 1
+        } else if seen[i] != replacement[i] && at < limit {
+            // The first original-only byte caps every later chunk.
+            limit = at
+        }
+    }
+    s.first = first
+    s.limit = limit
+    s.total += n
+}
+
+/// All cuts for the accepted bytes so far. Reading the bounds permits further pushes.
+pub fn Scan.cuts(s: Scan) -> Cuts {
+    Cuts { first: s.first, last: std.num.min(s.total, s.limit) }
+}
+
+/// Find every valid replacement prefix length for three complete slices.
+pub fn cuts(original: [u8], replacement: [u8], seen: [u8]) -> Cuts fails { Error } {
+    let scan = Scan.new()
+    scan.push(original, replacement, seen)?
+    scan.cuts()
+}

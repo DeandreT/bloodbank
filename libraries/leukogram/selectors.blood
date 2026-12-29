@@ -1,0 +1,152 @@
+namespace leukogram
+
+@derive(Copy, Eq, Show)
+pub enum Side {
+    Left
+    Right
+    Expected
+}
+
+/// Zero-based positions in the same input list.
+@derive(Copy, Eq, Show)
+pub struct Duplicate {
+    pub side: Side
+    pub first: u64
+    pub repeated: u64
+}
+
+@derive(Eq, Show)
+pub struct Selection {
+    pub names: Vec<str>
+    pub overlap: Vec<str>
+}
+
+// Sort positions rather than names. Breaking ties by position makes the
+// earliest repeat independent of sort stability and alphabetical order.
+priv fn unique_index(names: Vec<str>, side: Side) -> Vec<u64> fails { Duplicate } {
+    let order = [i for i in 0..names.len()]
+    order.sort_by { a, b =>
+        if names[a] == names[b] { a.cmp(b) } else { names[a].cmp(names[b]) }
+    }
+    let repeated = names.len()
+    let first: u64 = 0
+    for i in 1..order.len() {
+        let pos = order[i]
+        let previous = order[i - 1]
+        if pos < repeated && names[pos] == names[previous] {
+            first = previous
+            repeated = pos
+        }
+    }
+    if repeated < names.len() { fail Duplicate { side, first, repeated } }
+    order
+}
+
+priv fn position(names: Vec<str>, order: Vec<u64>, name: str) -> Option<u64> {
+    let low: u64 = 0
+    let high = order.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let pos = order[mid]
+        if names[pos] == name { return .Some(pos) }
+        if names[pos] < name { low = mid + 1 } else { high = mid }
+    }
+    .None
+}
+
+/// Keep first occurrences in left-to-right order. Overlap follows the left list.
+pub fn merge(left: Vec<str>, right: Vec<str>) -> Selection fails { Duplicate } {
+    let _ = unique_index(left, .Left)?
+    let order = unique_index(right, .Right)?
+    let shared = Vec.filled<bool>(right.len(), false)
+    let overlap: Vec<str> = []
+    for name in left {
+        if position(right, order, name) is .Some(i) {
+            shared[i] = true
+            overlap.push(name.clone())
+        }
+    }
+    let names = left.clone()
+    for i in 0..right.len() {
+        if !shared[i] { names.push(right[i].clone()) }
+    }
+    Selection { names: move names, overlap: move overlap }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Pass
+    Fail
+    Skip
+}
+
+@derive(Eq, Show)
+pub struct Outcome {
+    pub name: str
+    pub status: Status
+}
+
+/// Status lists include only expected names with a single observation.
+@derive(Eq, Show)
+pub struct Report {
+    pub passed: Vec<str>
+    pub failed: Vec<str>
+    pub skipped: Vec<str>
+    pub missing: Vec<str>
+    pub duplicates: Vec<str>
+    pub unexpected: Vec<str>
+}
+
+/// Every expected name appears exactly once and there are no other names.
+pub fn Report.complete(r: Report) -> bool {
+    r.missing.is_empty() && r.duplicates.is_empty() && r.unexpected.is_empty()
+}
+
+/// A successful run requires at least one test and no failures or skips.
+pub fn Report.all_passed(r: Report) -> bool {
+    r.complete() && !r.passed.is_empty() && r.failed.is_empty() && r.skipped.is_empty()
+}
+
+@derive(Copy)
+priv enum Slot {
+    Missing
+    Repeated
+    Single(Status)
+}
+
+/// Group observations before crediting any status, even for identical repeats.
+pub fn reconcile(expected: Vec<str>, actual: Vec<Outcome>) -> Report fails { Duplicate } {
+    let index = unique_index(expected, .Expected)?
+    let slots = Vec.filled<Slot>(expected.len(), .Missing)
+    let order = [i for i in 0..actual.len()]
+    order.sort_by { a, b => actual[a].name.cmp(actual[b].name) }
+    let report = Report {
+        passed: [], failed: [], skipped: [], missing: [], duplicates: [], unexpected: []
+    }
+    let i: u64 = 0
+    while i < order.len() {
+        let row = actual[order[i]]
+        let end = i + 1
+        while end < order.len() && actual[order[end]].name == row.name { end += 1 }
+        let repeated = end - i > 1
+        if repeated { report.duplicates.push(row.name.clone()) }
+        if position(expected, index, row.name) is .Some(pos) {
+            slots[pos] = if repeated { Slot.Repeated } else { Slot.Single(row.status) }
+        } else {
+            report.unexpected.push(row.name.clone())
+        }
+        i = end
+    }
+    for pos in 0..expected.len() {
+        match slots[pos] {
+            .Missing => report.missing.push(expected[pos].clone()),
+            .Repeated => (),
+            .Single(status) => match status {
+                .Pass => report.passed.push(expected[pos].clone()),
+                .Fail => report.failed.push(expected[pos].clone()),
+                .Skip => report.skipped.push(expected[pos].clone()),
+            },
+        }
+    }
+    report
+}

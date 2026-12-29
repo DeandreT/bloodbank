@@ -1,0 +1,124 @@
+namespace chimerism
+
+test "a shared byte leaves two possible cuts" {
+    let bounds = cuts("pond", "pine", "pind")?
+    assert bounds.first == 2 && bounds.last == 3
+
+    let scan = Scan.new()
+    scan.push("po", "pi", "pi")?
+    scan.push("nd", "ne", "nd")?
+    assert scan.cuts() == bounds
+}
+
+test "equal middle bytes preserve ambiguity but cannot hide an unexpected byte" {
+    let bounds = cuts("AAAA", "BAAB", "BAAA")?
+    assert bounds.first == 1 && bounds.last == 3
+    let invalid = try cuts("AAAA", "BAAB", "BACA")
+    assert invalid.err() == .Some(Error.UnexpectedByte { at: 2 })
+}
+
+test "empty input, equal input and each endpoint are valid" {
+    let scan = Scan.new()
+    scan.push("", "", "")?
+    assert scan.cuts() == cuts("", "", "")?
+    assert scan.cuts().first == 0 && scan.cuts().last == 0
+    let same = cuts("sky", "sky", "sky")?
+    assert same.first == 0 && same.last == 3
+    let untouched = cuts("abc", "XYZ", "abc")?
+    assert untouched.first == 0 && untouched.last == 0
+    let replaced = cuts("abc", "XYZ", "XYZ")?
+    assert replaced.first == 3 && replaced.last == 3
+}
+
+test "rejected chunks leave both bounds and the absolute offset intact" {
+    let scan = Scan.new()
+    scan.push("a", "b", "b")?
+    let before = scan.cuts()
+    assert (try scan.push("", "b", "b")) is .Err(.LengthMismatch)
+    assert (try scan.push("a", "", "a")) is .Err(.LengthMismatch)
+    assert (try scan.push("a", "b", "")) is .Err(.LengthMismatch)
+    let unknown = try scan.push("aa", "bb", "bx")
+    assert unknown.err() == .Some(Error.UnexpectedByte { at: 2 })
+    let reversed = try scan.push("aa", "bb", "ab")
+    assert reversed.err() == .Some(Error.OutOfOrder { at: 2 })
+    assert scan.cuts() == before
+    scan.push("aa", "bb", "ba")?
+    scan.push("", "", "")?
+    let later = try scan.push("xa", "xb", "xb")
+    assert later.err() == .Some(Error.OutOfOrder { at: 4 })
+    assert scan.cuts().first == 2 && scan.cuts().last == 2
+}
+
+test "the final representable byte fits and the next byte fails before advancing" {
+    let scan = Scan { total: std.u64.MAX - 1, first: 0, limit: std.u64.MAX }
+    assert (try scan.push("aa", "bb", "bb")) is .Err(.LengthOverflow)
+    scan.push("a", "b", "b")?
+    scan.push("", "", "")?
+    assert (try scan.push("a", "b", "a")) is .Err(.LengthOverflow)
+    assert scan.cuts().first == std.u64.MAX && scan.cuts().last == std.u64.MAX
+}
+
+priv fn word(code: u64) -> [u8; 3] {
+    let bytes: [u8; 3] = [0; 3]
+    let bits = code
+    for i in 0..3 {
+        if bits % 2 == 1 { bytes[i] = 255 }
+        bits = bits / 2
+    }
+    bytes
+}
+
+// Try every cut directly, choosing the source of each byte independently.
+priv fn reconstructs(original: [u8], replacement: [u8], seen: [u8], k: u64) -> bool {
+    for i in 0..seen.len() {
+        let byte = if i < k { replacement[i] } else { original[i] }
+        if byte != seen[i] { return false }
+    }
+    true
+}
+
+priv fn split(original: [u8], replacement: [u8], seen: [u8], at: u64) -> Cuts fails { Error } {
+    let scan = Scan.new()
+    scan.push(original[..at], replacement[..at], seen[..at])?
+    scan.push("", "", "")?
+    scan.push(original[at..], replacement[at..], seen[at..])?
+    scan.cuts()
+}
+
+priv fn check_word(original: [u8], replacement: [u8], seen: [u8]) {
+    let result = try cuts(original, replacement, seen)
+    for k in 0..=seen.len() {
+        let included = match result {
+            .Ok(bounds) => bounds.first <= k && k <= bounds.last,
+            .Err(_) => false,
+        }
+        assert included == reconstructs(original, replacement, seen, k)
+    }
+    match result {
+        .Ok(bounds) => { assert bounds.first <= bounds.last && bounds.last <= seen.len() },
+        .Err(.OutOfOrder { .. }) => {},
+        .Err(.UnexpectedByte { .. }) => {},
+        _ => { assert false },
+    }
+    for at in 0..=seen.len() {
+        let streamed = try split(original, replacement, seen, at)
+        assert streamed == result
+    }
+}
+
+test "all binary words through three bytes agree with reconstruction at every split" {
+    let count: u64 = 1
+    for n in 0..=3 {
+        for a in 0..count {
+            let original = word(a)
+            for b in 0..count {
+                let replacement = word(b)
+                for c in 0..count {
+                    let seen = word(c)
+                    check_word(original[..n], replacement[..n], seen[..n])
+                }
+            }
+        }
+        count *= 2
+    }
+}

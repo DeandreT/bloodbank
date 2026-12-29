@@ -21,12 +21,14 @@ body:
         - afferent
         - aliquot
         - antigen
+        - apheresis
         - auscult
         - bloodfilm
         - bloodwood
         - cannula
         - capillary
         - carmine
+        - chimerism
         - citrate
         - crossmatch
         - efferent
@@ -35,11 +37,15 @@ body:
         - hematocrit
         - hilum
         - intima
+        - leukogram
         - ligature
         - pathotype
         - perfusion
         - porta
+        - pulsus
+        - rouleaux
         - serotype
+        - serum
         - styptic
         - tetramer
         - tunica
