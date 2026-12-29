@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -e
-"$1" > ramble.bash
+TRAILS_SHELL=bash "$1" > ramble.bash
 source ./ramble.bash
 
 expect_reply() {
@@ -25,3 +25,8 @@ expect_reply 'fern' --trail fe
 expect_reply 'fir\*' --trail 'fir*'
 expect_reply "owl\\'s\\ nest" --trail owl
 expect_reply 'lake\ west' --trail 'cedar\ ridge' 'lake\ w'
+
+TRAILS_SHELL=fish "$1" > atlasbook.fish
+if command -v fish >/dev/null; then
+    fish --no-config "${BASH_SOURCE[0]%/*}/check.fish"
+fi

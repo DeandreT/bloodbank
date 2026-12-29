@@ -246,6 +246,9 @@ priv fn finish(c: Command, args: Vec<str>, bytes: [std.bytes.Bytes], env: Vec<cl
                     }
                 }
             }
+            if u.kind is .Completion { shell: .Fish } {
+                u.message = fish_replies(c, u.message)
+            }
             fail completion_usage(move u)
         },
     }

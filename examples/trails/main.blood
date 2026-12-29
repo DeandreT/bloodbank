@@ -1,5 +1,27 @@
 namespace trails
 
+priv fn map_choices() -> str {
+    let c = hilum.Command.new(cli.Header { name: "atlasbook" })
+    c.arg(cli.ROOT_CMD, hilum.Arg {
+        id: "format", short: "f", aliases: ["layout"], parser: .Choices { names: ["pocket", "wall"] },
+    })
+    c.arg(cli.ROOT_CMD, hilum.Arg { id: "verbose", short: "v", action: .Count })
+    c.arg(cli.ROOT_CMD, hilum.Arg { id: "size", arity: 2 })
+    c.arg(cli.ROOT_CMD, hilum.Arg {
+        id: "sheet", short: "s", aliases: ["folio"], arity: 2, action: .Append, default_missing: "local",
+    })
+    c.arg(cli.ROOT_CMD, hilum.Arg { id: "archive", hidden: true, help: "Choose an archive" })
+    c.arg(cli.ROOT_CMD, hilum.Arg {
+        id: "map", positional: true, parser: .Choices { names: ["harbor map", "pilot's chart"] },
+    })
+    let shelf = hilum.Command.new(cli.Header { name: "shelf" })
+    shelf.arg(cli.ROOT_CMD, hilum.Arg { id: "edition" })
+    let _ = shelf.sub(cli.ROOT_CMD, "print", ["p"], "Print a copy")
+    let script = c.complete(.Fish)
+    script.push(shelf.complete(.Fish))
+    script
+}
+
 pub fn main() fails { std.sys.IoError } {
     let c = hilum.Command.new(cli.Header { name: "ramble" })
     c.arg(cli.ROOT_CMD, hilum.Arg {
@@ -9,6 +31,10 @@ pub fn main() fails { std.sys.IoError } {
         id: "gate", positional: true, parser: .Choices { names: ["lake east", "lake west"] },
     })
     provide { std.sys.Host } {
-        std.sys.Stdio.write_out(c.complete(.Bash))?
+        if std.sys.Env.var("TRAILS_SHELL") is .Some("fish") {
+            std.sys.Stdio.write_out(map_choices())?
+        } else {
+            std.sys.Stdio.write_out(c.complete(.Bash))?
+        }
     }
 }

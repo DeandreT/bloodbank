@@ -21,7 +21,7 @@ Package {
             name: "hilum"
             source: .Git {
                 url: "https://github.com/DeandreT/bloodbank.git"
-                rev: "4c072bbed87b7aeaac689f4088715ce8feec1505"
+                rev: "5e14f092a29e875f19bd83a6797b3dd69f4d5422"
                 path: "libraries/hilum"
             }
             caps: [.Env]
@@ -316,7 +316,15 @@ Pass `false` for plain output. Scripts and version messages stay unchanged.
 Pass already-tokenized arguments to the parser; the shell handles quoting.
 Use a choice list for candidates containing spaces or apostrophes. In Bash,
 `--trail cedar\ r` followed by Tab selects `cedar ridge` over `cedar grove`
-as one argument. Positional choices accept the same escaped spaces. Native
+as one argument. Positional choices accept the same escaped spaces.
+
+For a `Command` in Fish, `atlasbook --format pocket har` can complete
+`harbor map` as the first positional choice. The root command counts fixed
+option values separately, including attached values and short options.
+With `default_missing`, a bare option takes no following word. For a pair,
+`--sheet=a b` consumes both values. Hidden options count when typed but
+aren't offered. `--` ends child selection and still allows a positional.
+Once a positional or child command appears, the root suggestions stop. Native
 help and completion use the underlying command declarations: they can list
 parent options marked local and do not express conditional rules or ranges.
 
