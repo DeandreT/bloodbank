@@ -4,6 +4,11 @@ namespace intima
 @derive(Copy)
 priv struct RawLimits { priv current: u64, priv maximum: u64 }
 
+// Linux pipe2 writes int[2], read end first.
+@repr(C)
+@derive(Copy)
+priv struct RawPipe { priv reader: i32, priv writer: i32 }
+
 /// Explicit native authority for the calls outside std.os.
 pub shareable extern service Unix {
     @target(os: "linux", os: "macos")
@@ -22,6 +27,8 @@ pub shareable extern service Unix {
     priv fn sched_yield() -> i32 fails { std.os.Errno } = "sched_yield";
     @target(os: "linux")
     priv fn mkfifoat(dir: i32, name: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifoat";
+    @target(os: "linux")
+    priv fn pipe2(mut ends: RawPipe, flags: i32) -> i32 fails { std.os.Errno } = "pipe2";
     @target(os: "linux")
     priv fn renameat2(
         src: i32, old: std.ffi.CStr, dst: i32, new_name: std.ffi.CStr, flags: u32,
@@ -102,6 +109,18 @@ priv fn poll_entries(mut entries: [std.os.PollFd], timeout_ms: i32) -> i32
 /// to a replacing rename, even if the filesystem rejects the flag.
 pub fn rename_noreplace_at(src: std.os.DirFd, old: [u8], dst: std.os.DirFd, new_name: [u8])
     needs { Unix } fails { std.os.Errno } {
+    rename_with_flags(src, old, dst, new_name, std.os.RENAME_NOREPLACE)?
+}
+
+/// Atomically swap two existing entries. Open descriptors keep their original objects.
+pub fn exchange_at(left: std.os.DirFd, a: [u8], right: std.os.DirFd, b: [u8])
+    needs { Unix } fails { std.os.Errno } {
+    rename_with_flags(left, a, right, b, std.os.RENAME_EXCHANGE)?
+}
+
+priv fn rename_with_flags(
+    src: std.os.DirFd, old: [u8], dst: std.os.DirFd, new_name: [u8], flags: u32,
+) needs { Unix } fails { std.os.Errno } {
     if !(std.os.target() is .Linux) { fail std.os.Errno { code: std.os.ENOSYS } }
     check_name(old)?
     check_name(new_name)?
@@ -112,7 +131,7 @@ pub fn rename_noreplace_at(src: std.os.DirFd, old: [u8], dst: std.os.DirFd, new_
         let to_name = std.ffi.CStr.from_bytes(new_name) catch {
             std.Malformed {} => fail invalid(),
         }
-        let _ = Unix.renameat2(src.raw_fd(), from_name, dst.raw_fd(), to_name, std.os.RENAME_NOREPLACE)?
+        let _ = Unix.renameat2(src.raw_fd(), from_name, dst.raw_fd(), to_name, flags)?
     }
 }
 
@@ -202,6 +221,16 @@ pub fn random_fill(mut dest: [u8]) needs { std.sys.Random } fails { std.os.Errno
 
 @derive(Copy)
 pub enum Blocking { Yes, No }
+
+/// Return the owned reader and writer of an anonymous Linux pipe, both close-on-exec.
+pub fn pipe(blocking: Blocking) -> (std.os.Fd, std.os.Fd) needs { Unix } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let flags = std.os.O_CLOEXEC
+    if blocking is .No { flags |= std.os.O_NONBLOCK }
+    let ends = RawPipe { reader: -1, writer: -1 }
+    let _ = Unix.pipe2(mut ends, flags)?
+    (std.os.from_raw(ends.reader), std.os.from_raw(ends.writer))
+}
 
 pub fn socket_pair(blocking: Blocking) -> (std.os.Fd, std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
     match blocking {

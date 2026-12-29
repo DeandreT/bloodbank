@@ -88,6 +88,12 @@ both names intact. This call requires libc with `renameat2` (glibc 2.28 or
 later) and a filesystem supporting the flag. Kernel and filesystem errors
 propagate directly; there is no fallback to a replacing rename.
 
+Use `intima.exchange_at(left, "draft", right, "current")?` to swap two
+existing entries on the same filesystem in one `renameat2(RENAME_EXCHANGE)`.
+Both names survive. Open handles still refer to their original objects.
+A missing peer leaves the other entry untouched and returns `ENOENT`.
+The same libc requirement applies, and the filesystem must support exchange.
+
 `with_fd` consumes the owner and closes once on success or typed failure. A
 body error takes precedence over a closing error. Traps bypass structured
 cleanup. For direct ownership use `close(move fd)` or arrange a quiet deferred
@@ -101,6 +107,12 @@ sharing the offset and file status flags.
   written on failure. Use `seek` with `.Start`, `.Current` or `.End`.
 - `retry() { try operation() }?` repeats only `EINTR`. Use it when restarting
   is safe. Nonblocking callers must handle `EAGAIN`.
+- `let (reader, writer) = intima.pipe(.No)?` creates an anonymous Linux pipe.
+  `pipe2` sets close-on-exec on both ends at creation. `.No` also sets both
+  ends nonblocking; `.Yes` leaves them blocking. Close each owner once.
+  An empty nonblocking pipe returns `EAGAIN` while any writer remains,
+  including a duplicate. After the last writer closes, drain buffered data
+  before expecting a nonempty read request to return zero.
 - `socket_pair(.No)` returns two nonblocking local stream endpoints. `connect`
   dials a TCP address with an optional relative `std.os.Timespec`. Use `send`
   and `receive` on sockets; ordinary writes to broken pipes can raise SIGPIPE.
@@ -148,7 +160,8 @@ Target 64-bit Linux or macOS with a C11 compiler and system headers. The
 package builds `native.c` for capacity, poll sets and Linux affinity.
 `walk_at`, `open_path_at`, `capacity`, poll sets, `duplicate`, `identity`, `limits`, `thread_id`
 and `yield_now` fail with `ENOSYS` outside these operating systems. `fifo_at`,
-`affinity` and `rename_noreplace_at` fail with `ENOSYS` outside Linux.
+`affinity`, `rename_noreplace_at`, `exchange_at` and `pipe` fail with `ENOSYS`
+outside Linux.
 
 Use this standalone `package.blood` for the `inspect` example:
 
@@ -179,7 +192,7 @@ The application declares `ffi: Ffi {}` because it provides `std.os.Libc`
 for descriptor operations. `allow_ffi` authorizes Intima’s native code.
 Supply `intima.Unix` for `identity`,
 `limits`, `thread_id`, `yield_now`, `fifo_at`, `rename_noreplace_at`,
-`capacity`, `affinity` and poll sets.
+`exchange_at`, `pipe`, `capacity`, `affinity` and poll sets.
 
 ```blood
 pub fn descriptor_budget() -> intima.Limits needs { intima.Unix } fails { std.os.Errno } {
