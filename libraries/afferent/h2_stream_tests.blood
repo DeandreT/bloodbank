@@ -1,0 +1,160 @@
+namespace afferent
+
+priv struct H2Pair {
+    priv client: http.H2Conn,
+    priv server: http.H2Conn,
+    priv requests: std.bytes.Bytes,
+    priv replies: std.bytes.Bytes,
+    priv read_at: u64 = 0,
+    priv reply_at: u64 = 0,
+}
+
+priv fn H2Pair.new() -> H2Pair fails { http.H2Error } {
+    let requests = std.bytes.Bytes.new()
+    let replies = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut requests)
+    let server = http.H2Conn.open(.Server, http.H2Config { mode: .Streaming, initial_stream_window: 3 }, mut replies)
+    let pair = H2Pair { client: move client, server: move server, requests: move requests, replies: move replies }
+    pair.read_updates()?
+    move pair
+}
+
+priv fn H2Pair.read_updates(mut pair: H2Pair) fails { http.H2Error } {
+    let update = pair.client.receive_stream(pair.replies.view_of(), mut pair.reply_at, mut pair.requests)?
+    assert update.is_none()
+}
+
+priv fn H2Pair.open(mut pair: H2Pair, path: str, end_stream: bool = false) -> u32 fails { http.H2Error } {
+    pair.client.open_stream([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "https"),
+        http.H2Field.new(":authority", "upload.invalid"),
+        http.H2Field.new(":path", path),
+    ], end_stream, mut pair.requests)?
+}
+
+priv fn H2Pair.next(mut pair: H2Pair) -> http.H2StreamEvent fails { http.H2Error, StreamError } {
+    let event = pair.server.receive_stream(pair.requests.view_of(), mut pair.read_at, mut pair.replies)?
+    let .Some(frame) = event else { fail StreamError.Incomplete }
+    move frame
+}
+
+priv struct UploadProbe {
+    priv route: str = "",
+    priv id: u32 = 0,
+    priv starts: u64 = 0,
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv finishes: u64 = 0,
+    priv cancellations: u64 = 0,
+    priv tails: Vec<http.H2Field> = [],
+    priv refuse: bool = false,
+}
+
+impl H2Handler for UploadProbe {
+    fn authorize(mut app: UploadProbe, stream: u32, name: str, head: H2RequestHead, mut ctx: Context)
+        fails { StreamError } {
+        if head.authority != "upload.invalid" || ctx.path == "/private" { fail .Refused(403) }
+        app.route = name.clone()
+        app.id = stream
+        app.starts += 1
+    }
+    fn data(mut app: UploadProbe, bytes: [u8]) fails { StreamError } {
+        if app.refuse { fail .Refused(422) }
+        app.bytes.push_bytes(bytes)
+    }
+    fn finish(mut app: UploadProbe, move trailers: Vec<http.H2Field>) {
+        app.finishes += 1
+        app.tails = move trailers
+    }
+    fn cancel(mut app: UploadProbe) { app.cancellations += 1 }
+}
+
+test "HTTP/2 delivers the first chunk before the sender can send the second" {
+    let router = Router.new()
+    router.limit = 6
+    router.route(.Post, "/part", "upload")?
+    let pair = H2Pair.new()?
+    let id = pair.open("/part?type=raw")?
+    let req = router.start_h2(pair.next()?, UploadProbe {})?
+    pair.client.send_data(id, b"one", false, mut pair.requests)?
+    let count = req.receive(pair.next()?)?
+    assert count == 3 && req.app.bytes.to_str()? == "one"
+    assert !req.closed() && req.app.finishes == 0
+    assert pair.client.send_credit(id) == 0
+    pair.server.release_stream_capacity(req.stream(), count, mut pair.replies)?
+    pair.read_updates()?
+    assert pair.client.send_credit(id) == 3
+    pair.client.send_data(id, b"two", true, mut pair.requests)?
+    assert req.receive(pair.next()?)? == 3
+    assert req.app.bytes.to_str()? == "onetwo"
+    assert req.app.starts == 1 && req.app.finishes == 1
+    assert req.closed()
+    assert (try req.receive(.Reset { stream: id, code: 8 })) is .Err(.Closed)
+    assert req.app.cancellations == 0
+}
+
+test "HTTP/2 rejects a whole chunk crossing a merged route limit and honors authorization" {
+    let router = Router.new()
+    router.route(.Post, "/private", "private")?
+    let child = Router.new()
+    child.limit = 2
+    child.route(.Post, "/short", "short")?
+    router.merge(move child)?
+    let pair = H2Pair.new()?
+    let denied = pair.open("/private", true)?
+    let first = pair.next()?
+    assert (try router.start_h2(first, UploadProbe {})) is .Err(.Refused(403))
+    let id = pair.open("/short")?
+    assert denied != id
+    let req = router.start_h2(pair.next()?, UploadProbe {})?
+    pair.client.send_data(id, b"a", false, mut pair.requests)?
+    assert req.receive(pair.next()?)? == 1
+    pair.client.send_data(id, b"bc", true, mut pair.requests)?
+    let excess = pair.next()?
+    assert (try req.receive(move excess)) is .Err(.Refused(413))
+    assert req.app.bytes.to_str()? == "a"
+    assert req.closed() && req.app.cancellations == 1 && req.app.finishes == 0
+}
+
+test "HTTP/2 reset leaves an interleaved sibling free to finish with trailers" {
+    let router = Router.new()
+    router.route(.Post, "/a", "first")?
+    router.route(.Post, "/b", "second")?
+    let pair = H2Pair.new()?
+    let a = pair.open("/a")?
+    let b = pair.open("/b")?
+    let first = router.start_h2(pair.next()?, UploadProbe {})?
+    let second = router.start_h2(pair.next()?, UploadProbe {})?
+    assert first.app.id == a && first.app.route == "first"
+    assert second.app.id == b && second.app.route == "second"
+    assert (try first.receive(.Reset { stream: b, code: 8 })) is .Err(.InvalidState)
+    pair.client.send_data(a, b"x", false, mut pair.requests)?
+    pair.client.send_data(b, b"y", false, mut pair.requests)?
+    assert first.receive(pair.next()?)? == 1
+    assert second.receive(pair.next()?)? == 1
+    pair.client.cancel(a, mut pair.requests)
+    let reset = pair.next()?
+    assert (try first.receive(move reset)) is .Err(.Cancelled)
+    assert first.app.cancellations == 1 && first.app.finishes == 0
+    pair.client.send_trailers(b, [http.H2Field.new("tag", "ok")], mut pair.requests)?
+    assert second.receive(pair.next()?)? == 0
+    assert http.h2_text(second.app.tails, "tag")? == "ok"
+    assert first.app.bytes.to_str()? == "x" && second.app.bytes.to_str()? == "y"
+    assert second.app.finishes == 1 && second.app.cancellations == 0
+    assert (try second.receive(.Trailers { stream: b, trailers: [] })) is .Err(.Closed)
+}
+
+test "HTTP/2 terminal headers finish immediately and consumer refusal cancels" {
+    let router = Router.new()
+    router.route(.Post, "/part", "upload")?
+    let pair = H2Pair.new()?
+    let empty = pair.open("/part", true)?
+    let req = router.start_h2(pair.next()?, UploadProbe {})?
+    assert req.stream() == empty && req.closed() && req.app.finishes == 1
+    let id = pair.open("/part")?
+    let refused = router.start_h2(pair.next()?, UploadProbe { refuse: true })?
+    pair.client.send_data(id, b"x", true, mut pair.requests)?
+    let last = pair.next()?
+    assert (try refused.receive(move last)) is .Err(.Refused(422))
+    assert refused.app.cancellations == 1 && refused.app.finishes == 0
+}

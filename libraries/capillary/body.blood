@@ -1,0 +1,84 @@
+namespace capillary
+
+@derive(Copy)
+pub enum Error { Closed, Limit, Rejected }
+
+pub struct Trailers {
+    pub fields: Vec<(str, Vec<u8>)> = [],
+}
+
+/// Accept the entire borrowed slice or return false without accepting any of it.
+pub trait Consumer {
+    fn accept(mut sink: Self, bytes: [u8]) -> bool
+    fn finish(mut sink: Self, move trailers: Option<Trailers>)
+    fn cancel(mut sink: Self)
+}
+
+pub struct Receiver<S: Consumer> {
+    pub sink: S,
+    priv remaining: u64,
+    priv pending: u64 = 0,
+    priv closed: bool = false,
+}
+
+pub fn Receiver.new<S: Consumer>(move sink: S, limit: u64) -> Receiver<S> {
+    Receiver { sink: move sink, remaining: limit }
+}
+
+/// Rejection ends the body. Already accepted bytes remain available to drain.
+pub fn Receiver.push<S: Consumer>(mut body: Receiver<S>, bytes: [u8]) fails { Error } {
+    if body.closed { fail .Closed }
+    let count = bytes.len()
+    if count > body.remaining {
+        body.cancel()?
+        fail .Limit
+    }
+    if !body.sink.accept(bytes) {
+        body.cancel()?
+        fail .Rejected
+    }
+    body.remaining -= count
+    body.pending += count
+}
+
+pub fn Receiver.drain<S: Consumer>(mut body: Receiver<S>) -> u64 {
+    let count = body.pending
+    body.pending = 0
+    count
+}
+
+pub fn Receiver.finish<S: Consumer>(mut body: Receiver<S>, move trailers: Option<Trailers>) fails { Error } {
+    if body.closed { fail .Closed }
+    body.closed = true
+    body.sink.finish(move trailers)
+}
+
+pub fn Receiver.cancel<S: Consumer>(mut body: Receiver<S>) fails { Error } {
+    if body.closed { fail .Closed }
+    body.closed = true
+    body.sink.cancel()
+}
+
+pub struct Collection {
+    pub bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub trailers: Option<Trailers> = .None,
+    pub complete: bool = false,
+}
+
+impl Consumer for Collection {
+    fn accept(mut sink: Collection, bytes: [u8]) -> bool {
+        sink.bytes.push_bytes(bytes)
+        true
+    }
+
+    fn finish(mut sink: Collection, move trailers: Option<Trailers>) {
+        sink.trailers = move trailers
+        sink.complete = true
+    }
+
+    fn cancel(mut _sink: Collection) {}
+}
+
+pub fn collect(limit: u64) -> Receiver<Collection> {
+    Receiver.new(Collection {}, limit)
+}

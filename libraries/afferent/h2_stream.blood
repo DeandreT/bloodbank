@@ -1,0 +1,101 @@
+namespace afferent
+
+/// One application value per request. Save the selected route and any state in authorize.
+pub trait H2Handler {
+    fn enter(mut _app: Self, _hook: str, _head: H2RequestHead, mut _ctx: Context) fails { StreamError } {
+        fail .Refused(403)
+    }
+    fn leave(mut _app: Self, _hook: str, _ctx: Context, _success: bool) {}
+    fn authorize(mut app: Self, stream: u32, name: str, head: H2RequestHead, mut ctx: Context) fails { StreamError }
+    fn data(mut app: Self, bytes: [u8]) fails { StreamError }
+    fn finish(mut app: Self, move trailers: Vec<http.H2Field>)
+    fn cancel(mut app: Self)
+}
+
+pub struct H2Request<H: H2Handler> {
+    pub app: H,
+    priv id: u32,
+    priv ctx: Context,
+    priv hooks: Vec<str>,
+    priv remaining: u64,
+    priv closed: bool = false,
+}
+
+pub fn H2Request.stream<H: H2Handler>(req: H2Request<H>) -> u32 { req.id }
+pub fn H2Request.closed<H: H2Handler>(req: H2Request<H>) -> bool { req.closed }
+
+priv fn H2Request.end<H: H2Handler>(mut req: H2Request<H>, success: bool, move trailers: Vec<http.H2Field>) {
+    req.closed = true
+    if success { req.app.finish(move trailers) } else { req.app.cancel() }
+    for hook in req.hooks { req.app.leave(hook, req.ctx, success) }
+}
+
+/// Pass the initial validated request HEADERS once. The caller keeps the connection.
+pub fn Router.start_h2<H: H2Handler>(router: Router, event: http.H2StreamEvent, move app: H,
+    meta: http.RequestMeta = http.RequestMeta {}) -> H2Request<H> fails { StreamError } {
+    let .Headers { stream, headers, end_stream } = event else { fail .InvalidState }
+    let head = h2_request_head(headers, .None) catch {
+        http.Answered { answer } => fail .Refused(answer.status),
+    }
+    let path = head.path.split("?")
+    let ctx = Context { meta, path: path[0].clone() }
+    let pick = select_route(router, head.method, mut ctx)
+    let hooks = pick.hooks.clone()
+    for hook in router.hooks { hooks.push(hook.clone()) }
+    let limit = std.num.min(router.limit, pick.limit)
+    let at = hooks.len()
+    let admitted: Result<(), StreamError> = try {
+        while at > 0 {
+            app.enter(hooks[at - 1], head, mut ctx)?
+            at -= 1
+        }
+        let .Some(name) = pick.name else { fail StreamError.Refused(pick.status) }
+        for field in head.fields {
+            if field.0 == "content-length" {
+                let size = std.num.parse_u64(field.1) catch { _ => fail StreamError.Refused(400) }
+                if size > limit { fail StreamError.Refused(413) }
+            }
+        }
+        app.authorize(stream, name, head, mut ctx)?
+    }
+    if admitted is .Err(error) {
+        for i in at..hooks.len() { app.leave(hooks[i], ctx, false) }
+        fail error
+    }
+    let req = H2Request { app: move app, id: stream, ctx: move ctx, hooks: move hooks, remaining: limit }
+    if end_stream { req.end(true, []) }
+    move req
+}
+
+/// Return only the DATA bytes accepted by the application for this stream.
+pub fn H2Request.receive<H: H2Handler>(mut req: H2Request<H>, move event: http.H2StreamEvent)
+    -> u64 fails { StreamError } {
+    if req.closed { fail .Closed }
+    match move event {
+        .Data { stream, bytes, end_stream } if stream == req.id => {
+            let n = bytes.len()
+            if n > req.remaining {
+                req.end(false, [])
+                fail .Refused(413)
+            }
+            req.app.data(bytes) catch {
+                err => {
+                    req.end(false, [])
+                    fail err
+                },
+            }
+            req.remaining -= n
+            if end_stream { req.end(true, []) }
+            n
+        },
+        .Trailers { stream, trailers } if stream == req.id => {
+            req.end(true, move trailers)
+            0
+        },
+        .Reset { stream, .. } if stream == req.id => {
+            req.end(false, [])
+            fail .Cancelled
+        },
+        _ => fail .InvalidState,
+    }
+}

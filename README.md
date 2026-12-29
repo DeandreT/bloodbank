@@ -1,6 +1,6 @@
 # Bloodbank
 
-Bloodbank is a collection of 25 experimental libraries for Blood 0.0.26.
+Bloodbank is a collection of 26 experimental libraries for Blood 0.0.26.
 Choose each package independently. The cryptography and TLS implementations are
 unaudited and unsuitable for production.
 
@@ -24,7 +24,7 @@ Run `blood pkg lock` and review `package.lock`.
 
 | Library | Use it to | Git path |
 | --- | --- | --- |
-| [Afferent](libraries/afferent/README.md) | Route HTTP requests in memory or on an HTTP/1.1 server. | `libraries/afferent` |
+| [Afferent](libraries/afferent/README.md) | Route HTTP requests and dispatch streaming HTTP/2 uploads. | `libraries/afferent` |
 | [Efferent](libraries/efferent/README.md) | Send HTTPS requests and consume responses. | `libraries/efferent` |
 | [Porta](libraries/porta/README.md) | Parse, edit and serialize absolute URLs. | `libraries/porta` |
 | [Tunica](libraries/tunica/README.md) | Drive TLS 1.3 connections over your own byte buffers. | `libraries/tunica` |
@@ -44,6 +44,7 @@ Run `blood pkg lock` and review `package.lock`.
 | --- | --- | --- |
 | [Aliquot](libraries/aliquot/README.md) | Build binary records and read fields across segments. | `libraries/aliquot` |
 | [Antigen](libraries/antigen/README.md) | Work with 128-bit UUIDs from RFC 9562. | `libraries/antigen` |
+| [Capillary](libraries/capillary/README.md) | Collect or relay bounded body chunks and track accepted bytes. | `libraries/capillary` |
 | [Crossmatch](libraries/crossmatch/README.md) | Hash a message all at once or in chunks. | `libraries/crossmatch` |
 | [Globin](libraries/globin/README.md) | Encode and decode Base64 text. | `libraries/globin` |
 | [Hematocrit](libraries/hematocrit/README.md) | Compress and decompress DEFLATE, zlib and gzip data. | `libraries/hematocrit` |
