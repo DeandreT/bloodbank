@@ -16,7 +16,7 @@ Package {
             name: "auscult"
             source: .Git {
                 url: "https://github.com/DeandreT/bloodbank.git"
-                rev: "48a9859ac1d3a4a259ac824f7308f42b5fb95236"
+                rev: "b7fae92e0f6165e9879fddd37e97591472e73603"
                 path: "libraries/auscult"
             }
             caps: [.Clock, .Env, .Stdio]
@@ -486,8 +486,8 @@ current visit. Use `emit_lazy` for validated delivery: standard logging can
 accept external contexts unknown to this registry.
 
 Use `record` for silent updates, `record_observed` for filtered changes and
-`in_scope` for each turn. Only the opening job can write, activate or close
-an imported span. Finish once with `close_source` (`.Error` for cancellation).
+`in_scope` for each turn. Only the opening job can write, enter by context
+or close an imported span. Finish once with `close_source` (`.Error` for cancellation).
 Closing during open callbacks or visits, including exit callbacks, returns
 `false`. A closed parent cannot receive new children or direct reads. Its
 final frame remains on live descendants' paths. Read its extension with
@@ -495,3 +495,48 @@ final frame remains on live descendants' paths. Read its extension with
 The direct retained-parent behavior described earlier applies to ordinary
 spans. Lifecycle rendering uses current policy once at each open and close;
 visits produce no additional lifecycle records. Close each import explicitly.
+
+## Lend a firing to an inspector
+
+Use `lend` on the opening job when another job needs the same parked
+import, including its ancestry and extensions. Pass the permit to the
+inspector and join it inside the loan. Here the inspector calls `emit_lazy`
+directly, using the ambient firing context with its updated temperature.
+
+```blood
+pub fn inspect(reg: auscult.Registry) -> bool
+    needs { std.tasks.Tasks, std.sys.Clock, auscult.Observer, auscult.Formatter,
+        auscult.Writer, auscult.ScopeObserver } {
+    let key = auscult.SourceKey { source: 8, id: 2 }
+    let .Some(ctx) = reg.open_source(key, .None, .Info, "kiln", "firing",
+        [.Uint("heat", 620)]) else { return false }
+    let result = reg.lend(ctx, |permit: auscult.VisitPermit| -> bool {
+        if !reg.record(ctx, [.Uint("heat", 980)]) { return false }
+        let done = false
+        scope {
+            let inspector = fork {
+                reg.visit(permit, || -> bool {
+                    reg.emit_lazy(.Info, "kiln", .Ambient, .None, || -> auscult.Payload {
+                        auscult.Payload.new("inspect glaze", [])
+                    }) > 0
+                })
+            }
+            done = std.tasks.Task.join_ok(move inspector) ?? false
+        }
+        done
+    })
+    let closed = reg.close_source(ctx, .Ok, [])
+    closed && (result ?? false)
+}
+```
+
+Only one copy can enter. A pending permit blocks close and expires when
+the lending body returns or fails. A visit already underway protects the
+span through its last exit callback. Wrong registries, expired permits and
+repeat calls return `.None` without running the body. A new span with the
+same key gets no rights from an old permit.
+
+`visit` restores the receiver's previous scope on return or typed failure.
+Entry and exit use the same selected destinations; events use current
+filters. The receiver gains no right to write extensions, record fields,
+close the import or use a bare foreign context for delivery.
