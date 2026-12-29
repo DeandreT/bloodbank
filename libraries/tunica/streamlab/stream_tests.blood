@@ -890,6 +890,21 @@ priv fn write_byte(i: u64) -> u8 {
     ((i * 37 + i / 256) % 251).to_u8()
 }
 
+@derive(Copy, Eq)
+priv enum WriteWait { Writable, Cancelled }
+
+// The caller owns the pump. Account for the short write before waiting again.
+priv fn send_fragment(mut driver: tunica.native.Pump, mut server: tunica.native.Connection,
+    wait: () -> WriteWait) -> WriteWait needs { tunica.native.Provider } fails { tunica.native.Error } {
+    let used = server.feed(driver.output()[0..1])?
+    assert used == 1
+    driver.sent(used)?
+    if wait() == .Cancelled { return .Cancelled }
+    let next = server.feed(driver.output())?
+    driver.sent(next)?
+    .Writable
+}
+
 test "whole write resumes a blocked prefix and waits for the last transport byte" {
     provide { tunica.native.Provider, Lab } {
         let Pair { client, server } = pair(one_way())?
@@ -902,8 +917,12 @@ test "whole write resumes a blocked prefix and waits for the last transport byte
         assert data.is_empty() && driver.submitted() == 16384
         assert driver.write_step()? == .NeedOutput
         let first = driver.output().len()
-        assert first > 1 && server.feed(driver.output()[0..1])? == 1
-        driver.sent(1)?
+        assert first > 1
+        let suffix = driver.output()[1..first].to_vec()
+        let outcome = send_fragment(mut driver, mut server, { => .Cancelled })?
+        assert outcome == .Cancelled && driver.submitted() == 16384
+        assert driver.output().len() == suffix.len()
+        for i in 0..suffix.len() { assert driver.output()[i] == suffix[i] }
         driver.sent(0)?
         assert (try driver.sent(first)) is .Err(.State)
         assert driver.write_step()? == .NeedOutput && driver.output().len() == first - 1

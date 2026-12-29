@@ -155,7 +155,7 @@ pub fn advance(mut driver: tunica.native.Pump, input: [u8]) -> (u64, tunica.nati
 After handshake and output drainage, call `driver.begin_write(mut data)?`
 once. On success the pump takes the `std.bytes.Bytes` allocation and leaves
 `data` empty. On refusal the caller keeps it. Limit the size of the buffer
-you give the pump: it retains that allocation until completion or cancellation.
+you give the pump: it retains that allocation until completion or `close()`.
 An empty buffer needs one `write_step()` and submits no plaintext.
 
 ```blood
@@ -181,10 +181,16 @@ retries as above. Resume the same pump with `write_step()` until `.Done`:
 all plaintext has been submitted, flushed and its output acknowledged locally.
 Only the peer can confirm receipt. Keep any further transport flush separate.
 
+If a caller cancels a wait, first account for every known successful transport
+write with `sent(n)`. A helper borrowing the pump can then return without
+closing it. Resume the same pump with `write_step()` and send only the
+remaining `output()` suffix. Do not call `begin_write` again or replay the
+original buffer. If the accepted count is unknown, the pump cannot infer it.
+
 While active, another `begin_write`, `submit` or ordinary `step` fails with
 `.State`. After `.Done` use the pump normally; `write_step` without an active
 write fails with `.State`. On fatal failure use `collect()` for pending output
-as above. `close()` cancels the write and consumes the session. It discards
+as above. `close()` is terminal: it consumes the pump and session, discards
 the unsent remainder and cannot retract bytes already handed to the transport.
 
 ## Drive the transport
