@@ -81,6 +81,9 @@ including one that changes the authority. Check the result with `same_origin`
 when the destination matters. Opaque origins serialize as `"null"` and always
 return false from `same_origin`. `make_relative` returns a reference only when
 resolving it from the base reproduces the target; it may return `.None`.
+For equal paths, the reference keeps the target's explicit query, including
+an empty `?`. A link such as `?lang=fr#examples` keeps its language when
+only the base query changes.
 
 ## Diagnose input and edits
 

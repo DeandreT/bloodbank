@@ -15,6 +15,29 @@ test "relative references are checked against the target" {
     assert base.make_relative(base.join("//other.example/")?).is_none()
 }
 
+test "guide links keep explicit queries when the base query changes" {
+    let suffixes: Vec<str> = ["?lang=fr#examples", "?lang=fr&lang=en&term=a%2Bb%26c", "?", "?#examples"]
+    for suffix in suffixes {
+        let target = parse("https://docs.example/guide$suffix")?
+        let base = target.join("#intro")?
+        let changed = base.join("?lang=de#intro")?
+        let link = base.make_relative(target) ?? ""
+        assert link == suffix
+        assert base.join(link)? == target
+        assert changed.join(link)? == target
+    }
+}
+
+test "guide links can remove an empty query" {
+    let base = parse("https://docs.example/guide?")?
+    let target = parse("https://docs.example/guide#examples")?
+    assert base.query() == .Some("")
+    assert target.query().is_none()
+    let link = base.make_relative(target)
+    assert link.is_some()
+    assert base.join(link ?? "")? == target
+}
+
 test "file path text preserves literal separators percent signs and Unicode" {
     let path = "/assets/a b/北%20?#.txt"
     let u = from_file_path(path)?
