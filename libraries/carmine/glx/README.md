@@ -7,7 +7,7 @@ system sans font. Its C11 service requires the development headers and
 link libraries for `X11`, `X11-xcb`, `xcb`, `GL`, `cairo` and `m`. The provider has no UI
 package dependency.
 
-The workspace-only [X11 adapter](../x11/package.blood), `carmine.x11`,
+The [X11 adapter](../x11/package.blood), `carmine.x11`,
 connects this display to a
 `carmine.Windowless<S, M>`. Implement `carmine.App<M>` and
 `carmine.ChildView<M>` on `S`. Use `.Headless` and `.Automatic` for the
@@ -18,6 +18,90 @@ model; it is not an X subwindow. Neither package implements `ui.WindowHost`.
 The [provider](LICENSE) and [adapter](../x11/LICENSE) use the MIT license.
 The system libraries and fonts remain separate dependencies.
 
+## Standalone Git application
+
+Start in a new directory outside any workspace. Use Blood 0.0.23 and
+this `package.blood`. The core and GLX revisions match the adapter's pins.
+
+```blood
+Package {
+    name: "lantern"
+    toolchain: "0.0.23"
+    src: "."
+    caps: [.Fs]
+    deps: [
+        Dep {
+            name: "carmine.x11"
+            source: .Git {
+                url: "https://github.com/DeandreT/bloodbank.git"
+                rev: "2d617e127bebe80f8c984de36f8ae873c6460491"
+                path: "libraries/carmine/x11"
+            }
+            caps: [.Fs]
+            allow_ffi: true
+        }
+        Dep {
+            name: "carmine"
+            source: .Git {
+                url: "https://github.com/DeandreT/bloodbank.git"
+                rev: "655f5f1903cfc54707679b364472073713b4e989"
+                path: "libraries/carmine"
+            }
+            caps: [.Fs]
+            allow_ffi: true
+        }
+        Dep {
+            name: "carmine.glx"
+            source: .Git {
+                url: "https://github.com/DeandreT/bloodbank.git"
+                rev: "655f5f1903cfc54707679b364472073713b4e989"
+                path: "libraries/carmine/glx"
+            }
+            caps: []
+            allow_ffi: true
+        }
+        Dep {
+            name: "ui"
+            source: .Blood
+            caps: []
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        }
+        Dep { name: "ui.app", source: .Blood, caps: [], allow_ffi: true }
+        Dep { name: "ui.web", source: .Blood, caps: [], allow_ffi: true }
+    ]
+}
+```
+
+The application grants `.Fs` through the adapter to Carmine even when
+storage stays in memory. Only file persistence needs a runtime filesystem
+provider. The application directly authorizes the three UI dependencies,
+including `ui.web` for Carmine's web integration. Only `ui` receives the
+relayout callback. Do not add transitive grants for these direct dependencies.
+
+Add your `lantern.main` and model using [Embedding](#embedding). Keep
+the application's own lock. This route uses the downloaded packages
+unchanged. On first use, initialize the source store with `blood check`
+before checking the accepted snapshot with `--frozen`:
+
+```sh
+blood pkg lock
+blood pkg fetch           # if locked packages are missing locally
+blood pkg fetch --frozen  # validate the cached packages against the lock
+blood check
+blood check --frozen
+blood build lantern.main --frozen -o ./lantern
+```
+
+Use a minimal Linux x86-64 build image with the GLX dependencies above.
+Keep `xcb/xcb.h` and `cairo/cairo.h` available. Leave `wayland-client.h`,
+`hb-ft.h` and `webgpu/wgpu.h` off the compiler's include path. Each absence
+breaks a different optional [UI header group](../README.md#platform-boundaries).
+For example, omit the Wayland, HarfBuzz and WebGPU development packages;
+runtime libraries can stay installed. Check the effective include paths,
+including transitive development dependencies. The UI stubs handle the
+logical scenes; the separate GLX provider paints the windows.
+
 ## Source workspace
 
 Use Blood 0.0.23. Start with a new workspace outside the checkout and put
@@ -25,7 +109,10 @@ the toolchain pin in `workspace.blood`. Copy the six core production files
 listed in the shell example below into `carmine/`, `display.blood` and
 `surface.c` into `glx/`, and `adapter.blood` into `x11/`. Include each
 package's manifest and license. Remove the standalone toolchain lines only
-from the workspace copies. Put your executable in `app/`.
+from the workspace copies. In the `x11` copy also remove both `source: .Git`
+blocks so `carmine` and `carmine.glx` resolve by member name. Keep the
+dependency names, capabilities and FFI permissions. Put your executable
+in `app/`.
 
 For a local UI source build without the Linux desktop shell, use the
 official Blood v0.0.23 source at `f3fc22cb0beab5bef698feaf274a7d472deb61af`.
@@ -75,12 +162,7 @@ constraints described in the [core guide](../README.md#platform-boundaries).
 
 ## Embedding
 
-In a consumer workspace include `carmine`, `carmine.glx` and `carmine.x11`
-as members. The adapter needs both local members and cannot be installed
-as a standalone Git dependency. Allow FFI on the direct `carmine.glx`
-dependency and grant
-`.Fs` to the application, `carmine` and `carmine.x11`. Follow the adapter
-manifest for the direct UI permissions. Provide `carmine.glx.Native` in
+For either installation, provide `carmine.glx.Native` in
 the entry point. Open the display before calling the application creator
 so an unavailable backend cannot start the model.
 
@@ -187,9 +269,15 @@ Move the standalone toolchain pins to the workspace in these temporary
 copies only.
 The adapter resolves `carmine` and `carmine.glx` by member name.
 For the local source workspace above, include `x11/xvfb_tests.blood`
-in the adapter package and run the final test command there with the
+in the adapter package and run the final test loop there with the
 isolated display variables set. The following separate recipe uses
 external UI packages and requires a working external UI link.
+
+Run one case per invocation. Each case maps its parent at the same
+screen coordinates, and `swapped` reads the visible X drawable. Even
+separate processes share focus and can obscure each other's windows.
+The `-k` filter matches text. Each full title below selects one case
+in this file; `--list` shows the inventory.
 
 ```sh
 (
@@ -201,13 +289,25 @@ cp child.blood desktop.blood host.blood storage.blood web.blood windowless.blood
 sed '/^[[:space:]]*toolchain:/d' package.blood > "$work/carmine/package.blood"
 cp glx/display.blood glx/surface.c "$work/glx/"
 sed '/^[[:space:]]*toolchain:/d' glx/package.blood > "$work/glx/package.blood"
-cp x11/package.blood x11/adapter.blood x11/xvfb_tests.blood "$work/x11/"
+cp x11/adapter.blood x11/xvfb_tests.blood "$work/x11/"
+sed -e '/^[[:space:]]*toolchain:/d' \
+    -e '/^[[:space:]]*source: \.Git {/,/^[[:space:]]*}$/d' \
+    x11/package.blood > "$work/x11/package.blood"
 echo 'Workspace { toolchain: "0.0.23", members: ["carmine", "glx", "x11"] }' > "$work/workspace.blood"
 cd "$work"
 blood pkg lock
 unset WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE DBUS_SESSION_BUS_ADDRESS
 export DISPLAY="$CARMINE_XVFB" LIBGL_ALWAYS_SOFTWARE=1
-blood test x11/xvfb_tests.blood --engine native
+blood test x11/xvfb_tests.blood --list
+for title in \
+    'Xvfb projects both scenes and routes X events through one persistent model' \
+    'Xvfb releases GLX ownership on failed initialization and explicit close' \
+    'Xvfb clips fills and glyphs to the resized back buffer' \
+    'Xvfb replaces the child drawable before routing queued events and verifies swaps' \
+    'Xvfb drops child close and key events retired inside their delivery turn'
+do
+    blood test x11/xvfb_tests.blood --engine native -k "$title"
+done
 )
 ```
 
