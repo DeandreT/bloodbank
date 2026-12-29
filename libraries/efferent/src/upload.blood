@@ -108,7 +108,7 @@ priv fn adapt_producer<E>(
 }
 
 priv fn upload_outcome<T, E>(move outcome: Result<T, Error>, move cause: Option<E>)
-    -> Result<T, UploadError<E>> from {} {
+    -> Result<T, UploadError<E>> {
     match move cause {
         .Some(err) => .Err(.Producer(move err)),
         .None => match move outcome {

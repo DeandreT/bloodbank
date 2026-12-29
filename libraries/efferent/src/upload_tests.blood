@@ -344,6 +344,34 @@ priv layer StubTls(issuer: http.TlsMintCap, state: std.sync.Mutex<TlsState>): ht
     }
 }
 
+priv fn stub_exchange<E>(
+    issuer: http.TlsMintCap, state: view std.sync.Mutex<TlsState>, id: u32, wait: bool,
+    move request: Request, move upload: Upload, next: u64 -> Result<Chunk, E> from {},
+    consume: (Head, [u8]) -> bool,
+) -> Result<Exchange, UploadError<E>> from {} needs { std.sys.Clock } {
+    provide { StubTls(issuer, state) } {
+        let stream = http.TlsStream.mint(issuer, 1u32, id)
+        if wait {
+            request.try_exchange_h1_continue<E>(move stream, move upload, next, consume)
+        } else {
+            request.try_exchange_h1<E>(move stream, move upload, next, consume)
+        }
+    }
+}
+
+priv fn stub_write<E>(
+    issuer: http.TlsMintCap, state: view std.sync.Mutex<TlsState>, id: u32,
+    move request: Request, move upload: Upload, next: u64 -> Result<Chunk, E> from {},
+) -> (Result<(), UploadError<E>>, u64) from {} needs { std.sys.Clock } {
+    provide { StubTls(issuer, state) } {
+        let stream = http.TlsStream.mint(issuer, 2u32, id)
+        let result = request.try_write_h1<E>(stream, move upload, next)
+        let closes = std.sync.Mutex.with<TlsState, u64>(state) { mut st => st.closes }
+        http.Tls.close(move stream)
+        (move result, closes)
+    }
+}
+
 test "TLS H1 continue closes once on owned producer failure after 100 or refusal before a pull" {
     provide { std.sys.Clock.Fixed } {
         let issuer = http.TlsIssuer.next()
@@ -354,13 +382,11 @@ test "TLS H1 continue closes once on owned producer failure after 100 or refusal
                 else { "HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n" }
             let state = std.sync.Mutex.new(TlsState { gate_reply: std.bytes.of_str(reply) })
             let pulls: u64 = 0
-            let outcome = provide { StubTls(issuer, state) } {
-                let stream = http.TlsStream.mint(issuer, 1u32, 1u32)
-                request.try_exchange_h1_continue<LedgerError>(move stream, move upload, { _ask =>
+            let outcome = stub_exchange<LedgerError>(issuer, state, 1u32, true,
+                move request, move upload, { _ask =>
                     pulls += 1
                     .Err(.CorruptRecord { offset: 0, note: "read failed", digest: [3, 7] })
                 }) { _head, _bytes => false }
-            }
             let log = state.into_inner()
             assert log.reads == 2 && log.frames == 1 && log.closes == 1
             let head = std.text.from_utf8_slice(log.sent) ?? ""
@@ -385,9 +411,8 @@ test "TLS H1 exchange preserves owned producer errors, closes the stream and sep
         let state1 = std.sync.Mutex.new(TlsState {})
         let pulls1: u64 = 0
         let bodies1: u64 = 0
-        let out1 = provide { StubTls(issuer, state1) } {
-            let stream = http.TlsStream.mint(issuer, 1u32, 1u32)
-            req1.try_exchange_h1<LedgerError>(move stream, move up1, { _ask =>
+        let out1 = stub_exchange<LedgerError>(issuer, state1, 1u32, false,
+            move req1, move up1, { _ask =>
                 pulls1 += 1
                 if pulls1 == 1 { .Ok(Chunk { data: [65, 66] }) }
                 else { .Err(.CorruptRecord { offset: 2, note: "sector unreadable", digest: [1, 2, 3] }) }
@@ -395,7 +420,6 @@ test "TLS H1 exchange preserves owned producer errors, closes the stream and sep
                 bodies1 += 1
                 true
             }
-        }
         let log1 = state1.into_inner()
         assert is_corrupt(move out1, 2, "sector unreadable", [1, 2, 3])
         assert pulls1 == 2 && bodies1 == 0 && log1.closes == 1 && log1.frames == 2
@@ -405,13 +429,11 @@ test "TLS H1 exchange preserves owned producer errors, closes the stream and sep
         let up2 = Upload.raw("application/octet-stream")?
         let state2 = std.sync.Mutex.new(TlsState {})
         let pulls2: u64 = 0
-        let out2 = provide { StubTls(issuer, state2) } {
-            let stream = http.TlsStream.mint(issuer, 1u32, 2u32)
-            req2.try_exchange_h1<Error>(move stream, move up2, { _ask =>
+        let out2 = stub_exchange<Error>(issuer, state2, 2u32, false,
+            move req2, move up2, { _ask =>
                 pulls2 += 1
                 if pulls2 == 1 { .Ok(Chunk { data: [65] }) } else { .Err(Error.Cancelled) }
             }) { _head, _bytes => true }
-        }
         let log2 = state2.into_inner()
         assert is_producer_error(move out2, Error.Cancelled) && pulls2 == 2 && log2.closes == 1
 
@@ -419,13 +441,11 @@ test "TLS H1 exchange preserves owned producer errors, closes the stream and sep
         let up3 = Upload.raw("application/octet-stream")?
         let state3 = std.sync.Mutex.new(TlsState { fail_write_at: 2, fail_write_cancel: true })
         let pulls3: u64 = 0
-        let out3 = provide { StubTls(issuer, state3) } {
-            let stream = http.TlsStream.mint(issuer, 1u32, 3u32)
-            req3.try_exchange_h1<Error>(move stream, move up3, { _ask =>
+        let out3 = stub_exchange<Error>(issuer, state3, 3u32, false,
+            move req3, move up3, { _ask =>
                 pulls3 += 1
                 .Ok(Chunk { data: [65] })
             }) { _head, _bytes => true }
-        }
         let log3 = state3.into_inner()
         assert is_client(move out3, Error.Cancelled) && pulls3 == 1 && log3.closes == 1
 
@@ -435,15 +455,13 @@ test "TLS H1 exchange preserves owned producer errors, closes the stream and sep
             final_reply: std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata"),
         })
         let bodies4: u64 = 0
-        let out4 = provide { StubTls(issuer, state4) } {
-            let stream = http.TlsStream.mint(issuer, 1u32, 4u32)
-            req4.try_exchange_h1<Error>(move stream, move up4, { _ask =>
+        let out4 = stub_exchange<Error>(issuer, state4, 4u32, false,
+            move req4, move up4, { _ask =>
                 .Ok(Chunk { data: [65], done: true })
             }) { _head, _bytes =>
                 bodies4 += 1
                 false
             }
-        }
         let log4 = state4.into_inner()
         assert is_client(move out4, Error.Cancelled) && bodies4 == 1 && log4.closes == 1
 
@@ -453,14 +471,12 @@ test "TLS H1 exchange preserves owned producer errors, closes the stream and sep
             early_reply: std.bytes.of_str("HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n"),
         })
         let pulls5: u64 = 0
-        let out5 = provide { StubTls(issuer, state5) } {
-            let stream = http.TlsStream.mint(issuer, 1u32, 5u32)
-            req5.try_exchange_h1<LedgerError>(move stream, move up5, { _ask =>
+        let out5 = stub_exchange<LedgerError>(issuer, state5, 5u32, false,
+            move req5, move up5, { _ask =>
                 pulls5 += 1
                 if pulls5 == 1 { .Ok(Chunk { data: [65, 66] }) }
                 else { .Err(.Aborted(5)) }
             }) { _head, _bytes => true }
-        }
         let log5 = state5.into_inner()
         let .Ok(early) = move out5 else { fail Error.Transport }
         assert early.head.status == 413 && pulls5 == 1 && log5.closes == 1
@@ -469,13 +485,11 @@ test "TLS H1 exchange preserves owned producer errors, closes the stream and sep
         let up6 = Upload.raw("application/octet-stream")?
         let state6 = std.sync.Mutex.new(TlsState { host: "other.invalid" })
         let pulls6: u64 = 0
-        let out6 = provide { StubTls(issuer, state6) } {
-            let stream = http.TlsStream.mint(issuer, 1u32, 6u32)
-            req6.try_exchange_h1<LedgerError>(move stream, move up6, { _ask =>
+        let out6 = stub_exchange<LedgerError>(issuer, state6, 6u32, false,
+            move req6, move up6, { _ask =>
                 pulls6 += 1
                 .Err(.Aborted(6))
             }) { _head, _bytes => true }
-        }
         let log6 = state6.into_inner()
         assert is_client(move out6, Error.Tls(.HostnameMismatch)) && pulls6 == 0 && log6.closes == 1
     }
@@ -489,18 +503,12 @@ test "TLS H1 direct writer preserves owned producer errors without closing the b
         let up1 = Upload.raw("application/octet-stream")?
         let state1 = std.sync.Mutex.new(TlsState {})
         let pulls1: u64 = 0
-        let closed_before: u64 = 99
-        let out1 = provide { StubTls(issuer, state1) } {
-            let stream = http.TlsStream.mint(issuer, 2u32, 1u32)
-            let res = req1.try_write_h1<LedgerError>(stream, move up1, { _ask =>
+        let (out1, closed_before) = stub_write<LedgerError>(issuer, state1, 1u32,
+            move req1, move up1, { _ask =>
                 pulls1 += 1
                 if pulls1 == 1 { .Ok(Chunk { data: [88, 89] }) }
                 else { .Err(.CorruptRecord { offset: 2, note: "source ended early", digest: [4, 5] }) }
             })
-            closed_before = std.sync.Mutex.with<TlsState, u64>(state1) { mut st => st.closes }
-            http.Tls.close(move stream)
-            move res
-        }
         let log1 = state1.into_inner()
         assert is_corrupt(move out1, 2, "source ended early", [4, 5])
         assert pulls1 == 2 && closed_before == 0 && log1.closes == 1
@@ -509,28 +517,20 @@ test "TLS H1 direct writer preserves owned producer errors without closing the b
         let req2 = Client.new().post("https://cedar.invalid/write-cancel")?
         let up2 = Upload.raw("application/octet-stream")?
         let state2 = std.sync.Mutex.new(TlsState { fail_write_at: 2, fail_write_cancel: true })
-        let out2 = provide { StubTls(issuer, state2) } {
-            let stream = http.TlsStream.mint(issuer, 2u32, 2u32)
-            let res = req2.try_write_h1<Error>(stream, move up2, { _ask =>
+        let (out2, _) = stub_write<Error>(issuer, state2, 2u32,
+            move req2, move up2, { _ask =>
                 .Ok(Chunk { data: [88], done: true })
             })
-            http.Tls.close(move stream)
-            move res
-        }
         let log2 = state2.into_inner()
         assert is_client(move out2, Error.Cancelled) && log2.closes == 1
 
         let req3 = Client.new().post("https://cedar.invalid/write-ok")?
         let up3 = Upload.raw("application/octet-stream")?
         let state3 = std.sync.Mutex.new(TlsState {})
-        let out3 = provide { StubTls(issuer, state3) } {
-            let stream = http.TlsStream.mint(issuer, 2u32, 3u32)
-            let res = req3.try_write_h1<LedgerError>(stream, move up3, { _ask =>
+        let (out3, _) = stub_write<LedgerError>(issuer, state3, 3u32,
+            move req3, move up3, { _ask =>
                 .Ok(Chunk { data: [90], done: true })
             })
-            http.Tls.close(move stream)
-            move res
-        }
         let log3 = state3.into_inner()
         assert out3 is .Ok(_) && log3.closes == 1 && std.bytes.ends_with(log3.sent, b"1\r\nZ\r\n0\r\n\r\n")
     }
@@ -579,9 +579,9 @@ priv struct H2Peer {
     pub peer_closed: bool = false,
 }
 
-priv fn abort_peer_tls(mut peer: H2Peer) {
-    let tls_state = std.mem.replace<PeerTls>(mut peer.tls, .Gone)
-    tls_state.abort()
+priv fn restore_peer_tls(mut peer: H2Peer, move next: PeerTls) {
+    let previous = std.mem.replace<PeerTls>(mut peer.tls, move next)
+    previous.abort()
 }
 
 priv fn handle_h2_plain(mut peer: H2Peer, bytes: [u8], mut reply: std.bytes.Bytes)
@@ -648,7 +648,7 @@ priv fn step_peer(mut peer: H2Peer, bytes: [u8]) -> std.bytes.Bytes
         match move current {
             .Waiting { hs } => match hs.step(mut peer.rx, mut out)? {
                 .NeedMore { hs: next_hs } => {
-                    peer.tls = .Waiting { hs: move next_hs }
+                    restore_peer_tls(mut peer, .Waiting { hs: move next_hs })
                     return out
                 },
                 .Established { session, peer: info } => {
@@ -660,10 +660,10 @@ priv fn step_peer(mut peer: H2Peer, bytes: [u8]) -> std.bytes.Bytes
                         session.seal(peer.settings.view_of(), mut out)?
                         peer.settings.clear()
                     }
-                    peer.tls = .Open { session: move session }
+                    restore_peer_tls(mut peer, .Open { session: move session })
                 },
             },
-            .Open { session } => { peer.tls = .Open { session: move session } },
+            .Open { session } => { restore_peer_tls(mut peer, .Open { session: move session }) },
             .Gone => (),
         }
     }
@@ -688,9 +688,9 @@ priv fn step_peer(mut peer: H2Peer, bytes: [u8]) -> std.bytes.Bytes
                     }
                 }
             }
-            peer.tls = .Open { session: move session }
+            restore_peer_tls(mut peer, .Open { session: move session })
         },
-        .Waiting { hs } => { peer.tls = .Waiting { hs: move hs } },
+        .Waiting { hs } => { restore_peer_tls(mut peer, .Waiting { hs: move hs }) },
         .Gone => (),
     }
     out
@@ -865,12 +865,12 @@ priv fn run_h2_ledger(plan: H2Plan, max_upload_bytes: u64, kind: u8) -> H2Observ
             } catch {
                 std.sys.IoError { .. } | tls.Error { .. } | http.H2Error { .. } | NotFound { .. } | std.Malformed { .. } => false,
             }
-            abort_peer_tls(mut peer)
+            let H2Peer { tls: connection, ready, received, sample, ended, reset_code, .. } = move peer
+            connection.abort()
             resume.close()
             let run = std.tasks.Task.join_ok(move client)
             assert served
             let H2Run { outcome, pulls, bodies } = move run
-            let H2Peer { ready, received, sample, ended, reset_code, .. } = move peer
             H2Observed<LedgerError> {
                 outcome: move outcome, pulls, bodies, ready, received,
                 sample: move sample, ended, reset_code,
@@ -927,12 +927,12 @@ priv fn run_h2_error(plan: H2Plan, producer_cancel: bool) -> H2Observed<Error>
             } catch {
                 std.sys.IoError { .. } | tls.Error { .. } | http.H2Error { .. } | NotFound { .. } | std.Malformed { .. } => false,
             }
-            abort_peer_tls(mut peer)
+            let H2Peer { tls: connection, ready, received, sample, ended, reset_code, .. } = move peer
+            connection.abort()
             resume.close()
             let run = std.tasks.Task.join_ok(move client)
             assert served
             let H2Run { outcome, pulls, bodies } = move run
-            let H2Peer { ready, received, sample, ended, reset_code, .. } = move peer
             H2Observed<Error> {
                 outcome: move outcome, pulls, bodies, ready, received,
                 sample: move sample, ended, reset_code,
