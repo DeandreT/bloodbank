@@ -365,8 +365,37 @@ from a caller-managed HTTP/2 connection. Send its result with
 `socket.respond(stream_id, move response)?`. This adapter uses the in-memory
 HTTP exchange and its header limits. It requires UTF-8 field values and
 rejects trailers and CONNECT. The caller manages TLS, protocol negotiation,
-stream assembly and flow control. Live streams and upgrades use the
-HTTP/1.1 host.
+stream assembly and flow control. The socket host for `stream_one` and
+upgrades uses HTTP/1.1.
+
+For incremental uploads, open `http.H2Conn` in streaming mode. Pass the
+first validated request HEADERS to `router.start_h2(head, move handler)?`
+once. Keep the resulting `H2Request` under its stream ID. Each request
+owns an `H2Handler` implementation. In `authorize`, use the stream ID,
+selected route name, request head and context to choose the destination
+and save request-local state. The head retains the query; routing matches
+the path alone. Wrapped routes require `enter` to admit each hook; the
+default denies access. `leave` runs in reverse order.
+
+```blood
+let count = request.receive(move event)?
+if count > 0 {
+    server.release_stream_capacity(request.stream(), count, mut replies)?
+}
+```
+
+Dispatch only matching DATA, trailers and resets to `receive`. The smaller
+of the router and selected route limits applies before each delivery.
+`data` accepts the whole borrowed chunk or fails. Return credit only once:
+if your consumer tracks accepted bytes, use its drained count instead of
+adding it to the count from `receive`.
+
+Terminal headers can finish during `start_h2`. Terminal DATA and trailers
+also call `finish` exactly once. Reset, refusal during delivery and limit
+overflow call `cancel`. Check `closed()` before keeping a request for more
+events. The caller handles stream lookup, connection errors, GOAWAY, socket
+I/O, flow control, responses and shutdown. See the
+[paired upload example](../../examples/upload/README.md).
 
 See [router_tests.blood](router_tests.blood) for complete in-memory examples.
 

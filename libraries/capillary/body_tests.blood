@@ -1,0 +1,70 @@
+namespace capillary
+
+test "collection drains once at the limit and keeps owned trailers" {
+    let body = collect(4)
+    body.push(b"ab")?
+    body.push(b"cd")?
+    assert body.drain() == 4
+    assert body.drain() == 0
+    body.finish(.Some(Trailers { fields: [("tag", [255])] }))?
+    let again: Result<(), Error> = try { body.finish(.None)? }
+    assert again is .Err(.Closed)
+    let late: Result<(), Error> = try { body.cancel()? }
+    assert late is .Err(.Closed)
+    assert body.sink.complete
+    let .Some(tail) = body.sink.trailers else { assert false; return }
+    assert tail.fields[0].1[0] == 255
+}
+
+test "draining does not renew the limit and overflow delivers no prefix" {
+    let body = collect(4)
+    body.push(b"abc")?
+    assert body.drain() == 3
+    let overflow: Result<(), Error> = try { body.push(b"de")? }
+    assert overflow is .Err(.Limit)
+    assert body.drain() == 0
+    assert body.sink.bytes.to_str()? == "abc"
+    assert !body.sink.complete
+    let late: Result<(), Error> = try { body.finish(.None)? }
+    assert late is .Err(.Closed)
+}
+
+priv struct Relay {
+    priv next: Receiver<Collection>,
+}
+
+impl Consumer for Relay {
+    fn accept(mut sink: Relay, bytes: [u8]) -> bool {
+        let result = try sink.next.push(bytes)
+        result.is_ok()
+    }
+    fn finish(mut sink: Relay, move trailers: Option<Trailers>) {
+        sink.next.finish(move trailers) catch { _ => assert false }
+    }
+    fn cancel(mut sink: Relay) {
+        let result = try sink.next.cancel()
+        assert result.is_ok() || result is .Err(.Closed)
+    }
+}
+
+test "relay forwards immediately and refuses the next chunk without credit" {
+    let body = Receiver.new(Relay { next: collect(4) }, 8)
+    body.push(b"abcd")?
+    assert body.sink.next.sink.bytes.len() == 4
+    let refused: Result<(), Error> = try { body.push(b"e")? }
+    assert refused is .Err(.Rejected)
+    assert body.drain() == 4
+    assert body.drain() == 0
+    assert !body.sink.next.sink.complete
+}
+
+test "cancel between chunks preserves only the first receipt" {
+    let body = collect(8)
+    body.push(b"abcd")?
+    body.cancel()?
+    let late: Result<(), Error> = try { body.push(b"efgh")? }
+    assert late is .Err(.Closed)
+    assert body.drain() == 4
+    assert body.drain() == 0
+    assert !body.sink.complete
+}

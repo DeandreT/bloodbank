@@ -47,7 +47,8 @@ The [suite runner](.github/ci/check.py) checks, lints and runs native tests in
 every library root. Efferent, Graft and Perfusion also run their deterministic
 fixtures on the VM. CI builds and runs the Tetramer demo, Porta and Serotype
 catalogs, and Aliquot’s buffered example with its README function. It also
-tests Perfusion frame recovery, Intima publication and Serotype lighting.
+tests Perfusion frame recovery, Intima publication, Serotype lighting and
+the [Afferent and Capillary upload example](examples/upload/README.md).
 Other standalone examples remain manual.
 
 Pull requests also test `crossmatch.provider` with Ubuntu’s OpenSSL development

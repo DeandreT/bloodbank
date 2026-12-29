@@ -54,8 +54,7 @@ def test_groups(root):
         yield "vm", vm
 
 
-def stage_example(name, source, root):
-    """Give the example and its library a common workspace pin."""
+def stage_member(name, root):
     library = LIBRARIES / name
     member = root / name
     member.mkdir()
@@ -68,15 +67,31 @@ def stage_example(name, source, root):
     text = manifest.read_text().replace('    toolchain: "0.0.23"\n', "")
     if batched:
         text = text.replace('"*', f'"{name}/*')
+    if name == "afferent":
+        # Only the workspace root may declare grants.
+        start = text.index("    grants: [")
+        stop = text.index("    ]\n", start) + len("    ]\n")
+        grants = text[start:stop]
+        if grants not in Path("examples/upload/workspace.blood").read_text():
+            raise ValueError("upload workspace must preserve Afferent grants")
+        text = text[:start] + text[stop:]
     manifest.write_text(text)
+    if name == "intima":
+        shutil.copy(library / "native.c", member)
+
+
+def stage_example(name, source, root):
+    """Give the example and its libraries a common workspace pin."""
+    stage_member(name, root)
+    if source == Path("examples/upload"):
+        stage_member("capillary", root)
+        shutil.copy(LIBRARIES / "afferent/package.lock", root)
     if (source / "workspace.blood").exists():
         shutil.copytree(source, root, dirs_exist_ok=True)
         return
 
     app = root / source.name
     shutil.copytree(source, app)
-    if name == "intima":
-        shutil.copy(library / "native.c", member)
     if name == "aliquot":
         # Compile the same README function as examples/buffered/run.sh.
         readme = (library / "README.md").read_text()
@@ -127,7 +142,7 @@ def verify(root, work, groups, entry=None):
 
 def main():
     roots = sorted(p for p in LIBRARIES.iterdir() if p.is_dir())
-    if len(roots) < 25:
+    if len(roots) < 26:
         raise ValueError("incomplete library checkout")
     if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
         # Ubuntu's hosted image includes the OpenSSL development headers.
@@ -135,6 +150,7 @@ def main():
     examples = {
         Path("examples/porta"): ("porta", "catalog/main_tests.blood", "catalog.main"),
         Path("examples/perfusion"): ("perfusion", "frames/recovery_tests.blood", None),
+        Path("examples/upload"): ("afferent", "relay/body_tests.blood", None),
         LIBRARIES / "serotype/catalog": ("serotype", "catalog/items_tests.blood", "catalog.main"),
         LIBRARIES / "serotype/lighting": ("serotype", "lighting/scene_tests.blood", None),
         LIBRARIES / "intima/examples/publication": ("intima", "publication/move_tests.blood", None),

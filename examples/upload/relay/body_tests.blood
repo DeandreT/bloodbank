@@ -1,0 +1,83 @@
+namespace relay
+
+priv struct Upload {
+    priv body: capillary.Receiver<capillary.Collection> = capillary.collect(6),
+    priv key: str = "",
+}
+
+impl afferent.H2Handler for Upload {
+    fn authorize(mut app: Upload, _stream: u32, name: str, _head: afferent.H2RequestHead,
+        mut ctx: afferent.Context) fails { afferent.StreamError } {
+        if name != "store" { fail .Refused(403) }
+        let .Some(key) = ctx.params.lookup("key") else { fail .Refused(400) }
+        app.key = key.clone()
+    }
+
+    fn data(mut app: Upload, bytes: [u8]) fails { afferent.StreamError } {
+        app.body.push(bytes) catch {
+            capillary.Error.Limit => fail .Refused(413),
+            _ => fail .Cancelled,
+        }
+    }
+
+    fn finish(mut app: Upload, move trailers: Vec<http.H2Field>) {
+        let tail: Option<capillary.Trailers> = .None
+        if !trailers.is_empty() {
+            let fields: Vec<(str, Vec<u8>)> = []
+            for field in trailers {
+                let name = std.text.from_utf8_slice(field.name) catch { std.Malformed { .. } => { assert false; return } }
+                fields.push((move name, field.value.clone()))
+            }
+            tail = .Some(capillary.Trailers { fields: move fields })
+        }
+        app.body.finish(move tail) catch { _ => assert false }
+    }
+
+    fn cancel(mut app: Upload) {
+        let result = try app.body.cancel()
+        assert result.is_ok() || result is .Err(.Closed)
+    }
+}
+
+test "return only accepted credit on the selected upload before sending the next chunk" {
+    let router = afferent.Router.new()
+    router.route(.Post, "/files/{key}", "store")?
+    router.limit = 6
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut tx)
+    let server = http.H2Conn.open(.Server, http.H2Config { mode: .Streaming, initial_stream_window: 3 }, mut rx)
+    let sent: u64 = 0
+    let read: u64 = 0
+    assert client.receive_stream(rx.view_of(), mut read, mut tx)?.is_none()
+    let id = client.open_stream([
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "https"),
+        http.H2Field.new(":authority", "upload.invalid"),
+        http.H2Field.new(":path", "/files/report"),
+    ], false, mut tx)?
+    let .Some(head) = server.receive_stream(tx.view_of(), mut sent, mut rx)? else { assert false; return }
+    let req = router.start_h2(head, Upload {})?
+    assert req.stream() == id
+    assert req.app.key == "report"
+
+    client.send_data(id, b"one", false, mut tx)?
+    let .Some(first) = server.receive_stream(tx.view_of(), mut sent, mut rx)? else { assert false; return }
+    let accepted = req.receive(move first)?
+    assert req.app.body.sink.bytes.to_str()? == "one"
+    assert !req.app.body.sink.complete
+    assert client.send_credit(id) == 0
+    let credit = req.app.body.drain()
+    assert credit == accepted && credit == 3
+    assert req.app.body.drain() == 0
+    server.release_stream_capacity(req.stream(), credit, mut rx)?
+    assert client.receive_stream(rx.view_of(), mut read, mut tx)?.is_none()
+    assert client.send_credit(id) == 3
+
+    client.send_data(id, b"two", true, mut tx)?
+    let .Some(last) = server.receive_stream(tx.view_of(), mut sent, mut rx)? else { assert false; return }
+    assert req.receive(move last)? == 3
+    assert req.app.body.sink.complete
+    assert req.app.body.sink.bytes.to_str()? == "onetwo"
+    assert req.app.body.drain() == 3
+}

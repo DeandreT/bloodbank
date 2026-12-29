@@ -13,16 +13,22 @@ priv fn method_of(value: str) -> http.Method fails { http.Answered } {
     fail reject(501)
 }
 
-/// Accept one complete message after the HTTP/2 connection has validated the stream.
-priv fn buffered_request(msg: http.H2Message) -> http.TestReq fails { http.Answered } {
-    if !msg.trailers.is_empty() { fail reject(501) }
+pub struct H2RequestHead {
+    pub method: http.Method,
+    pub path: str,
+    pub authority: str,
+    pub scheme: str,
+    pub fields: Vec<(str, str)>,
+}
+
+priv fn h2_request_head(headers: Vec<http.H2Field>, complete_len: Option<u64>) -> H2RequestHead fails { http.Answered } {
     let method = ""
     let path = ""
     let authority = ""
     let scheme = ""
     let host = ""
     let fields: Vec<(str, str)> = []
-    for field in msg.headers {
+    for field in headers {
         let name = std.text.from_utf8_slice(field.name) catch { _ => fail reject(400) }
         let value = std.text.from_utf8_slice(field.value) catch { _ => fail reject(400) }
         if name.starts_with(":") {
@@ -38,7 +44,9 @@ priv fn buffered_request(msg: http.H2Message) -> http.TestReq fails { http.Answe
                 if !host.is_empty() || value.is_empty() { fail reject(400) }
                 host = value.clone()
             }
-            if name == "content-length" && value != "${msg.body.len()}" { fail reject(400) }
+            if complete_len is .Some(size) {
+                if name == "content-length" && value != "$size" { fail reject(400) }
+            }
             fields.push((move name, move value))
         }
     }
@@ -46,8 +54,16 @@ priv fn buffered_request(msg: http.H2Message) -> http.TestReq fails { http.Answe
     if method.is_empty() || !path.starts_with("/") || (scheme != "http" && scheme != "https") { fail reject(400) }
     if authority.is_empty() { authority = host.clone() }
     if authority.is_empty() || (!host.is_empty() && !authority.eq_ignore_ascii_case(host)) { fail reject(400) }
-    let request = http.TestReq.new(method_of(method)?, path).host(authority)
-    for field in fields {
+    H2RequestHead { method: method_of(method)?, path: move path, authority: move authority,
+        scheme: move scheme, fields: move fields }
+}
+
+/// Accept one complete message after the HTTP/2 connection has validated the stream.
+priv fn buffered_request(msg: http.H2Message) -> http.TestReq fails { http.Answered } {
+    if !msg.trailers.is_empty() { fail reject(501) }
+    let head = h2_request_head(msg.headers, .Some(msg.body.len()))?
+    let request = http.TestReq.new(head.method, head.path).host(head.authority)
+    for field in head.fields {
         if field.0 != "host" && field.0 != "content-length" {
             request = request.header(field.0, field.1)
         }
