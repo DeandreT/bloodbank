@@ -18,7 +18,7 @@ dependencies, check the workspace and
 run `relay/body_tests.blood` with the native test engine.
 
 In a standalone application, use the [Git dependency guide](../../README.md#add-a-dependency)
-to pin `libraries/afferent` and `libraries/capillary` to an immutable
-revision containing both. Keep `http` as a direct Blood dependency and
+to pin `libraries/afferent` and `libraries/capillary` to commit
+`ac371c8aedd11c5568ceef050015335db9e9641e`. Keep `http` as a direct Blood dependency and
 follow [Afferent's grant guidance](../../libraries/afferent/README.md).
 Capillary requires no permissions.
