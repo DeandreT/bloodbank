@@ -242,7 +242,7 @@ flush `h.frame.storage` when `h.frame.saves` changes.
 
 ## Embed a child window
 
-For an opt-in Linux x86-64 alternative, the [X11 workspace adapter](glx/README.md)
+For an opt-in Linux x86-64 alternative, the [X11 adapter](glx/README.md#standalone-git-application)
 presents `Windowless` scenes in two top-level X windows using GLX and Cairo.
 It requires an explicit display owner and pump. It doesn't change `run`,
 `next_pair`, the default renderer or the meaning of `.OpenGl`.
