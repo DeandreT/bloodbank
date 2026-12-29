@@ -293,12 +293,13 @@ priv fn group_notes(c: Command, scope: cli.CmdId) -> str {
 }
 
 // Blood 0.0.26 emits the same literal-word loop for options and positionals.
-// Match the raw prefix first, then quote the reply for insertion by Readline.
+// Bash can leave backslash-space in the current word. Match either spelling
+// literally, then quote the original candidate for insertion by Readline.
 // Skip the comment and single-quoted metadata, including embedded newlines
 // and the escaped apostrophe between adjacent quoted fragments.
 priv fn bash_replies(script: str) -> str {
     let append = "[[ \"$$cand\" == \"$$cur\"* ]] && COMPREPLY+=( \"$$cand\" )"
-    let quoted = "[[ \"$$cand\" == \"$$cur\"* ]] && printf -v cand '%q' \"$$cand\" && COMPREPLY+=( \"$$cand\" )"
+    let quoted = r#"[[ "$cand" == "$cur"* || "$cand" == "${cur//\\ / }"* ]] && printf -v cand '%q' "$cand" && COMPREPLY+=( "$cand" )"#
     let out = ""
     let start = script.find("\n") ?? script.len()
     out.push(script[0..start])

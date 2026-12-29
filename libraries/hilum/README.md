@@ -21,7 +21,7 @@ Package {
             name: "hilum"
             source: .Git {
                 url: "https://github.com/DeandreT/bloodbank.git"
-                rev: "29027aebbafd2363bd9f4ebf55b7121fbcb288be"
+                rev: "4c072bbed87b7aeaac689f4088715ce8feec1505"
                 path: "libraries/hilum"
             }
             caps: [.Env]
@@ -314,7 +314,9 @@ Pass `false` for plain output. Scripts and version messages stay unchanged.
 `c.complete(.Bash)`,
 `.Zsh` and `.Fish` generate shell scripts from trusted command metadata.
 Pass already-tokenized arguments to the parser; the shell handles quoting.
-Use a choice list for candidates containing spaces or apostrophes. Native
+Use a choice list for candidates containing spaces or apostrophes. In Bash,
+`--trail cedar\ r` followed by Tab selects `cedar ridge` over `cedar grove`
+as one argument. Positional choices accept the same escaped spaces. Native
 help and completion use the underlying command declarations: they can list
 parent options marked local and do not express conditional rules or ranges.
 

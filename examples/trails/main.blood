@@ -1,0 +1,14 @@
+namespace trails
+
+pub fn main() fails { std.sys.IoError } {
+    let c = hilum.Command.new(cli.Header { name: "ramble" })
+    c.arg(cli.ROOT_CMD, hilum.Arg {
+        id: "trail", parser: .Choices { names: ["cedar grove", "cedar ridge", "fern", "owl's nest", "fir*", "firwood"] },
+    })
+    c.arg(cli.ROOT_CMD, hilum.Arg {
+        id: "gate", positional: true, parser: .Choices { names: ["lake east", "lake west"] },
+    })
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out(c.complete(.Bash))?
+    }
+}

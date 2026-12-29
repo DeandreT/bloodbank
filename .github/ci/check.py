@@ -188,7 +188,10 @@ def verify(root, work, groups, entry=None, *, lock=False):
     if entry:
         binary = work / "demo"
         blood("build", entry, *frozen, "-o", binary)
-        subprocess.run([binary], cwd=work, env=env, check=True)
+        command = [binary]
+        if entry == "trails.main":
+            command = ["bash", "--noprofile", "--norc", root / "trails/check.sh", binary]
+        subprocess.run(command, cwd=work, env=env, check=True)
 
 
 def main():
@@ -199,6 +202,7 @@ def main():
         # Ubuntu's hosted image includes the OpenSSL development headers.
         roots.append(LIBRARIES / "crossmatch/provider")
     examples = {
+        Path("examples/trails"): ("hilum", None, "trails.main"),
         Path("examples/porta"): ("porta", "catalog/main_tests.blood", "catalog.main"),
         Path("examples/perfusion"): ("perfusion", "frames/recovery_tests.blood", None),
         Path("examples/upload"): ("afferent", "relay/body_tests.blood", None),
