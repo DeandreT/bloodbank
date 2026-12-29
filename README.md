@@ -1,6 +1,6 @@
 # Bloodbank
 
-Bloodbank is a collection of 26 experimental libraries for Blood 0.0.23.
+Bloodbank is a collection of 26 experimental libraries for Blood 0.0.26.
 Choose each package independently. The cryptography and TLS implementations are
 unaudited and unsuitable for production.
 

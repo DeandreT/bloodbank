@@ -25,7 +25,7 @@ For a standalone package, start beside `package.blood`, for example in `librarie
 
 Some checks need a temporary workspace. Start in `libraries/carmine/` for the [Carmine counter](libraries/carmine/README.md), `libraries/tunica/` for [Streamlab](libraries/tunica/streamlab/README.md), or `libraries/tunica/quic/` for the [QUIC checks](libraries/tunica/quic/README.md). Follow each guide to stage a separate workspace and run checks there. Remove the standalone toolchain pin only from the staged library copy.
 
-Follow the [Blood authoring reference](https://github.com/anomalyco/blood/blob/dev/skills/blood/SKILL.md) and [guide](https://github.com/anomalyco/blood/blob/dev/docs/guide/README.md) for style and layout. Keep changes compatible with Blood 0.0.23. If `dev` guidance differs, verify the difference against that release before changing the compiler or a public API.
+Follow the [Blood authoring reference](https://github.com/anomalyco/blood/blob/v0.0.26/skills/blood/SKILL.md) and [guide](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/README.md) for style and layout. Keep changes compatible with Blood 0.0.26. If `dev` guidance differs, verify the difference against that release before changing the compiler or a public API.
 
 - Use `snake_case` for libraries and source files and `kebab-case` for apps and tools. Match the package name to its namespace and directory. Avoid repeating the namespace in names. Mark exported items and fields `pub` and hidden ones `priv`.
 - Aliquot keeps sources beside its manifest; Efferent selects `src/`. Group three or more files with a common `x_` prefix in an `x/` folder and keep the parent namespace.
@@ -41,14 +41,17 @@ From the owning package or workspace root, run `blood test` as you work. Finish 
 GitHub-hosted Ubuntu. Owner-triggered pushes to this repository’s `main` run
 the same library checks on a self-hosted Linux x86-64 runner. Each job verifies
 the Blood release archive, fetches the packages pinned in each lock and runs
-offline with a fresh store per library or workspace.
+offline with a fresh store per library or workspace. A writable check
+creates the snapshot. Subsequent checks, lint, tests and builds use
+`--frozen --read-only-store` to keep both the dependencies and store fixed.
 
 The [suite runner](.github/ci/check.py) checks, lints and runs native tests in
 every library root. Efferent, Graft and Perfusion also run their deterministic
 fixtures on the VM. CI builds and runs the Tetramer demo, Porta and Serotype
-catalogs, and Aliquot’s buffered example with its README function. It also
-tests Perfusion frame recovery, Intima publication, Serotype lighting and
-the [Afferent and Capillary upload example](examples/upload/README.md).
+catalogs, Perfusion completions, the Venogram scanner and Aliquot’s buffered
+example with its README function. It also tests Antigen URNs, Perfusion
+frame recovery, Intima publication, Serotype lighting and the
+[Afferent and Capillary upload example](examples/upload/README.md).
 Other standalone examples remain manual.
 
 Pull requests also test `crossmatch.provider` with Ubuntu’s OpenSSL development

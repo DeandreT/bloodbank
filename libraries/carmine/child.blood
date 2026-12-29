@@ -83,7 +83,7 @@ pub fn Child.dispose(mut c: Child) {
 priv fn child_spec(f: Frame) -> ui.app.WindowSpec {
     let spec = f.options.viewport
     spec.kind = .Standard {
-        initial_size: ui.app.Size.new(f.child.window.w, f.child.window.h)
+        initial_size: ui.Size.new(f.child.window.w, f.child.window.h)
         visible: f.child.is_visible()
         close: .Ask
     }

@@ -6,21 +6,21 @@ pub const MAX_DEPTH: u64 = 64
 /// Appends one complete item per successful write. After an error, earlier
 /// bytes are unchanged and the encoder can accept another item.
 pub struct Encoder {
-    priv out: std.bytes.Writer
+    priv out: Vec<u8>
 }
 
-pub fn Encoder.new() -> Encoder { Encoder { out: std.bytes.Writer.new() } }
+pub fn Encoder.new() -> Encoder { Encoder { out: Vec.new<u8>() } }
 
 pub fn Encoder.finish(move enc: Encoder) -> Vec<u8> {
     let Encoder { out } = move enc
-    std.bytes.Writer.into_vec(move out)
+    move out
 }
 
 impl Serializer for Encoder {
     fn write_value(mut sink: Encoder, v: Value) fails { Error } {
         // Only recursive items can fail after emitting a prefix.
         if v is .Sequence(_) | .Map(_) | .Present(_) {
-            let item = std.bytes.Writer.new()
+            let item = Vec.new<u8>()
             put_value(mut item, v, 0)?
             if sink.out.view_of().len == 0 {
                 sink.out = move item
@@ -35,41 +35,41 @@ impl Serializer for Encoder {
 
 priv fn signed_bits(x: i64) -> u64 { x.to_u64() }
 
-priv fn put_value(mut w: std.bytes.Writer, v: Value, depth: u64) fails { Error } {
+priv fn put_value(mut w: Vec<u8>, v: Value, depth: u64) fails { Error } {
     if depth > MAX_DEPTH { fail invalid("nesting limit exceeded") }
     match v {
-        .Null => w.push_u8(0),
+        .Null => w.push(0),
         .Wide(_) => fail number_range(),
-        .Bool(flag) => w.push_u8(if flag { 2 } else { 1 }),
+        .Bool(flag) => w.push(if flag { 2 } else { 1 }),
         .Signed(n) => {
-            w.push_u8(3)
+            w.push(3)
             w.push_u64_le(signed_bits(n))
         },
         .Unsigned(n) => {
-            w.push_u8(4)
+            w.push(4)
             w.push_u64_le(n)
         },
         .Float(n) => {
-            w.push_u8(5)
+            w.push(5)
             w.push_u64_le(n.to_bits())
         },
         .Text(s) => {
-            w.push_u8(6)
+            w.push(6)
             w.push_u64_le(s.len())
             w.push_bytes(s)
         },
         .Bytes(bytes) => {
-            w.push_u8(7)
+            w.push(7)
             w.push_u64_le(bytes.len())
             w.push_bytes(bytes)
         },
         .Sequence(items) => {
-            w.push_u8(8)
+            w.push(8)
             w.push_u64_le(items.len())
             for item in items { put_value(mut w, item, depth + 1)? }
         },
         .Map(pairs) => {
-            w.push_u8(9)
+            w.push(9)
             w.push_u64_le(pairs.len())
             for pair in pairs {
                 put_value(mut w, pair.key, depth + 1)?
@@ -77,7 +77,7 @@ priv fn put_value(mut w: std.bytes.Writer, v: Value, depth: u64) fails { Error }
             }
         },
         .Present(inner) => {
-            w.push_u8(10)
+            w.push(10)
             put_value(mut w, inner.view(), depth + 1)?
         },
     }

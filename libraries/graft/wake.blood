@@ -330,7 +330,7 @@ pub fn OrderedWake.poll<J: Runnable<T>, T: Payload>(mut q: OrderedWake<J, T>)
     -> Turn<T> from {} fails { Error } {
     let head: u64 = match q.input.front() {
         .None => return .End,
-        .Some(i) => i.to_owned(),
+        .Some(i) => i,
     }
     if q.held[head].is_none() {
         let next = claim(q.driver.hub, q.driver.receiver)

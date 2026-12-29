@@ -50,13 +50,13 @@ pub fn Router.start_h2<H: H2Handler>(router: Router, event: http.H2StreamEvent, 
             at -= 1
         }
         let .Some(name) = pick.name else { fail StreamError.Refused(pick.status) }
-        app.authorize(stream, name, head, mut ctx)?
         for field in head.fields {
             if field.0 == "content-length" {
                 let size = std.num.parse_u64(field.1) catch { _ => fail StreamError.Refused(400) }
                 if size > limit { fail StreamError.Refused(413) }
             }
         }
+        app.authorize(stream, name, head, mut ctx)?
     }
     if admitted is .Err(error) {
         for i in at..hooks.len() { app.leave(hooks[i], ctx, false) }

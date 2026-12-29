@@ -1,6 +1,6 @@
 Package {
     name: "tunica.quic"
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     caps: []
     ffi: Ffi {
         symbols: [

@@ -1,6 +1,6 @@
 # styptic
 
-Temporary files, directories and seekable scratch buffers for Blood 0.0.23.
+Temporary files, directories and seekable scratch buffers for Blood 0.0.26.
 Every resource has a linear owner. Arrange cleanup with `defer` as soon as
 you acquire it, or consume it explicitly to check cleanup errors.
 
@@ -9,7 +9,7 @@ Use this standalone `package.blood` even when you pass an explicit parent:
 ```blood
 Package {
     name: "reports"
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     src: "."
     caps: [.Env, .Fs, .Random]
     deps: [
@@ -17,7 +17,7 @@ Package {
             name: "styptic"
             source: .Git {
                 url: "https://github.com/DeandreT/bloodbank.git"
-                rev: "48a9859ac1d3a4a259ac824f7308f42b5fb95236"
+                rev: "29027aebbafd2363bd9f4ebf55b7121fbcb288be"
                 path: "libraries/styptic"
             }
             caps: [.Env, .Fs, .Random]

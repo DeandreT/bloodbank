@@ -109,7 +109,7 @@ priv fn classify(err: http.ClientError) -> Error {
         .Request { kind, .. } => match kind {
             .Timeout(phase) => .Timeout(phase),
             .Cancelled => .Cancelled,
-            .Connect { .. } | .Dns { .. } => .Connect,
+            .Connect { .. } | .Dns { .. } | .PrivateAddress { .. } => .Connect,
             .Tls { kind: cause, .. } => .Tls(cause),
             .InvalidUrl { .. } | .Insecure => .Url,
             .InvalidHeader { .. } => .Header,

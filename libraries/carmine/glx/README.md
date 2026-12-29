@@ -20,13 +20,13 @@ The system libraries and fonts remain separate dependencies.
 
 ## Standalone Git application
 
-Start in a new directory outside any workspace. Use Blood 0.0.23 and
+Start in a new directory outside any workspace. Use Blood 0.0.26 and
 this `package.blood`. The core and GLX revisions match the adapter's pins.
 
 ```blood
 Package {
     name: "lantern"
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     src: "."
     caps: [.Fs]
     deps: [
@@ -34,7 +34,7 @@ Package {
             name: "carmine.x11"
             source: .Git {
                 url: "https://github.com/DeandreT/bloodbank.git"
-                rev: "2d617e127bebe80f8c984de36f8ae873c6460491"
+                rev: "6fd92b279343946a54252051cee0d929303dc2d4"
                 path: "libraries/carmine/x11"
             }
             caps: [.Fs]
@@ -44,7 +44,7 @@ Package {
             name: "carmine"
             source: .Git {
                 url: "https://github.com/DeandreT/bloodbank.git"
-                rev: "655f5f1903cfc54707679b364472073713b4e989"
+                rev: "83a98b7b88bad654423f62cd0312558a2e038f7c"
                 path: "libraries/carmine"
             }
             caps: [.Fs]
@@ -54,7 +54,7 @@ Package {
             name: "carmine.glx"
             source: .Git {
                 url: "https://github.com/DeandreT/bloodbank.git"
-                rev: "655f5f1903cfc54707679b364472073713b4e989"
+                rev: "83a98b7b88bad654423f62cd0312558a2e038f7c"
                 path: "libraries/carmine/glx"
             }
             caps: []
@@ -89,8 +89,8 @@ blood pkg lock
 blood pkg fetch           # if locked packages are missing locally
 blood pkg fetch --frozen  # validate the cached packages against the lock
 blood check
-blood check --frozen
-blood build lantern.main --frozen -o ./lantern
+blood check --frozen --read-only-store
+blood build lantern.main --frozen --read-only-store -o ./lantern
 ```
 
 Use a minimal Linux x86-64 build image with the GLX dependencies above.
@@ -104,7 +104,7 @@ logical scenes; the separate GLX provider paints the windows.
 
 ## Source workspace
 
-Use Blood 0.0.23. Start with a new workspace outside the checkout and put
+Use Blood 0.0.26. Start with a new workspace outside the checkout and put
 the toolchain pin in `workspace.blood`. Copy the six core production files
 listed in the shell example below into `carmine/`, `display.blood` and
 `surface.c` into `glx/`, and `adapter.blood` into `x11/`. Include each
@@ -115,13 +115,13 @@ dependency names, capabilities and FFI permissions. Put your executable
 in `app/`.
 
 For a local UI source build without the Linux desktop shell, use the
-official Blood v0.0.23 source at `f3fc22cb0beab5bef698feaf274a7d472deb61af`.
+official Blood v0.0.26 source at `5e39bf1df33b6f948a10ad29dc8060682bf0233d`.
 Local members are trusted source. Use a separate copy and keep the original
 manifests and lock intact.
 
 ```blood
 Workspace {
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     members: [
         "pkg/abi", "pkg/ui", "pkg/ui/app", "pkg/ui/tokens",
         "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/render_plan",
@@ -293,7 +293,7 @@ cp x11/adapter.blood x11/xvfb_tests.blood "$work/x11/"
 sed -e '/^[[:space:]]*toolchain:/d' \
     -e '/^[[:space:]]*source: \.Git {/,/^[[:space:]]*}$/d' \
     x11/package.blood > "$work/x11/package.blood"
-echo 'Workspace { toolchain: "0.0.23", members: ["carmine", "glx", "x11"] }' > "$work/workspace.blood"
+echo 'Workspace { toolchain: "0.0.26", members: ["carmine", "glx", "x11"] }' > "$work/workspace.blood"
 cd "$work"
 blood pkg lock
 unset WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE DBUS_SESSION_BUS_ADDRESS

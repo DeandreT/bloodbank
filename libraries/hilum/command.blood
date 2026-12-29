@@ -292,7 +292,7 @@ priv fn group_notes(c: Command, scope: cli.CmdId) -> str {
     notes
 }
 
-// Blood 0.0.23 emits the same literal-word loop for options and positionals.
+// Blood 0.0.26 emits the same literal-word loop for options and positionals.
 // Match the raw prefix first, then quote the reply for insertion by Readline.
 // Skip the comment and single-quoted metadata, including embedded newlines
 // and the escaped apostrophe between adjacent quoted fragments.

@@ -90,7 +90,7 @@ priv fn finish_group<I: std.Portable, T: std.Portable, E: std.Portable, W: Group
     }
 }
 
-priv fn serve_group<I: std.Portable, T: std.Portable, E: std.Portable, W: GroupWorker<I, T, E>>(
+priv fn serve_group<I: std.Portable + std.Storable, T: std.Portable, E: std.Portable, W: GroupWorker<I, T, E>>(
     handler: W, jobs: std.sync.Channel<I>, results: std.sync.Channel<Result<T, E>>,
     stop: GroupStop,
 ) {
@@ -104,7 +104,7 @@ priv fn serve_group<I: std.Portable, T: std.Portable, E: std.Portable, W: GroupW
 
 /// Use a concurrent Tasks provider. On return, signal cancellation and join all
 /// workers before releasing unread outcomes. Job failures are ordinary results.
-pub fn with_group<I: std.Portable, T: std.Portable, E: std.Portable, W: std.Shareable + GroupWorker<I, T, E> + GroupController<I, T, E, R>, R>(
+pub fn with_group<I: std.Portable + std.Storable, T: std.Portable, E: std.Portable, W: std.Shareable + GroupWorker<I, T, E> + GroupController<I, T, E, R>, R>(
     limit: u64, handler: W,
 ) -> R needs { std.tasks.Tasks } fails { EmptyCapacity } {
     let jobs = bounded<I>(limit)?

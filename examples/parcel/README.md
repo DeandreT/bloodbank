@@ -1,6 +1,6 @@
 # Parse a parcel link without host permissions
 
-Use Blood 0.0.23. Copy `parcel.blood`, `parcel_tests.blood` and `package.blood.in` from this example into a separate directory. Keep the two `.blood` files identical for both runs. Only the dependency pins, grants and generated lock change.
+Use Blood 0.0.26. Copy `parcel.blood`, `parcel_tests.blood` and `package.blood.in` from this example into a separate directory. Keep the two `.blood` files identical for both runs. Only the dependency pins, grants and generated lock change.
 
 `parcel.read("https://example.org/p?id=00010203-0405-4607-8809-0a0b0c0d0e0f&data=-_8")?` returns a typed UUID and the bytes `[251, 255]`. Porta parses the query, Antigen parses the identifier and Globin decodes unpadded URL-safe Base64. The example accepts either field order and rejects duplicates. It never opens the link. Use URL-safe Base64 because a literal `+` in a query decodes to a space.
 
@@ -22,8 +22,8 @@ Use the same Bloodbank Git URL in all three `<URL>` slots. Use the full commit I
 blood pkg lock
 blood pkg fetch
 blood check
-blood check --frozen
-blood test --frozen --engine native parcel_tests.blood
+blood check --frozen --read-only-store
+blood test --frozen --read-only-store --engine native parcel_tests.blood
 ```
 
 Both tests should pass in each run. The first checks the exact unpadded encoding `-_8` and the lowercase hyphenated identifier, changes `/draft` to `/p`, appends both form fields and reads the resulting URL back. The second checks rejected inputs. The older grants cover the dependencies' declared permissions even though this code uses only data operations.

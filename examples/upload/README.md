@@ -13,7 +13,8 @@ To run the native test in a separate workspace, copy `workspace.blood` and
 their manifests and top-level production Blood sources. Omit test files.
 Move the toolchain pin and grants out of the copied manifests because
 `workspace.blood` supplies them. Put Afferent's `package.lock` at the
-workspace root. Fetch the locked dependencies, check the workspace and
+workspace root alongside Capillary's `blood-lint.json`. Fetch the locked
+dependencies, check the workspace and
 run `relay/body_tests.blood` with the native test engine.
 
 In a standalone application, use the [Git dependency guide](../../README.md#add-a-dependency)

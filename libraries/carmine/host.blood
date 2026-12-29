@@ -126,7 +126,7 @@ pub struct Host<S, M> {
 
 priv fn valid_dimension(x: f32) -> bool { x > 0.0 && x <= 65536.0 }
 
-priv fn initial_size(kind: ui.app.WindowKind) -> ui.app.Size {
+priv fn initial_size(kind: ui.app.WindowKind) -> ui.Size {
     match kind {
         .Standard { initial_size, .. } => initial_size
         .FloatingPanel { size, .. } => size
@@ -145,7 +145,7 @@ pub fn start<S: App<M>, M>(
     if opts.remember_size && valid_dimension(data.width) && valid_dimension(data.height) {
         if opts.viewport.kind is .Standard { initial_origin, min, toolbar, close, visible, tabbed, .. } {
             opts.viewport.kind = .Standard {
-                initial_size: ui.app.Size.new(data.width, data.height)
+                initial_size: ui.Size.new(data.width, data.height)
                 initial_origin, min, toolbar, close, visible, tabbed
             }
         }

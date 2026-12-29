@@ -50,13 +50,13 @@ pub fn Future.into_stream<S: Source<T>, T>(move f: Future<S, T>) -> Stream<Futur
     stream(move f)
 }
 
-pub fn Future.map<S: Source<T>, T, F: Transform<T, U>, U>(move f: Future<S, T>, move op: F)
+pub fn Future.map<S: Source<T>, T: std.Storable, F: Transform<T, U>, U>(move f: Future<S, T>, move op: F)
     -> Future<Mapped<Future<S, T>, T, F, U>, U> {
     let input: Stream<Mapped<Future<S, T>, T, F, U>, U> = f.into_stream().map(move op)
     input.first()
 }
 
-pub fn Future.try_map<S: Source<T>, T, F: TryTransform<T, U>, U>(move f: Future<S, T>, move op: F)
+pub fn Future.try_map<S: Source<T>, T: std.Storable, F: TryTransform<T, U>, U>(move f: Future<S, T>, move op: F)
     -> Future<Checked<Future<S, T>, T, F, U>, U> {
     let input: Stream<Checked<Future<S, T>, T, F, U>, U> = f.into_stream().try_map(move op)
     input.first()
@@ -88,7 +88,7 @@ pub struct Then<S, T, C, R, U> {
     priv active: Vec<Future<R, U>>,
 }
 
-impl<S: Source<T>, T, C: Continuation<T, R, U>, R: Source<U>, U> Source<U> for Then<S, T, C, R, U> {
+impl<S: Source<T>, T: std.Storable, C: Continuation<T, R, U>, R: Source<U> + std.Storable, U> Source<U> for Then<S, T, C, R, U> {
     fn pull(mut s: Self) -> Poll<U> fails { Error } {
         if s.active.is_empty() {
             let step = s.input.poll()?
@@ -108,13 +108,13 @@ impl<S: Source<T>, T, C: Continuation<T, R, U>, R: Source<U>, U> Source<U> for T
     }
 }
 
-pub fn Stream.then<S: Source<T>, T, C: Continuation<T, R, U>, R: Source<U>, U>(
+pub fn Stream.then<S: Source<T>, T: std.Storable, C: Continuation<T, R, U>, R: Source<U> + std.Storable, U>(
     move input: Stream<S, T>, move continuation: C
 ) -> Stream<Then<S, T, C, R, U>, U> {
     stream(Then { input, continuation, active: [] })
 }
 
-pub fn Future.then<S: Source<T>, T, C: Continuation<T, R, U>, R: Source<U>, U>(
+pub fn Future.then<S: Source<T>, T: std.Storable, C: Continuation<T, R, U>, R: Source<U> + std.Storable, U>(
     move f: Future<S, T>, move continuation: C
 ) -> Future<Then<Future<S, T>, T, C, R, U>, U> {
     let next: Stream<Then<Future<S, T>, T, C, R, U>, U> = f.into_stream().then(move continuation)
@@ -211,13 +211,13 @@ pub struct Batch<S, T> {
     priv order: Order,
 }
 
-impl<S: Source<T>, T: Payload> Source<T> for Batch<S, T> {
+impl<S: Source<T> + std.Storable, T: Payload + std.Storable> Source<T> for Batch<S, T> {
     fn pull(mut s: Self) -> Poll<T> fails { Error } {
         poll_slots(mut s.slots, s.limit, s.order, true)?
     }
 }
 
-pub fn buffered_jobs<S: Source<T>, T: Payload>(
+pub fn buffered_jobs<S: Source<T> + std.Storable, T: Payload + std.Storable>(
     move jobs: Vec<Future<S, T>>, limit: u64, order: Order
 ) -> Stream<Batch<S, T>, T> fails { Error } {
     if limit == 0 { fail .InvalidLimit }
@@ -232,7 +232,7 @@ pub struct Buffered<A, S, T> {
     priv active: Window<S, T>,
 }
 
-impl<A: Source<Future<S, T>>, S: Source<T>, T: Payload> Source<T> for Buffered<A, S, T> {
+impl<A: Source<Future<S, T>>, S: Source<T> + std.Storable, T: Payload + std.Storable> Source<T> for Buffered<A, S, T> {
     fn pull(mut s: Self) -> Poll<T> fails { Error } {
         while s.active.has_room() {
             let step = s.input.poll()?
@@ -247,7 +247,7 @@ impl<A: Source<Future<S, T>>, S: Source<T>, T: Payload> Source<T> for Buffered<A
     }
 }
 
-pub fn buffered<A: Source<Future<S, T>>, S: Source<T>, T: Payload>(
+pub fn buffered<A: Source<Future<S, T>>, S: Source<T> + std.Storable, T: Payload + std.Storable>(
     move input: Stream<A, Future<S, T>>, limit: u64, order: Order
 ) -> Stream<Buffered<A, S, T>, T> fails { Error } {
     let active: Window<S, T> = Window.new(limit, order)?

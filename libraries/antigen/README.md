@@ -1,6 +1,6 @@
 # antigen
 
-Blood 0.0.23 library for 128-bit identifiers following [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562). `Id` is a copyable, ordered, hashable pair of unsigned words. The high word comes first. All bit patterns are valid values.
+Blood 0.0.26 library for 128-bit identifiers following [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562). `Id` is a copyable, ordered, hashable pair of unsigned words. The high word comes first. All bit patterns are valid values.
 
 ## Read and write
 

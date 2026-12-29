@@ -12,7 +12,7 @@ cp examples/buffered/*.blood "$work/buffered/"
 cat > "$work/workspace.blood" <<'EOF'
 Workspace {
     members: ["aliquot", "buffered"]
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
 }
 EOF
 

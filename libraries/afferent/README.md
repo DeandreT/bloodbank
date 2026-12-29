@@ -1,6 +1,6 @@
 # Afferent
 
-Afferent routes HTTP requests in Blood 0.0.23. One table drives in-memory
+Afferent routes HTTP requests in Blood 0.0.26. One table drives in-memory
 requests and an HTTP/1.1 server. An application supplies a `Handlers` layer,
 so its state, network access and other effects stay explicit.
 
@@ -9,13 +9,13 @@ This checkout pins its dependencies in `package.lock`.
 
 ## Install in a new standalone application
 
-In your application’s `package.blood`, pin `toolchain` to `0.0.23` and
+In your application’s `package.blood`, pin `toolchain` to `0.0.26` and
 add just two direct dependencies:
 
 - `afferent` from `https://github.com/DeandreT/bloodbank.git` using `.Git`,
   with `path` set to `libraries/afferent` and `rev` set to
-  `02d1f5fa036264ffe552bdfaf46d8118ed8c0aa4`.
-- `http` from `.Blood`, which selects the official `v0.0.23` release.
+  `29027aebbafd2363bd9f4ebf55b7121fbcb288be`.
+- `http` from `.Blood`, which selects the official `v0.0.26` release.
 
 Set `caps` separately on the application, the `afferent` dependency and
 the `http` dependency. Give each the same six permissions: `.Clock`,
@@ -34,8 +34,8 @@ services needed to serve requests.
 Run `blood pkg lock` in the application directory. Review and commit
 the application’s `package.lock`. Run `blood pkg fetch` to cache the
 dependencies, then `blood check` to initialize the compiler store.
-Use `blood check --frozen` to verify the same revision without downloading
-missing packages.
+Use `blood check --frozen --read-only-store` to verify the same revision
+without downloading packages or changing the store.
 
 ## A small application
 
