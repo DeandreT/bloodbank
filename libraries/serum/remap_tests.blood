@@ -1,0 +1,41 @@
+namespace serum
+
+priv fn identifier(mut t: std.Tape) -> Option<str> {
+    if t.bool() { .Some(t.utf8(32)) } else { .None }
+}
+
+test "reusing decoded fields preserves past deliveries and recomputes inheritance" (seed: u64, mut t: std.Tape) {
+    let correlation = identifier(mut t)
+    let cause = identifier(mut t)
+    let parent = identifier(mut t)
+    let fields = Fields {
+        kind: .Ordinary
+        correlation: correlation.clone()
+        causation: cause.clone()
+        parent: parent.clone()
+    }
+    let before = delivery(fields)?
+    fields.kind = .RpcControl
+    fields.causation = .Some("next")
+    fields.parent = .None
+    let refused = try delivery(fields)
+    assert refused is .Err(.UnsupportedRpcControl)
+
+    fields.kind = .Ordinary
+    let inherited = delivery(fields)?
+    fields.parent = .Some("")
+    fields.correlation = .None
+    let explicit = delivery(fields)?
+    assert explicit.parent == .Some("")
+    assert explicit.correlation.is_none()
+    assert inherited.parent == .Some("next")
+    assert inherited.causation == .Some("next")
+    assert inherited.correlation == correlation
+    assert before.correlation == correlation
+    assert before.causation == cause
+    if parent.is_some() {
+        assert before.parent == parent
+    } else {
+        assert before.parent == cause
+    }
+}

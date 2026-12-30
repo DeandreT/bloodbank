@@ -1,7 +1,8 @@
 # Capillary
 
 Capillary receives a body one borrowed byte slice at a time. It uses Blood
-0.0.27, has no package dependencies and needs no host capabilities. Use
+0.0.27 and needs no host capabilities. Its only package dependency is
+`verify`, used by the [credit model test](credit_tests.blood). Use
 `libraries/capillary` as the Git path with a full revision as described in
 the [catalog](../../README.md#add-a-dependency).
 

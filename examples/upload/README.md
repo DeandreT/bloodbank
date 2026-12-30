@@ -11,7 +11,8 @@ To run the native test in a separate workspace, copy `workspace.blood` and
 `relay/` into an empty directory. Beside `relay/`, create `afferent/` and
 `capillary/` from the corresponding `libraries/` directories, including
 their manifests and top-level production Blood sources. Omit test files.
-Move the toolchain pin and grants out of the copied manifests because
+Remove `test_deps` from the copied Capillary manifest. Remove the toolchain
+pins and Afferent's grants from the copied manifests because
 `workspace.blood` supplies them. Put Afferent's `package.lock` at the
 workspace root alongside Capillary's `blood-lint.json`. Fetch the locked
 dependencies, check the workspace and

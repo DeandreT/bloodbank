@@ -1,0 +1,105 @@
+namespace rouleaux
+
+// The caller retains the original receipt through renewals and retries.
+@derive(Copy, Eq, Hash)
+priv enum Head { Original, Extended, Retry, Reassigned, Done }
+
+@derive(Copy, Eq, Hash)
+priv struct Snapshot { tick: u64, head: Head }
+
+@derive(Copy)
+priv enum Change { Tick, Extend, Release, Reassign, Complete }
+
+priv struct LeaseModel {}
+
+priv fn original_result(s: Snapshot) -> Completion {
+    match s.head {
+        .Original => if s.tick == 0 { .Allowed } else { .Expired },
+        .Extended => if s.tick < 2 { .Allowed } else { .Expired },
+        .Retry => if s.tick < 2 { .NotDue } else { .Unleased },
+        .Reassigned => .Superseded,
+        .Done => .NotHead,
+    }
+}
+
+priv fn enabled(s: Snapshot, a: Change) -> bool {
+    let result = original_result(s)
+    match a {
+        .Tick => s.tick < 3,
+        .Extend => s.head == .Original && s.tick == 0,
+        .Release => result == .Allowed,
+        .Reassign => s.tick < 3 && (result == .Expired || result == .Unleased),
+        .Complete => result == .Allowed || (s.head == .Reassigned && s.tick < 3),
+    }
+}
+
+impl verify.Model<Snapshot, Change> for LeaseModel {
+    fn init(_m: Self, mut out: Vec<Snapshot>) {
+        out.push(Snapshot { tick: 0, head: .Original })
+    }
+
+    fn actions(_m: Self, s: Snapshot, mut out: Vec<Change>) {
+        let changes = [Change.Tick, .Extend, .Release, .Reassign, .Complete]
+        for a in changes {
+            if enabled(s, a) { out.push(a) }
+        }
+    }
+
+    fn step(_m: Self, s: Snapshot, a: Change) -> Option<Snapshot> {
+        if !enabled(s, a) { return .None }
+        let next = s
+        match a {
+            .Tick => { next.tick += 1 },
+            .Extend => { next.head = .Extended },
+            .Release => { next.head = .Retry },
+            .Reassign => { next.head = .Reassigned },
+            .Complete => { next.head = .Done },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: Snapshot, mut broken: Vec<verify.FailureId>) {
+        let first = Key { group: 1, item: 1 }
+        let second = Key { group: 1, item: 2 }
+        let other = Key { group: 2, item: 1 }
+        let old = Lease { owner: 7, generation: 1, expires: 1 }
+        let fresh = Lease { owner: 7, generation: 2, expires: 3 }
+        let head = Entry { key: first }
+        match s.head {
+            .Original => { head.lease = .Some(old) },
+            .Extended => { head.lease = .Some(Lease { expires: 2, ..old }) },
+            .Retry => { head.due = 2 },
+            .Reassigned => { head.lease = .Some(fresh) },
+            .Done => { head.done = true },
+        }
+        let queue = [head, Entry { key: second }, Entry { key: other }]
+        let expected = original_result(s)
+        if check_completion(queue, first, old, s.tick) != expected {
+            broken.push(verify.FailureId.invariant("original", .Custom("completion")))
+        }
+        if s.head == .Reassigned {
+            let current: Completion = if s.tick == 3 { .Expired } else { .Allowed }
+            if check_completion(queue, first, fresh, s.tick) != current {
+                broken.push(verify.FailureId.invariant("replacement", .Custom("completion")))
+            }
+        }
+        let winner = match expected {
+            .NotHead => second,
+            .Expired => first,
+            .Unleased => first,
+            .Superseded => if s.tick == 3 { first } else { other },
+            .Allowed => other,
+            .NotDue => other,
+        }
+        if select(queue, s.tick) != .Some(winner) {
+            broken.push(verify.FailureId.invariant("select", .Custom("group order")))
+        }
+    }
+}
+
+test "renewal retry and reassignment agree on the next group head" {
+    let spec = verify.spec<LeaseModel, Snapshot, Change>(LeaseModel {})
+    let space = spec.explore(.{ name: "lease handoff" })
+    // Four ticks per phase except reassignment, which starts at tick one.
+    assert space.states_len() == 19
+}

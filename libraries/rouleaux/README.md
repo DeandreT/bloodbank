@@ -2,7 +2,7 @@
 
 Rouleaux selects work in enqueue order while keeping each group in order
 across retries and leases. It uses Blood 0.0.27, the standard library and
-no host capabilities.
+no host capabilities. Only the [lease model test](lease_model_tests.blood) uses `verify`.
 
 ## Let another group progress
 

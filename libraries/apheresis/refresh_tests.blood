@@ -1,0 +1,47 @@
+namespace apheresis
+
+test "a rescan can change the winner without invalidating a saved identity" (seed: u64, mut t: std.Tape) {
+    let now = t.pick(8)
+    let later = now + t.pick(8)
+    let count = t.pick(12)
+    let queue: Vec<Entry> = []
+    let releases: Vec<u64> = []
+    for i in 0..count {
+        let due = t.pick(16)
+        let until = t.pick(16)
+        let held = t.bool()
+        let entry = Entry { id: i, available_at: due }
+        if held { entry.held_until = .Some(until) }
+        queue.push(entry)
+        releases.push(if held && until > due { until } else { due })
+    }
+    // Always have a candidate, even when the entire prefix is waiting.
+    queue.push(Entry { id: count, available_at: now })
+    releases.push(now)
+    let initial = first_eligible(queue, now)
+    assert initial.is_some()
+    let index = initial.get()?
+    let saved = queue[index].id
+    assert releases[index] <= now
+    for i in 0..index { assert releases[i] > now }
+
+    let refreshed = first_eligible(queue, later)
+    assert refreshed.is_some()
+    let next = refreshed.get()?
+    assert next <= index
+    assert releases[next] <= later
+    for i in 0..next { assert releases[i] > later }
+    assert still_matches(saved, .Some(queue[index]), later)
+
+    let expiry = later + 1 + t.pick(8)
+    queue[index].held_until = .Some(expiry)
+    assert !still_matches(saved, .Some(queue[index]), later)
+    assert first_eligible(queue, later) != .Some(index)
+    assert still_matches(saved, .Some(queue[index]), expiry)
+
+    // Replace just the selected slot, keeping both timestamps unchanged.
+    let at_expiry = first_eligible(queue, expiry)
+    queue[index].id = count + 1
+    assert first_eligible(queue, expiry) == at_expiry
+    assert !still_matches(saved, .Some(queue[index]), expiry)
+}

@@ -80,6 +80,9 @@ def stage_member(name, root):
         if grants not in Path("examples/upload/workspace.blood").read_text():
             raise ValueError("upload workspace must preserve Afferent grants")
         text = text[:start] + text[stop:]
+    if name == "capillary":
+        # The upload workspace omits Capillary's model tests and uses Afferent's lock.
+        text = text.replace('    test_deps: [Dep { name: "verify", source: .Blood }]\n', "")
     manifest.write_text(text)
     if name == "intima":
         shutil.copy(library / "native.c", member)

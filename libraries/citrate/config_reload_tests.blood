@@ -1,0 +1,54 @@
+namespace citrate
+
+@derive(std.Json, Eq)
+priv struct ReloadSettings {
+    pub r#region: str
+    pub workers: u64
+}
+
+// The caller publishes by appending an owned revision. The last one is active.
+priv fn publish_settings(mut revisions: Vec<ReloadSettings>, bytes: [u8]) fails { Error } {
+    let next = decode_bytes<ReloadSettings>(bytes)?
+    revisions.push(move next)
+}
+
+test "configuration reload keeps the active revision through every incomplete object prefix" {
+    let corrected = std.bytes.of_str(r#"{"region":"west","workers":12}"#)
+    for cut in 0..corrected.len() {
+        let revisions: Vec<ReloadSettings> = []
+        publish_settings(mut revisions, r#"{"region":"east","workers":3}"#)?
+        let prior = ReloadSettings { r#region: "east", workers: 3 }
+        assert revisions.len() == 1 && revisions[0] == prior
+
+        let short = try publish_settings(mut revisions, corrected.view_of()[0..cut])
+        assert short is .Err(e) && e.kind == .Eof
+        assert revisions.len() == 1 && revisions[0] == prior
+
+        publish_settings(mut revisions, corrected)?
+        assert revisions.len() == 2 && revisions[0] == prior
+        assert revisions[1].r#region == "west" && revisions[1].workers == 12
+    }
+}
+
+test "configuration reload distinguishes bad fields from trailing input before publication" {
+    let revisions: Vec<ReloadSettings> = []
+    publish_settings(mut revisions, r#"{"region":"north","workers":2}"#)?
+    let prior = ReloadSettings { r#region: "north", workers: 2 }
+    assert revisions.len() == 1 && revisions[0] == prior
+
+    let bad_region = try publish_settings(mut revisions, r#"{"region":false,"workers":8}"#)
+    assert bad_region is .Err(e) && e.kind == .Data && e.field == .Some("region")
+    assert revisions.len() == 1 && revisions[0] == prior
+
+    let workers = try publish_settings(mut revisions, r#"{"region":"south","workers":"8"}"#)
+    assert workers is .Err(e) && e.kind == .Data && e.field == .Some("workers")
+    assert revisions.len() == 1 && revisions[0] == prior
+
+    let extra = try publish_settings(mut revisions, r#"{"region":"south","workers":8} {}"#)
+    assert extra is .Err(e) && e.kind == .Syntax
+    assert revisions.len() == 1 && revisions[0] == prior
+
+    publish_settings(mut revisions, r#"{"region":"south","workers":8}"#)?
+    assert revisions.len() == 2 && revisions[0] == prior
+    assert revisions[1].r#region == "south" && revisions[1].workers == 8
+}

@@ -1,0 +1,56 @@
+namespace serotype
+
+@derive(serotype.Deserialize, Eq)
+priv struct ReloadSettings {
+    pub route: str
+    pub delays: Vec<u64>
+}
+
+// Only the caller publishes revisions. The decoder returns an owned candidate.
+priv fn publish_settings(mut revisions: Vec<ReloadSettings>, bytes: [u8]) fails { JsonError } {
+    let next = decode_json_bytes<ReloadSettings>(bytes)?
+    revisions.push(move next)
+}
+
+test "configuration reload keeps the active revision across every JSON byte cut" {
+    let corrected = std.bytes.of_str(r#"{"route":"雪","delays":[5,13]}"#)
+    for cut in 0..corrected.len() {
+        let revisions: Vec<ReloadSettings> = []
+        publish_settings(mut revisions, r#"{"route":"ridge","delays":[2]}"#)?
+        let prior = ReloadSettings { route: "ridge", delays: [2] }
+        assert revisions.len() == 1 && revisions[0] == prior
+
+        let short = try publish_settings(mut revisions, corrected.view_of()[0..cut])
+        assert short is .Err(e) && e.kind == .Syntax && e.detail.offset.is_some()
+        assert revisions.len() == 1 && revisions[0] == prior
+
+        publish_settings(mut revisions, corrected)?
+        assert revisions.len() == 2 && revisions[0] == prior
+        let expected = ReloadSettings { route: "雪", delays: [5, 13] }
+        assert revisions[1] == expected
+    }
+}
+
+test "configuration reload retains all fields through data and range errors" {
+    let revisions: Vec<ReloadSettings> = []
+    publish_settings(mut revisions, r#"{"route":"hill","delays":[1,2]}"#)?
+    let prior = ReloadSettings { route: "hill", delays: [1, 2] }
+    assert revisions.len() == 1 && revisions[0] == prior
+
+    let route = try publish_settings(mut revisions, r#"{"route":7,"delays":[4,9]}"#)
+    assert route is .Err(e) && e.kind == .Data && e.detail.path == ".route"
+    assert revisions.len() == 1 && revisions[0] == prior
+
+    let item = try publish_settings(mut revisions, r#"{"route":"lake","delays":[4,null]}"#)
+    assert item is .Err(e) && e.kind == .Data && e.detail.path == ".delays[1]"
+    assert revisions.len() == 1 && revisions[0] == prior
+
+    let wide = try publish_settings(mut revisions, r#"{"route":"lake","delays":[4,18446744073709551616]}"#)
+    assert wide is .Err(e) && e.kind == .Range && e.detail.path == ".delays[1]"
+    assert revisions.len() == 1 && revisions[0] == prior
+
+    publish_settings(mut revisions, r#"{"route":"lake","delays":[4,9]}"#)?
+    assert revisions.len() == 2 && revisions[0] == prior
+    let expected = ReloadSettings { route: "lake", delays: [4, 9] }
+    assert revisions[1] == expected
+}

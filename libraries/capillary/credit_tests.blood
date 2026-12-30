@@ -1,0 +1,187 @@
+namespace capillary
+
+// Two bytes allow both a split receipt and an oversized second chunk.
+// Every operation stays enabled after termination so retries are checked too.
+@derive(Copy, Show)
+priv enum CreditAction { One, Pair, Refuse, Drain, Finish, Cancel }
+
+@derive(Copy, Eq, Hash)
+priv enum Reply { Ready, Ok, Limit, Rejected, Closed, Drained(u64) }
+
+@derive(Copy, Eq, Hash)
+priv struct Receipts {
+    priv attempts: u64 = 0,
+    priv accepted: u64 = 0,
+    priv finishes: u64 = 0,
+    priv cancels: u64 = 0,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Ledger {
+    priv sink: Receipts = Receipts {},
+    priv remaining: Option<u64> = .Some(2),
+    priv pending: u64 = 0,
+    priv credited: u64 = 0,
+    priv reply: Reply = .Ready,
+}
+
+priv struct CreditModel {}
+
+impl verify.Named<CreditAction> for CreditModel {
+    fn action_name(_m: CreditModel, a: CreditAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<Ledger, CreditAction> for CreditModel {
+    fn init(_m: CreditModel, mut out: Vec<Ledger>) {
+        out.push(Ledger {})
+    }
+
+    fn actions(_m: CreditModel, _s: Ledger, mut out: Vec<CreditAction>) {
+        out.push(.One)
+        out.push(.Pair)
+        out.push(.Refuse)
+        out.push(.Drain)
+        out.push(.Finish)
+        out.push(.Cancel)
+    }
+
+    fn step(_m: CreditModel, s: Ledger, a: CreditAction) -> Option<Ledger> {
+        let next = s
+        if s.remaining.is_none() && !(a is .Drain) {
+            next.reply = .Closed
+            return .Some(next)
+        }
+        next.reply = .Ok
+        match a {
+            .One | .Pair | .Refuse => {
+                let left = 2 - s.sink.accepted
+                let size: u64 = if a is .Pair { 2 } else { 1 }
+                if size > left {
+                    next.reply = .Limit
+                    next.sink.cancels += 1
+                    next.remaining = .None
+                } else {
+                    next.sink.attempts += 1
+                    if a is .Refuse {
+                        next.reply = .Rejected
+                        next.sink.cancels += 1
+                        next.remaining = .None
+                    } else {
+                        next.sink.accepted += size
+                        next.pending += size
+                        next.remaining = .Some(left - size)
+                    }
+                }
+            }
+            .Finish => {
+                next.sink.finishes += 1
+                next.remaining = .None
+            }
+            .Cancel => {
+                next.sink.cancels += 1
+                next.remaining = .None
+            }
+            .Drain => {
+                next.reply = .Drained(s.sink.accepted - s.credited)
+                next.credited = s.sink.accepted
+                next.pending = 0
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: CreditModel, s: Ledger, mut broken: Vec<verify.FailureId>) {
+        if s.credited + s.pending != s.sink.accepted || s.sink.accepted > 2 {
+            broken.push(verify.FailureId.invariant("drain", .Custom("credit conservation")))
+        }
+        let terminal = s.sink.finishes + s.sink.cancels
+        if s.remaining is .Some(left) {
+            if terminal != 0 || left + s.sink.accepted != 2 {
+                broken.push(verify.FailureId.invariant("push", .Custom("body allowance")))
+            }
+        } else if terminal != 1 {
+            broken.push(verify.FailureId.invariant("close", .Custom("single notification")))
+        }
+    }
+}
+
+impl Consumer for Receipts {
+    fn accept(mut sink: Receipts, bytes: [u8]) -> bool {
+        sink.attempts += 1
+        if bytes.len() == 1 && bytes[0] == '!' { return false }
+        sink.accepted += bytes.len()
+        true
+    }
+
+    fn finish(mut sink: Receipts, move _trailers: Option<Trailers>) {
+        sink.finishes += 1
+    }
+
+    fn cancel(mut sink: Receipts) {
+        sink.cancels += 1
+    }
+}
+
+priv struct CreditRun {
+    priv body: Receiver<Receipts> = Receiver.new(Receipts {}, 2),
+    priv credited: u64 = 0,
+    priv reply: Reply = .Ready,
+}
+
+// Probe through the public API on a copy. A third successful byte exposes
+// excess capacity; a full open receiver reports Limit, not Closed.
+priv fn allowance(move probe: Receiver<Receipts>) -> Option<u64> {
+    for n in 0..3 {
+        let result = try probe.push(b"x")
+        if result is .Err(.Closed) { return .None }
+        if result.is_err() { return .Some(n) }
+    }
+    .Some(3)
+}
+
+impl verify.Sut<Ledger, CreditAction> for CreditRun {
+    fn reset(mut run: CreditRun) {
+        run = CreditRun {}
+    }
+
+    fn apply(mut run: CreditRun, a: CreditAction) fails { verify.Refused } {
+        let result: Result<(), Error> = match a {
+            .One => try run.body.push(b"x"),
+            .Pair => try run.body.push(b"yz"),
+            .Refuse => try run.body.push(b"!"),
+            .Finish => try run.body.finish(.None),
+            .Cancel => try run.body.cancel(),
+            .Drain => {
+                let count = run.body.drain()
+                run.credited += count
+                run.reply = .Drained(count)
+                return
+            }
+        }
+        run.reply = match result {
+            .Ok(_) => .Ok,
+            .Err(.Closed) => .Closed,
+            .Err(.Limit) => .Limit,
+            .Err(.Rejected) => .Rejected,
+        }
+    }
+
+    fn observe(run: CreditRun) -> Ledger {
+        let probe = run.body.clone()
+        let pending = probe.drain()
+        Ledger {
+            sink: run.body.sink,
+            remaining: allowance(run.body.clone()),
+            pending,
+            credited: run.credited,
+            reply: run.reply,
+        }
+    }
+}
+
+test "receiver conserves credit and enforces the lifetime allowance across retries" {
+    let spec = verify.spec<CreditModel, Ledger, CreditAction>(CreditModel {})
+    let space = spec.explore(.{ name: "receiver credit", deadlock: true })
+    let run = CreditRun {}
+    spec.conform(space, mut run, .{ name: "receiver credit" })
+}
