@@ -1,0 +1,71 @@
+namespace paneo
+
+/// Coordinates and lengths are in logical pixels.
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub struct Size { pub width: f64 = 0.0, pub height: f64 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+}
+
+pub fn Point.new(x: f64, y: f64) -> Point { Point { x, y } }
+pub fn Size.new(width: f64, height: f64) -> Size { Size { width, height } }
+pub fn Rect.new(x: f64, y: f64, width: f64, height: f64) -> Rect {
+    Rect { x, y, width, height }
+}
+
+pub fn Point.plus(p: Point, delta: Point) -> Point { Point.new(p.x + delta.x, p.y + delta.y) }
+pub fn Point.minus(p: Point, other: Point) -> Point { Point.new(p.x - other.x, p.y - other.y) }
+pub fn Rect.origin(r: Rect) -> Point { Point.new(r.x, r.y) }
+pub fn Rect.size(r: Rect) -> Size { Size.new(r.width, r.height) }
+pub fn Rect.right(r: Rect) -> f64 { r.x + r.width }
+pub fn Rect.bottom(r: Rect) -> f64 { r.y + r.height }
+pub fn Rect.is_empty(r: Rect) -> bool { r.width <= 0.0 || r.height <= 0.0 }
+
+/// Shared edges belong to the box to the right or below.
+pub fn Rect.contains(r: Rect, p: Point) -> bool {
+    p.x >= r.x && p.y >= r.y && p.x < r.right() && p.y < r.bottom()
+}
+
+pub fn Rect.translated(r: Rect, by: Point) -> Rect {
+    Rect.new(r.x + by.x, r.y + by.y, r.width, r.height)
+}
+
+pub fn Rect.intersection(r: Rect, other: Rect) -> Rect {
+    let x = std.num.max(r.x, other.x)
+    let y = std.num.max(r.y, other.y)
+    Rect.new(x, y, std.num.max(0.0, std.num.min(r.right(), other.right()) - x),
+        std.num.max(0.0, std.num.min(r.bottom(), other.bottom()) - y))
+}
+
+pub fn Rect.union(r: Rect, other: Rect) -> Rect {
+    if r.is_empty() { return other }
+    if other.is_empty() { return r }
+    let x = std.num.min(r.x, other.x)
+    let y = std.num.min(r.y, other.y)
+    Rect.new(x, y, std.num.max(r.right(), other.right()) - x, std.num.max(r.bottom(), other.bottom()) - y)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Insets {
+    pub left: f64 = 0.0,
+    pub top: f64 = 0.0,
+    pub right: f64 = 0.0,
+    pub bottom: f64 = 0.0,
+}
+
+pub fn Insets.all(amount: f64) -> Insets {
+    Insets { left: amount, top: amount, right: amount, bottom: amount }
+}
+
+pub fn Rect.inset(r: Rect, by: Insets) -> Rect {
+    Rect.new(r.x + by.left, r.y + by.top,
+        std.num.max(0.0, r.width - by.left - by.right), std.num.max(0.0, r.height - by.top - by.bottom))
+}

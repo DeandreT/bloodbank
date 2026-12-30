@@ -1,0 +1,128 @@
+namespace paneo
+
+test "reconciliation preserves surviving keys and rejects duplicates atomically" {
+    let root = ElementId.new(1)
+    let branch = ElementId.new(2)
+    let leaf = ElementId.new(3)
+    let retained = ElementId.new(4)
+    let initial = Element.new(root)
+        .with_child(Element.new(branch).with_child(Element.text(leaf, "node")))
+        .with_child(Element.text(retained, "old"))
+    let tree = ElementTree.new(move initial)?
+    let changes = tree.take_changes()
+    assert changes.len() == 4 && changes[0] == .Mounted(root) && changes[2] == .Mounted(leaf)
+    let viewport = Rect.new(0.0, 0.0, 200.0, 100.0)
+    let _ = tree.layout(viewport)
+    let previous = tree.bounds(retained)
+    let duplicate = Element.new(root).with_child(Element.new(root))
+    let rejected = try tree.reconcile(move duplicate)
+    assert rejected is .Err(.Duplicate(id)) && id == root
+    assert tree.take_changes().is_empty() && tree.bounds(retained) == previous
+    let path = tree.path(leaf)
+    assert path.len() == 3 && path[0] == root && path[1] == branch && path[2] == leaf
+    tree.reconcile(Element.new(root).with_child(Element.text(retained, "new")))?
+    assert tree.len() == 2 && tree.path(leaf).is_empty()
+    let events = tree.take_changes()
+    assert events.len() == 4 && events[0] == .Unmounted(leaf) && events[1] == .Unmounted(branch)
+    assert events[2] == .Updated(root) && events[3] == .Updated(retained)
+    assert tree.bounds(retained).is_none()
+    let _ = tree.layout(viewport)
+    assert tree.bounds(retained) == .Some(Rect.new(0.0, 0.0, 200.0, 20.0))
+}
+
+test "a dirty entity remeasures its reader and moves a cached sibling" {
+    let app = Application.new()
+    let data = app.store<u64>()
+    let source = data.insert(20)
+    let reader = data.insert(1)
+    let other = data.insert(5)
+    app.track(reader.id(), source.id())
+    let a = ElementId.new(1)
+    let b = ElementId.new(2)
+    let root = Element.new(ElementId.new(0))
+        .with_child(Element.new(a).watch(reader.id()).watch(source.id()))
+        .with_child(Element.new(b).watch(other.id()))
+    let tree = ElementTree.new(move root)?
+    let viewport = Rect.new(10.0, 15.0, 120.0, 80.0)
+    let first = tree.layout_with(viewport) { _, _, _ => Size.new(20.0, 20.0) }
+    assert first.measured == 2 && first.arranged == 3
+    let cached = tree.layout_with(viewport) { _, _, _ => Size {} }
+    assert cached.measured == 0 && cached.reused == 3
+    app.notify(source.id())
+    let changed = app.take_dirty()
+    assert tree.invalidate(changed) == 1
+    let visited = Vec.new<ElementId>()
+    let stats = tree.layout_with(viewport) { element, _, available =>
+        visited.push(element.id())
+        Size.new(available.width, 33.0)
+    }
+    assert visited.len() == 1 && visited[0] == a
+    assert stats.measured == 1 && stats.arranged == 2 && stats.reused == 1
+    assert tree.bounds(b) == .Some(Rect.new(10.0, 48.0, 120.0, 20.0))
+    tree.reconcile(Element.new(ElementId.new(0)).with_child(Element.new(a).watch(other.id())))?
+    assert tree.invalidate(changed) == 0
+    assert tree.invalidate([other.id()]) == 1
+}
+
+test "prepaint includes transparent hit targets and paint skips hidden descendants" {
+    let a = ElementId.new(1)
+    let b = ElementId.new(2)
+    let c = ElementId.new(3)
+    let root = Element.new(a)
+        .with_child(Element.text(b, "behind"))
+        .with_child(Element.new(c).with_style(Style {
+            position: .Absolute(Point {}), opacity: 0.0, width: .Px(60.0), height: .Px(20.0),
+        }))
+    let tree = ElementTree.new(move root)?
+    let viewport = Rect.new(0.0, 0.0, 100.0, 60.0)
+    let _ = tree.layout(viewport)
+    let targets = Vec.new<ElementId>()
+    let painted = Vec.new<ElementId>()
+    tree.prepaint { e, _ => targets.push(e.id()) }
+    tree.paint { e, _ => painted.push(e.id()) }
+    assert targets.len() == 3 && targets[2] == c
+    assert painted.len() == 2 && painted[1] == b
+    assert tree.hit_test(Point.new(4.0, 4.0)) == .Some(c)
+    assert tree.set_style(c, Style { display: .Hidden })
+    assert tree.hit_test(Point.new(4.0, 4.0)).is_none()
+    let _ = tree.layout(viewport)
+    assert tree.hit_test(Point.new(4.0, 4.0)) == .Some(b)
+    assert tree.set_style(a, Style { display: .Hidden })
+    let _ = tree.layout(viewport)
+    assert tree.bounds(b).is_none() && tree.hit_test(Point.new(4.0, 4.0)).is_none()
+    assert tree.set_style(a, Style {})
+    let shown = tree.layout(viewport)
+    assert shown.measured == 1 && tree.bounds(b).is_some()
+}
+
+test "property bindings update once and identical keyed trees retain layout" {
+    let app = Application.new()
+    let store = app.store<str>()
+    let title = store.insert("small")
+    let owner = store.insert("owner")
+    let key = ElementId.new(7)
+    let bound = Element.text(key, "small").watch(owner.id()).watch(title.id())
+    let root = Element.new(ElementId.new(0)).with_child(move bound)
+        .with_child(Element.text(ElementId.new(8), "other"))
+    let tree = ElementTree.new(root.clone())?
+    let viewport = Rect.new(0.0, 0.0, 100.0, 100.0)
+    let _ = tree.layout(viewport)
+    let _ = tree.take_changes()
+    tree.reconcile(move root)?
+    let same = tree.layout(viewport)
+    assert same.arranged == 0 && same.measured == 0 && same.reused == 3
+    assert tree.take_changes().is_empty()
+    app.track(owner.id(), title.id())
+    let _ = store.update(mut app, title) { mut text => text.push("\nlarge") }
+    let changed = app.take_dirty()
+    let calls = tree.update_readers(changed) { id, mut text, mut intrinsic, mut style =>
+        assert id == key
+        if store.read(title) is .Some(value) { text = value.to_owned() }
+        intrinsic.width = 40.0
+        style.text.line_height = .Some(22.0)
+    }
+    assert calls == 1 && tree.take_changes().len() == 1
+    let result = tree.layout(viewport)
+    assert result.measured == 1 && result.reused == 1
+    assert tree.bounds(key) == .Some(Rect.new(0.0, 0.0, 100.0, 44.0))
+}

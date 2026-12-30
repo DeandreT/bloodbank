@@ -1,0 +1,162 @@
+namespace paneo
+
+/// Index of the first visible row and pixels clipped from its leading edge.
+/// To follow an item across a sort, remap index by item key before restoring.
+@derive(Copy, Eq, Show)
+pub struct ListAnchor { pub index: u64, pub inset: f64 = 0.0 }
+
+pub fn VirtualList.anchor(list: VirtualList) -> Option<ListAnchor> {
+    let .Some(index) = list.index_at(0.0) else { return .None }
+    let .Some(top) = list.top(index) else { return .None }
+    .Some(ListAnchor { index, inset: std.num.max(0.0, list.offset() - top) })
+}
+
+priv fn list_seek(mut list: VirtualList, offset: f64) {
+    let delta = offset - list.offset()
+    let _ = list.scroll_by(delta)
+}
+
+/// A row that shrank past the saved inset is shown from its beginning.
+/// Normal viewport clamping still applies at the end of the list.
+pub fn VirtualList.restore_anchor(mut list: VirtualList, anchor: ListAnchor) -> bool {
+    let .Some(top) = list.top(anchor.index) else { return false }
+    let .Some(height) = list.height(anchor.index) else { return false }
+    let inset = if anchor.inset >= 0.0 && anchor.inset < height { anchor.inset } else { 0.0 }
+    list_seek(mut list, top + inset)
+    true
+}
+
+priv fn positive_row_height(height: f64) -> bool {
+    height > 0.0 && height.to_bits() < std.f64.INF
+}
+
+/// Replace a contiguous range with rows whose heights are already known.
+/// Validate first so a bad measurement cannot partially apply the edit.
+pub fn VirtualList.splice_measured(mut list: VirtualList, start: u64, remove: u64, heights: [f64])
+    fails { ListError } {
+    if start > list.len() || remove > list.len() - start { fail .InvalidRange }
+    for height in heights {
+        if !positive_row_height(height) { fail .InvalidHeight }
+    }
+    let saved = list.anchor()
+    let pinned = list.follow_end && list.offset() == list.max_offset()
+    list.splice(start, remove, heights.len())?
+    for i in 0..heights.len() { list.measure(start + i, heights[i])? }
+    if pinned { return }
+    let .Some(anchor) = saved else { return }
+    if anchor.index >= start + remove {
+        let index = anchor.index - remove + heights.len()
+        let _ = list.restore_anchor(ListAnchor { index, inset: anchor.inset })
+    } else if anchor.index < start {
+        let _ = list.restore_anchor(anchor)
+    } else {
+        let _ = list.scroll_to(start, .Start)
+    }
+}
+
+/// Move a block to an insertion index in the list *after* removal.
+/// Keep the same row under the top edge, even when it moves with the block.
+pub fn VirtualList.move_rows(mut list: VirtualList, start: u64, count: u64, destination: u64)
+    fails { ListError } {
+    if start > list.len() || count > list.len() - start || destination > list.len() - count {
+        fail .InvalidRange
+    }
+    if count == 0 || start == destination { return }
+    // Moving a long selection one position is the same adjacent exchange
+    // as moving the single displaced row in the opposite direction.
+    if destination > start && destination - start < count {
+        list.move_rows(start + count, destination - start, start)?
+        return
+    }
+    if destination < start && start - destination < count {
+        list.move_rows(destination, start - destination, destination + count)?
+        return
+    }
+    let saved = list.anchor()
+    let pinned = list.follow_end && list.offset() == list.max_offset()
+    let heights = Vec.new<f64>()
+    for i in 0..count {
+        let .Some(height) = list.height(start + i) else { fail .InvalidRange }
+        heights.push(height)
+    }
+    list.splice(start, count, 0)?
+    list.splice(destination, 0, count)?
+    for i in 0..count { list.measure(destination + i, heights[i])? }
+    if pinned { return }
+    let .Some(anchor) = saved else { return }
+    let index = anchor.index
+    if index >= start && index < start + count {
+        index = destination + (index - start)
+    } else {
+        if index >= start + count { index -= count }
+        if index >= destination { index += count }
+    }
+    let _ = list.restore_anchor(ListAnchor { index, inset: anchor.inset })
+}
+
+/// Both endpoints are inclusive. Reveal the whole selection when possible;
+/// for a longer selection, follow the active endpoint without walking the rows.
+pub fn VirtualList.reveal_selection(mut list: VirtualList, fixed: u64, active: u64) -> bool {
+    let first = std.num.min(fixed, active)
+    let last = std.num.max(fixed, active)
+    let .Some(top) = list.top(first) else { return false }
+    let .Some(bottom_row) = list.top(last) else { return false }
+    let .Some(height) = list.height(last) else { return false }
+    let bottom = bottom_row + height
+    if bottom - top > list.viewport() {
+        if height > list.viewport() && active == last { return list.scroll_to(active, .End) }
+        if active == first && (list.height(first) ?? 0.0) > list.viewport() {
+            return list.scroll_to(active, .Start)
+        }
+        return list.scroll_to(active, .Nearest)
+    }
+    if top < list.offset() {
+        list_seek(mut list, top)
+    } else if bottom > list.offset() + list.viewport() {
+        let offset = bottom - list.viewport()
+        list_seek(mut list, offset)
+    }
+    true
+}
+
+priv struct RowMeasurement { priv index: u64, priv previous: f64 }
+
+/// Recheck visibility after each callback: short rows can uncover neighbors,
+/// and one tall row can displace the rest of the estimated window. Work from
+/// the trailing edge when scrolled to the end. Roll back on invalid metrics.
+pub fn VirtualList.measure_visible(mut list: VirtualList, measure: u64 -> f64) -> u64 fails { ListError } {
+    let origin = list.offset()
+    let backward = origin > 0.0 && origin == list.max_offset()
+    let initial = list.visible(0.0)
+    let first = if backward { initial.end } else { initial.start }
+    let end = first
+    let changes = Vec.new<RowMeasurement>()
+    while true {
+        let visible = list.visible(0.0)
+        if visible.start == visible.end { break }
+        let index = if visible.start < first {
+            first -= 1
+            first
+        } else if visible.end > end {
+            end += 1
+            end - 1
+        } else { break }
+        let .Some(previous) = list.height(index) else { fail .InvalidRange }
+        let height = measure(index)
+        if !positive_row_height(height) {
+            changes.reverse()
+            for change in changes { list.measure(change.index, change.previous)? }
+            list_seek(mut list, origin)
+            fail .InvalidHeight
+        }
+        if height != previous {
+            changes.push(RowMeasurement { index, previous })
+            let old = list.anchor()
+            list.measure(index, height)?
+            if !backward && old is .Some(anchor) && index == anchor.index && anchor.inset >= height {
+                let _ = list.restore_anchor(anchor)
+            }
+        }
+    }
+    end - first
+}

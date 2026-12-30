@@ -1,0 +1,10 @@
+Package {
+    name: "paneo"
+    toolchain: "0.0.27"
+    src: "src"
+    caps: []
+    batches: [
+        Batch { name: "paneo", include: ["src/*.blood"], exclude: ["src/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
+    ]
+}

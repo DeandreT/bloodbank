@@ -1,0 +1,106 @@
+namespace paneo
+
+@derive(Copy, Eq, Show)
+pub enum InputDirection { LeftToRight, RightToLeft }
+
+/// A measured interval between legal caret stops. Supply window coordinates
+/// and a common y and height for all intervals on one visual line. A zero
+/// length interval represents a measured caret, including on an empty line.
+@derive(Copy, Eq, Show)
+pub struct InputCluster {
+    pub range: Utf16Range,
+    pub bounds: Rect,
+    pub direction: InputDirection = .LeftToRight,
+}
+
+@derive(Copy, Eq, Show)
+pub struct InputBounds { pub actual: Utf16Range, pub rect: Rect }
+
+/// A contiguous measured portion of one input, in logical order. Rebuild
+/// after reflow or scrolling. Revisions guard changes to the same input.
+pub struct InputGeometry {
+    priv revision: u64,
+    priv clusters: Vec<InputCluster>,
+}
+
+pub fn InputGeometry.from_clusters(input: TextInput, move clusters: Vec<InputCluster>) -> Option<InputGeometry> {
+    let previous: Option<u64> = .None
+    for cluster in clusters {
+        let r = cluster.range
+        let b = cluster.bounds
+        if previous is .Some(end) {
+            if r.start != end { return .None }
+        }
+        if r.start > r.end || input.byte_offset(r.start).is_none() || input.byte_offset(r.end).is_none() {
+            return .None
+        }
+        if b.width < 0.0 || b.height <= 0.0 || !b.right().is_finite() || !b.bottom().is_finite() {
+            return .None
+        }
+        previous = .Some(r.end)
+    }
+    .Some(InputGeometry { revision: input.revision(), clusters: move clusters })
+}
+
+/// Return the nearer caret stop of a measured cluster. Points outside the
+/// measured advance boxes have no hit. Midpoint ties go to the right.
+pub fn TextInput.character_index_for_point(input: TextInput, layout: InputGeometry, point: Point) -> Option<u64> {
+    if layout.revision != input.revision() { return .None }
+    for cluster in layout.clusters {
+        let b = cluster.bounds
+        if !b.contains(point) { continue }
+        let left = point.x - b.x < b.width * 0.5
+        if left == (cluster.direction == .LeftToRight) { return .Some(cluster.range.start) }
+        return .Some(cluster.range.end)
+    }
+    .None
+}
+
+priv fn input_caret(cluster: InputCluster, offset: u64) -> InputBounds {
+    let b = cluster.bounds
+    let leading = offset == cluster.range.start
+    let x = if leading == (cluster.direction == .LeftToRight) { b.x } else { b.right() }
+    InputBounds { actual: Utf16Range { start: offset, end: offset }, rect: Rect.new(x, b.y, 0.0, b.height) }
+}
+
+/// First visual line of a range, expanded to measured caret stops. At a
+/// wrap the following line owns the caret. Inside an indivisible cluster
+/// a caret snaps to its logical start. No measurements means no rectangle.
+pub fn TextInput.bounds_for_range(input: TextInput, layout: InputGeometry, range: Utf16Range) -> Option<InputBounds> {
+    if layout.revision != input.revision() || range.start > range.end { return .None }
+    if input.byte_offset(range.start).is_none() || input.byte_offset(range.end).is_none() { return .None }
+    let n = layout.clusters.len()
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if layout.clusters[mid].range.end <= range.start { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == n {
+        if n > 0 && range.start == range.end && layout.clusters[n - 1].range.end == range.start {
+            return .Some(input_caret(layout.clusters[n - 1], range.start))
+        }
+        return .None
+    }
+    let first = layout.clusters[lo]
+    if first.range.start > range.start { return .None }
+    if range.start == range.end { return .Some(input_caret(first, first.range.start)) }
+    let rect = first.bounds
+    let end = first.range.end
+    for i in lo + 1..n {
+        let next = layout.clusters[i]
+        let b = next.bounds
+        if end >= range.end || b.y != rect.y || b.height != rect.height { break }
+        let left = std.num.min(rect.x, b.x)
+        rect = Rect.new(left, rect.y, std.num.max(rect.right(), b.right()) - left, rect.height)
+        end = next.range.end
+    }
+    .Some(InputBounds { actual: Utf16Range { start: first.range.start, end }, rect })
+}
+
+/// Anchor candidate UI at the active end, including reversed selections.
+pub fn TextInput.candidate_rect(input: TextInput, layout: InputGeometry) -> Option<Rect> {
+    let head = input.selection().head
+    let .Some(bounds) = input.bounds_for_range(layout, Utf16Range { start: head, end: head }) else { return .None }
+    .Some(bounds.rect)
+}

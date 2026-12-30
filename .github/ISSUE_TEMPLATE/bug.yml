@@ -39,6 +39,7 @@ body:
         - intima
         - leukogram
         - ligature
+        - paneo
         - pathotype
         - perfusion
         - porta

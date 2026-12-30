@@ -44,6 +44,12 @@ def test_groups(root):
             "host_tests.blood", "navigation_tests.blood", "storage_tests.blood", "windowless_tests.blood"
         ]
         return
+    if name == "paneo":
+        # The task suite mixes a deterministic fiber with host operations.
+        # Complementary filters also cover new tests in the package.
+        yield "native", ["--skip-tag", "vm"]
+        yield "vm", ["--tag", "vm"]
+        return
     if name in {"apheresis", "chimerism", "leukogram", "pulsus", "rouleaux", "serum"}:
         yield "native", []
         yield "vm", []
@@ -217,7 +223,7 @@ def verify(root, work, groups, run, entry=None, *, lock=False):
 
 def main():
     roots = sorted(p for p in LIBRARIES.iterdir() if p.is_dir())
-    if len(roots) < 33:
+    if len(roots) < 34:
         raise ValueError("incomplete library checkout")
     if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
         # Ubuntu's hosted image includes the OpenSSL development headers.

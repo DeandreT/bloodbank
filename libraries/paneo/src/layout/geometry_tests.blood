@@ -1,0 +1,25 @@
+namespace paneo
+
+test "fractional adjacent rectangles assign each edge once" {
+    let left = Rect.new(-3.25, 0.5, 4.5, 3.0)
+    let right = left.translated(Point.new(4.5, 0.0))
+    assert !left.contains(right.origin()) && right.contains(right.origin())
+    assert left.intersection(right).is_empty()
+    assert left.union(right) == Rect.new(-3.25, 0.5, 9.0, 3.0)
+    assert !right.contains(Point.new(2.5, 3.5))
+    assert left.inset(Insets.all(3.0)).is_empty()
+    assert left.intersection(Rect.new(-2.0, -2.0, 2.0, 3.0)) == Rect.new(-2.0, 0.5, 2.0, 0.5)
+}
+
+test "intersection accepts exactly the points in both inputs" (seed: u64, mut t: std.Tape) {
+    let a = Rect.new(t.pick(30).to_f64(), t.pick(30).to_f64(),
+        t.pick(60).to_f64(), t.pick(60).to_f64())
+    let b = Rect.new(t.pick(30).to_f64(), t.pick(30).to_f64(),
+        t.pick(60).to_f64(), t.pick(60).to_f64())
+    let clip = a.intersection(b)
+    assert clip == b.intersection(a)
+    for i in 0..32 {
+        let p = Point.new(((seed % 90 + i) % 90).to_f64(), t.pick(90).to_f64())
+        assert clip.contains(p) == (a.contains(p) && b.contains(p))
+    }
+}

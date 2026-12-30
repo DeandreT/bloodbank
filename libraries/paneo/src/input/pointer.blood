@@ -1,0 +1,249 @@
+namespace paneo
+
+@derive(Copy, Eq, Show)
+pub enum PointerButton { Primary, Secondary, Middle, Back, Forward, Other(u16) }
+
+@derive(Copy, Eq, Show)
+pub enum PointerScroll { Pixels(Point), Lines(Point) }
+
+@derive(Copy, Eq, Show)
+pub enum PointerKind { Press(PointerButton), Move, Release(PointerButton), Scroll(PointerScroll) }
+
+@derive(Copy, Eq, Show)
+pub struct PointerInput {
+    pub position: Point,
+    pub kind: PointerKind,
+    pub modifiers: Modifiers = .{},
+}
+
+@derive(Copy, Eq, Show)
+pub enum PointerPhase { Capture, Bubble }
+
+@derive(Copy, Eq, Show)
+pub enum PointerEventKind {
+    Enter, Leave, Press(PointerButton), Move, Release(PointerButton), Scroll(PointerScroll),
+    Click(PointerButton), Cancel(PointerButton),
+    DragStart(DragPayload), DragEnter(DragPayload), DragOver(DragPayload),
+    DragLeave(DragPayload), Drop(DragPayload), DragEnd(DragPayload), DragCancel(DragPayload),
+}
+
+/// Position is in the window's logical coordinates, even under capture.
+@derive(Eq, Show)
+pub struct PointerEvent {
+    pub target: ElementId,
+    pub current: ElementId,
+    pub phase: PointerPhase,
+    pub kind: PointerEventKind,
+    pub position: Point,
+    pub modifiers: Modifiers,
+}
+
+/// Every response except Continue consumes this event. Capture and Drag
+/// claim the initiating press for the current listener. Only AcceptDrop
+/// during Drop commits a drag. Stopping one event never blocks cleanup.
+@derive(Copy, Eq, Show)
+pub enum PointerResponse { Continue, Stop, Capture, Drag(DragPayload), AcceptDrop }
+
+@derive(Copy)
+priv struct PointerReceipt {
+    priv current: ElementId,
+    priv response: PointerResponse,
+}
+
+@derive(Copy)
+priv struct PointerPress {
+    priv owner: ElementId,
+    priv button: PointerButton,
+    priv origin: Point,
+    priv gesture: PointerGesture,
+}
+
+/// Keep one state per window. The first pressed button owns the gesture;
+/// additional buttons still dispatch but cannot take or end that gesture.
+pub struct PointerState {
+    priv hover: Vec<ElementId>,
+    priv sample: Option<PointerInput>,
+    priv press: Option<PointerPress>,
+    priv threshold: f64,
+}
+
+pub fn PointerState.new() -> PointerState {
+    PointerState { hover: [], sample: .None, press: .None, threshold: 4.0 }
+}
+
+pub fn PointerState.with_threshold(move state: PointerState, pixels: f64) -> PointerState {
+    state.threshold = std.num.max(0.0, pixels)
+    move state
+}
+
+pub fn PointerState.hovered(state: PointerState) -> Option<ElementId> {
+    if state.hover.is_empty() { return .None }
+    .Some(state.hover[state.hover.len() - 1])
+}
+
+pub fn PointerState.captured(state: PointerState) -> Option<ElementId> {
+    let .Some(press) = state.press else { return .None }
+    if press.gesture is .Free { return .None }
+    .Some(press.owner)
+}
+
+pub fn PointerState.drag_payload(state: PointerState) -> Option<DragPayload> {
+    let .Some(press) = state.press else { return .None }
+    if press.gesture is .Dragging(payload) { return .Some(payload) }
+    .None
+}
+
+priv fn pointer_direct(id: ElementId, input: PointerInput, kind: PointerEventKind,
+    visit: PointerEvent -> PointerResponse) -> PointerReceipt {
+    let response = visit(PointerEvent {
+        target: id, current: id, phase: .Bubble, kind,
+        position: input.position, modifiers: input.modifiers,
+    })
+    PointerReceipt { current: id, response }
+}
+
+priv fn pointer_route(tree: ElementTree, target: ElementId, input: PointerInput,
+    kind: PointerEventKind, visit: PointerEvent -> PointerResponse) -> PointerReceipt {
+    let path = tree.path(target)
+    // A retired owner can still receive its final cancellation by identity.
+    if path.is_empty() { return pointer_direct(target, input, kind, visit) }
+    for phase in [PointerPhase.Capture, PointerPhase.Bubble] {
+        for current in path {
+            let response = visit(PointerEvent {
+                target, current, phase, kind, position: input.position, modifiers: input.modifiers,
+            })
+            if response != .Continue { return PointerReceipt { current, response } }
+        }
+        path.reverse()
+    }
+    PointerReceipt { current: target, response: .Continue }
+}
+
+// Enter and leave are direct notifications. Preserve the common ancestors
+// when crossing siblings and unwind the old branch from the inside out.
+priv fn pointer_transition(mut state: PointerState, move next: Vec<ElementId>, input: PointerInput,
+    visit: PointerEvent -> PointerResponse) {
+    let shared: u64 = 0
+    while shared < state.hover.len() && shared < next.len() && state.hover[shared] == next[shared] {
+        shared += 1
+    }
+    let i = state.hover.len()
+    while i > shared {
+        i -= 1
+        let _ = pointer_direct(state.hover[i], input, .Leave, visit)
+    }
+    for slot in shared..next.len() {
+        let _ = pointer_direct(next[slot], input, .Enter, visit)
+    }
+    state.hover = move next
+}
+
+priv fn pointer_abort(mut state: PointerState, tree: ElementTree, input: PointerInput,
+    visit: PointerEvent -> PointerResponse) {
+    let .Some(press) = state.press else { return }
+    state.press = .None
+    if press.gesture is .Dragging(payload) {
+        drag_transition(tree, input, payload, state.hovered(), .None, visit)
+        let _ = pointer_route(tree, press.owner, input, .DragCancel(payload), visit)
+    }
+    let _ = pointer_route(tree, press.owner, input, .Cancel(press.button), visit)
+}
+
+/// Call on capture loss, window deactivation or teardown. Repeated calls
+/// produce no more notifications until the next input.
+pub fn PointerState.cancel(mut state: PointerState, tree: ElementTree,
+    visit: PointerEvent -> PointerResponse) {
+    let .Some(input) = state.sample else { return }
+    pointer_abort(mut state, tree, input, visit)
+    pointer_transition(mut state, [], input, visit)
+    state.sample = .None
+}
+
+/// Re-hit-test the last position after layout, including stationary pointers.
+pub fn PointerState.refresh(mut state: PointerState, tree: ElementTree,
+    visit: PointerEvent -> PointerResponse) {
+    let .Some(input) = state.sample else { return }
+    if state.press is .Some(press) {
+        if tree.bounds(press.owner).is_none() { pointer_abort(mut state, tree, input, visit) }
+    }
+    let old = state.hovered()
+    let hit = tree.hit_test(input.position)
+    let next = match hit {
+        .Some(id) => tree.path(id),
+        .None => [],
+    }
+    pointer_transition(mut state, move next, input, visit)
+    if state.drag_payload() is .Some(payload) {
+        drag_transition(tree, input, payload, old, hit, visit)
+    }
+}
+
+priv fn pointer_down(mut state: PointerState, tree: ElementTree, target: ElementId,
+    input: PointerInput, button: PointerButton, visit: PointerEvent -> PointerResponse) -> bool {
+    let receipt = pointer_route(tree, target, input, .Press(button), visit)
+    if state.press.is_none() {
+        let gesture: PointerGesture = match receipt.response {
+            .Capture => .Captured,
+            .Drag(payload) => .Armed(payload),
+            .Continue | .Stop | .AcceptDrop => .Free,
+        }
+        let owner = if gesture is .Free { target } else { receipt.current }
+        state.press = .Some(PointerPress { owner, button, origin: input.position, gesture })
+    }
+    receipt.response != .Continue
+}
+
+priv fn pointer_up(mut state: PointerState, tree: ElementTree, target: ElementId,
+    input: PointerInput, button: PointerButton, visit: PointerEvent -> PointerResponse) -> bool {
+    let receipt = pointer_route(tree, target, input, .Release(button), visit)
+    let consumed = receipt.response != .Continue
+    let .Some(press) = state.press else { return consumed }
+    if press.button != button { return consumed }
+    state.press = .None
+    if press.gesture is .Dragging(payload) {
+        let drop_consumed = drag_finish(tree, input, payload, press.owner, state.hovered(), visit)
+        return consumed || drop_consumed
+    } else if state.hover.contains(press.owner) {
+        let click = pointer_route(tree, press.owner, input, .Click(button), visit)
+        return consumed || click.response != .Continue
+    } else if press.gesture is .Free {
+        let _ = pointer_route(tree, press.owner, input, .Cancel(button), visit)
+    }
+    consumed
+}
+
+/// Dispatch after layout. Returns whether a listener consumed the input.
+/// A release includes its click or drop, even when Release itself continues.
+/// Capture redirects motion and button events; wheel, hover and drop follow
+/// the clipped hit. Each routed event visits root to target and back.
+pub fn PointerState.dispatch(mut state: PointerState, tree: ElementTree,
+    input: PointerInput, visit: PointerEvent -> PointerResponse) -> bool {
+    state.sample = .Some(input)
+    state.refresh(tree, visit)
+    let hit = state.hovered()
+    let target = hit
+    if state.captured() is .Some(owner) {
+        if !(input.kind is .Scroll(_)) { target = .Some(owner) }
+    }
+    let .Some(id) = target else {
+        if input.kind is .Release(button) {
+            if state.press is .Some(press) {
+                if button == press.button { pointer_abort(mut state, tree, input, visit) }
+            }
+        }
+        return false
+    }
+    match input.kind {
+        .Press(button) => pointer_down(mut state, tree, id, input, button, visit),
+        .Release(button) => pointer_up(mut state, tree, id, input, button, visit),
+        .Move => {
+            let receipt = pointer_route(tree, id, input, .Move, visit)
+            if state.press is .Some(press) {
+                let gesture = drag_motion(tree, input, press, state.threshold, hit, visit)
+                state.press = .Some(PointerPress { gesture, ..press })
+            }
+            receipt.response != .Continue
+        },
+        .Scroll(delta) => pointer_route(tree, id, input, .Scroll(delta), visit).response != .Continue,
+    }
+}

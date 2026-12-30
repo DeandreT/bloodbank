@@ -1,0 +1,194 @@
+namespace paneo
+
+@derive(Copy, Eq, Show)
+pub enum CheckState { Unchecked, Checked, Mixed }
+
+@derive(Copy, Eq, Show)
+pub enum SemanticRole {
+    Window, Group, Heading, Text, Button, Link, Checkbox(CheckState),
+    TextField { editable: bool }, Slider, List, ListItem { selected: bool },
+    Disclosure { expanded: bool },
+}
+
+/// Supply descriptions by element key for each frame. An undescribed element
+/// is transparent to reading order. Hidden descriptions suppress a whole branch.
+@derive(Eq)
+pub struct Semantics {
+    pub role: SemanticRole,
+    pub name: str,
+    pub value: str = "",
+    pub description: str = "",
+    pub focus: Option<FocusId> = .None,
+    pub disabled: bool = false,
+    pub hidden: bool = false,
+}
+
+/// A target belongs to one window, continuous semantic mount and focus binding.
+@derive(Copy, Eq, Hash, Show)
+pub struct SemanticHandle {
+    priv window: FocusId,
+    priv key: ElementId,
+    priv serial: u64,
+}
+
+pub fn SemanticHandle.element(handle: SemanticHandle) -> ElementId { handle.key }
+
+@derive(Eq)
+pub struct SemanticNode {
+    pub handle: SemanticHandle,
+    pub parent: Option<ElementId>,
+    pub children: Vec<ElementId>,
+    pub data: Semantics,
+    pub visible: Rect,
+    pub enabled: bool,
+    pub focused: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SemanticError { LayoutPending, ForeignWindow, DuplicateFocus(FocusId) }
+
+/// Apply one batch atomically. Removals are child first; read upserts from
+/// the new tree in parent-first order. Replace the root list if roots_changed.
+pub struct SemanticUpdate {
+    pub removed: Vec<SemanticHandle>,
+    pub upserted: Vec<ElementId>,
+    pub roots_changed: bool,
+}
+
+pub fn SemanticUpdate.is_empty(update: SemanticUpdate) -> bool {
+    update.removed.is_empty() && update.upserted.is_empty() && !update.roots_changed
+}
+
+pub struct SemanticTree {
+    priv window: FocusId,
+    priv next: u64,
+    priv nodes: Vec<SemanticNode>,
+    priv index: Map<ElementId, u64>,
+    priv roots: Vec<ElementId>,
+    priv focused: Option<ElementId>,
+}
+
+pub fn SemanticTree.new(focus: FocusTree) -> SemanticTree {
+    SemanticTree {
+        window: focus.root(), next: 1, nodes: [], index: Map.new(),
+        roots: [], focused: .None,
+    }
+}
+
+pub fn SemanticTree.roots(tree: SemanticTree) -> [ElementId] from { tree } {
+    tree.roots.view_of()
+}
+
+pub fn SemanticTree.focused(tree: SemanticTree) -> Option<ElementId> { tree.focused }
+
+pub fn SemanticTree.node(tree: SemanticTree, id: ElementId) -> Option<view SemanticNode> from { tree } {
+    let .Some(slot) = tree.index.lookup(id) else { return .None }
+    tree.nodes.get_view(slot)
+}
+
+/// Document order includes offscreen content for reading. Hit testing and
+/// action dispatch use only the intersection with the inherited layout clip.
+pub fn SemanticTree.next(tree: SemanticTree, after: Option<ElementId>) -> Option<ElementId> {
+    let slot: u64 = 0
+    if after is .Some(id) {
+        let .Some(index) = tree.index.lookup(id) else { return .None }
+        slot = index + 1
+    }
+    if slot >= tree.nodes.len() { return .None }
+    .Some(tree.nodes[slot].handle.key)
+}
+
+pub fn SemanticTree.previous(tree: SemanticTree, before: Option<ElementId>) -> Option<ElementId> {
+    let slot = tree.nodes.len()
+    if before is .Some(id) {
+        let .Some(index) = tree.index.lookup(id) else { return .None }
+        slot = index
+    }
+    if slot == 0 { return .None }
+    .Some(tree.nodes[slot - 1].handle.key)
+}
+
+pub fn SemanticTree.hit_test(tree: SemanticTree, point: Point) -> Option<SemanticHandle> {
+    let i = tree.nodes.len()
+    while i > 0 {
+        i -= 1
+        if tree.nodes[i].visible.contains(point) { return .Some(tree.nodes[i].handle) }
+    }
+    .None
+}
+
+/// Rebuild from mounted preorder, carrying the nearest described parent
+/// across layout-only wrappers. Sync removals before reusing element keys.
+/// Invalid input leaves the last snapshot intact.
+pub fn SemanticTree.sync(mut tree: SemanticTree, elements: ElementTree, focus: FocusTree,
+    descriptions: Map<ElementId, Semantics>) -> SemanticUpdate fails { SemanticError } {
+    if !elements.ready { fail .LayoutPending }
+    if focus.root() != tree.window { fail .ForeignWindow }
+    let fresh = SemanticTree.new(focus)
+    fresh.next = tree.next
+    let bindings = Set.new<FocusId>()
+    let ancestors = Vec.filled<Option<u64>>(elements.len(), .None)
+    let i: u64 = 0
+    while i < elements.len() {
+        let slot = i
+        i += 1
+        if elements.nodes[slot].hidden {
+            i = elements.nodes[slot].end
+            continue
+        }
+        let id = elements.nodes[slot].element.id()
+        let parent: Option<u64> = .None
+        if elements.nodes[slot].parent is .Some(p) { parent = ancestors[p] }
+        ancestors[slot] = parent
+        let .Some(data) = descriptions.get_view(id) else { continue }
+        if data.hidden {
+            i = elements.nodes[slot].end
+            continue
+        }
+        let parent_id: Option<ElementId> = .None
+        let enabled = !data.disabled
+        if parent is .Some(p) {
+            parent_id = .Some(fresh.nodes[p].handle.key)
+            fresh.nodes[p].children.push(id)
+            enabled = enabled && fresh.nodes[p].enabled
+        } else {
+            fresh.roots.push(id)
+        }
+        if data.focus is .Some(binding) {
+            if !bindings.insert(binding) { fail .DuplicateFocus(binding) }
+            enabled = enabled && focus.can_focus(binding)
+        }
+        let focused = enabled && data.focus.is_some() && data.focus == focus.focused()
+        if focused { fresh.focused = .Some(id) }
+        let handle = SemanticHandle { window: tree.window, key: id, serial: fresh.next }
+        if tree.node(id) is .Some(old) && old.data.focus == data.focus {
+            handle = old.handle
+        } else {
+            fresh.next += 1
+        }
+        let index = fresh.nodes.len()
+        ancestors[slot] = .Some(index)
+        fresh.index.insert(id, index)
+        fresh.nodes.push(SemanticNode {
+            handle, parent: parent_id, children: [], data: data.to_owned(),
+            visible: elements.nodes[slot].frame.visible(), enabled, focused,
+        })
+    }
+    let update = SemanticUpdate {
+        removed: [], upserted: [], roots_changed: tree.roots != fresh.roots,
+    }
+    let left = tree.nodes.len()
+    while left > 0 {
+        left -= 1
+        let handle = tree.nodes[left].handle
+        if fresh.node(handle.key) is .Some(current) && current.handle == handle { continue }
+        update.removed.push(handle)
+    }
+    for node in fresh.nodes {
+        let id = node.handle.key
+        if tree.node(id) is .Some(old) && old == node { continue }
+        update.upserted.push(id)
+    }
+    tree = move fresh
+    update
+}
