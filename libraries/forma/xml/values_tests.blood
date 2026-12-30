@@ -1,0 +1,300 @@
+namespace forma.xml
+
+priv fn scoped_item(mut r: Reader, cap: u64 = 16_384) -> Event fails { Error } {
+    let step = r.next_scoped(cap)?
+    match move step {
+        .Item { event } => event
+        .NeedMore | .Eof => fail Error { at: r.offset(), fault: .Incomplete }
+    }
+}
+
+test "retained empty scopes resolve QName values after the reader advances" {
+    let r = Reader.from_str("<r xmlns:p='u'><x xmlns:p='v' t='p:A'/><y t='p:B'/></r>")?
+    assert item(mut r)?.scope.is_none()
+    let x = scoped_item(mut r, 2)?
+    assert x.kind == Kind.Empty && r.resolve("p")? == "u"
+    let y = scoped_item(mut r)?
+    let _ = item(mut r)?
+    assert r.next()? is .Eof
+    assert (try r.resolve("p")).is_err()
+    let .Some(xs) = x.scope else { assert false; return }
+    let .Some(ys) = y.scope else { assert false; return }
+    let .Some(a) = x.attribute_ns("", "t") else { assert false; return }
+    let .Some(b) = y.attribute_ns("", "t") else { assert false; return }
+    let first = xs.resolve_qname(a.value)?
+    let second = ys.resolve_qname(b.value)?
+    assert first.uri == "v" && first.local == "A"
+    assert second.uri == "u" && second.local == "B"
+}
+
+test "end snapshots precede the pop for paired and expanded tags" {
+    let r = Reader.from_str("<r xmlns='d' xmlns:p='a'><x xmlns:p='b'><y xmlns=''/></x></r>",
+        Options { expand_empty: true })?
+    let root = scoped_item(mut r)?
+    let _ = item(mut r)?
+    let _ = item(mut r)?
+    let synthetic = scoped_item(mut r)?
+    assert synthetic.kind == Kind.End && synthetic.raw.is_empty()
+    let end = scoped_item(mut r)?
+    assert end.kind == Kind.End && r.resolve("p")? == "a"
+    let .Some(inner) = synthetic.scope else { assert false; return }
+    let .Some(outer) = end.scope else { assert false; return }
+    let .Some(initial) = root.scope else { assert false; return }
+    assert inner.resolve_qname("Plain")?.uri.is_empty()
+    assert outer.resolve_qname("p:Item")?.uri == "b"
+    assert initial.resolve_qname("Plain")?.uri == "d"
+    assert initial.resolve_qname("Plain", false)?.uri.is_empty()
+    assert initial.resolve_qname("xml:lang")?.uri == xml_uri()
+    for bad in ["", "p:", ":a", "p:2", "a:b:c", "a b", "unknown:x"] {
+        assert (try outer.resolve_qname(bad)).is_err()
+    }
+    assert item(mut r)?.scope.is_none()
+    assert r.next()? is .Eof
+}
+
+test "snapshot limits reject excess and ordinary pulls retain no bindings" {
+    let r = Reader.new()
+    r.push("<r xmlns:p=")?
+    assert r.next_scoped(1)? is .NeedMore
+    r.push("'abc'><x/></r>")?
+    r.finish()
+    assert item(mut r)?.scope.is_none()
+    let at = r.offset()
+    let .Err(e) = try r.next_scoped(3) else { assert false; return }
+    assert e == Error { at, fault: .Limit }
+    assert (try r.next()).is_err()
+    let small = Reader.from_str("<r/>", Options { name_bytes: 2 })?
+    let tag = scoped_item(mut small, 0)?
+    let .Some(scope) = tag.scope else { assert false; return }
+    let .Err(long) = try scope.resolve_qname("abc") else { assert false; return }
+    assert long.fault == Fault.Limit
+}
+
+test "one-byte input decodes ordinary values once and replays original references" {
+    let refs = References.new(4)
+    refs.define("unit", "kg")?
+    let s = "<r a=\"&unit;\">&unit;&amp;unit;</r>"
+    let bytes: [u8] = s
+    let r = Reader.with_references(refs, Options { split_references: false })
+    let w = Writer.with_references(refs)
+    let text = ""
+    let count: u64 = 0
+    for i in 0..bytes.len {
+        r.push(bytes[i..i + 1])?
+        while r.next()? is .Item { event } {
+            if event.kind == Kind.Start {
+                assert event.attributes[0].value == "kg" && event.attributes[0].raw == "&unit;"
+            }
+            if event.kind == Kind.Reference || event.kind == Kind.Text { text.push(event.value) }
+            w.write(event)?
+            count += 1
+        }
+    }
+    r.finish()
+    assert r.next()? is .Eof && count == 5
+    assert text == "kg&unit;"
+    assert Writer.finish(move w)? == s
+}
+
+test "generated text and attributes stay literal under predefined name overrides" {
+    let refs = References.new(3)
+    for key in ["amp", "lt", "gt", "quot", "apos"] { refs.define(key, "and")? }
+    let value = "&<>\"'雪&amp;"
+    let w = Writer.with_references(refs)
+    w.start("r", [Field { name: "a", value: value.clone() }])?
+    w.text(value)?
+    w.quoted_text(value)?
+    w.reference("&amp;")?
+    w.end("r")?
+    let wire = Writer.finish(move w)?
+    let r = Reader.with_references(refs)
+    r.push(wire)?
+    r.finish()
+    let root = item(mut r)?
+    assert root.attributes[0].value == value
+    let text = ""
+    let replay = Writer.with_references(refs)
+    replay.write(root)?
+    while r.next()? is .Item { event } {
+        if event.kind == Kind.Reference || event.kind == Kind.Text { text.push(event.value) }
+        replay.write(event)?
+    }
+    assert text == "${value}${value}and"
+    assert Writer.finish(move replay)? == wire
+}
+
+test "only overridden escapes change in generated ordinary content" {
+    let refs = References.new(0)
+    refs.define("amp", "and")?
+    let w = Writer.with_references(refs)
+    w.start("r", [Field { name: "xmlns:p", value: "a&b" }])?
+    w.empty("p:x", [Field { name: "a", value: "&<" }])?
+    w.text("&<>\"'")?
+    w.quoted_text("&<>\"'")?
+    w.end("r")?
+    let wire = Writer.finish(move w)?
+    assert wire == "<r xmlns:p=\"a&amp;b\"><p:x a=\"&#38;&lt;\"/>&#38;&lt;&gt;\"'&#38;&lt;&gt;&quot;&apos;</r>"
+}
+
+test "literal replacements preserve controls, named precedence and numeric decoding" {
+    let refs = References.new()
+    refs.define("unit", "&amp;\r")?
+    refs.define("amp", "and")?
+    let r = Reader.with_references(refs)
+    r.push("<r xmlns='a&amp;b' a='x\r\n&unit;'>&amp;&#38;&unit;<![CDATA[&unit;]]></r>")?
+    r.finish()
+    let root = item(mut r)?
+    assert root.name.uri == "a&b"
+    assert root.attributes[1].value == "x\r\n&amp;\r"
+    assert root.attributes[1].normalized(.Xml11) == "x\n&amp;\r"
+    for expected in ["and", "&", "&amp;\r", "&unit;"] { assert item(mut r)?.value == expected }
+    assert item(mut r)?.kind == Kind.End
+    assert r.next()? is .Eof
+}
+
+priv fn reference_failure(refs: References, s: str) -> Option<Error> fails { Error } {
+    let r = Reader.with_references(refs)
+    r.push(s)?
+    r.finish()
+    loop {
+        let step = r.next() catch { Error { at, fault } => return .Some(Error { at, fault }) }
+        if step is .Eof { return .None }
+    }
+}
+
+test "unknown forbidden and exhausted references report the original ampersand" {
+    let refs = References.new(3)
+    refs.define("unit", "kg")?
+    assert reference_failure(refs, "<r>雪&bad;</r>")? == .Some(Error { at: 6, fault: .Reference })
+    assert reference_failure(refs, "<r a='&bad;'/>")? == .Some(Error { at: 6, fault: .Reference })
+    assert reference_failure(refs, "<r xmlns='&unit;'/>")? == .Some(Error { at: 10, fault: .Reference })
+    assert reference_failure(refs, "<r>&#0;</r>")? == .Some(Error { at: 3, fault: .Reference })
+    assert reference_failure(refs, "<r a='&unit;'>&unit;</r>")? == .Some(Error { at: 14, fault: .Limit })
+    assert reference_failure(refs, "<r a='&unit;&unit;'/>")? == .Some(Error { at: 12, fault: .Limit })
+    assert fault_of("<r>&unit;</r>").fault == Fault.Reference
+}
+
+test "reference table bounds and invalid definitions are checked before insertion" {
+    let refs = References.new()
+    assert (try refs.define("#38", "wrong")).is_err()
+    assert (try refs.define("bad key", "wrong")).is_err()
+    assert (try refs.define("key", "\u{1}")).is_err()
+    refs.define("key", "ok")?
+    assert (try refs.define("key", "again")).is_err()
+    for i in 0..127 { refs.define("name$i", "v")? }
+    let .Err(e) = try refs.define("extra", "v") else { assert false; return }
+    assert e.fault == Fault.Limit
+    let full = References.new()
+    let block = "0123456789abcdef"
+    let value = ""
+    for _ in 0..4096 { value.push(block) }
+    assert (try full.define("x", value)).is_err()
+    full.define("x", value[1..value.len()].clone())?
+}
+
+test "direct writer checks one registered spelling before accepting bytes" {
+    let refs = References.new(2)
+    refs.define("unit", "kg")?
+    let w = Writer.with_references(refs, Options { lexical_references: true })
+    w.start("r")?
+    w.reference("&unit;")?
+    assert w.offset() == 9
+    for bad in ["&missing;", "&#xD800;", "&#0;", "&unit;&amp;", "&unit", "unit"] {
+        let .Err(e) = try w.reference(bad) else { assert false; return }
+        assert e == Error { at: 9, fault: .Reference }
+        assert w.offset() == 9
+    }
+    w.reference("&#x41;")?
+    w.reference("&amp;")?
+    w.end("r")?
+    assert Writer.finish(move w)? == "<r>&unit;&#x41;&amp;</r>"
+}
+
+test "writer charges pending custom references at markup and fragment finish" {
+    let refs = References.new(3)
+    refs.define("unit", "kg")?
+    let w = Writer.with_references(refs)
+    w.start("r")?
+    w.reference("&unit;")?
+    w.reference("&unit;")?
+    assert w.offset() == 15
+    let .Err(markup_error) = try w.end("r") else { assert false; return }
+    assert markup_error == Error { at: 9, fault: .Limit }
+    let fragment = Writer.with_references(refs, Options { fragment: true })
+    fragment.reference("&unit;")?
+    fragment.reference("&unit;")?
+    let .Err(finish_error) = try Writer.finish(move fragment) else { assert false; return }
+    assert finish_error == Error { at: 6, fault: .Limit }
+}
+
+test "lexical mode with a table resolves known names and rejects unknown names" {
+    let refs = References.new()
+    refs.define("unit", "kg\r")?
+    let opts = Options { lexical_references: true }
+    let r = Reader.with_references(refs, opts)
+    let tag = "<r a='x\r\n\u{85}&unit;&#13;'>"
+    r.push(tag)?
+    r.push("&unit;&missing;</r>")?
+    r.finish()
+    let root = item(mut r)?
+    assert root.attributes[0].normalized(.Xml10) == "x\n\u{85}kg\r\r"
+    assert root.attributes[0].normalized(.Xml11) == "x\n\nkg\r\r"
+    let known = item(mut r)?
+    assert known.kind == Kind.Reference && known.value == "kg\r"
+    let .Err(e) = try r.next() else { assert false; return }
+    assert e == Error { at: tag.len() + 6, fault: .Reference }
+    let lexical = Reader.with_references(References.new(), opts)
+    lexical.push("<r>&missing;</r>")?
+    lexical.finish()
+    let _ = item(mut lexical)?
+    assert item(mut lexical)?.kind == Kind.GeneralRef
+    assert item(mut lexical)?.kind == Kind.End
+    assert lexical.next()? is .Eof
+}
+
+test "QName local failures index UTF-8 bytes and reserved bindings cannot be replaced" {
+    let r = Reader.from_str("<r xmlns:π='u'/>")?
+    let tag = scoped_item(mut r)?
+    let .Some(scope) = tag.scope else { assert false; return }
+    let .Err(e) = try scope.resolve_qname("π:3") else { assert false; return }
+    assert e == Error { at: 3, fault: .Namespace }
+    assert scope.resolve_qname("π:Item")?.uri == "u"
+    assert scope.resolve_qname("xmlns:p")?.uri == "http://www.w3.org/2000/xmlns/"
+    assert fault_of("<r xmlns:xmlns='u'/>") == Error { at: 3, fault: .Namespace }
+    assert fault_of("<r xmlns:q='http://www.w3.org/2000/xmlns/'/>") == Error { at: 3, fault: .Namespace }
+}
+
+test "snapshot counts effective bindings across frames and rejects number 129" {
+    let s = "<r"
+    for i in 0..128 { s.push(" xmlns:p$i='u'") }
+    s.push("><x xmlns:p0='v'/>")
+    let at = s.len()
+    s.push("<y xmlns:extra='w'/></r>")
+    let r = Reader.from_str(s)?
+    let root = scoped_item(mut r)?
+    let x = scoped_item(mut r)?
+    let .Some(original) = root.scope else { assert false; return }
+    let .Some(shadow) = x.scope else { assert false; return }
+    assert original.resolve_qname("p0:A")?.uri == "u"
+    assert shadow.resolve_qname("p0:A")?.uri == "v"
+    assert shadow.resolve_qname("p127:A")?.uri == "u"
+    let .Err(e) = try r.next_scoped() else { assert false; return }
+    assert e == Error { at, fault: .Limit }
+    assert (try r.next()).is_err()
+}
+
+test "untrimmed custom replay preserves fragments and inert declarations with matching options" {
+    let refs = References.new()
+    refs.define("unit", "kg")?
+    for s in ["  <x/> &unit; <y/>\r\n", "<!DOCTYPE x>\n<x> &unit; </x>"] {
+        let doc = s.starts_with("<!DOCTYPE")
+        let opts = Options { allow_doctype: doc, fragment: !doc }
+        let r = Reader.with_references(refs, opts)
+        let w = Writer.with_references(refs, opts)
+        r.push(s)?
+        r.finish()
+        while r.next()? is .Item { event } { w.write(event)? }
+        assert r.next()? is .Eof
+        assert Writer.finish(move w)? == s
+    }
+}

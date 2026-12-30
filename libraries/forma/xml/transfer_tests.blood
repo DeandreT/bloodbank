@@ -1,0 +1,199 @@
+namespace forma.xml
+
+test "edit one expanded attribute and preserve the rest of the tag byte for byte" {
+    let input = "<x xmlns:p='u'  p:id='7' id=\"9\" a=\"&#65;\"/>"
+    let r = Reader.from_str(input)?
+    let tag = item(mut r)?
+    let w = Writer.new()
+    w.write_attribute(tag, "u", "id", "A&B")?
+    assert Writer.finish(move w)? == "<x xmlns:p='u'  p:id='A&amp;B' id=\"9\" a=\"&#65;\"/>"
+    let plain = Writer.new()
+    plain.write_attribute(tag, "", "id", "")?
+    assert Writer.finish(move plain)? == "<x xmlns:p='u'  p:id='7' id=\"\" a=\"&#65;\"/>"
+    let replay = Writer.new()
+    replay.write(tag)?
+    assert Writer.finish(move replay)? == input
+}
+
+test "edit inherited names in context and keep custom replacements literal" {
+    let refs = References.new(2)
+    refs.define("amp", "wrong")?
+    refs.define("u", "kg")?
+    let r = Reader.with_references(refs)
+    r.push("<r xmlns:p='u'>雪<x p:id = '7' a='&u;'></x></r>")?
+    r.finish()
+    let w = Writer.with_references(refs)
+    w.write(item(mut r)?)?
+    w.write(item(mut r)?)?
+    let tag = item(mut r)?
+    let other = Writer.with_references(refs)
+    other.start("r", [Field { name: "xmlns:p", value: "v" }])?
+    let before = other.offset()
+    assert (try other.write_attribute(tag, "u", "id", "wrong")).is_err()
+    assert other.offset() == before
+    let value = "'\"&<雪\t\n"
+    w.write_attribute(tag, "u", "id", value)?
+    w.write(item(mut r)?)?
+    w.write(item(mut r)?)?
+    let result = Writer.finish(move w)?
+    assert result.contains(" p:id = '") && result.contains("' a='&u;'>")
+    let replay = Reader.with_references(refs)
+    replay.push(result)?
+    replay.finish()
+    let _ = item(mut replay)?
+    let _ = item(mut replay)?
+    let edited = item(mut replay)?
+    assert edited.attributes[0].value == value && edited.attributes[1].value == "kg"
+}
+
+test "attribute preflight rejects invalid targets and replacements without writing" {
+    let r = Reader.from_str("<x xmlns='d' xmlns:p='u' a='1'>ok</x>")?
+    let tag = item(mut r)?
+    let text = item(mut r)?
+    let w = Writer.new()
+    assert (try w.write_attribute(tag, "d", "a", "2")).is_err()
+    assert (try w.write_attribute(tag, "", "missing", "2")).is_err()
+    assert (try w.write_attribute(tag, xmlns_uri(), "p", "v")).is_err()
+    assert (try w.write_attribute(tag, xmlns_uri(), "xmlns", "v")).is_err()
+    assert (try w.write_attribute(text, "", "a", "2")).is_err()
+    assert (try w.write_attribute(tag, "", "a", "\u{1}")).is_err()
+    let stale = tag.clone()
+    stale.attributes[2].value_start = std.u64.MAX
+    assert (try w.write_attribute(stale, "", "a", "2")).is_err()
+    assert w.offset() == 0 && w.drain().is_empty()
+    w.write_attribute(tag, "", "a", "2")?
+    w.write(text)?
+    w.write(item(mut r)?)?
+    assert Writer.finish(move w)? == "<x xmlns='d' xmlns:p='u' a='2'>ok</x>"
+    let limited = Writer.new(Options { token_bytes: tag.raw.len() })
+    let .Err(e) = try limited.write_attribute(tag, "", "a", "&") else { assert false; return }
+    assert e == Error { at: 0, fault: .Limit } && limited.offset() == 0
+}
+
+priv fn split_decoded(s: str, cut: u64, end: u64) -> bool fails { Error, ForwardError } {
+    let bytes: [u8] = s
+    let r = Reader.new(Options { split_references: false })
+    let sink = Window { capacity: 3 }
+    r.push(bytes[0..cut])?
+    let fed = false
+    let starts: u64 = 0
+    let paused = false
+    loop {
+        if starts < 2 {
+            match r.next()? {
+                .Item { event } => {
+                    if event.kind != Kind.Start { return false }
+                    starts += 1
+                    continue
+                }
+                .NeedMore => {}
+                .Eof => return false
+            }
+        } else {
+            let step = r.forward_text(mut sink)?
+            if r.forwarded() != sink.received.len() { return false }
+            if step is .Blocked {
+                if paused || r.forwarded() != 3 { return false }
+                let expected: [u8] = "A&雪<"
+                if !std.bytes.eq(sink.received.view_of(), expected[0..3]) { return false }
+                if (try r.next()).is_ok() { return false }
+                paused = true
+                sink.capacity = std.u64.MAX
+                continue
+            }
+            if step is .Done { .. } {
+                let done = ForwardStep.Done { start: 6, end }
+                if step != done || !paused || r.offset() != end + 4 { return false }
+                break
+            }
+        }
+        if fed { return false }
+        r.push(bytes[cut..bytes.len])?
+        r.finish()
+        fed = true
+    }
+    if !fed {
+        r.push(bytes[cut..bytes.len])?
+        r.finish()
+    }
+    if !std.bytes.eq(sink.received.view_of(), "A&雪<") || r.forwarded() != 6 { return false }
+    if item(mut r)?.raw != "<z/>" || item(mut r)?.raw != "</r>" { return false }
+    r.next()? is .Eof
+}
+
+test "forward decoded descendants at every split with a pause inside a scalar" {
+    let inner = "A&amp;<b>雪</b><![CDATA[<]]>"
+    let s = "<r><p>$inner</p><z/></r>"
+    for cut in 0..=s.len() { assert split_decoded(s, cut, 6 + inner.len())? }
+}
+
+test "decoded retries retain one charged replacement and reject switching modes" {
+    let refs = References.new(3)
+    refs.define("snow", "雪")?
+    let r = Reader.with_references(refs)
+    r.push("<r>A&snow;<!--ignore--><?note ok?><x/>B</r>")?
+    r.finish()
+    let _ = item(mut r)?
+    let sink = Window { capacity: 2, broken: true }
+    let failed = try {
+        let _ = r.forward_text(mut sink)?
+        false
+    } catch {
+        ForwardError { at, code, accepted } => at == 4 && code == 71 && accepted == 2,
+        Error { .. } => false
+    }
+    assert failed && r.forwarded() == 2
+    let counter = Counter {}
+    assert forward_fault(mut r, mut counter)? == .Some(Error { at: r.offset(), fault: .InvalidEvent })
+    assert counter.count == 0
+    sink.capacity = std.u64.MAX
+    assert r.forward_text(mut sink)? is .Done { .. }
+    assert std.bytes.eq(sink.received.view_of(), "A雪B")
+    assert r.forwarded() == 5 && r.next()? is .Eof
+}
+
+test "bad reference retains its source offset and accepted decoded prefix" {
+    let r = Reader.from_str("<r>雪&amp;ok&bad;</r>", Options { split_references: false })?
+    let _ = item(mut r)?
+    let sink = Window {}
+    let failed = try {
+        let _ = r.forward_text(mut sink)?
+        false
+    } catch {
+        Error { at, fault } => at == 13 && fault == Fault.Reference,
+        ForwardError { .. } => false
+    }
+    assert failed && r.forwarded() == 6 && (try r.next()).is_err()
+    assert std.bytes.eq(sink.received.view_of(), "雪&ok")
+}
+
+test "decoded transfer preserves lexical data and restores pulling options" {
+    let opts = Options { lexical_references: true, trim_start: true, trim_end: true, expand_empty: true }
+    let r = Reader.from_str("<r><p> &name; &#65; </p> after <z/></r>", opts)?
+    let _ = item(mut r)?
+    let _ = item(mut r)?
+    let sink = Window {}
+    assert r.forward_text(mut sink)? is .Done { .. }
+    assert std.bytes.eq(sink.received.view_of(), " &name; A ")
+    assert item(mut r)?.value == "after"
+    assert item(mut r)?.kind == Kind.Start
+    assert r.forward_text(mut sink)? is .Done { .. }
+    assert r.forwarded() == 0 && item(mut r)?.kind == Kind.End
+    assert r.next()? is .Eof
+}
+
+test "decoded progress spans many windows without collecting descendant output" {
+    let r = Reader.new(Options { token_bytes: 8, buffer_bytes: 12, depth: 2 })
+    r.push("<r>")?
+    let _ = item(mut r)?
+    let sink = Counter {}
+    for i in 0..1024 {
+        r.push("&amp;<x/>")?
+        assert r.forward_text(mut sink)? is .NeedMore
+        assert r.forwarded() == i + 1
+    }
+    r.push("</r>")?
+    r.finish()
+    assert r.forward_text(mut sink)? is .Done { .. }
+    assert sink.count == 1024 && r.next()? is .Eof
+}

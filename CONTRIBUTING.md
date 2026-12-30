@@ -57,6 +57,12 @@ frame recovery, Intima publication, Serotype lighting and the
 [Afferent and Capillary upload example](examples/upload/README.md).
 Other standalone examples remain manual.
 
+Run `forma.xml` from `libraries/forma/xml/` and `paneo.app` from
+`libraries/paneo/app/`. CI runs the full native XML suite and the host's
+display-free tests for lifecycle, navigation, storage and windowless sessions.
+Run [GLX checks](libraries/paneo/app/glx/README.md#isolated-checks) separately
+with the required development libraries and display variables unset.
+
 Pull requests also test `crossmatch.provider` with Ubuntu’s OpenSSL development
 headers. The main runner does not guarantee those headers. Both routes use
 [Carmine’s display-free tests](libraries/carmine/README.md#platform-boundaries);

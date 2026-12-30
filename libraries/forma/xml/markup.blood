@@ -1,0 +1,139 @@
+namespace forma.xml
+
+priv fn declaration(s: str, base: u64) -> Declaration fails { Error } {
+    let result = Declaration { version: "", encoding: .None, standalone: .None }
+    let pos: u64 = 0
+    while pos < s.len() {
+        let key = skip_space(s, pos)
+        if key == s.len() { break }
+        if key == pos { fail Error { at: base + pos, fault: .Declaration } }
+        let i = key
+        while i < s.len() && s.byte(i) != '=' && !space(s.byte(i)) { i += 1 }
+        let field = s[key..i]
+        i = skip_space(s, i)
+        if i == s.len() || s.byte(i) != '=' { fail Error { at: base + i, fault: .Declaration } }
+        i = skip_space(s, i + 1)
+        if i == s.len() || (s.byte(i) != '"' && s.byte(i) != '\'') {
+            fail Error { at: base + i, fault: .Declaration }
+        }
+        let begin = i + 1
+        pos = begin
+        while pos < s.len() && s.byte(pos) != s.byte(i) { pos += 1 }
+        if pos == s.len() { fail Error { at: base + pos, fault: .Declaration } }
+        let v = s[begin..pos]
+        if result.version.is_empty() {
+            if field != "version" || (v != "1.0" && v != "1.1") {
+                fail Error { at: base + key, fault: .Declaration }
+            }
+            result.version = v.clone()
+        } else if field == "encoding" && result.encoding.is_none() && result.standalone.is_none() {
+            if !std.text.eq_ignore_ascii_case(v, "utf-8") {
+                fail Error { at: base + begin, fault: .Encoding }
+            }
+            result.encoding = .Some(v.clone())
+        } else if field == "standalone" && result.standalone.is_none() && (v == "yes" || v == "no") {
+            result.standalone = .Some(v == "yes")
+        } else {
+            fail Error { at: base + key, fault: .Declaration }
+        }
+        pos += 1
+    }
+    if result.version.is_empty() { fail Error { at: base, fault: .Declaration } }
+    result
+}
+
+@derive(Eq, Show)
+priv struct Binding {
+    priv prefix: str
+    priv uri: str
+}
+
+priv struct Frame {
+    priv name: Name
+    priv bindings: Vec<Binding>
+}
+
+priv fn xml_uri() -> str { "http://www.w3.org/XML/1998/namespace" }
+priv fn xmlns_uri() -> str { "http://www.w3.org/2000/xmlns/" }
+
+// The scanner checks Name. A QName needs a second NameStartChar after ':'.
+priv fn split_name(q: str, at: u64, opts: Options) -> Name fails { Error } {
+    if q.len() > opts.name_bytes { fail Error { at, fault: .Limit } }
+    let colon = q.find(":") ?? q.len()
+    if colon == q.len() { return Name { qualified: q.clone(), local: q.clone() } }
+    if colon == 0 || colon + 1 == q.len() || q[colon + 1..q.len()].contains(":") {
+        fail Error { at, fault: .Namespace }
+    }
+    let cp: u32 = std.text.decode_char(q, colon + 1).c
+    if cp == 45 || cp == 46 || (cp >= 48 && cp <= 57) || cp == 0xb7 ||
+        (cp >= 0x300 && cp <= 0x36f) || cp == 0x203f || cp == 0x2040 {
+        fail Error { at: at + colon + 1, fault: .Namespace }
+    }
+    Name { qualified: q.clone(), prefix: q[0..colon].clone(), local: q[colon + 1..q.len()].clone() }
+}
+
+priv fn lookup_uri(stack: Vec<Frame>, prefix: str, at: u64) -> str fails { Error } {
+    if prefix == "xml" { return xml_uri() }
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        for b in stack[i].bindings {
+            if b.prefix == prefix { return b.uri.clone() }
+        }
+    }
+    if prefix.is_empty() { return "" }
+    fail Error { at, fault: .Namespace }
+}
+
+priv fn is_binding(n: Name) -> bool { n.qualified == "xmlns" || n.prefix == "xmlns" }
+
+priv fn bind(mut frame: Frame, a: Attribute, opts: Options) fails { Error } {
+    let prefix = if a.name.prefix.is_empty() { "" } else { a.name.local.clone() }
+    if a.value.len() > opts.uri_bytes { fail Error { at: a.value_start, fault: .Limit } }
+    if prefix == "xmlns" || (prefix == "xml") != (a.value == xml_uri()) ||
+        a.value == xmlns_uri() || (!prefix.is_empty() && a.value.is_empty()) {
+        fail Error { at: a.start, fault: .Namespace }
+    }
+    frame.bindings.push(Binding { prefix, uri: a.value.clone() })
+}
+
+priv fn open_tag(mut stack: Vec<Frame>, mut e: Event, t: xml.Token, buf: [u8], opts: Options, mut refs: References) fails { Error } {
+    if stack.len() >= opts.depth { fail Error { at: e.start, fault: .Limit } }
+    let base = e.start - t.start
+    e.name = split_name(std.text.from_utf8_lossy(t.qualified(buf)), base + t.name_start, opts)?
+    let frame = Frame { name: e.name.clone(), bindings: [] }
+    let iter = t.attrs(buf)
+    while iter.next(buf) is .Some(a) {
+        let start = base + a.name_start
+        let name = split_name(std.text.from_utf8_lossy(a.qualified(buf)), start, opts)?
+        let raw = std.text.from_utf8_lossy(a.raw_value(buf))
+        let value_start = base + a.value_start
+        let attr = Attribute { name, start, raw, value: "", quote: a.quote, value_start, end: base + a.value_end + 1 }
+        if refs.entries.is_empty() || is_binding(attr.name) || !attr.raw.contains("&") {
+            attr.value = resolved(attr.raw, value_start)?
+        } else {
+            decode_attribute(mut attr, mut refs, opts)?
+        }
+        if is_binding(attr.name) { bind(mut frame, attr, opts)? }
+        e.attributes.push(move attr)
+    }
+    stack.push(move frame)
+    e.name.uri = lookup_uri(stack, e.name.prefix, base + t.name_start)?
+    let last = stack.len() - 1
+    stack[last].name.uri = e.name.uri.clone()
+    for a in mut e.attributes {
+        if is_binding(a.name) {
+            a.name.uri = xmlns_uri()
+        } else if !a.name.prefix.is_empty() {
+            a.name.uri = lookup_uri(stack, a.name.prefix, a.start)?
+        }
+    }
+    for i in 0..e.attributes.len() {
+        for j in 0..i {
+            if e.attributes[i].name.local == e.attributes[j].name.local &&
+                e.attributes[i].name.uri == e.attributes[j].name.uri {
+                fail Error { at: e.attributes[i].start, fault: .Duplicate }
+            }
+        }
+    }
+}

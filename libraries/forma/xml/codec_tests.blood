@@ -1,0 +1,39 @@
+namespace forma.xml
+
+@derive(Eq, Show)
+priv struct Label {
+    priv tone: str
+    priv title: str
+}
+
+impl Codec for Label {
+    fn to_element(value: Self, mut writer: Writer) fails { Error } {
+        writer.start("label", [Field { name: "tone", value: value.tone.clone() }])?
+        writer.text(value.title)?
+        writer.end("label")?
+    }
+
+    fn from_element(doc: Document, index: u64) -> Label fails { Error } {
+        let .Some(e) = doc.event(index) else { fail Error { at: index, fault: .InvalidEvent } }
+        if e.name.local != "label" || !e.name.uri.is_empty() || !doc.children(index)?.is_empty() {
+            fail Error { at: e.start, fault: .InvalidEvent }
+        }
+        let .Some(tone) = e.attribute_ns("", "tone") else {
+            fail Error { at: e.start, fault: .InvalidEvent }
+        }
+        Label { tone: tone.value.clone(), title: doc.text(index)? }
+    }
+}
+
+test "typed binding checks element shape and decodes attributes and text" {
+    let label = Label { tone: "blue & grey", title: "<shore>" }
+    let s = encode(label)?
+    assert s == "<label tone=\"blue &amp; grey\">&lt;shore&gt;</label>"
+    let decoded: Label = decode(s)?
+    assert decoded == label
+    let alternate: Label = decode("<label tone='blue &#38; grey'><![CDATA[<shore>]]></label>")?
+    assert alternate == label
+    for bad in ["<label/>", "<other tone='x'/>", "<label tone='x'><nested/></label>"] {
+        assert (try decode<Label>(bad)).is_err()
+    }
+}

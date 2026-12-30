@@ -1,0 +1,246 @@
+namespace forma.xml
+
+pub struct Reader {
+    priv scanner: xml.Scanner
+    priv opts: Options
+    priv stack: Vec<Frame> = []
+    priv seen: bool = false
+    priv bom: bool = false
+    priv doctype_seen: bool = false
+    priv failed: bool = false
+    priv close_empty: bool = false
+    priv text: str = ""
+    priv cursor: u64 = 0
+    priv base: u64 = 0
+    priv can_forward: bool = false
+    priv forwarding: ForwardState = ForwardState {}
+    priv capture: Option<u64> = .None
+    priv refs: References
+}
+
+pub fn Reader.new(opts: Options = Options {}) -> Reader {
+    let scanner = xml.Scanner.with_options(xml.Options {
+        max_token_bytes: opts.token_bytes,
+        max_buffer_bytes: opts.buffer_bytes,
+        max_attributes: opts.attributes,
+    })
+    Reader { scanner, opts, refs: References.new() }
+}
+
+/// Unread input plus this chunk must fit the buffer. A capacity failure is retryable.
+pub fn Reader.push(mut r: Reader, chunk: [u8]) fails { Error } {
+    if r.failed { fail Error { at: r.offset(), fault: .Closed } }
+    r.scanner.try_push(chunk) catch { e => fail translate(e) }
+}
+
+pub fn Reader.finish(mut r: Reader) { r.scanner.finish() }
+
+pub fn Reader.from_str(s: str, opts: Options = Options {}) -> Reader fails { Error } {
+    let r = Reader.new(opts)
+    r.push(s)?
+    r.finish()
+    r
+}
+
+pub fn Reader.offset(r: Reader) -> u64 {
+    if r.cursor < r.text.len() { r.base + r.cursor } else { r.scanner.offset() }
+}
+
+pub fn Reader.depth(r: Reader) -> u64 { r.stack.len() }
+
+/// Resolve in the currently open scope. An empty prefix selects its default.
+pub fn Reader.resolve(r: Reader, prefix: str) -> str fails { Error } {
+    lookup_uri(r.stack, prefix, r.offset())?
+}
+
+/// Skip validated events through a matching end. Save the depth before
+/// pulling Start and pass that same depth again after each NeedMore.
+pub fn Reader.skip_to_depth(mut r: Reader, parent: u64) -> bool fails { Error } {
+    if parent > r.depth() { fail Error { at: r.offset(), fault: .InvalidEvent } }
+    while r.depth() > parent {
+        match r.next()? {
+            .NeedMore => return false
+            .Item { .. } => continue
+            .Eof => fail Error { at: r.offset(), fault: .Unclosed }
+        }
+    }
+    true
+}
+
+priv fn pop_frame(mut stack: Vec<Frame>, at: u64) -> Name fails { Error } {
+    let frame = stack.pop() catch { NotFound { .. } => fail Error { at, fault: .MismatchedEnd } }
+    frame.name
+}
+
+priv fn next_text(mut r: Reader) -> Option<Event> fails { Error } {
+    let i = r.cursor
+    let start = r.base + i
+    if start == 0 && r.text.starts_with("\u{feff}") {
+        r.bom = true
+        r.cursor = 3
+        return .Some(Event { kind: .Bom, start, end: 3, raw: r.text[0..3].clone() })
+    }
+    if r.stack.is_empty() && !r.opts.fragment {
+        let other = skip_space(r.text, i)
+        if other != r.text.len() { fail Error { at: r.base + other, fault: .OutsideRoot } }
+    }
+    let custom = !r.refs.entries.is_empty()
+    let split = r.opts.split_references || r.opts.lexical_references || custom ||
+        (r.forwarding.active && r.forwarding.decoded)
+    if split && r.text.byte(i) == '&' {
+        let j = reference_end(r.text, i, r.base, r.opts.lexical_references || custom, r.opts.name_bytes)?
+        let raw = r.text[i..j].clone()
+        let value = if custom {
+            decode_reference(mut r.refs, raw, start)?
+        } else {
+            xml.decode(raw)
+        }
+        r.cursor = j
+        if !custom && value == raw {
+            let name = Name { qualified: raw[1..raw.len() - 1].clone() }
+            return .Some(Event { kind: .GeneralRef, start, end: r.base + j, name, raw, value })
+        }
+        return .Some(Event { kind: .Reference, start, end: r.base + j, raw, value })
+    }
+    let stop = if split { r.text.find_from("&", i) ?? r.text.len() } else { r.text.len() }
+    r.cursor = stop
+    let lo = if r.opts.trim_start && !r.forwarding.active { skip_space(r.text, i) } else { i }
+    let hi = stop
+    if r.opts.trim_end && !r.forwarding.active {
+        while hi > lo && space(r.text.byte(hi - 1)) { hi -= 1 }
+    }
+    if hi == lo { return .None }
+    let raw = r.text[lo..hi].clone()
+    let value = resolved(raw, r.base + lo)?
+    .Some(Event { kind: .Text, start: r.base + lo, end: r.base + hi, raw, value })
+}
+
+priv fn markup(mut r: Reader, t: xml.Token, start: u64) -> Event fails { Error } {
+    let buf = r.scanner.buffer()
+    let end = start + (t.end - t.start)
+    let raw = std.text.from_utf8_lossy(buf[t.start..t.end])
+    let e = Event { kind: .Start, start, end, raw }
+    match t.kind {
+        .StartTag | .EmptyTag => {
+            if r.stack.is_empty() && r.seen && !r.opts.fragment { fail Error { at: start, fault: .ExtraRoot } }
+            r.seen = true
+            open_tag(mut r.stack, mut e, t, buf, r.opts, mut r.refs)?
+            e.scope = capture_scope(r.stack, r.capture, r.opts.name_bytes, start)?
+            if t.kind is .EmptyTag {
+                if r.opts.expand_empty {
+                    r.close_empty = true
+                } else {
+                    e.kind = .Empty
+                    let _ = pop_frame(mut r.stack, start)?
+                }
+            }
+            r.can_forward = e.kind == Kind.Start && !r.forwarding.active
+        }
+        .EndTag => {
+            e.kind = .End
+            e.scope = capture_scope(r.stack, r.capture, r.opts.name_bytes, start)?
+            if r.stack.is_empty() || r.stack[r.stack.len() - 1].name.qualified != std.text.from_utf8_lossy(t.qualified(buf)) {
+                fail Error { at: start, fault: .MismatchedEnd }
+            }
+            e.name = pop_frame(mut r.stack, start)?
+        }
+        .Pi => {
+            let target = std.text.from_utf8_lossy(t.qualified(buf))
+            e.value = std.text.from_utf8_lossy(t.content(buf))
+            if std.text.eq_ignore_ascii_case(target, "xml") {
+                if r.opts.fragment || target != "xml" || (start != 0 && !(r.bom && start == 3)) {
+                    fail Error { at: start, fault: .Declaration }
+                }
+                e.kind = .Declaration
+                e.declaration = .Some(declaration(e.value, start + 5)?)
+            } else {
+                if target.contains(":") { fail Error { at: start + 2, fault: .Namespace } }
+                e.kind = .Instruction
+            }
+            e.name = Name { qualified: target.clone(), local: target }
+        }
+        .Comment => {
+            e.kind = .Comment
+            e.value = std.text.from_utf8_lossy(t.content(buf))
+        }
+        .Cdata => {
+            if r.stack.is_empty() && !r.opts.fragment { fail Error { at: start, fault: .OutsideRoot } }
+            e.kind = .Cdata
+            e.value = std.text.from_utf8_lossy(t.content(buf))
+        }
+        .Declaration => {
+            if !r.opts.allow_doctype || r.opts.fragment || r.seen || r.doctype_seen {
+                fail Error { at: start, fault: .Doctype }
+            }
+            read_doctype(mut e, r.opts)?
+            r.doctype_seen = true
+        }
+        .Text => fail Error { at: start, fault: .InvalidEvent }
+    }
+    e
+}
+
+priv fn pull(mut r: Reader) -> Step fails { Error } {
+    loop {
+        if r.close_empty {
+            r.close_empty = false
+            let at = r.offset()
+            let scope = capture_scope(r.stack, r.capture, r.opts.name_bytes, at)?
+            let name = pop_frame(mut r.stack, at)?
+            return .Item { event: Event { kind: .End, start: at, end: at, raw: "", name, scope } }
+        }
+        if r.cursor < r.text.len() {
+            if next_text(mut r)? is .Some(event) { return .Item { event } }
+            continue
+        }
+        let at = r.scanner.offset()
+        let step = r.scanner.next() catch { err => {
+            // The scanner reports a reserved PI target at its first name byte.
+            let target_error = xml.Error.Malformed { at: at + 2, fault: .InvalidPi }
+            if err == target_error && r.scanner.buffered_bytes() >= 6 {
+                let buf = r.scanner.buffer()
+                let name = buf.len() - r.scanner.buffered_bytes() + 2
+                if std.bytes.eq_ignore_ascii_case(buf[name..name + 3], 0, 3, "xml") &&
+                    (space(buf[name + 3]) || buf[name + 3] == '?') {
+                    fail Error { at, fault: .Declaration }
+                }
+            }
+            fail translate(err)
+        } }
+        match step {
+            .NeedMore => return .NeedMore
+            .Eof => {
+                if !r.stack.is_empty() { fail Error { at, fault: .Unclosed } }
+                if !r.seen && !r.opts.fragment { fail Error { at, fault: .MissingRoot } }
+                return .Eof
+            }
+            .Token { token } => {
+                if token.kind is .Text {
+                    r.text = std.text.from_utf8_lossy(token.content(r.scanner.buffer()))
+                    r.cursor = 0
+                    r.base = at
+                } else {
+                    return .Item { event: markup(mut r, token, at)? }
+                }
+            }
+        }
+    }
+}
+
+priv fn checked_pull(mut r: Reader) -> Step fails { Error } {
+    if r.failed { fail Error { at: r.offset(), fault: .Closed } }
+    pull(mut r) catch {
+        e => {
+            r.failed = true
+            fail e
+        }
+    }
+}
+
+/// A paused transfer must resume before ordinary pulling can continue.
+pub fn Reader.next(mut r: Reader) -> Step fails { Error } {
+    if r.failed { fail Error { at: r.offset(), fault: .Closed } }
+    if r.forwarding.active { fail Error { at: r.offset(), fault: .InvalidEvent } }
+    r.can_forward = false
+    checked_pull(mut r)?
+}

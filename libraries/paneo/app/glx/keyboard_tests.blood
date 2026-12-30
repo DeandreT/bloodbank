@@ -1,0 +1,21 @@
+namespace paneo.app.glx
+
+test "navigation wire events retain their target and leave function keys distinct" {
+    let e = Wire { slot: 0, kind: 10, a: 0, b: 0 }
+    assert routed_event(e)? is .Some(.Navigation { target: .Parent, key: .Tab })
+    e.slot = 1
+    e.kind = 11
+    assert routed_event(e)? is .Some(.Navigation { target: .Child, key: .Return })
+    e.kind = 4
+    e.a = 10
+    if routed_event(e)? is .Some(.Standard(event)) {
+        assert event.target == .Child && event.input is .Function(10)
+    } else {
+        assert false
+    }
+    e.kind = 0
+    assert routed_event(e)?.is_none()
+    e.kind = 12
+    let unknown = try routed_event(e)
+    assert unknown is .Err(.Window)
+}

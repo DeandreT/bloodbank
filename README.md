@@ -1,6 +1,6 @@
 # Bloodbank
 
-Bloodbank is a collection of 34 experimental libraries for Blood 0.0.27.
+Bloodbank is a collection of experimental libraries for Blood 0.0.27.
 Choose each package independently. The cryptography and TLS implementations are
 unaudited and unsuitable for production.
 
@@ -37,6 +37,7 @@ Run `blood pkg lock` and review `package.lock`.
 | --- | --- | --- |
 | [Bloodwood](libraries/bloodwood/README.md) | Read XML into an immutable tree. | `libraries/bloodwood` |
 | [Citrate](libraries/citrate/README.md) | Read, edit and write JSON. | `libraries/citrate` |
+| [forma.xml](libraries/forma/xml/README.md) | Read and write XML events using the official XML scanner. | `libraries/forma/xml` |
 | [Ligature](libraries/ligature/README.md) | Read XML events and write XML documents. | `libraries/ligature` |
 | [Serotype](libraries/serotype/README.md) | Define how to serialize a type across formats. | `libraries/serotype` |
 
@@ -76,6 +77,7 @@ byte pair pass validation.
 | [Graft](libraries/graft/README.md) | Compose lazy streams and bounded queues. | `libraries/graft` |
 | [Hilum](libraries/hilum/README.md) | Parse command-line arguments. | `libraries/hilum` |
 | [Paneo](libraries/paneo/README.md) | Track UI state, lay out elements and route input across windows. | `libraries/paneo` |
+| [paneo.app](libraries/paneo/app/README.md) | Host a UI model on a desktop, in a browser or in a windowless session. | `libraries/paneo/app` |
 | [Perfusion](libraries/perfusion/README.md) | Coordinate tasks, deadlines, channels and streaming I/O. | `libraries/perfusion` |
 
 ## System I/O
@@ -104,6 +106,7 @@ See each guide for build requirements and `blood guide ffi` for permissions.
 | Package | Use it to | Git path |
 | --- | --- | --- |
 | [crossmatch.provider](libraries/crossmatch/provider/README.md) | Hash bytes with OpenSSL 3 or newer through EVP. | `libraries/crossmatch/provider` |
+| [paneo.app.glx](libraries/paneo/app/glx/README.md) | Open an X11 display with GLX and Cairo on Linux x86-64. | `libraries/paneo/app/glx` |
 | [tunica.native](libraries/tunica/native/README.md) | Run stream TLS with OpenSSL 4. | `libraries/tunica/native` |
 | [tunica.quic](libraries/tunica/quic/README.md) | Drive QUIC v1 on Linux x86-64 with ngtcp2 1.26.0, its `ngtcp2_crypto_ossl` adapter and OpenSSL 4.1.1. You supply packet delivery and time. | `libraries/tunica/quic` |
 

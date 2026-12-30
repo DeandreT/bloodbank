@@ -1,0 +1,35 @@
+namespace paneo.app
+
+test "parent-only snapshots still load without a saved child" {
+    let saved = std.json.decode<Storage>("{\"values\":{},\"width\":720,\"height\":540}")?
+    assert saved.width == 720.0 && saved.height == 540.0
+    assert saved.child_size.is_none()
+}
+
+test "snapshots retain Unicode, empty strings, and overwritten typed settings" {
+    provide { std.sys.MemFs } {
+        let s = load("prefs.json")?
+        assert s.get("空").is_none()
+        s.set("空", "")
+        s.set("label", "灯\n\"blue\"")
+        s.put_value("dark", true)
+        s.put_value("dark", false)
+        s.flush("prefs.json")?
+        let readback = load("prefs.json")?
+        assert readback.get("空") == .Some("")
+        assert readback.get("label") == .Some("灯\n\"blue\"")
+        assert !readback.value<bool>("dark")?
+    }
+}
+
+test "invalid snapshots cannot silently replace existing preferences" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("broken.json", "{")?
+        let ok = try {
+            let _ = load("broken.json")?
+            true
+        } catch { std.json.Bad { .. } => false, _ => ? }
+        assert !ok
+        assert std.sys.Fs.read_text("broken.json")? == "{"
+    }
+}

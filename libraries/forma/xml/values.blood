@@ -1,0 +1,160 @@
+namespace forma.xml
+
+/// An owned set of effective bindings, nearest declaration first.
+@derive(Eq, Show)
+pub struct Scope {
+    priv bindings: Vec<Binding>
+    priv name_bytes: u64
+}
+
+priv fn capture_scope(stack: Vec<Frame>, capture: Option<u64>, name_bytes: u64, at: u64) -> Option<Scope> fails { Error } {
+    let .Some(limit) = capture else { return .None }
+    let scope = Scope { bindings: [], name_bytes }
+    let left = std.num.min(limit, 65_536)
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        for binding in stack[i].bindings {
+            let shadowed = for known in scope.bindings {
+                if known.prefix == binding.prefix { break true }
+            } else { false }
+            if shadowed { continue }
+            let cost = binding.prefix.len() + binding.uri.len()
+            if cost > left || scope.bindings.len() >= 128 {
+                fail Error { at, fault: .Limit }
+            }
+            left -= cost
+            scope.bindings.push(binding.clone())
+        }
+    }
+    .Some(scope)
+}
+
+/// Capture bindings for just this pull. Empty and End retain their own scope.
+pub fn Reader.next_scoped(mut r: Reader, max_bytes: u64 = 16_384) -> Step fails { Error } {
+    r.capture = .Some(max_bytes)
+    let step = r.next() catch {
+        e => {
+            r.capture = .None
+            fail e
+        }
+    }
+    r.capture = .None
+    step
+}
+
+/// Resolve one decoded QName value. Diagnostics index the supplied value.
+pub fn Scope.resolve_qname(scope: Scope, value: str, use_default: bool = true) -> Name fails { Error } {
+    if value.len() > scope.name_bytes { fail Error { at: 0, fault: .Limit } }
+    if !xml_name(value) { fail Error { at: 0, fault: .Namespace } }
+    let result = split_name(value, 0, Options { name_bytes: scope.name_bytes })?
+    if result.prefix.is_empty() && !use_default { return result }
+    if result.prefix == "xml" {
+        result.uri = xml_uri()
+        return result
+    }
+    if result.prefix == "xmlns" {
+        result.uri = xmlns_uri()
+        return result
+    }
+    for b in scope.bindings {
+        if b.prefix == result.prefix {
+            result.uri = b.uri.clone()
+            return result
+        }
+    }
+    if result.prefix.is_empty() { return result }
+    fail Error { at: 0, fault: .Namespace }
+}
+
+priv struct Replacement {
+    priv key: str
+    priv value: str
+}
+
+/// An application-supplied dictionary. Each reader or writer gets its own
+/// expansion budget. Literal input and built-in references do not spend it.
+pub struct References {
+    priv entries: Vec<Replacement>
+    priv storage: u64
+    priv remaining: u64
+}
+
+pub fn References.new(max_expansion: u64 = 1_048_576) -> References {
+    References { entries: [], storage: 0, remaining: max_expansion }
+}
+
+priv fn entry_index(refs: References, key: str) -> Option<u64> {
+    for i in 0..refs.entries.len() {
+        if refs.entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Keys are XML names without delimiters. Duplicate definitions fail.
+pub fn References.define(mut refs: References, key: str, value: str) fails { Error } {
+    if refs.entries.len() >= 128 || key.len() > 1024 || value.len() > 65_536 ||
+        key.len() + value.len() > 65_536 - refs.storage {
+        fail Error { at: 0, fault: .Limit }
+    }
+    if !xml_name(key) { fail Error { at: 0, fault: .Reference } }
+    if entry_index(refs, key).is_some() { fail Error { at: 0, fault: .Duplicate } }
+    check_chars(value)?
+    refs.storage += key.len() + value.len()
+    refs.entries.push(Replacement { key: key.clone(), value: value.clone() })
+}
+
+pub fn Reader.with_references(refs: References, opts: Options = Options {}) -> Reader {
+    let reader = Reader.new(opts)
+    reader.refs = refs.clone()
+    reader
+}
+
+pub fn Writer.with_references(refs: References, opts: Options = Options {}) -> Writer {
+    let writer = Writer.new(opts)
+    writer.reader.refs = refs.clone()
+    writer
+}
+
+// Called only after reference_end has checked the entire spelling.
+priv fn decode_reference(mut refs: References, spelling: str, at: u64) -> str fails { Error } {
+    if spelling.byte(1) != '#' {
+        if entry_index(refs, spelling[1..spelling.len() - 1]) is .Some(i) {
+            let cost = refs.entries[i].value.len()
+            if cost > refs.remaining { fail Error { at, fault: .Limit } }
+            refs.remaining -= cost
+            return refs.entries[i].value.clone()
+        }
+    }
+    let decoded = xml.decode(spelling)
+    if decoded == spelling { fail Error { at, fault: .Reference } }
+    decoded
+}
+
+// Normalize only literal runs. An inserted ampersand or CR is data, and
+// each replacement is charged exactly once across all three representations.
+priv fn decode_attribute(mut attr: Attribute, mut refs: References, opts: Options) fails { Error } {
+    let value = ""
+    let ten = ""
+    let eleven = ""
+    let i: u64 = 0
+    while i < attr.raw.len() {
+        let hit = attr.raw.find_from("&", i) ?? attr.raw.len()
+        if i < hit {
+            let literal = attr.raw[i..hit].clone()
+            value.push(literal)
+            ten.push(normalize_lines(literal, .Xml10))
+            eleven.push(normalize_lines(literal, .Xml11))
+        }
+        if hit == attr.raw.len() { break }
+        let end = reference_end(attr.raw, hit, attr.value_start, true, opts.name_bytes)?
+        let replacement = decode_reference(mut refs, attr.raw[hit..end], attr.value_start + hit)?
+        value.push(replacement)
+        ten.push(replacement)
+        eleven.push(replacement)
+        i = end
+    }
+    attr.value = value
+    attr.lines10 = .Some(ten)
+    attr.lines11 = .Some(eleven)
+}
