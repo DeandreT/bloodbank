@@ -49,11 +49,11 @@ pub fn TaskQueue.cancel<T, R>(mut tasks: TaskQueue<T, R>, id: TaskId<T, R>) -> b
     true
 }
 
-/// Signal a dedicated producer as well. Its token stays with the caller's scope.
+/// Signal the producer once, synchronously, after removing a live ticket and any staged reply.
 pub fn TaskQueue.cancel_worker<T, R>(mut tasks: TaskQueue<T, R>, id: TaskId<T, R>,
-    token: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    signal: () -> ()) -> bool {
     if !tasks.cancel(id) { return false }
-    token.cancel()
+    signal()
     true
 }
 
