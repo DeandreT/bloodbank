@@ -1,7 +1,7 @@
 # globin
 
 Encode binary data as printable text with the six-bit alphabets from RFC 4648.
-The package targets Blood 0.0.26. It accepts byte slices, including strings
+The package targets Blood 0.0.27. It accepts byte slices, including strings
 and byte vectors. Decoding returns arbitrary bytes.
 
 ```blood

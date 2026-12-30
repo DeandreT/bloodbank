@@ -5,7 +5,7 @@ Find the first eligible entry in a FIFO queue at a caller-supplied time.
 or `.None`. An entry becomes eligible when `available_at <= now` and its
 hold is absent or `held_until <= now`. Use one time scale throughout.
 
-With Blood 0.0.26, run `blood test selection_tests.blood` in this package to try the print
+With Blood 0.0.27, run `blood test selection_tests.blood` in this package to try the print
 queue example and the revalidation cases.
 
 ```blood

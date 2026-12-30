@@ -1,7 +1,7 @@
 # Rouleaux
 
 Rouleaux selects work in enqueue order while keeping each group in order
-across retries and leases. It uses Blood 0.0.26, the standard library and
+across retries and leases. It uses Blood 0.0.27, the standard library and
 no host capabilities.
 
 ## Let another group progress

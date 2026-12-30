@@ -20,13 +20,13 @@ The system libraries and fonts remain separate dependencies.
 
 ## Standalone Git application
 
-Start in a new directory outside any workspace. Use Blood 0.0.26 and
+Start in a new directory outside any workspace. Use Blood 0.0.27 and
 this `package.blood`. The core and GLX revisions match the adapter's pins.
 
 ```blood
 Package {
     name: "lantern"
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     src: "."
     caps: [.Fs]
     deps: [
@@ -104,7 +104,7 @@ logical scenes; the separate GLX provider paints the windows.
 
 ## Source workspace
 
-Use Blood 0.0.26. Start with a new workspace outside the checkout and put
+Use Blood 0.0.27. Start with a new workspace outside the checkout and put
 the toolchain pin in `workspace.blood`. Copy the six core production files
 listed in the shell example below into `carmine/`, `display.blood` and
 `surface.c` into `glx/`, and `adapter.blood` into `x11/`. Include each
@@ -115,13 +115,13 @@ dependency names, capabilities and FFI permissions. Put your executable
 in `app/`.
 
 For a local UI source build without the Linux desktop shell, use the
-official Blood v0.0.26 source at `5e39bf1df33b6f948a10ad29dc8060682bf0233d`.
+official Blood v0.0.27 source at `635fdfc3b31d20361847ba01d5da6d3fd8193937`.
 Local members are trusted source. Use a separate copy and keep the original
 manifests and lock intact.
 
 ```blood
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     members: [
         "pkg/abi", "pkg/ui", "pkg/ui/app", "pkg/ui/tokens",
         "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/render_plan",
@@ -293,7 +293,7 @@ cp x11/adapter.blood x11/xvfb_tests.blood "$work/x11/"
 sed -e '/^[[:space:]]*toolchain:/d' \
     -e '/^[[:space:]]*source: \.Git {/,/^[[:space:]]*}$/d' \
     x11/package.blood > "$work/x11/package.blood"
-echo 'Workspace { toolchain: "0.0.26", members: ["carmine", "glx", "x11"] }' > "$work/workspace.blood"
+echo 'Workspace { toolchain: "0.0.27", members: ["carmine", "glx", "x11"] }' > "$work/workspace.blood"
 cd "$work"
 blood pkg lock
 unset WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE DBUS_SESSION_BUS_ADDRESS

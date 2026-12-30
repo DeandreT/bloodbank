@@ -5,7 +5,7 @@ Find every prefix length `k` that explains an observed byte sequence as
 endpoints. Where the two inputs agree, the bytes cannot reveal which side
 of the cut supplied them.
 
-Run this example with `blood test cuts_tests.blood` using Blood 0.0.26:
+Run this example with `blood test cuts_tests.blood` using Blood 0.0.27:
 
 ```blood
 namespace chimerism

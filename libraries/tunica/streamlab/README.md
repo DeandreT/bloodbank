@@ -1,11 +1,11 @@
 # Offline stream qualification
 
-`streamlab` is an opt-in Blood 0.0.26 test package. It resolves
+`streamlab` is an opt-in Blood 0.0.27 test package. It resolves
 `tunica.native` by workspace member name and grants `allow_ffi: true` in
 `test_deps`. Tests provide `tunica.native.Provider` and a private fixture
 service. Both packages declare `caps: []`. Their native code runs with the
 process's privileges. Use a controlled Linux environment with C11, the
-Blood 0.0.26 toolchain and matching OpenSSL 4 headers and libraries already
+Blood 0.0.27 toolchain and matching OpenSSL 4 headers and libraries already
 available. No network access, downloads, external certificates or persisted
 identities are needed.
 
@@ -22,11 +22,11 @@ set -eu
 mkdir "$STAGE"
 mkdir "$STAGE/native" "$STAGE/streamlab"
 cp native/stream.blood native/stream.c native/stream.h "$STAGE/native/"
-sed '/^    toolchain: "0.0.26"$/d' native/package.blood > "$STAGE/native/package.blood"
+sed '/^    toolchain: "0.0.27"$/d' native/package.blood > "$STAGE/native/package.blood"
 cp streamlab/package.blood streamlab/lab.c streamlab/stream_tests.blood "$STAGE/streamlab/"
 cat > "$STAGE/workspace.blood" <<'EOF'
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     members: ["native", "streamlab"]
 }
 EOF

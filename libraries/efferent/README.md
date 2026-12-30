@@ -1,6 +1,6 @@
 # Efferent
 
-Efferent is a Blood 0.0.26 HTTPS client. Build a request, choose a response
+Efferent is a Blood 0.0.27 HTTPS client. Build a request, choose a response
 consumer and provide `http.Client` and `std.sys.Clock` at the call site.
 The same code runs against a live connection pool or an isolated responder.
 
@@ -9,28 +9,29 @@ and keep this client out of production.
 
 ## Install in a new standalone application
 
-In your application’s `package.blood`, pin `toolchain` to `0.0.26` and
-add just two direct dependencies:
+In your application’s `package.blood`, pin `toolchain` to `0.0.27` and
+add three direct dependencies:
 
 - `efferent` from `https://github.com/DeandreT/bloodbank.git` using `.Git`,
-  with `path` set to `libraries/efferent` and `rev` set to
-  `29027aebbafd2363bd9f4ebf55b7121fbcb288be`.
-- `http` from `.Blood`, which selects the official `v0.0.26` release.
+  with `path` set to `libraries/efferent`. Pin `rev` to a full commit SHA
+  whose Efferent manifest targets Blood 0.0.27.
+- `http` and `tls` from `.Blood`.
 
-Set `caps` separately on the application, the `efferent` dependency and
-the `http` dependency. Give each the same six permissions: `.Clock`,
-`.Fs`, `.Net`, `.Process`, `.Random` and `.Scheduler`.
+Give the application, `efferent` and `http` the same six permissions:
+`.Clock`, `.Fs`, `.Net`, `.Process`, `.Random` and `.Scheduler`.
+Give `tls` only `.Fs`. Put these grants in the application root:
 
-Blood ignores grants in downloaded packages. Add these three grants to
-your application’s `grants`, each with a `via` path starting at `http`:
+```blood
+grants: [
+    Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+    Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+]
+```
 
-- `http` → `schedule`: `.Clock`
-- `http` → `tls`: `.Fs`
-- `http` → `tls.io`: `.Fs` and `.Net`
-
-Efferent depends directly on `tls`, but your application reaches it
-indirectly. Keep the `http` → `tls` grant. Your application supplies
-`http.Client` and `std.sys.Clock` when sending requests.
+The direct `tls` dependency replaces the `http` → `tls` grant. For live
+requests, provide `tls.Tls` once around the entire session so connections
+share the same provider. The examples use the unaudited `tls.Unaudited`
+backend. Stub requests need only `http.Client` and `std.sys.Clock`.
 
 Run `blood pkg lock` in the application directory. Review and commit
 the application’s `package.lock`. Run `blood pkg fetch` to cache the
@@ -110,7 +111,7 @@ pub fn submit(url: str, token: str, count: u64) -> Receipt
 }
 ```
 
-At the program root, call `submit` inside `provide { http.Client.Host } { ... }`.
+At the program root, call `submit` inside `provide { tls.Unaudited, http.Client.Host } { ... }`.
 This supplies the system clock, DNS, tasks, system trust roots and the live
 HTTP/1.1 pool. Keep the scope open across calls for connection reuse. With
 those lower-level services already available, `request.send_live()` creates
@@ -348,7 +349,7 @@ in `stream_part`. The latter can include fixed parts before its streamed part.
 namespace example
 
 pub fn send_sample(url: str, boundary: str, sample: [u8]) -> efferent.Head
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
     fails { efferent.Error } {
     let request = efferent.Client.new().post(url)?
     let part = efferent.Part { name: "sample", filename: .Some("sample.bin") }
@@ -364,7 +365,7 @@ pub fn send_sample(url: str, boundary: str, sample: [u8]) -> efferent.Head
 }
 ```
 
-The root can supply these services with `provide { http.Client.Host }`.
+The root can supply these services with `provide { tls.Unaudited, http.Client.Host }`.
 Each call dials one HTTPS origin with system roots, refuses private addresses
 and requires ALPN `h2`. Negotiation failure ends the call. This path makes
 one attempt on one connection and exposes redirects directly, regardless
@@ -419,7 +420,7 @@ pub enum SourceError {
 
 pub fn upload_checked(move request: efferent.Request, move body: efferent.Upload)
     -> Result<efferent.Head, efferent.UploadError<SourceError>>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     request.try_upload_h2<SourceError>(move body, { _ask =>
         .Err(SourceError.ReadFailed { offset: 0, detail: "corrupt block" })
     }) { _head, _bytes => true }
@@ -651,7 +652,7 @@ stores and shared HTTP/2 connections are outside this API.
 
 ## Development
 
-Use Blood 0.0.26 with the locked official `http` and `tls` dependencies.
+Use Blood 0.0.27 with the locked official `http` and `tls` dependencies.
 Run both selections from `libraries/efferent/`:
 
 ```sh

@@ -104,7 +104,7 @@ pub fn Buffer.put(mut b: Buffer, mut src: Cursor) fails { Error } {
 @derive(Copy)
 pub enum Order { Big, Little, Native }
 
-// All supported Blood 0.0.26 hosts use little-endian native words.
+// All supported Blood 0.0.27 hosts use little-endian native words.
 priv fn big(order: Order) -> bool { order is .Big }
 
 /// Read 0..8 octets; the empty encoding represents zero.

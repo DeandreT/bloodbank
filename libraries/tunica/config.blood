@@ -62,7 +62,8 @@ pub linear struct Server { priv engine: tls.TlsServer }
 /// Identities own their keys. On failure they are wiped by us or the provider.
 pub fn Server.new(move identities: Vec<tls.ServerIdentity>, fallback: Option<u64>, move policy: Policy) -> Server
     fails { ConfigError, tls.ServerConfigError } {
-    let cfg = tls.ServerConfig { identities, fallback }
+    // Keep the same group policy even when the provider adds new defaults.
+    let cfg = tls.ServerConfig { identities, fallback, groups: [.X25519, .Secp256r1] }
     try { validate(policy)? } catch {
         problem => {
             cfg.wipe()

@@ -1,4 +1,4 @@
-"""Run from the repository root with Blood 0.0.26 on PATH."""
+"""Run from the repository root with Blood 0.0.27 on PATH."""
 
 import os
 from pathlib import Path
@@ -9,7 +9,7 @@ import tempfile
 
 
 LIBRARIES = Path("libraries")
-COMMIT = "5e39bf1df33b6f948a10ad29dc8060682bf0233d"  # anomalyco/blood v0.0.26
+COMMIT = "635fdfc3b31d20361847ba01d5da6d3fd8193937"  # anomalyco/blood v0.0.27
 VM_TESTS = {
     "efferent": ["src/fibers_tests.blood"],
     "graft": ["tasks_tests.blood"],
@@ -27,7 +27,7 @@ def prepare(root):
     count = original.count("LockedDep {")
     for field, value in (("url", "https://github.com/anomalyco/blood.git"), ("commit", COMMIT)):
         if not count or re.findall(rf'{field}:\s*"([^"]*)"', original) != [value] * count:
-            raise ValueError(f"expected Blood 0.0.26 dependencies in {lock}")
+            raise ValueError(f"expected Blood 0.0.27 dependencies in {lock}")
     print("blood pkg fetch", flush=True)
     subprocess.run(["blood", "pkg", "fetch"], cwd=root, check=True)
     if lock.read_text() != original:
@@ -68,7 +68,7 @@ def stage_member(name, root):
         if batched or not file.name.endswith("_tests.blood"):
             shutil.copy(file, member)
     manifest = member / "package.blood"
-    text = manifest.read_text().replace('    toolchain: "0.0.26"\n', "")
+    text = manifest.read_text().replace('    toolchain: "0.0.27"\n', "")
     if batched:
         text = text.replace('"*', f'"{name}/*')
     if name == "afferent":
@@ -110,18 +110,18 @@ def stage_example(name, source, root):
     if source.name == "catalog":
         (root / "catalog/package.lock").rename(root / "package.lock")
         (root / "workspace.blood").write_text("""Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     members: ["serotype", "catalog"]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 """)
     else:
         (root / "workspace.blood").write_text(
-            f'Workspace {{ toolchain: "0.0.26", members: ["{name}", "{app.name}"] }}\n'
+            f'Workspace {{ toolchain: "0.0.27", members: ["{name}", "{app.name}"] }}\n'
         )
 
 
@@ -139,7 +139,7 @@ def stage_workspace(name, source, root):
         for stem in ("channel", "group", "host", "net", "tasks", "time", "topic"):
             shutil.copy(library / f"{stem}.blood", member)
         (root / "workspace.blood").write_text("""Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     members: ["completions", "perfusion"]
 }
 """)
@@ -150,7 +150,7 @@ def stage_workspace(name, source, root):
         (root / "urn").mkdir()
         shutil.copy(source / "urn_tests.blood", root / "urn")
         (root / "workspace.blood").write_text(
-            'Workspace { toolchain: "0.0.26", members: ["antigen", "urn"] }\n'
+            'Workspace { toolchain: "0.0.27", members: ["antigen", "urn"] }\n'
         )
         (member / "package.blood").write_text('Package { name: "antigen", src: ".", caps: [] }\n')
         (root / "urn/package.blood").write_text("""Package {
@@ -165,7 +165,7 @@ def stage_workspace(name, source, root):
         return stage_example(name, source, root)
 
     manifest = (library / "package.blood").read_text()
-    (member / "package.blood").write_text(manifest.replace('    toolchain: "0.0.26"\n', ""))
+    (member / "package.blood").write_text(manifest.replace('    toolchain: "0.0.27"\n', ""))
 
 
 def verify(root, work, groups, entry=None, *, lock=False):
@@ -196,7 +196,7 @@ def verify(root, work, groups, entry=None, *, lock=False):
 
 def main():
     roots = sorted(p for p in LIBRARIES.iterdir() if p.is_dir())
-    if len(roots) < 32:
+    if len(roots) < 33:
         raise ValueError("incomplete library checkout")
     if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
         # Ubuntu's hosted image includes the OpenSSL development headers.

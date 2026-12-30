@@ -1,7 +1,7 @@
 # Venogram
 
 Venogram records structured events and the lifetimes of related operations.
-It uses Blood 0.0.26 and the standard library. Application code chooses a
+It uses Blood 0.0.27 and the standard library. Application code chooses a
 `Subscriber` and gives each execution context its own `Context.Local`.
 
 ## Record a batch

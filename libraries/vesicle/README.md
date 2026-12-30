@@ -1,7 +1,7 @@
 # Vesicle
 
 Read one uncompressed `070701` cpio archive from a borrowed byte slice.
-Vesicle uses Blood 0.0.26, has no package dependencies and needs no host
+Vesicle uses Blood 0.0.27, has no package dependencies and needs no host
 capabilities. It never opens paths or extracts files.
 
 ## Find the end of an archive

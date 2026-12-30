@@ -1,7 +1,7 @@
 # Aliquot
 
 Aliquot builds binary records and reads fields from contiguous or segmented input.
-It uses Blood 0.0.26, the standard library, and no host capabilities.
+It uses Blood 0.0.27, the standard library, and no host capabilities.
 
 ## Build a record
 
@@ -178,7 +178,7 @@ priv fn copy_range(
 }
 ```
 
-From `libraries/aliquot`, run `sh examples/buffered/run.sh` with Blood 0.0.26.
+From `libraries/aliquot`, run `sh examples/buffered/run.sh` with Blood 0.0.27.
 The script builds a temporary workspace and compiles this exact snippet into
 the [example](examples/buffered/main.blood) and its [tests](examples/buffered/main_tests.blood).
 The executable exits silently on success.
