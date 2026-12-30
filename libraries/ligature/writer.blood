@@ -68,6 +68,18 @@ priv fn check_slot(name: str, at: u64, opts: Options) fails { Error } {
     }
 }
 
+// A custom name can change the meaning of an escape generated from literal data.
+// Numeric references keep their XML meaning under every dictionary.
+priv fn literal_escapes(refs: References, move encoded: str) -> str {
+    if refs.entries.is_empty() || !encoded.contains("&") { return move encoded }
+    if entry_index(refs, "amp").is_some() { encoded = encoded.replace("&amp;", "&#38;") }
+    if entry_index(refs, "lt").is_some() { encoded = encoded.replace("&lt;", "&#60;") }
+    if entry_index(refs, "gt").is_some() { encoded = encoded.replace("&gt;", "&#62;") }
+    if entry_index(refs, "quot").is_some() { encoded = encoded.replace("&quot;", "&#34;") }
+    if entry_index(refs, "apos").is_some() { encoded = encoded.replace("&apos;", "&#39;") }
+    move encoded
+}
+
 priv fn tag(mut w: Writer, name: str, fields: Vec<Field>, empty: bool) fails { Error } {
     check_slot(name, w.written + 1, w.opts)?
     if fields.len() > w.opts.attributes { fail Error { at: w.written, fault: .Limit } }
@@ -79,7 +91,11 @@ priv fn tag(mut w: Writer, name: str, fields: Vec<Field>, empty: bool) fails { E
         let encoded = escape_attribute(field.value) catch {
             Error { at, fault } => fail Error { at: w.written + piece.len() + at, fault }
         }
-        piece.push(encoded)
+        if field.name == "xmlns" || field.name.starts_with("xmlns:") {
+            piece.push(encoded)
+        } else {
+            piece.push(literal_escapes(w.reader.refs, move encoded))
+        }
         piece.push("\"")
         if piece.len() > w.opts.token_bytes { fail Error { at: w.written, fault: .Limit } }
     }
@@ -117,11 +133,9 @@ priv fn write_text(mut w: Writer, s: str, quotes: bool) fails { Error } {
     let encoded = escape(s) catch {
         Error { at, fault } => fail Error { at: w.written + at, fault }
     }
-    if quotes {
-        emit(mut w, encoded.replace("\"", "&quot;").replace("'", "&apos;"))?
-    } else {
-        emit(mut w, encoded)?
-    }
+    if quotes { encoded = encoded.replace("\"", "&quot;").replace("'", "&apos;") }
+    let literal = literal_escapes(w.reader.refs, move encoded)
+    emit(mut w, literal)?
 }
 
 /// Write a single reference, including both delimiters.

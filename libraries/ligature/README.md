@@ -183,6 +183,12 @@ meaning. Replacements are literal and never rescanned. Only ordinary
 attributes and text use the table. Namespace declarations, CDATA and DTD
 policy are unchanged. No external resources are loaded.
 
+When a custom table overrides a predefined name, `text`, `quoted_text`
+and ordinary `Field` values use a numeric escape for that name. For example,
+if `amp` means `and`, `text("A&B")` emits `A&#38;B` and reads back as `A&B`.
+An explicit `reference("&amp;")` still emits `&amp;` and reads back as `and`.
+Namespace declarations keep standard XML escaping.
+
 For byte-exact replay, leave `trim_start` and `trim_end` off when reading.
 Use `Writer.with_references(refs, opts)` with the same table and compatible
 limits and policies, including `fragment` or `allow_doctype` when needed.

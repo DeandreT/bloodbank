@@ -39,6 +39,8 @@ out of the output. `omit_none` suppresses absent options. Unknown fields
 are ignored. Use `deny_unknown` for strict input or `extras` to collect the
 remaining pairs. `Error.path` locates field and element failures, and binary
 syntax errors carry a byte `offset`.
+For a pair field named `bounds`, a conversion failure points to `.bounds[0]`
+or `.bounds[1]`. An invalid pair shape or length points to `.bounds`.
 
 ## JSON request and response bodies
 
@@ -318,7 +320,9 @@ UTF-8, and permits nesting through depth 64 (root depth zero). A `Decoder`
 can read consecutive items; a syntax error leaves its cursor unchanged.
 `Decoder.new` copies the input. Use `Decoder.from_vec(move bytes)` to hand
 over a buffer directly. Single-item `decode` reads the supplied slice directly.
-Discard the encoder if a write fails.
+The built-in `Encoder` appends only complete items. If a write fails,
+earlier bytes stay intact and you can write another item. For a custom
+`Serializer`, follow its own recovery rules.
 
 `Blob` selects raw bytes; `Vec<u8>` uses sequence semantics. `borrow_blob`
 lends a slice tied to an intact encoded blob. General decoding owns its

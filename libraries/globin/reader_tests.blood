@@ -1,0 +1,39 @@
+namespace globin
+
+priv layer Input.Once(text: str): Input {
+    let sent: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn receive(mut bytes: std.bytes.Bytes) {
+        if !sent.swap(true, .Relaxed) { bytes.push_str(text) }
+    }
+}
+
+test "a second service read can join symbols across a rejected byte" {
+    provide { Input.Once("a!WNl") } {
+        let reader = standard().reader()
+        let dst: [u8; 3] = [42; 3]
+        let rejected = try {
+            let _ = reader.read(mut dst)?
+            false
+        } catch {
+            DecodeError.InvalidByte { at: 1, byte: '!' } => true,
+            err => fail err
+        }
+        assert rejected && std.bytes.eq(dst, "***")
+
+        // Demonstrate why callers discard the reader after a decoding error.
+        assert reader.read(mut dst)? == 3
+        assert std.bytes.eq(dst, "ice")
+    }
+}
+
+test "a fresh service reader drains a valid padded tail across short reads" {
+    provide { Input.Once("aWM=") } {
+        let reader = standard().reader()
+        let dst: [u8; 3] = [42; 3]
+        assert reader.read(mut dst[0..1])? == 1
+        assert reader.read(mut dst[1..3])? == 1
+        assert reader.read(mut dst[2..3])? == 0
+        assert std.bytes.eq(dst, "ic*")
+    }
+}
