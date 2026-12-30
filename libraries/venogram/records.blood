@@ -577,15 +577,19 @@ pub fn LogPoll.child<D: ?Discard, R>(ctx: LogPoll<D>, metadata: Metadata, move f
     scoped_child(ctx.adapter, metadata, move fields, body)?
 }
 
-priv fn update_log<S>(adapter: LogAdapter, mut task: Instrumented<S>,
-    key: str, move value: Value) fails { Undeclared } {
+priv fn update_log<S>(adapter: LogAdapter, mut task: Instrumented<S>, move updates: Vec<Field>) fails { Undeclared } {
     provide { Track(adapter) } {
-        task.record(key, move value)?
+        task.record_all(move updates)?
     }
 }
 
+/// Apply one batch between polls. An undeclared key rejects the entire batch.
+pub fn LogBound.record_all<S, D: ?Discard>(mut bound: LogBound<S, D>, move updates: Vec<Field>) fails { Undeclared } {
+    update_log(bound.ctx.adapter, mut bound.task, move updates)?
+}
+
 pub fn LogBound.record<S, D: ?Discard>(mut bound: LogBound<S, D>, key: str, move value: Value) fails { Undeclared } {
-    update_log(bound.ctx.adapter, mut bound.task, key, move value)?
+    bound.record_all([field(key, move value)])?
 }
 
 priv fn poll_log<S, D: ?Discard, R>(ctx: LogPoll<D>, mut task: Instrumented<S>,

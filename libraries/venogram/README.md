@@ -365,13 +365,32 @@ enters the task once; `ctx.child` opens, enters, exits and closes a child
 within its callback. Both scopes restore the previous local parent on
 failure. The step borrows the state and destination for one call. Return
 an owned result in `.Some`, copying or cloning any data you need to keep.
-Return `.None` to yield, call `task.record` between polls, and
-close once on completion or cancellation. Serialize access to the task.
+Return `.None` to yield and close once on completion or cancellation.
+Serialize access to the task.
 Use a fresh `Context.Local` per worker. `ctx.event_lazy` checks target
 interest before building fields. If you call `LogAdapter.dispatch` directly,
 check interest yourself before building the record. Missing parents and
 capacity refusals are reported through the same adapter counters as ordinary
 delivery.
+
+### Update related fields between polls
+
+Use `task.record` for a single field or `task.record_all` to change several
+declared fields together on a `LogBound`. For example, if the task opened
+with `step` and `phase`, update both before the next poll:
+
+```blood
+task.record_all([
+    venogram.field("step", .Unsigned(2)),
+    venogram.field("phase", .Text("fold")),
+])?
+```
+
+The first undeclared key fails with `Undeclared` and leaves every value
+unchanged. You can correct the batch and try again on the same task.
+Repeated keys apply in order, so the last value wins. For a span tracked
+by the bound adapter, a valid nonempty batch counts as one update without
+entering the span or sending an event. An empty batch does nothing.
 
 ### Report a failed poll
 
