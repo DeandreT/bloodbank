@@ -194,7 +194,19 @@ priv fn pull(mut r: Reader) -> Step fails { Error } {
             continue
         }
         let at = r.scanner.offset()
-        let step = r.scanner.next() catch { err => fail translate(err) }
+        let step = r.scanner.next() catch { err => {
+            // The scanner reports a reserved PI target at its first name byte.
+            let target_error = xml.Error.Malformed { at: at + 2, fault: .InvalidPi }
+            if err == target_error && r.scanner.buffered_bytes() >= 6 {
+                let buf = r.scanner.buffer()
+                let name = buf.len() - r.scanner.buffered_bytes() + 2
+                if std.bytes.eq_ignore_ascii_case(buf[name..name + 3], 0, 3, "xml") &&
+                    (space(buf[name + 3]) || buf[name + 3] == '?') {
+                    fail Error { at, fault: .Declaration }
+                }
+            }
+            fail translate(err)
+        } }
         match step {
             .NeedMore => return .NeedMore
             .Eof => {

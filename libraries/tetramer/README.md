@@ -1,6 +1,6 @@
 # Tetramer
 
-Encode binary data as hexadecimal and decode ASCII digit pairs in Blood 0.0.26.
+Encode binary data as hexadecimal and decode ASCII digit pairs in Blood 0.0.27.
 The library uses only the standard library and requires no host capabilities.
 
 ```blood

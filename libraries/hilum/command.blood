@@ -292,7 +292,7 @@ priv fn group_notes(c: Command, scope: cli.CmdId) -> str {
     notes
 }
 
-// Blood 0.0.26 emits the same literal-word loop for options and positionals.
+// Blood emits the same literal-word loop for options and positionals.
 // Bash can leave backslash-space in the current word. Match either spelling
 // literally, then quote the original candidate for insertion by Readline.
 // Skip the comment and single-quoted metadata, including embedded newlines

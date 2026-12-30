@@ -205,6 +205,36 @@ test "declaration order versions and UTF-8 encoding policy" {
     }
 }
 
+test "reserved XML targets point to the declaration opening" {
+    assert fault_of(" <?xml version='1.0'?><r/>") == Error { at: 1, fault: .Declaration }
+    assert fault_of("<?XmL version='1.0'?><r/>") == Error { at: 0, fault: .Declaration }
+    assert fault_of("<?xml?><r/>") == Error { at: 0, fault: .Declaration }
+    assert fault_of("<r><?xml version='1.0'?></r>") == Error { at: 3, fault: .Declaration }
+}
+
+test "a split reserved target fails at its absolute opening before the body arrives" {
+    let r = Reader.new()
+    r.push("<r>雪<?xm")?
+    assert item(mut r)?.kind == Kind.Start
+    assert item(mut r)?.kind == Kind.Text
+    assert r.next()? is .NeedMore
+    r.push("l ")?
+    let .Err(e) = try r.next() else { assert false; return }
+    assert e == Error { at: 6, fault: .Declaration }
+    assert (try r.next()) is .Err(closed) && closed.fault == Fault.Closed
+}
+
+test "ordinary instruction names and malformed targets stay distinct from declarations" {
+    assert fault_of("<?1xml?><r/>") == Error { at: 2, fault: .Syntax { reason: .InvalidPi } }
+    assert fault_of("<?xml!?><r/>") == Error { at: 5, fault: .Syntax { reason: .InvalidPi } }
+    let r = Reader.from_str("\u{feff}<?xml version='1.0'?><?xml-stylesheet href='x'?><r/>")?
+    assert item(mut r)?.kind == Kind.Bom
+    assert item(mut r)?.kind == Kind.Declaration
+    assert item(mut r)?.kind == Kind.Instruction
+    assert item(mut r)?.kind == Kind.Empty
+    assert r.next()? is .Eof
+}
+
 test "configured limits reject excess and a full buffer permits retry" {
     let r = Reader.new(Options { buffer_bytes: 4 })
     assert (try r.push("<ab/>")).is_err()

@@ -25,7 +25,7 @@ For a standalone package, start beside `package.blood`, for example in `librarie
 
 Some checks need a temporary workspace. Start in `libraries/carmine/` for the [Carmine counter](libraries/carmine/README.md), `libraries/tunica/` for [Streamlab](libraries/tunica/streamlab/README.md), or `libraries/tunica/quic/` for the [QUIC checks](libraries/tunica/quic/README.md). Follow each guide to stage a separate workspace and run checks there. Remove the standalone toolchain pin only from the staged library copy.
 
-Follow the [Blood authoring reference](https://github.com/anomalyco/blood/blob/v0.0.26/skills/blood/SKILL.md) and [guide](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/README.md) for style and layout. Keep changes compatible with Blood 0.0.26. If `dev` guidance differs, verify the difference against that release before changing the compiler or a public API.
+Follow the [Blood authoring reference](https://github.com/anomalyco/blood/blob/v0.0.27/skills/blood/SKILL.md) and [guide](https://github.com/anomalyco/blood/blob/v0.0.27/docs/guide/README.md) for style and layout. Keep changes compatible with Blood 0.0.27. If `dev` guidance differs, verify the difference against that release before changing the compiler or a public API.
 
 - Use `snake_case` for libraries and source files and `kebab-case` for apps and tools. Match the package name to its namespace and directory. Avoid repeating the namespace in names. Mark exported items and fields `pub` and hidden ones `priv`.
 - Aliquot keeps sources beside its manifest; Efferent selects `src/`. Group three or more files with a common `x_` prefix in an `x/` folder and keep the parent namespace.

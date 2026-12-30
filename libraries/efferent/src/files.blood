@@ -104,7 +104,7 @@ pub fn Request.exchange_files(
 pub fn Request.upload_files_h2(
     move r: Request, move files: Files,
     next: (u64, u64) -> Result<Chunk, Error>, consume: (Head, [u8]) -> bool,
-) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
     fails { Error } {
     let (upload, cursor) = prepare_files(move files, r.policy.max_upload_bytes)?
     r.upload_h2(move upload, { ask => try file_piece(mut cursor, ask, next) }, consume)?

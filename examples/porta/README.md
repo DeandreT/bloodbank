@@ -7,7 +7,7 @@ of lowercase ASCII letters and digits, and uses `porta.parse_host` to
 confirm the domain round-trips unchanged. It passes only that domain to
 `set_host`. The label never selects a port or triggers a lookup.
 
-Run from the repository root with Bash and Blood 0.0.26. The temporary
+Run from the repository root with Bash and Blood 0.0.27. The temporary
 workspace grants standard output to the app. If the local Porta manifest
 declares `.Net`, the staged app and its dependency grant must include it too.
 

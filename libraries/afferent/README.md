@@ -1,6 +1,6 @@
 # Afferent
 
-Afferent routes HTTP requests in Blood 0.0.26. One table drives in-memory
+Afferent routes HTTP requests in Blood 0.0.27. One table drives in-memory
 requests and an HTTP/1.1 server. An application supplies a `Handlers` layer,
 so its state, network access and other effects stay explicit.
 
@@ -9,20 +9,20 @@ This checkout pins its dependencies in `package.lock`.
 
 ## Install in a new standalone application
 
-In your application’s `package.blood`, pin `toolchain` to `0.0.26` and
+In your application’s `package.blood`, pin `toolchain` to `0.0.27` and
 add just two direct dependencies:
 
 - `afferent` from `https://github.com/DeandreT/bloodbank.git` using `.Git`,
   with `path` set to `libraries/afferent` and `rev` set to
   `1bd30c63b625de27fc3a691443e48efbd4ddf15f`.
-- `http` from `.Blood`, which selects the official `v0.0.26` release.
+- `http` from `.Blood`, which selects the official `v0.0.27` release.
 
 Set `caps` separately on the application, the `afferent` dependency and
 the `http` dependency. Give each the same six permissions: `.Clock`,
 `.Fs`, `.Net`, `.Process`, `.Random` and `.Scheduler`.
 
 Blood ignores grants in downloaded packages. Add these three grants to
-your application’s `grants`, each with a `via` path starting at `http`:
+your application’s `grants`, each with `source: .Blood` and a `via` path starting at `http`:
 
 - `http` → `schedule`: `.Clock`
 - `http` → `tls`: `.Fs`

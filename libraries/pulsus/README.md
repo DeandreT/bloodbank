@@ -1,7 +1,7 @@
 # pulsus
 
 Pulsus measures heartbeat and publication counter changes independently between
-adjacent samples. It uses Blood 0.0.26 with no dependencies or host capabilities.
+adjacent samples. It uses Blood 0.0.27 with no dependencies or host capabilities.
 
 ## Read a pair
 

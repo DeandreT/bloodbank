@@ -1,6 +1,6 @@
 # Bloodbank
 
-Bloodbank is a collection of 32 experimental libraries for Blood 0.0.26.
+Bloodbank is a collection of 32 experimental libraries for Blood 0.0.27.
 Choose each package independently. The cryptography and TLS implementations are
 unaudited and unsuitable for production.
 
@@ -17,7 +17,9 @@ Check the linked guide for required capabilities, FFI and callbacks, even
 if you use only one function. Set direct permissions on `Dep` and keep
 capabilities within your application’s limits. Blood ignores fetched grants.
 Put required transitive grants in standalone `package.blood` or `workspace.blood`,
-starting each `Grant.via` at a direct dependency. See `blood guide packages`.
+starting each `Grant.via` at a direct dependency. Set `Grant.source` to
+`.Blood` for official packages or `.Git` with the matching URL and package
+path for Git dependencies. See `blood guide packages`.
 Run `blood pkg lock` and review `package.lock`.
 
 ## Web and networking
