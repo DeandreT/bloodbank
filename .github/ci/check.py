@@ -196,7 +196,7 @@ def verify(root, work, groups, entry=None, *, lock=False):
 
 def main():
     roots = sorted(p for p in LIBRARIES.iterdir() if p.is_dir())
-    if len(roots) < 32:
+    if len(roots) < 33:
         raise ValueError("incomplete library checkout")
     if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
         # Ubuntu's hosted image includes the OpenSSL development headers.

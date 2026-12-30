@@ -1,6 +1,6 @@
 # Bloodbank
 
-Bloodbank is a collection of 32 experimental libraries for Blood 0.0.27.
+Bloodbank is a collection of 33 experimental libraries for Blood 0.0.27.
 Choose each package independently. The cryptography and TLS implementations are
 unaudited and unsuitable for production.
 
@@ -51,6 +51,7 @@ Run `blood pkg lock` and review `package.lock`.
 | [Globin](libraries/globin/README.md) | Encode and decode Base64 text. | `libraries/globin` |
 | [Hematocrit](libraries/hematocrit/README.md) | Compress and decompress DEFLATE, zlib and gzip data. | `libraries/hematocrit` |
 | [Tetramer](libraries/tetramer/README.md) | Convert bytes to and from hexadecimal text. | `libraries/tetramer/lib` |
+| [Vesicle](libraries/vesicle/README.md) | Inspect a bounded newc archive and locate its trailer. | `libraries/vesicle` |
 
 ## Workflows
 

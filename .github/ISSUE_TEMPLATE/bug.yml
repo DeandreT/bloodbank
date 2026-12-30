@@ -50,6 +50,7 @@ body:
         - tetramer
         - tunica
         - venogram
+        - vesicle
         - cross-package
         - repository-wide
     validations:
