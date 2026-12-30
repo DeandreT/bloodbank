@@ -3,4 +3,5 @@ Package {
     toolchain: "0.0.27"
     src: "."
     caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

@@ -1,0 +1,135 @@
+namespace graft
+
+priv fn park_three(mut q: OrderedWake<Parcel, str>) fails { Error } {
+    let before = q.polls()
+    assert q.poll()? is .Yield
+    assert q.poll()? is .Yield
+    assert q.poll()? is .Idle
+    assert q.wait(0)? is .Idle
+    assert q.polls() == before + 3
+    assert q.len() == 3
+}
+
+priv fn notify_once(r: Registration) {
+    assert r.wake()
+    assert !r.wake()
+}
+
+priv fn check_retired(r: Registration) {
+    assert !r.wake()
+    assert !r.abort()
+}
+
+// The model tracks finished admission numbers, independent of physical slots.
+// A turn runs one notified parcel, then we drain the entire finished prefix
+// before allowing another wake. Only that prefix may return credits.
+priv fn check_wake_order(order: [u64], wakes_before_run: [u64], reject: u64) fails { Error } {
+    let q: OrderedWake<Parcel, str> = OrderedWake.new(3)?
+    defer OrderedWake.close(move q)
+    let labels: [str; 3] = [
+        "first owned result held across turns",
+        "second owned result held across turns",
+        "third owned result held across turns",
+    ]
+    let a = submit_parcel(mut q, Parcel { label: labels[0].clone(), reject: reject == 0 })?
+    defer Registration.close(move a)
+    let b = submit_parcel(mut q, Parcel { label: labels[1].clone(), reject: reject == 1 })?
+    defer Registration.close(move b)
+    let c = submit_parcel(mut q, Parcel { label: labels[2].clone(), reject: reject == 2 })?
+    defer Registration.close(move c)
+    park_three(mut q)?
+
+    let saved = refused_parcel(mut q, Parcel { label: "returned intact for the next generation" })?
+    assert saved.label == "returned intact for the next generation"
+    assert saved.checks == 0 && !saved.reject
+    let finished = Vec.filled(3, false)
+    let notified: u64 = 0
+    let head: u64 = 0
+    for run in 0..3 {
+        while notified < wakes_before_run[run] {
+            match order[notified] {
+                0 => notify_once(a),
+                1 => notify_once(b),
+                _ => notify_once(c),
+            }
+            notified += 1
+        }
+        let id = order[run]
+        finished[id] = true
+        if id != head {
+            if notified > run + 1 {
+                assert q.poll()? is .Yield
+            } else {
+                assert q.poll()? is .Idle
+            }
+        }
+        while head < 3 && finished[head] {
+            let outcome = try q.poll()
+            if head == reject {
+                assert outcome == .Err(.Rejected(22))
+            } else {
+                assert outcome == .Ok(.Item(labels[head].clone()))
+            }
+            head += 1
+            assert q.len() + head == 3
+        }
+        match id {
+            0 => check_retired(a),
+            1 => check_retired(b),
+            _ => check_retired(c),
+        }
+        if head == 0 {
+            let probe = refused_parcel(mut q, Parcel { label: "held", reject: true })?
+            assert probe.label == "held" && probe.checks == 0 && probe.reject
+        }
+        assert q.len() + head == 3
+        assert q.polls() == 4 + run
+    }
+    assert head == 3
+    assert q.poll()? is .End
+
+    // Refill all slots. A stale wake would now reach a sleeping replacement;
+    // a stale abort would turn its success into a cancellation.
+    let d = submit_parcel(mut q, move saved)?
+    defer Registration.close(move d)
+    let e = submit_parcel(mut q, Parcel { label: "fifth" })?
+    defer Registration.close(move e)
+    let f = submit_parcel(mut q, Parcel { label: "sixth" })?
+    defer Registration.close(move f)
+    assert q.driver.jobs.len() == 3
+    park_three(mut q)?
+    check_retired(a)
+    check_retired(b)
+    check_retired(c)
+    assert q.wait(0)? is .Idle
+    assert q.polls() == 9
+    notify_once(f)
+    notify_once(e)
+    notify_once(d)
+    assert q.poll()? is .Yield
+    assert q.poll()? is .Yield
+    assert q.poll()? == .Item("returned intact for the next generation")
+    assert q.poll()? == .Item("fifth")
+    assert q.poll()? == .Item("sixth")
+    assert q.poll()? is .End
+    assert q.len() == 0 && q.polls() == 12
+}
+
+test "ordered refusal and slot reuse across three wakeups and one rejection" {
+    // Six wake orders, five ways to interleave wakes with three runnable
+    // turns (each needs a prior wake), and three possible rejection positions.
+    for first in 0..3 {
+        for second in 0..3 {
+            if first == second { continue }
+            let order: [u64; 3] = [first, second, 3 - first - second]
+            for before_first in 1..=3 {
+                for before_second in 2..=3 {
+                    if before_second < before_first { continue }
+                    for reject in 0..3 {
+                        check_wake_order(order, [before_first, before_second, 3], reject)?
+                    }
+                }
+            }
+        }
+    }
+}
