@@ -1,6 +1,6 @@
 # Bloodbank
 
-Bloodbank is a collection of 33 experimental libraries for Blood 0.0.27.
+Bloodbank is a collection of 34 experimental libraries for Blood 0.0.27.
 Choose each package independently. The cryptography and TLS implementations are
 unaudited and unsuitable for production.
 
@@ -73,6 +73,7 @@ byte pair pass validation.
 | Library | Use it to | Git path |
 | --- | --- | --- |
 | [Carmine](libraries/carmine/README.md) | Run a UI model without a window, on a supported desktop or with a browser host you supply. | `libraries/carmine` |
+| [Fovea](libraries/fovea/README.md) | Track UI state, lay out elements and route input across windows. | `libraries/fovea` |
 | [Graft](libraries/graft/README.md) | Compose lazy streams and bounded queues. | `libraries/graft` |
 | [Hilum](libraries/hilum/README.md) | Parse command-line arguments. | `libraries/hilum` |
 | [Perfusion](libraries/perfusion/README.md) | Coordinate tasks, deadlines, channels and streaming I/O. | `libraries/perfusion` |

@@ -1,0 +1,205 @@
+namespace fovea
+
+// Work in main/cross coordinates until the final placement.
+priv struct FlowItem {
+    priv slot: u64,
+    priv main: f64,
+    priv cross: f64,
+    priv before: f64,
+    priv after: f64,
+    priv above: f64,
+    priv below: f64,
+    priv lower: f64,
+    priv upper: f64,
+    priv grow: f64,
+    priv shrink: f64,
+    priv align: Align,
+    priv stretch: bool,
+}
+
+priv struct Placement { priv slot: u64, priv rect: Rect }
+
+priv struct FlowPlan {
+    priv natural: Size,
+    priv extent: Size,
+    priv placements: Vec<Placement>,
+}
+
+// Resolve percentages again at placement, once flex allocation has fixed
+// the actual containing block. The first pass supplied only a size hint.
+priv fn child_size(node: LayoutNode, area: Size) -> Size {
+    let style = node.element.style
+    let m = style.margin
+    let available = Size.new(std.num.max(0.0, area.width - m.left - m.right),
+        std.num.max(0.0, area.height - m.top - m.bottom))
+    style.constrain(available, node.preferred, node.frame.font.size)
+}
+
+priv fn flow_item(node: LayoutNode, slot: u64, size: Size, row: bool, span: f64, align: Align) -> FlowItem {
+    let style = node.element.style
+    let margin = style.margin
+    let lower = if row { style.min_size.width } else { style.min_size.height }
+    let upper = if row { style.max_size.width } else { style.max_size.height }
+    let auto = if row { size.width } else { size.height }
+    let basis = style.basis.resolve(span, node.frame.font.size, auto)
+    let main = bounded_length(basis, lower, upper)
+    FlowItem {
+        slot, main, lower, upper,
+        cross: if row { size.height } else { size.width },
+        before: if row { margin.left } else { margin.top },
+        after: if row { margin.right } else { margin.bottom },
+        above: if row { margin.top } else { margin.left },
+        below: if row { margin.bottom } else { margin.right },
+        grow: std.num.max(0.0, style.grow),
+        shrink: std.num.max(0.0, style.shrink) * main,
+        align: style.align_self ?? align,
+        stretch: if row { style.height == .Auto } else { style.width == .Auto },
+    }
+}
+
+priv fn flow_weight(item: FlowItem, growing: bool) -> f64 {
+    if growing {
+        if item.main < item.upper { return item.grow }
+    } else if item.main > std.num.max(0.0, item.lower) {
+        return item.shrink
+    }
+    0.0
+}
+
+// Freeze items at their limits and distribute any remainder to the others.
+priv fn distribute(mut items: Vec<FlowItem>, start: u64, end: u64, space: f64) -> f64 {
+    let free = space
+    for _ in start..end {
+        if free == 0.0 { break }
+        let growing = free > 0.0
+        let total = 0.0
+        for i in start..end { total += flow_weight(items[i], growing) }
+        if total == 0.0 { break }
+        let used = 0.0
+        let frozen = false
+        for i in start..end {
+            let weight = flow_weight(items[i], growing)
+            if weight == 0.0 { continue }
+            let desired = items[i].main + free * (weight / total)
+            let actual = bounded_length(desired, items[i].lower, items[i].upper)
+            if actual != desired { frozen = true }
+            used += actual - items[i].main
+            items[i].main = actual
+        }
+        free -= used
+        if !frozen { break }
+    }
+    std.num.max(0.0, free)
+}
+
+priv fn line_spacing(justify: Justify, free: f64, count: u64) -> Point {
+    let n = count.to_f64()
+    match justify {
+        .Start => Point {},
+        .End => Point.new(free, 0.0),
+        .Center => Point.new(free * 0.5, 0.0),
+        .Between => Point.new(0.0, if count > 1 { free / (n - 1.0) } else { 0.0 }),
+        .Around => Point.new(free / (2.0 * n), free / n),
+        .Evenly => Point.new(free / (n + 1.0), free / (n + 1.0)),
+    }
+}
+
+priv fn occupied(item: FlowItem) -> f64 { item.before + item.main + item.after }
+
+priv fn place_item(item: FlowItem, style: Style, row: bool, x: f64, y: f64, height: f64) -> Rect {
+    let room = height - item.above - item.below
+    let cross = item.cross
+    if item.align == .Stretch && item.stretch {
+        cross = if row {
+            bounded_length(room, style.min_size.height, style.max_size.height)
+        } else {
+            bounded_length(room, style.min_size.width, style.max_size.width)
+        }
+    }
+    let spare = std.num.max(0.0, room - cross)
+    let shift = match item.align {
+        .Start | .Stretch => 0.0,
+        .End => spare,
+        .Center => spare * 0.5,
+    }
+    let a = x + item.before
+    let b = y + item.above + shift
+    if row { Rect.new(a, b, item.main, cross) } else { Rect.new(b, a, cross, item.main) }
+}
+
+priv fn grid_track(width: f64, columns: u64, gap: f64) -> f64 {
+    let count = std.num.max(1u64, columns).to_f64()
+    std.num.max(0.0, (width - (count - 1.0) * gap) / count)
+}
+
+priv fn plan_flow(nodes: [LayoutNode], slot: u64, available: Size) -> FlowPlan {
+    let style = nodes[slot].element.style
+    let row = style.display != .Column
+    let gap = std.num.max(0.0, style.gap)
+    let span = if row { available.width } else { available.height }
+    let depth = if row { available.height } else { available.width }
+    let columns = if style.display is .Grid(n) { std.num.max(1u64, n) } else { 0u64 }
+    let track = grid_track(span, columns, gap)
+    let items = Vec.new<FlowItem>()
+    let plan = FlowPlan { natural: Size {}, extent: available, placements: [] }
+    for index in nodes[slot].children {
+        let child = nodes[index]
+        if child.hidden { continue }
+        if child.element.style.position is .Absolute(offset) {
+            let size = child_size(child, available)
+            let rect = Rect.new(offset.x, offset.y, size.width, size.height)
+            plan.placements.push(Placement { slot: index, rect })
+            continue
+        }
+        let area = if columns > 0 { Size.new(track, available.height) } else { available }
+        let item = flow_item(child, index, child_size(child, area), row, span, style.align)
+        if columns > 0 && child.element.style.width == .Auto {
+            item.main = bounded_length(track - item.before - item.after, item.lower, item.upper)
+        }
+        items.push(move item)
+    }
+    let start: u64 = 0
+    let offset = 0.0
+    let longest = 0.0
+    while start < items.len() {
+        let end = start
+        let used = 0.0
+        let height = 0.0
+        while end < items.len() {
+            let width = if columns > 0 { track } else { occupied(items[end]) }
+            if end > start {
+                if columns > 0 && end - start == columns { break }
+                if columns == 0 && style.wrap && used + gap + width > span { break }
+                used += gap
+            }
+            used += width
+            height = std.num.max(height, items[end].above + items[end].cross + items[end].below)
+            end += 1
+        }
+        longest = std.num.max(longest, used)
+        let line = if columns == 0 && !style.wrap { depth } else { height }
+        let spacing = Point {}
+        if columns == 0 {
+            let free = distribute(mut items, start, end, span - used)
+            spacing = line_spacing(style.justify, free, end - start)
+        }
+        let cursor = spacing.x
+        for i in start..end {
+            let index = items[i].slot
+            let rect = place_item(items[i], nodes[index].element.style, row, cursor, offset, line)
+            plan.placements.push(Placement { slot: index, rect })
+            cursor += gap + spacing.y
+            cursor += if columns > 0 { track } else { occupied(items[i]) }
+        }
+        offset += height
+        if end < items.len() { offset += gap }
+        start = end
+    }
+    plan.natural = if row { Size.new(longest, offset) } else { Size.new(offset, longest) }
+    for place in plan.placements {
+        let margin = nodes[place.slot].element.style.margin
+        plan.extent.width = std.num.max(plan.extent.width, place.rect.right() + margin.right)
+        plan.extent.height = std.num.max(plan.extent.height, place.rect.bottom() + margin.bottom)
+    }
+    plan
+}

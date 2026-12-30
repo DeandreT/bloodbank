@@ -1,0 +1,112 @@
+namespace fovea
+
+test "input converts byte boundaries and adjusts UTF-16 read requests" {
+    let input = TextInput.new("é😀界a")
+    assert input.utf16_len() == 5
+    assert input.byte_offset(1) == .Some(2)
+    assert input.byte_offset(2).is_none()
+    assert input.byte_offset(3) == .Some(6)
+    assert input.utf16_offset(5).is_none()
+    assert input.utf16_offset(9) == .Some(4)
+    assert input.utf16_offset(11).is_none()
+    let .Some(excerpt) = input.text_for_range(.{ start: 2, end: std.u64.MAX }) else {
+        assert false
+        return
+    }
+    assert excerpt.text == "😀界a"
+    assert excerpt.actual == Utf16Range { start: 1, end: 5 }
+    let .Some(prefix) = input.text_for_range(.{ start: 0, end: 2 }) else {
+        assert false
+        return
+    }
+    assert prefix.text == "é😀"
+    assert prefix.actual.end == 3
+    assert input.text_for_range(.{ start: 4, end: 0 }).is_none()
+}
+
+test "invalid edits are atomic and reversed selections replace in document order" {
+    let input = TextInput.new("a😀b")
+    assert input.select(.{ anchor: 3, head: 1 })
+    assert input.selection().reversed()
+    assert !input.select(TextSelection.caret(2))
+    assert !input.replace(.Some(Utf16Range { start: 2, end: 3 }), "x")
+    assert !input.replace(.Some(Utf16Range { start: 4, end: 1 }), "")
+    assert !input.replace(.Some(Utf16Range { start: 0, end: 5 }), "")
+    assert input.revision() == 0
+    assert input.as_str() == "a😀b"
+    assert input.replace(.None, "é")
+    assert input.as_str() == "aéb"
+    assert input.selection() == TextSelection.caret(2)
+    assert input.replace(.Some(Utf16Range { start: 0, end: 3 }), "")
+    assert input.as_str().is_empty()
+    assert input.selection() == TextSelection.caret(0)
+}
+
+test "composition tracks relative direction and restores the entire edit on reset" {
+    let input = TextInput.new("AA旧文Z")
+    let original = TextSelection { anchor: 4, head: 2 }
+    assert input.select(original)
+    assert input.compose(.None, "😀x", .Some(TextSelection { anchor: 3, head: 2 }))
+    assert input.marked_range() == .Some(Utf16Range { start: 2, end: 5 })
+    assert input.selection() == TextSelection { anchor: 5, head: 4 }
+    assert !input.compose(.None, "😀", .Some(TextSelection.caret(1)))
+    assert !input.compose(.None, "é", .Some(TextSelection.caret(2)))
+    assert input.revision() == 1
+    assert input.as_str() == "AA😀xZ"
+    assert input.compose(.None, "新", .None)
+    assert input.as_str() == "AA新Z"
+    assert input.reset_composition()
+    assert input.as_str() == "AA旧文Z"
+    assert input.selection() == original
+    assert !input.reset_composition()
+}
+
+test "composition commit unmark empty preedit and explicit targets" {
+    let input = TextInput.new("ab")
+    assert input.compose(.None, "k", .Some(TextSelection.caret(0)))
+    assert input.replace(.None, "か")
+    assert input.as_str() == "abか"
+    assert input.marked_range().is_none()
+    assert input.compose(.Some(Utf16Range { start: 0, end: 1 }), "x", .None)
+    input.unmark()
+    assert !input.reset_composition()
+    assert input.as_str() == "xbか"
+    assert input.compose(.None, "候補", .None)
+    assert input.compose(.None, "", .None)
+    assert input.marked_range().is_none()
+    assert input.as_str() == "xbか"
+    assert input.compose(.None, "!", .None)
+    assert input.replace(.Some(Utf16Range { start: 0, end: 1 }), "y")
+    assert input.as_str() == "y!bか"
+    assert input.marked_range().is_none()
+}
+
+test "input offsets round trip across variable width text and edits" (seed: u64, mut t: std.Tape) {
+    let prefix = t.utf8(96)
+    let suffix = t.utf8(96)
+    let input = TextInput.new(prefix.clone())
+    let start = input.utf16_len()
+    assert input.replace(.None, "😀")
+    assert input.replace(.None, suffix)
+    assert input.byte_offset(start + 1).is_none()
+    assert input.replace(.Some(Utf16Range { start, end: start + 2 }), "界")
+    assert input.as_str() == "${prefix}界${suffix}"
+    assert std.utf16.utf8_to_utf16(input.as_str()).len() == input.utf16_len()
+    for i in 0..=input.as_str().len() {
+        let offset = input.utf16_offset(i)
+        assert offset.is_some() == input.as_str().is_char_boundary(i)
+        if offset is .Some(u) { assert input.byte_offset(u) == .Some(i) }
+    }
+}
+
+test "input appends across sparse checkpoints and rewrites the indexed suffix" {
+    let input = TextInput.new("")
+    for i in 0..256 {
+        assert input.replace(.None, "abcdefghijklmno😀")
+        assert input.byte_offset(i * 17 + 15) == .Some(i * 19 + 15)
+    }
+    assert input.replace(.Some(Utf16Range { start: 17, end: 255 * 17 }), "ü")
+    assert input.utf16_len() == 35
+    assert input.byte_offset(18) == .Some(21)
+    assert input.utf16_offset(40) == .Some(35)
+}

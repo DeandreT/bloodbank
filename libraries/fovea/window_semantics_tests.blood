@@ -1,0 +1,189 @@
+namespace fovea
+
+priv fn semantic_window(mut app: Application, mut host: WindowHost,
+    mut data: Map<ElementId, Semantics>) -> WindowId fails { TreeError, SemanticError } {
+    let panel = Element.new(ElementId.new(2)).with_child(Element.text(ElementId.new(3), "Save"))
+    let root = Element.new(ElementId.new(0))
+        .with_child(Element.text(ElementId.new(1), "Edit"))
+        .with_child(move panel)
+    let elements = ElementTree.new(move root)?
+    let id = host.open(mut app, Rect.new(0.0, 0.0, 100.0, 80.0), move elements)
+    assert host.request(id, .Activate)
+    let _ = host.frame(mut app) { _ => CloseDecision.Allow }
+    let _ = host.draw([]) { current, viewport, mut frame =>
+        let _ = frame.elements.layout(viewport)
+        if current == id {
+            let window = frame.focus.root()
+            let edit = frame.focus.add(window, .Some(0)) ?? window
+            let dialog = frame.focus.add(window, .None) ?? window
+            let save = frame.focus.add(dialog, .Some(0)) ?? window
+            data.insert(ElementId.new(1), Semantics { role: .Button, name: "Edit", focus: .Some(edit) })
+            data.insert(ElementId.new(2), Semantics { role: .Group, name: "Dialog", focus: .Some(dialog) })
+            data.insert(ElementId.new(3), Semantics { role: .Button, name: "Save", focus: .Some(save) })
+        }
+        .None
+    }
+    let _ = host.sync_semantics(id, data)?
+    id
+}
+
+priv fn window_target(host: WindowHost, id: WindowId, key: u64) -> Option<SemanticHandle> {
+    let .Some(frame) = host.get_view(id) else { return .None }
+    let .Some(node) = frame.semantics.node(ElementId.new(key)) else { return .None }
+    .Some(node.handle)
+}
+
+priv fn expect_window_rejection(mut host: WindowHost, id: WindowId,
+    data: Map<ElementId, Semantics>, modal: Option<FocusId>, target: SemanticHandle) {
+    let ignored = host.semantic_action(id, data, modal, target, .Activate) { _, _ =>
+        assert false
+        ActionFlow.Stop
+    }
+    assert ignored.flow == .Ignore && ignored.update.is_empty()
+    let focus = host.semantic_action(id, data, modal, target, .Focus) { _, _ => .Stop }
+    assert focus.flow == .Ignore && focus.update.is_empty()
+}
+
+test "window semantic dispatch restricts modal actions and publishes focus changes in tree order" {
+    let app = Application.new()
+    let host = app.windows()
+    let data = Map.new<ElementId, Semantics>()
+    let id = semantic_window(mut app, mut host, mut data)?
+    let .Some(edit) = window_target(host, id, 1) else { assert false; return }
+    let .Some(save) = window_target(host, id, 3) else { assert false; return }
+    let .Some(group) = data.get_view(ElementId.new(2)) else { assert false; return }
+    let .Some(scope) = group.focus else { assert false; return }
+    expect_window_rejection(mut host, id, data, .Some(scope), edit)
+    assert !host.has_work()
+    let visits = Vec.new<ActionVisit>()
+    let activated = host.semantic_action(id, data, .Some(scope), save, .Activate) { event, action =>
+        assert action is .Activate
+        visits.push(event)
+        if event.current == event.target { ActionFlow.Handled } else { ActionFlow.Ignore }
+    }
+    assert activated.flow == .Handled && activated.update.is_empty() && host.has_work()
+    assert visits.len() == 4 && visits[0].current == scope && visits[3].current == scope
+    assert visits[1].current == visits[1].target && visits[1].phase == .Capture
+    assert visits[2].current == visits[2].target && visits[2].phase == .Bubble
+    let first = host.semantic_action(id, data, .Some(scope), save, .Focus) { _, _ => .Ignore }
+    assert first.flow == .Handled && first.update.upserted.len() == 1
+    assert host.get_view(id) is .Some(f) && f.semantics.focused() == .Some(save.element())
+    let restored = host.semantic_action(id, data, .None, edit, .Focus) { _, _ => .Ignore }
+    assert restored.flow == .Handled && restored.update.upserted.len() == 2
+    assert restored.update.upserted[0] == edit.element() && restored.update.upserted[1] == save.element()
+    let .Some(repeated) = host.sync_semantics(id, data)? else { assert false; return }
+    assert repeated.is_empty() && window_target(host, id, 1) == .Some(edit)
+}
+
+test "semantic input rejects hidden, disabled, rebound and unmounted window controls" {
+    let app = Application.new()
+    let host = app.windows()
+    let data = Map.new<ElementId, Semantics>()
+    let id = semantic_window(mut app, mut host, mut data)?
+    let .Some(edit) = window_target(host, id, 1) else { assert false; return }
+    let .Some(save) = window_target(host, id, 3) else { assert false; return }
+    let key = save.element()
+    let .Some(button) = data.remove(key) else { assert false; return }
+    data.insert(key, Semantics { disabled: true, ..button.clone() })
+    expect_window_rejection(mut host, id, data, .None, save)
+    let _ = host.sync_semantics(id, data)?
+    expect_window_rejection(mut host, id, data, .None, save)
+    let .Some(frame) = host.get_view(id) else { assert false; return }
+    assert frame.semantics.node(key) is .Some(n) && n.data.name == "Save" && !n.enabled
+    let root = frame.focus.root()
+    data.insert(key, Semantics { focus: .Some(root), ..button })
+    let .Some(rebound) = host.sync_semantics(id, data)? else { assert false; return }
+    assert rebound.removed.len() == 1 && rebound.removed[0] == save
+    expect_window_rejection(mut host, id, data, .None, save)
+    let .Some(next) = window_target(host, id, 3) else { assert false; return }
+    assert host.request(id, .Redraw)
+    let _ = host.frame(mut app) { _ => CloseDecision.Allow }
+    let _ = host.draw([]) { _, viewport, mut current =>
+        assert current.elements.set_style(ElementId.new(2), Style { display: .Hidden })
+        let _ = current.elements.layout(viewport)
+        .None
+    }
+    expect_window_rejection(mut host, id, data, .None, next)
+    let .Some(hidden) = host.sync_semantics(id, data)? else { assert false; return }
+    assert hidden.removed.len() == 2 && hidden.removed[0] == next
+    assert host.request(id, .Redraw)
+    let _ = host.frame(mut app) { _ => CloseDecision.Allow }
+    let _ = host.draw([]) { _, viewport, mut current =>
+        let changed = try current.elements.reconcile(Element.new(ElementId.new(0)))
+        assert changed.is_ok()
+        let _ = current.elements.layout(viewport)
+        .None
+    }
+    expect_window_rejection(mut host, id, data, .None, edit)
+    let _ = host.sync_semantics(id, data)?
+    assert window_target(host, id, 1).is_none()
+    expect_window_rejection(mut host, id, data, .None, edit)
+}
+
+test "window reactivation restores semantic focus and closed identities stay retired" {
+    let app = Application.new()
+    let host = app.windows()
+    let left = Map.new<ElementId, Semantics>()
+    let right = Map.new<ElementId, Semantics>()
+    let a = semantic_window(mut app, mut host, mut left)?
+    let .Some(edit) = window_target(host, a, 1) else { assert false; return }
+    let focused = host.semantic_action(a, left, .None, edit, .Focus) { _, _ => .Ignore }
+    assert focused.flow == .Handled
+    let b = semantic_window(mut app, mut host, mut right)?
+    let _ = host.sync_semantics(a, left)?
+    assert host.get_view(a) is .Some(old) && old.semantics.focused().is_none()
+    expect_window_rejection(mut host, a, left, .None, edit)
+    expect_window_rejection(mut host, b, right, .None, edit)
+    assert host.request(a, .Activate)
+    let _ = host.frame(mut app) { _ => CloseDecision.Allow }
+    let .Some(changes) = host.sync_semantics(a, left)? else { assert false; return }
+    assert changes.upserted.len() == 1 && changes.upserted[0] == edit.element()
+    assert host.get_view(a) is .Some(active) && active.semantics.focused() == .Some(edit.element())
+    assert window_target(host, a, 1) == .Some(edit)
+    assert host.request(a, .Close)
+    let _ = host.frame(mut app) { _ => CloseDecision.Allow }
+    expect_window_rejection(mut host, a, left, .None, edit)
+    let retired = host.sync_semantics(a, left)?
+    assert retired.is_none() && !host.is_live(a)
+}
+
+test "a failed semantic sync preserves the window and last valid bindings" {
+    let app = Application.new()
+    let host = app.windows()
+    let data = Map.new<ElementId, Semantics>()
+    let id = semantic_window(mut app, mut host, mut data)?
+    let .Some(edit) = window_target(host, id, 1) else { assert false; return }
+    let .Some(button) = data.get_view(edit.element()) else { assert false; return }
+    let .Some(binding) = button.focus else { assert false; return }
+    data.insert(ElementId.new(3), Semantics { role: .Button, name: "Save", focus: .Some(binding) })
+    let failed = try host.sync_semantics(id, data)
+    assert failed is .Err(.DuplicateFocus(duplicate)) && duplicate == binding
+    assert host.active() == .Some(id) && window_target(host, id, 1) == .Some(edit)
+}
+
+test "modal focus sequences agree with a fresh semantic projection" (seed: u64, mut t: std.Tape) {
+    let app = Application.new()
+    let host = app.windows()
+    let data = Map.new<ElementId, Semantics>()
+    let id = semantic_window(mut app, mut host, mut data)?
+    let .Some(edit) = window_target(host, id, 1) else { assert false; return }
+    let .Some(save) = window_target(host, id, 3) else { assert false; return }
+    let .Some(group) = data.get_view(ElementId.new(2)) else { assert false; return }
+    let .Some(scope) = group.focus else { assert false; return }
+    let expected: Option<ElementId> = .None
+    for i in 0..12 {
+        let modal: Option<FocusId> = if t.pick(2) == 0 { .None } else { .Some(scope) }
+        let target = if (seed % 2 + i + t.pick(2)) % 2 == 0 { edit } else { save }
+        let result = host.semantic_action(id, data, modal, target, .Focus) { _, _ => .Ignore }
+        if modal.is_some() && target == edit {
+            assert result.flow == .Ignore && result.update.is_empty()
+        } else {
+            assert result.flow == .Handled
+            assert result.update.is_empty() == (expected == .Some(target.element()))
+            expected = .Some(target.element())
+        }
+        assert host.get_view(id) is .Some(current) && current.semantics.focused() == expected
+        let .Some(delta) = host.sync_semantics(id, data)? else { assert false; return }
+        assert delta.is_empty()
+    }
+}

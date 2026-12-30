@@ -1,0 +1,54 @@
+namespace fovea
+
+/// The caller owns the data. The pair identifies its type and instance
+/// throughout the gesture, including rejection and cancellation.
+@derive(Copy, Eq, Hash, Show)
+pub struct DragPayload {
+    pub kind: u64,
+    pub id: u64,
+}
+
+@derive(Copy)
+priv enum PointerGesture { Free, Captured, Armed(DragPayload), Dragging(DragPayload) }
+
+priv fn drag_transition(tree: ElementTree, input: PointerInput, payload: DragPayload,
+    old: Option<ElementId>, next: Option<ElementId>, visit: PointerEvent -> PointerResponse) {
+    if old == next { return }
+    if old is .Some(id) {
+        let _ = pointer_route(tree, id, input, .DragLeave(payload), visit)
+    }
+    if next is .Some(id) {
+        let _ = pointer_route(tree, id, input, .DragEnter(payload), visit)
+    }
+}
+
+priv fn drag_motion(tree: ElementTree, input: PointerInput, press: PointerPress, threshold: f64,
+    hit: Option<ElementId>, visit: PointerEvent -> PointerResponse) -> PointerGesture {
+    let gesture = press.gesture
+    if gesture is .Armed(payload) {
+        let delta = input.position.minus(press.origin)
+        let distance_squared = delta.x * delta.x + delta.y * delta.y
+        if distance_squared < threshold * threshold { return gesture }
+        gesture = .Dragging(payload)
+        let _ = pointer_route(tree, press.owner, input, .DragStart(payload), visit)
+        drag_transition(tree, input, payload, .None, hit, visit)
+    }
+    if gesture is .Dragging(payload) {
+        if hit is .Some(id) {
+            let _ = pointer_route(tree, id, input, .DragOver(payload), visit)
+        }
+    }
+    gesture
+}
+
+priv fn drag_finish(tree: ElementTree, input: PointerInput, payload: DragPayload,
+    owner: ElementId, hit: Option<ElementId>, visit: PointerEvent -> PointerResponse) {
+    let accepted = false
+    if hit is .Some(id) {
+        let receipt = pointer_route(tree, id, input, .Drop(payload), visit)
+        accepted = receipt.response == .AcceptDrop
+        drag_transition(tree, input, payload, hit, .None, visit)
+    }
+    let outcome: PointerEventKind = if accepted { .DragEnd(payload) } else { .DragCancel(payload) }
+    let _ = pointer_route(tree, owner, input, outcome, visit)
+}

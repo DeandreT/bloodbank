@@ -1,0 +1,161 @@
+namespace fovea
+
+@derive(Copy)
+pub struct AssetToken<V> {
+    priv cache: u64,
+    priv serial: u64,
+}
+
+/// Only Start asks the caller to launch a producer. Ready borrows through
+/// get_view; Shared joins the first request, even after its result arrived.
+@derive(Copy)
+pub enum AssetRequest<V> {
+    Start { token: AssetToken<V> },
+    Shared { token: AssetToken<V> },
+    Ready,
+    Released,
+}
+
+priv struct Loading<K> {
+    priv key: K,
+    priv observers: Set<EntityId>,
+}
+
+/// Use application-defined, trusted keys. Values are owned once, independent
+/// of the number of views waiting for the same key.
+pub struct AssetCache<K, V> {
+    priv number: u64,
+    priv next: u64,
+    priv values: Map<K, V>,
+    priv requests: Map<K, u64>,
+    priv loading: Map<u64, Loading<K>>,
+    priv staged: Map<u64, V>,
+}
+
+pub fn Application.asset_cache<K, V>(mut app: Application) -> AssetCache<K, V> {
+    AssetCache {
+        number: work_channel(mut app),
+        next: 1,
+        values: Map.new(),
+        requests: Map.new(),
+        loading: Map.new(),
+        staged: Map.new(),
+    }
+}
+
+pub fn AssetCache.get_view<K: std.Eq + std.Hash, V>(cache: AssetCache<K, V>, key: K)
+    -> Option<view V> from { cache } {
+    cache.values.get_view(key)
+}
+
+pub fn AssetCache.is_pending<K, V>(cache: AssetCache<K, V>, token: AssetToken<V>) -> bool {
+    token.cache == cache.number && cache.loading.contains(token.serial)
+}
+
+pub fn AssetCache.has_ready<K, V>(cache: AssetCache<K, V>) -> bool { cache.staged.len() != 0 }
+
+priv fn prune_waiters(mut observers: Set<EntityId>, app: Application) {
+    let retired = [id for id in observers.items_view() if !app.is_alive(id)]
+    for id in retired { let _ = observers.remove(id) }
+}
+
+pub fn AssetCache.request<K: std.Eq + std.Hash + std.Clone, V>(mut cache: AssetCache<K, V>,
+    app: Application, key: K, observer: EntityId) -> AssetRequest<V> {
+    if !app.is_alive(observer) { return .Released }
+    if cache.values.contains(key) { return .Ready }
+    if cache.requests.lookup(key) is .Some(serial) && cache.loading.remove(serial) is .Some(load) {
+        prune_waiters(mut load.observers, app)
+        if load.observers.len() != 0 {
+            let _ = load.observers.insert(observer)
+            cache.loading.insert(serial, move load)
+            return .Shared { token: AssetToken { cache: cache.number, serial } }
+        }
+        // The previous audience disappeared between frames. Do not let a
+        // late reply to its request satisfy the replacement audience.
+        let _ = cache.staged.shift_remove(serial)
+    }
+    let serial = cache.next
+    cache.next += 1
+    let observers = Set.new<EntityId>()
+    let _ = observers.insert(observer)
+    cache.requests.insert(key.clone(), serial)
+    cache.loading.insert(serial, Loading { key: key.clone(), observers: move observers })
+    .Start { token: AssetToken { cache: cache.number, serial } }
+}
+
+/// Withdraw this observer. The last withdrawal invalidates the producer token.
+pub fn AssetCache.cancel<K: std.Eq + std.Hash, V>(mut cache: AssetCache<K, V>,
+    token: AssetToken<V>, observer: EntityId) -> bool {
+    if token.cache != cache.number { return false }
+    let .Some(load) = cache.loading.remove(token.serial) else { return false }
+    let removed = load.observers.remove(observer)
+    if load.observers.len() == 0 {
+        let _ = cache.requests.remove(load.key)
+        let _ = cache.staged.shift_remove(token.serial)
+    } else {
+        cache.loading.insert(token.serial, move load)
+    }
+    removed
+}
+
+pub fn AssetCache.evict<K: std.Eq + std.Hash, V>(mut cache: AssetCache<K, V>, key: K) -> bool {
+    if cache.requests.remove(key) is .Some(serial) {
+        let _ = cache.loading.remove(serial)
+        let _ = cache.staged.shift_remove(serial)
+        return true
+    }
+    cache.values.remove(key).is_some()
+}
+
+/// Keep the sequence across teardown so a late worker cannot publish into a new request.
+pub fn AssetCache.clear<K, V>(mut cache: AssetCache<K, V>) {
+    cache.values = Map.new()
+    cache.requests = Map.new()
+    cache.loading = Map.new()
+    cache.staged = Map.new()
+}
+
+pub fn AssetCache.complete<K, V>(mut cache: AssetCache<K, V>, token: AssetToken<V>, move value: V) -> bool {
+    if !cache.is_pending(token) || cache.staged.contains(token.serial) { return false }
+    cache.staged.insert(token.serial, move value)
+    true
+}
+
+pub fn AssetCache.collect<K, V: std.Portable>(mut cache: AssetCache<K, V>,
+    inbox: std.sync.Channel<Completion<AssetToken<V>, V>>) -> u64 {
+    let batch = Vec.new<Completion<AssetToken<V>, V>>()
+    let _ = inbox.drain(mut batch)
+    let accepted: u64 = 0
+    for message in move batch {
+        if cache.complete(message.ticket, move message.result) { accepted += 1 }
+    }
+    accepted
+}
+
+/// Publish complete values together. Notify each live reader once even if
+/// several of its requests finished in this frame.
+pub fn AssetCache.frame<K: std.Eq + std.Hash, V>(mut cache: AssetCache<K, V>,
+    mut app: Application) -> u64 {
+    let audience = Set.new<EntityId>()
+    let pending = cache.loading.keys()
+    let published: u64 = 0
+    for serial in pending {
+        let .Some(load) = cache.loading.remove(serial) else { continue }
+        prune_waiters(mut load.observers, app)
+        if load.observers.len() == 0 {
+            let _ = cache.requests.remove(load.key)
+            let _ = cache.staged.remove(serial)
+            continue
+        }
+        let .Some(value) = cache.staged.remove(serial) else {
+            cache.loading.insert(serial, move load)
+            continue
+        }
+        let _ = cache.requests.remove(load.key)
+        for id in load.observers.items_view() { let _ = audience.insert(id) }
+        cache.values.insert(move load.key, move value)
+        published += 1
+    }
+    for id in audience.items_view() { app.notify(id) }
+    published
+}

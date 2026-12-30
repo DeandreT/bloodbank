@@ -1,0 +1,96 @@
+namespace fovea
+
+test "committed reads replace a previous dependency set" {
+    let app = Application.new()
+    let values = app.store<str>()
+    let views = app.store<u64>()
+    let a = values.insert("one")
+    let b = values.insert("two")
+    let reader = views.insert(0)
+    let reads = Dependencies.new()
+    assert reads.read(values, a) is .Some(text) && text == "one"
+    reads.track(a.id())
+    app.replace_reads(reader.id(), move reads)
+    app.notify(a.id())
+    app.notify(a.id())
+    let first = app.take_dirty()
+    assert first.len() == 2 && first.contains(reader.id())
+    let next = Dependencies.new()
+    next.track(b.id())
+    app.replace_reads(reader.id(), move next)
+    app.notify(a.id())
+    assert !app.is_dirty(reader.id())
+    let _ = values.update(mut app, b) { mut text => text.push("!") }
+    assert app.is_dirty(reader.id())
+    assert app.take_dirty().len() == 3
+    app.replace_reads(reader.id(), Dependencies.new())
+    app.notify(b.id())
+    assert !app.is_dirty(reader.id())
+}
+
+test "retiring a source invalidates surviving readers and unlinks both directions" {
+    let app = Application.new()
+    let nodes = app.store<u64>()
+    let a = nodes.insert(0)
+    let b = nodes.insert(1)
+    let c = nodes.insert(2)
+    app.track(b.id(), a.id())
+    app.track(c.id(), b.id())
+    app.track(a.id(), c.id())
+    app.notify(a.id())
+    assert app.take_dirty().len() == 3
+    app.untrack(a.id(), c.id())
+    assert nodes.release(mut app, b) is .Final { value } && value == 1
+    let changed = app.take_dirty()
+    assert changed.len() == 1 && changed.contains(c.id())
+    app.notify(a.id())
+    assert !app.is_dirty(b.id()) && !app.is_dirty(c.id())
+}
+
+test "cyclic invalidation agrees with repeated propagation" (seed: u64, mut t: std.Tape) {
+    let app = Application.new()
+    let store = app.store<u64>()
+    let ids = Vec.new<EntityId>()
+    let edges = Vec.new<bool>()
+    let reached = Vec.filled<bool>(6, false)
+    for i in 0..6 { ids.push(store.insert(i).id()) }
+    for source in ids {
+        for reader in ids {
+            let edge = t.pick(4) == 0
+            edges.push(edge)
+            if edge { app.track(reader, source) }
+        }
+    }
+    let start = seed % 6
+    reached[start] = true
+    app.notify(ids[start])
+    for _ in 0..6 {
+        for i in 0..6 {
+            for j in 0..6 {
+                if reached[i] && edges[i * 6 + j] { reached[j] = true }
+            }
+        }
+    }
+    for i in 0..6 { assert app.is_dirty(ids[i]) == reached[i] }
+}
+
+test "late work cannot revive a released identity or hide an earlier live one" {
+    let app = Application.new()
+    let store = app.store<u64>()
+    let first = store.insert(10)
+    let second = store.insert(11)
+    let third = store.insert(12)
+    let _ = store.release(mut app, third)
+    let _ = store.release(mut app, first)
+    assert app.is_alive(second.id())
+    assert !app.is_alive(first.id()) && !app.is_alive(third.id())
+    let late = app.observe(first.id(), second.id())
+    assert !app.is_subscribed(late)
+    app.track(second.id(), third.id())
+    app.notify(third.id())
+    assert app.take_dirty().is_empty()
+    let fourth = store.insert(13)
+    assert app.is_alive(fourth.id())
+    Store.close(move store, mut app)
+    assert !app.is_alive(second.id()) && !app.is_alive(fourth.id())
+}

@@ -1,0 +1,80 @@
+namespace fovea
+
+test "retaining and upgrading create independent claims" {
+    let app = Application.new()
+    let names = app.store<str>()
+    let first = names.insert("A")
+    let weak = first.weak()
+    let .Some(second) = names.retain(first) else { assert false; return }
+    let .Some(third) = names.upgrade(weak) else { assert false; return }
+    assert names.owners(first) == 3
+    assert names.release(mut app, first) is .Retained
+    assert names.release(mut app, first) is .Invalid
+    assert names.read(first).is_none()
+    assert names.retain(first).is_none()
+    assert names.owners(second) == 2
+    assert names.release(mut app, second) is .Retained
+    let changed = names.update(mut app, third) { mut value =>
+        value.push("B")
+        value.len()
+    }
+    assert changed is .Some(n) && n == 2
+    assert names.read(third) is .Some(name) && name == "AB"
+    assert names.release(mut app, third) is .Final { value } && value == "AB"
+    assert names.is_empty()
+    assert names.upgrade(weak).is_none()
+    assert !app.is_dirty(weak.id())
+}
+
+test "a store rejects foreign handles and old identities after compaction" {
+    let app = Application.new()
+    let left = app.store<u64>()
+    let right = app.store<u64>()
+    let a = left.insert(1)
+    let b = left.insert(2)
+    let c = right.insert(3)
+    assert a.id().store_id() != c.id().store_id()
+    assert a.id().serial() == c.id().serial()
+    assert left.release(mut app, c) is .Invalid
+    assert left.upgrade(c.weak()).is_none()
+    assert right.find(a.id()).is_none()
+    assert left.release(mut app, a) is .Final { value } && value == 1
+    let d = left.insert(4)
+    assert d.id() != a.id()
+    assert left.find(a.id()).is_none()
+    assert left.find(b.id()) is .Some(w) && w.id() == b.id()
+    assert left.read(b) is .Some(v) && v == 2
+    assert right.read(c) is .Some(v) && v == 3
+    let refused = left.update(mut app, a) { mut value => value = 0 }
+    assert refused.is_none()
+    assert app.take_dirty().is_empty()
+    assert left.len() == 2
+}
+
+test "arbitrary release order preserves exactly the other owners" (seed: u64, mut t: std.Tape) {
+    let app = Application.new()
+    let store = app.store<u64>()
+    let first = store.insert(seed)
+    let weak = first.weak()
+    let live = Vec.new<Entity<u64>>()
+    live.push(move first)
+    for _ in 0..24 {
+        if live.len() == 1 || t.pick(2) == 0 {
+            let .Some(next) = store.upgrade(weak) else { assert false; return }
+            live.push(move next)
+        } else {
+            let index = t.pick(live.len())
+            let old = live.swap_remove(index)?
+            assert store.release(mut app, old) is .Retained
+            assert !store.contains(old)
+        }
+        assert store.owners(live[0]) == live.len()
+        for entity in live { assert store.contains(entity) }
+    }
+    while live.len() > 1 {
+        let entity = live.pop()?
+        assert store.release(mut app, entity) is .Retained
+    }
+    assert store.release(mut app, live[0]) is .Final { value } && value == seed
+    assert store.upgrade(weak).is_none()
+}

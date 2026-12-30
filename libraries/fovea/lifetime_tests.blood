@@ -1,0 +1,112 @@
+namespace fovea
+
+// The schedule determines liveness independently of the handles and the
+// application. Exercise both release orders and both exits in a single frame.
+test "frame readers and observers follow the lifetime of each dependency" (seed: u64, mut t: std.Tape) {
+    for order in 0..3 {
+        let app = Application.new()
+        let nodes = app.store<u64>()
+        let separate = app.store<u64>()
+        let child = nodes.insert(seed)
+        let parent = nodes.insert(0)
+        let root = nodes.insert(0)
+        let other = separate.insert(0)
+        assert child.id().serial() == other.id().serial() && child.id() != other.id()
+
+        app.track(parent.id(), child.id())
+        app.track(root.id(), parent.id())
+        let child_edit = app.observe(child.id(), parent.id())
+        let child_exit = app.on_release(child.id(), parent.id())
+        let parent_edit = app.observe(parent.id(), root.id())
+        let parent_exit = app.on_release(parent.id(), root.id())
+        let other_edit = app.observe(other.id(), other.id())
+
+        let summary = ElementId.new(1)
+        let detail = ElementId.new(2)
+        let sidebar = ElementId.new(3)
+        let page = Element.new(ElementId.new(0))
+            .with_child(Element.new(summary).watch(root.id()).watch(parent.id()))
+            .with_child(Element.new(detail).watch(child.id()))
+            .with_child(Element.new(sidebar).watch(other.id()))
+        let tree = ElementTree.new(move page)?
+        let first = 2 + t.pick(2)
+        let last = first + 1 + t.pick(2)
+        let child_end = if order == 1 { last } else { first }
+        let parent_end = if order == 0 { last } else { first }
+        let child_value = seed
+
+        for frame in 0..(last + 3) {
+            // Start with a burst on the child alone. Later bursts vary the
+            // direct edits, including writes to handles retired in prior frames.
+            let exiting = frame == child_end || frame == parent_end
+            let quiet_exit = order == 0 && exiting
+            let child_writes = if quiet_exit { 0 } else if frame == 0 || exiting { 2 } else { t.pick(4) }
+            let parent_writes = if frame == 0 || quiet_exit { 0 } else if frame == parent_end { 2 } else { t.pick(3) }
+            let other_writes = if frame == 0 { 0 } else if frame > last { 2 } else { t.pick(3) }
+            for _ in 0..child_writes {
+                let result = nodes.update(mut app, child) { mut value => value = frame }
+                assert result.is_some() == (frame <= child_end)
+            }
+            if frame <= child_end && child_writes > 0 { child_value = frame }
+            for _ in 0..parent_writes { app.notify(parent.id()) }
+            for _ in 0..other_writes { app.notify(other.id()) }
+            if frame == child_end {
+                assert nodes.release(mut app, child) is .Final { value } && value == child_value
+            }
+            if frame == parent_end {
+                assert nodes.release(mut app, parent) is .Final { value } && value == 0
+            }
+
+            // Direct truth table for the chain child -> parent -> root.
+            // A final change reaches surviving readers but omits the source.
+            let child_live = frame < child_end
+            let parent_live = frame < parent_end
+            let child_dirty = child_live && child_writes > 0
+            let parent_dirty = parent_live && (parent_writes > 0 || child_dirty || frame == child_end)
+            let root_dirty = parent_dirty || frame == parent_end
+            let other_dirty = other_writes > 0
+            let changed = app.take_dirty()
+            assert changed.contains(child.id()) == child_dirty
+            assert changed.contains(parent.id()) == parent_dirty
+            assert changed.contains(root.id()) == root_dirty
+            assert changed.contains(other.id()) == other_dirty
+            let expected = [child_dirty, parent_dirty, root_dirty, other_dirty]
+            let touched = [flag for flag in expected if flag]
+            assert changed.len() == touched.len() && app.take_dirty().is_empty()
+
+            let visited = Vec.new<ElementId>()
+            let count = tree.update_readers(changed) { id, _, _, _ => visited.push(id) }
+            assert visited.contains(summary) == root_dirty
+            assert visited.contains(detail) == child_dirty
+            assert visited.contains(sidebar) == other_dirty
+            let bindings = [root_dirty, child_dirty, other_dirty]
+            let affected = [flag for flag in bindings if flag]
+            assert count == affected.len() && visited.len() == count
+
+            let delivered = Vec.new<Subscription>()
+            let _ = app.dispatch(8) { context, delivery, change =>
+                let token = delivery.subscription
+                let final_notice = token == child_exit || token == parent_exit
+                assert (change == .Released) == final_notice
+                assert context.is_subscribed(token) == !final_notice
+                assert context.is_alive(delivery.owner)
+                assert !delivered.contains(token)
+                delivered.push(token)
+            }
+            assert !app.has_notifications()
+            assert delivered.contains(child_edit) == (parent_live && child_dirty)
+            assert delivered.contains(child_exit) == (parent_live && frame == child_end)
+            assert delivered.contains(parent_edit) == (parent_live && parent_writes > 0)
+            assert delivered.contains(parent_exit) == (frame == parent_end)
+            assert delivered.contains(other_edit) == other_dirty
+            assert app.is_subscribed(child_edit) == (child_live && parent_live)
+            assert app.is_subscribed(child_exit) == (child_live && parent_live)
+            assert app.is_subscribed(parent_edit) == parent_live
+            assert app.is_subscribed(parent_exit) == parent_live
+            assert app.is_subscribed(other_edit)
+        }
+        Store.close(move nodes, mut app)
+        Store.close(move separate, mut app)
+        assert !app.is_subscribed(other_edit) && app.take_dirty().is_empty()
+    }
+}

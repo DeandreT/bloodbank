@@ -1,0 +1,253 @@
+namespace fovea
+
+@derive(Eq)
+priv struct ContextEntry {
+    priv name: str,
+    priv value: Option<str>,
+}
+
+@derive(Eq)
+pub struct KeyContext { priv entries: Vec<ContextEntry> }
+
+pub fn KeyContext.new() -> KeyContext { KeyContext { entries: [] } }
+pub fn KeyContext.is_empty(context: KeyContext) -> bool { context.entries.is_empty() }
+
+priv fn set_context_entry(mut context: KeyContext, name: str, move value: Option<str>) {
+    for entry in mut context.entries {
+        if entry.name == name {
+            entry.value = move value
+            return
+        }
+    }
+    context.entries.push(ContextEntry { name: name.clone(), value: move value })
+    context.entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+}
+
+pub fn KeyContext.add(mut context: KeyContext, name: str) {
+    set_context_entry(mut context, name, .None)
+}
+
+pub fn KeyContext.set(mut context: KeyContext, name: str, value: str) {
+    set_context_entry(mut context, name, .Some(value.clone()))
+}
+
+pub fn KeyContext.remove(mut context: KeyContext, name: str) {
+    context.entries.retain { entry => entry.name != name }
+}
+
+pub fn KeyContext.contains(context: KeyContext, name: str) -> bool {
+    for entry in context.entries {
+        if entry.name == name { return true }
+    }
+    false
+}
+
+pub fn KeyContext.value(context: KeyContext, name: str) -> Option<str> {
+    for entry in context.entries {
+        if entry.name == name { return entry.value.clone() }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyError { InvalidContext, InvalidSelector, InvalidStroke, EmptyChord }
+
+priv fn key_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+priv fn key_words(text: str) -> Vec<str> {
+    let words = Vec.new<str>()
+    let i: u64 = 0
+    while i < text.len() {
+        if key_space(text.byte(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < text.len() && !key_space(text.byte(i)) { i += 1 }
+        words.push(text[start..i].clone())
+    }
+    words
+}
+
+priv fn selector_symbol(c: u8) -> bool {
+    c == '(' || c == ')' || c == '!' || c == '=' || c == '>' || c == '&' || c == '|'
+}
+
+priv fn context_word(word: str) -> bool {
+    for i in 0..word.len() {
+        if selector_symbol(word.byte(i)) || key_space(word.byte(i)) { return false }
+    }
+    !word.is_empty()
+}
+
+/// A space-separated set of markers and name=value pairs.
+pub fn KeyContext.parse(text: str) -> KeyContext fails { KeyError } {
+    let result = KeyContext.new()
+    for word in key_words(text) {
+        let parts = word.split("=")
+        if parts.is_empty() || !context_word(parts[0]) { fail .InvalidContext }
+        if parts.len() == 1 {
+            result.add(parts[0])
+        } else if parts.len() == 2 && context_word(parts[1]) {
+            result.set(parts[0], parts[1])
+        } else { fail .InvalidContext }
+    }
+    result
+}
+
+@derive(Copy, Eq)
+priv enum SelectorOp { Open, Any, All, Child, Descendant, Not }
+
+priv enum SelectorStep {
+    Present(str),
+    Equals(str, str),
+    Apply(SelectorOp),
+}
+
+pub struct KeySelector { priv program: Vec<SelectorStep> }
+
+pub fn KeySelector.global() -> KeySelector { KeySelector { program: [] } }
+
+priv fn selector_tokens(text: str) -> Vec<str> {
+    let result = Vec.new<str>()
+    let i: u64 = 0
+    while i < text.len() {
+        let start = i
+        let c = text.byte(i)
+        i += 1
+        if key_space(c) { continue }
+        if selector_symbol(c) {
+            if i < text.len() {
+                let next = text.byte(i)
+                if ((c == '!' || c == '=') && next == '=') ||
+                    ((c == '>' || c == '&' || c == '|') && c == next) { i += 1 }
+            }
+        } else {
+            while i < text.len() && !key_space(text.byte(i)) && !selector_symbol(text.byte(i)) {
+                i += 1
+            }
+        }
+        result.push(text[start..i].clone())
+    }
+    result
+}
+
+priv fn precedence(op: SelectorOp) -> u64 {
+    match op {
+        .Open => 0,
+        .Any => 1,
+        .All => 2,
+        .Child | .Descendant => 3,
+        .Not => 4,
+    }
+}
+
+priv fn selector_binary(token: str) -> SelectorOp fails { KeyError } {
+    if token == "||" { return .Any }
+    if token == "&&" { return .All }
+    if token == ">" { return .Child }
+    if token == ">>" { return .Descendant }
+    fail .InvalidSelector
+}
+
+/// `>` joins adjacent contexts; `>>` allows intervening contexts. Expressions
+/// may use parentheses, !, ==, !=, && and ||. Empty input is window-wide.
+pub fn KeySelector.parse(text: str) -> KeySelector fails { KeyError } {
+    let tokens = selector_tokens(text)
+    if tokens.is_empty() { return KeySelector.global() }
+    let program = Vec.new<SelectorStep>()
+    let ops = Vec.new<SelectorOp>()
+    let operand = true
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i].clone()
+        i += 1
+        if operand {
+            if token == "(" {
+                ops.push(.Open)
+            } else if token == "!" {
+                ops.push(.Not)
+            } else {
+                if !context_word(token) { fail .InvalidSelector }
+                if i < tokens.len() && (tokens[i] == "==" || tokens[i] == "!=") {
+                    if i + 1 >= tokens.len() || !context_word(tokens[i + 1]) { fail .InvalidSelector }
+                    program.push(.Equals(move token, tokens[i + 1].clone()))
+                    if tokens[i] == "!=" { program.push(.Apply(.Not)) }
+                    i += 2
+                } else { program.push(.Present(move token)) }
+                operand = false
+            }
+        } else if token == ")" {
+            loop {
+                if ops.is_empty() { fail .InvalidSelector }
+                let top = ops.pop() ?? SelectorOp.Open
+                if top == .Open { break }
+                program.push(.Apply(top))
+            }
+        } else {
+            let op = selector_binary(token)?
+            while !ops.is_empty() && precedence(ops[ops.len() - 1]) >= precedence(op) {
+                program.push(.Apply(ops.pop() ?? SelectorOp.Open))
+            }
+            ops.push(op)
+            operand = true
+        }
+    }
+    if operand { fail .InvalidSelector }
+    while !ops.is_empty() {
+        let top = ops.pop() ?? SelectorOp.Open
+        if top == .Open { fail .InvalidSelector }
+        program.push(.Apply(top))
+    }
+    KeySelector { program: move program }
+}
+
+/// Each column represents one possible endpoint. Evaluate every ancestor once
+/// per instruction, even for a chain of descendant operators.
+priv fn combine_selector(op: SelectorOp, left: [bool], mut right: Vec<bool>) {
+    let ancestor = false
+    for i in 0..right.len() {
+        right[i] = match op {
+            .Not => !right[i],
+            .All => left[i] && right[i],
+            .Any => left[i] || right[i],
+            .Child => i > 0 && left[i - 1] && right[i],
+            .Descendant => ancestor && right[i],
+            .Open => false,
+        }
+        if op == .Descendant && left[i] { ancestor = true }
+    }
+}
+
+pub fn KeySelector.depth(selector: KeySelector, contexts: [KeyContext]) -> Option<u64> {
+    if selector.program.is_empty() { return .Some(0) }
+    let stack = Vec.new<Vec<bool>>()
+    for step in selector.program {
+        match step {
+            .Present(name) => stack.push([context.contains(name) for context in contexts]),
+            .Equals(name, value) => {
+                let flags = Vec.new<bool>()
+                for context in contexts {
+                    let equal = context.value(name) is .Some(actual) && actual == value
+                    flags.push(equal)
+                }
+                stack.push(move flags)
+            },
+            .Apply(op) => {
+                let right = stack.pop() ?? Vec.new()
+                let left = if op == .Not { Vec.new<bool>() } else { stack.pop() ?? Vec.new() }
+                combine_selector(op, left, mut right)
+                stack.push(move right)
+            },
+        }
+    }
+    let flags = stack.pop() ?? Vec.new()
+    let i = flags.len()
+    while i > 0 {
+        if flags[i - 1] { return .Some(i) }
+        i -= 1
+    }
+    .None
+}

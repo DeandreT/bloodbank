@@ -1,0 +1,112 @@
+namespace fovea
+
+@derive(Copy, Eq, Show)
+pub enum ActionPhase { Capture, Bubble }
+
+/// Handled continues propagation; Stop consumes the action immediately.
+@derive(Copy, Eq, Show)
+pub enum ActionFlow { Ignore, Handled, Stop }
+
+@derive(Copy, Eq, Show)
+pub struct ActionVisit {
+    pub target: FocusId,
+    pub current: FocusId,
+    pub phase: ActionPhase,
+}
+
+/// Dispatch a typed payload from the window root to the target and back.
+/// An unfocused active window still exposes root commands.
+pub fn FocusTree.dispatch<A>(tree: FocusTree, action: A,
+    visit: (ActionVisit, A) -> ActionFlow) -> ActionFlow {
+    if !tree.is_active() { return .Ignore }
+    let target = tree.focused() ?? tree.root()
+    tree.dispatch_to(target, action, visit)
+}
+
+pub fn FocusTree.dispatch_to<A>(tree: FocusTree, target: FocusId, action: A,
+    visit: (ActionVisit, A) -> ActionFlow) -> ActionFlow {
+    if !tree.is_active() || !tree.can_focus(target) { return .Ignore }
+    let path = tree.path_to(target)
+    let result = ActionFlow.Ignore
+    for phase in [ActionPhase.Capture, ActionPhase.Bubble] {
+        for current in path {
+            match visit(ActionVisit { target, current, phase }, action) {
+                .Ignore => (),
+                .Handled => { result = .Handled },
+                .Stop => return .Stop,
+            }
+        }
+        path.reverse()
+    }
+    result
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ActionListener {
+    priv id: FocusId,
+    priv serial: u64,
+}
+
+priv struct ActionHandler<A, S> {
+    priv token: ActionListener,
+    priv phase: ActionPhase,
+    priv run: fn(mut S, ActionVisit, A) -> ActionFlow,
+}
+
+/// State is supplied by the caller on each dispatch. A can be a single command
+/// or an application enum with distinct payloads for different commands.
+pub struct ActionRouter<A, S> {
+    priv next: u64,
+    priv handlers: Map<FocusId, Vec<ActionHandler<A, S>>>,
+}
+
+pub fn ActionRouter.new<A, S>() -> ActionRouter<A, S> {
+    ActionRouter { next: 1, handlers: Map.new() }
+}
+
+pub fn ActionRouter.listen<A, S>(mut router: ActionRouter<A, S>, id: FocusId,
+    phase: ActionPhase, run: fn(mut S, ActionVisit, A) -> ActionFlow) -> ActionListener {
+    let token = ActionListener { id, serial: router.next }
+    router.next += 1
+    let group = router.handlers.remove(id) ?? Vec.new()
+    group.push(ActionHandler { token, phase, run })
+    router.handlers.insert(id, move group)
+    token
+}
+
+pub fn ActionRouter.cancel<A, S>(mut router: ActionRouter<A, S>, token: ActionListener) -> bool {
+    let .Some(group) = router.handlers.remove(token.id) else { return false }
+    let count = group.len()
+    group.retain { handler => handler.token != token }
+    let removed = group.len() < count
+    if !group.is_empty() { router.handlers.insert(token.id, move group) }
+    removed
+}
+
+pub fn ActionRouter.clear_node<A, S>(mut router: ActionRouter<A, S>, id: FocusId) {
+    let _ = router.handlers.remove(id)
+}
+
+/// Updated state outlives each visit and must not retain a callback borrow.
+pub fn ActionRouter.dispatch<A, S: std.Storable>(router: ActionRouter<A, S>, tree: FocusTree,
+    action: A, mut state: S) -> ActionFlow {
+    tree.dispatch(action) { visit, payload =>
+        let result = ActionFlow.Ignore
+        if router.handlers.get_view(visit.current) is .Some(group) {
+            for handler in group {
+                if handler.phase == visit.phase {
+                    let run = handler.run
+                    match run(mut state, visit, payload) {
+                        .Ignore => (),
+                        .Handled => { result = .Handled },
+                        .Stop => {
+                            result = .Stop
+                            break
+                        },
+                    }
+                }
+            }
+        }
+        result
+    }
+}

@@ -1,0 +1,222 @@
+namespace fovea
+
+@derive(Copy, Eq, Show)
+pub enum ListError { InvalidHeight, InvalidRange }
+
+@derive(Copy, Eq, Show)
+pub enum ListAlign { Start, Center, End, Nearest }
+
+/// The first included index and one past the last.
+@derive(Copy, Eq, Show)
+pub struct VisibleRange { pub start: u64, pub end: u64 }
+
+/// Unmeasured rows take the estimate. A sparse prefix sum tree stores only
+/// corrections, so a uniform list has constant storage regardless of count.
+pub struct VirtualList {
+    priv count: u64,
+    priv estimate: f64,
+    priv viewport: f64,
+    priv offset: f64,
+    priv heights: Map<u64, f64>,
+    priv sums: Map<u64, f64>,
+    priv follow_end: bool,
+}
+
+priv fn valid_height(value: f64) -> bool {
+    value > 0.0 && value.to_bits() < std.f64.INF
+}
+
+pub fn VirtualList.new(count: u64, estimate: f64, viewport: f64) -> VirtualList fails { ListError } {
+    if !valid_height(estimate) || (viewport != 0.0 && !valid_height(viewport)) { fail .InvalidHeight }
+    VirtualList {
+        count, estimate, viewport, offset: 0.0, heights: Map.new(), sums: Map.new(), follow_end: false,
+    }
+}
+
+pub fn VirtualList.len(list: VirtualList) -> u64 { list.count }
+pub fn VirtualList.is_empty(list: VirtualList) -> bool { list.count == 0 }
+pub fn VirtualList.offset(list: VirtualList) -> f64 { list.offset }
+pub fn VirtualList.viewport(list: VirtualList) -> f64 { list.viewport }
+pub fn VirtualList.measured_count(list: VirtualList) -> u64 { list.heights.len() }
+
+priv fn prefix_height(list: VirtualList, end: u64) -> f64 {
+    let height = end.to_f64() * list.estimate
+    let i = end
+    while i > 0 {
+        height += list.sums.lookup(i) ?? 0.0
+        i = i & (i - 1)
+    }
+    height
+}
+
+pub fn VirtualList.extent(list: VirtualList) -> f64 { prefix_height(list, list.count) }
+pub fn VirtualList.max_offset(list: VirtualList) -> f64 {
+    std.num.max(0.0, list.extent() - list.viewport)
+}
+
+pub fn VirtualList.height(list: VirtualList, index: u64) -> Option<f64> {
+    if index >= list.count { return .None }
+    .Some(list.heights.lookup(index) ?? list.estimate)
+}
+
+/// Logical offset from the beginning, before viewport translation.
+pub fn VirtualList.top(list: VirtualList, index: u64) -> Option<f64> {
+    if index >= list.count { return .None }
+    .Some(prefix_height(list, index))
+}
+
+// Descend prefix blocks to find the largest prefix ending at/before y.
+// Strict comparison at the far edge excludes the next row on exact fits.
+priv fn find_prefix(list: VirtualList, y: f64, strict: bool) -> u64 {
+    let step: u64 = 1
+    while step <= list.count / 2 { step *= 2 }
+    let index: u64 = 0
+    let sum = 0.0
+    while step > 0 {
+        if step <= list.count - index {
+            let next = index + step
+            let extent = sum + step.to_f64() * list.estimate + (list.sums.lookup(next) ?? 0.0)
+            if extent < y || (!strict && extent == y) {
+                index = next
+                sum = extent
+            }
+        }
+        step /= 2
+    }
+    index
+}
+
+pub fn VirtualList.index_at(list: VirtualList, y: f64) -> Option<u64> {
+    if y < 0.0 || y >= list.viewport { return .None }
+    let index = find_prefix(list, list.offset + y, false)
+    if index >= list.count { return .None }
+    .Some(index)
+}
+
+/// Overscan is measured in logical pixels on both sides.
+pub fn VirtualList.visible(list: VirtualList, overscan: f64) -> VisibleRange {
+    let extra = std.num.max(0.0, overscan)
+    let near = std.num.max(0.0, list.offset - extra)
+    let far = list.offset + list.viewport + extra
+    let start = find_prefix(list, near, false)
+    if far <= near || start == list.count { return VisibleRange { start, end: start } }
+    let end = find_prefix(list, far, true)
+    VisibleRange { start, end: if end < list.count { end + 1 } else { end } }
+}
+
+pub fn VirtualList.scroll_by(mut list: VirtualList, delta: f64) -> f64 {
+    let old = list.offset
+    let limit = list.max_offset()
+    list.offset = bounded_length(old + delta, 0.0, limit)
+    delta - (list.offset - old)
+}
+
+pub fn VirtualList.scroll_to(mut list: VirtualList, index: u64, align: ListAlign) -> bool {
+    let .Some(height) = list.height(index) else { return false }
+    let top = prefix_height(list, index)
+    let delta = match align {
+        .Start => top - list.offset,
+        .Center => top + (height - list.viewport) * 0.5 - list.offset,
+        .End => top + height - list.viewport - list.offset,
+        .Nearest => reveal_delta(top, top + height, list.offset, list.offset + list.viewport),
+    }
+    let _ = list.scroll_by(delta)
+    true
+}
+
+/// Stay pinned when already at the end. Scrolling away suspends following
+/// until the user returns to the last row.
+pub fn VirtualList.follow_end(mut list: VirtualList, enabled: bool) {
+    list.follow_end = enabled
+    if enabled { list.offset = list.max_offset() }
+}
+
+pub fn VirtualList.resize(mut list: VirtualList, viewport: f64) fails { ListError } {
+    if viewport != 0.0 && !valid_height(viewport) { fail .InvalidHeight }
+    let pinned = list.follow_end && list.offset == list.max_offset()
+    list.viewport = viewport
+    let limit = list.max_offset()
+    list.offset = if pinned { limit } else { std.num.min(limit, list.offset) }
+}
+
+priv fn record_height(mut list: VirtualList, index: u64, height: f64) {
+    let old = list.heights.remove(index) ?? list.estimate
+    if height != list.estimate { list.heights.insert(index, height) }
+    let i = index + 1
+    while i <= list.count {
+        let sum = (list.sums.remove(i) ?? 0.0) + (height - old)
+        if sum != 0.0 { list.sums.insert(i, sum) }
+        let stride = i - (i & (i - 1))
+        if stride > list.count - i { break }
+        i += stride
+    }
+}
+
+pub fn VirtualList.measure(mut list: VirtualList, index: u64, height: f64) fails { ListError } {
+    if !valid_height(height) { fail .InvalidHeight }
+    let .Some(old) = list.height(index) else { fail .InvalidRange }
+    if height == old { return }
+    let pinned = list.follow_end && list.offset == list.max_offset()
+    let first = find_prefix(list, list.offset, false)
+    record_height(mut list, index, height)
+    if index < first { list.offset += height - old }
+    if index == first {
+        list.offset = std.num.min(list.offset, prefix_height(list, index + 1))
+    }
+    let limit = list.max_offset()
+    list.offset = if pinned { limit } else { bounded_length(list.offset, 0.0, limit) }
+}
+
+/// Insert unmeasured rows and preserve surviving measurements and the
+/// viewport anchor. Reindex only measured rows, even for very large lists.
+pub fn VirtualList.splice(mut list: VirtualList, start: u64, remove: u64, insert: u64)
+    fails { ListError } {
+    if start > list.count || remove > list.count - start { fail .InvalidRange }
+    if insert > std.u64.MAX - (list.count - remove) { fail .InvalidRange }
+    let pinned = list.follow_end && list.offset == list.max_offset()
+    let anchor = find_prefix(list, list.offset, false)
+    let inside = list.offset - prefix_height(list, anchor)
+    let end = start + remove
+    let old = std.mem.replace(mut list.heights, Map.new())
+    list.sums = Map.new()
+    list.count = list.count - remove + insert
+    for i in old.keys_view() {
+        let height = old.lookup(i) ?? list.estimate
+        if i < start {
+            record_height(mut list, i, height)
+        } else if i >= end {
+            record_height(mut list, i - remove + insert, height)
+        }
+    }
+    let offset = if anchor < start {
+        list.offset
+    } else if anchor < end || anchor == list.count - insert + remove {
+        prefix_height(list, start)
+    } else {
+        prefix_height(list, anchor - remove + insert) + inside
+    }
+    let limit = list.max_offset()
+    list.offset = if pinned { limit } else { bounded_length(offset, 0.0, limit) }
+}
+
+/// Build only the visible window. Each row keeps its own identity, content,
+/// decoration and descendants; the list supplies position and measured size.
+pub fn VirtualList.render(list: VirtualList, id: ElementId, width: f64, overscan: f64,
+    build: (u64, Rect) -> Element) -> Element {
+    let root = Element.new(id).with_style(Style {
+        width: .Px(width), height: .Px(list.viewport), overflow_x: .Clip, overflow_y: .Clip,
+    })
+    let range = list.visible(overscan)
+    let y = prefix_height(list, range.start) - list.offset
+    for i in range.start..range.end {
+        let height = list.heights.lookup(i) ?? list.estimate
+        let rect = Rect.new(0.0, y, width, height)
+        let row = build(i, rect)
+        row.style.position = .Absolute(rect.origin())
+        row.style.width = .Px(width)
+        row.style.height = .Px(height)
+        root.push(move row)
+        y += height
+    }
+    root
+}

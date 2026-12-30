@@ -1,0 +1,134 @@
+namespace fovea
+
+/// Stable within one application. Moving a value in storage never changes its identity.
+@derive(Copy, Eq, Hash, Show)
+pub struct EntityId {
+    priv store: u64,
+    priv serial: u64,
+}
+
+pub fn EntityId.store_id(id: EntityId) -> u64 { id.store }
+pub fn EntityId.serial(id: EntityId) -> u64 { id.serial }
+
+/// One claim on a value. Use Store.retain to acquire an independent claim.
+pub struct Entity<T> {
+    priv id: EntityId,
+    priv claim: u64,
+}
+
+@derive(Copy)
+pub struct WeakEntity<T> {
+    priv id: EntityId,
+}
+
+pub fn Entity.id<T>(entity: Entity<T>) -> EntityId { entity.id }
+pub fn WeakEntity.id<T>(entity: WeakEntity<T>) -> EntityId { entity.id }
+pub fn Entity.weak<T>(entity: Entity<T>) -> WeakEntity<T> { WeakEntity { id: entity.id } }
+
+priv struct Entry<T> {
+    priv id: EntityId,
+    priv value: T,
+    priv claims: Set<u64>,
+    priv next_claim: u64,
+}
+
+pub struct Store<T> {
+    priv number: u64,
+    priv next: u64,
+    priv positions: Map<EntityId, u64>,
+    priv entries: Vec<Entry<T>>,
+}
+
+priv fn entity_store<T>(number: u64) -> Store<T> {
+    Store { number, next: 1, positions: Map.new(), entries: [] }
+}
+
+pub fn Store.len<T>(store: Store<T>) -> u64 { store.entries.len() }
+pub fn Store.is_empty<T>(store: Store<T>) -> bool { store.entries.is_empty() }
+
+pub fn Store.insert<T>(mut store: Store<T>, move value: T) -> Entity<T> {
+    let id = EntityId { store: store.number, serial: store.next }
+    store.next += 1
+    let claims = Set.new<u64>()
+    let _ = claims.insert(1)
+    store.positions.insert(id, store.entries.len())
+    store.entries.push(Entry { id, value: move value, claims: move claims, next_claim: 2 })
+    Entity { id, claim: 1 }
+}
+
+priv fn position<T>(store: Store<T>, entity: Entity<T>) -> Option<u64> {
+    let .Some(index) = store.positions.lookup(entity.id) else { return .None }
+    if !store.entries[index].claims.contains(entity.claim) { return .None }
+    .Some(index)
+}
+
+pub fn Store.contains<T>(store: Store<T>, entity: Entity<T>) -> bool {
+    position(store, entity).is_some()
+}
+
+pub fn Store.read<T>(store: Store<T>, entity: Entity<T>) -> Option<view T> from { store } {
+    let .Some(index) = position(store, entity) else { return .None }
+    .Some(store.entries[index].value)
+}
+
+/// Resolve an untyped identity against this store without extending its lifetime.
+pub fn Store.find<T>(store: Store<T>, id: EntityId) -> Option<WeakEntity<T>> {
+    if !store.positions.contains(id) { return .None }
+    .Some(WeakEntity { id })
+}
+
+priv fn acquire<T>(mut store: Store<T>, index: u64) -> Entity<T> {
+    let claim = store.entries[index].next_claim
+    store.entries[index].next_claim += 1
+    let _ = store.entries[index].claims.insert(claim)
+    Entity { id: store.entries[index].id, claim }
+}
+
+pub fn Store.retain<T>(mut store: Store<T>, entity: Entity<T>) -> Option<Entity<T>> {
+    let .Some(index) = position(store, entity) else { return .None }
+    .Some(acquire(mut store, index))
+}
+
+pub fn Store.upgrade<T>(mut store: Store<T>, weak: WeakEntity<T>) -> Option<Entity<T>> {
+    let .Some(index) = store.positions.lookup(weak.id) else { return .None }
+    .Some(acquire(mut store, index))
+}
+
+pub fn Store.owners<T>(store: Store<T>, entity: Entity<T>) -> u64 {
+    let .Some(index) = position(store, entity) else { return 0 }
+    store.entries[index].claims.len()
+}
+
+/// The callback borrows the live value exclusively. Notify after the borrow ends.
+pub fn Store.update<T, R>(mut store: Store<T>, mut app: Application, entity: Entity<T>,
+    edit: (mut T) -> R) -> Option<R> {
+    let .Some(index) = position(store, entity) else { return .None }
+    let result = edit(mut store.entries[index].value)
+    app.notify(entity.id)
+    .Some(result)
+}
+
+pub enum Release<T> {
+    Invalid,
+    Retained,
+    Final { value: T },
+}
+
+/// A released claim cannot affect another claim, even through a duplicate handle.
+pub fn Store.release<T>(mut store: Store<T>, mut app: Application, entity: Entity<T>) -> Release<T> {
+    let .Some(index) = position(store, entity) else { return .Invalid }
+    let _ = store.entries[index].claims.remove(entity.claim)
+    if store.entries[index].claims.len() != 0 { return .Retained }
+    let _ = store.positions.remove(entity.id)
+    let removed = store.entries.swap_remove(index) catch { NotFound {} => return .Invalid }
+    if index < store.entries.len() {
+        store.positions.insert(store.entries[index].id, index)
+    }
+    retire_entity(mut app, entity.id)
+    .Final { value: move removed.value }
+}
+
+/// End every remaining lifetime before dropping the store independently of its application.
+pub fn Store.close<T>(move store: Store<T>, mut app: Application) {
+    for entry in store.entries { retire_entity(mut app, entry.id) }
+}

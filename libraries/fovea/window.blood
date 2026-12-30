@@ -1,0 +1,254 @@
+namespace fovea
+
+/// One window lifetime within an application. Keep this key with queued
+/// native events even if the platform later reuses the same surface.
+@derive(Copy, Eq, Hash, Show)
+pub struct WindowId { priv owner: EntityId }
+
+/// After Opened, use as the owner of subscriptions that end with this window.
+pub fn WindowId.owner(id: WindowId) -> EntityId { id.owner }
+
+@derive(Copy, Eq, Show)
+pub enum WindowRequest { Redraw, Resize(Rect), Activate, Deactivate, Close }
+
+@derive(Copy, Eq, Show)
+pub enum CloseDecision { Allow, Veto }
+
+@derive(Eq, Show)
+pub enum WindowEvent {
+    Opened { id: WindowId, viewport: Rect },
+    Resized { id: WindowId, viewport: Rect },
+    Activated(WindowId),
+    Deactivated(WindowId),
+    Pointer { id: WindowId, event: PointerEvent },
+    CloseVetoed(WindowId),
+    Closed(WindowId),
+}
+
+/// State for a single surface. Keep these trees together across draws.
+pub struct WindowFrame {
+    pub elements: ElementTree,
+    pub focus: FocusTree,
+    pub pointer: PointerState,
+    pub semantics: SemanticTree,
+}
+
+priv struct WindowSlot {
+    priv claim: Entity<()>,
+    priv viewport: Rect,
+    priv frame: WindowFrame,
+}
+
+@derive(Copy)
+priv struct WindowChanges {
+    priv viewport: Option<Rect> = .None,
+    priv redraw: bool = false,
+    priv close: bool = false,
+}
+
+/// One application-thread host. Dispatch deliveries first, commit lifecycle
+/// requests with frame, then pass the shared application dirty batch to draw.
+pub struct WindowHost {
+    priv owners: Store<()>,
+    priv opening: Map<WindowId, WindowSlot>,
+    priv live: Map<WindowId, WindowSlot>,
+    priv pending: Map<WindowId, WindowChanges>,
+    priv active: Option<WindowId>,
+    priv desired: Option<WindowId>,
+    priv ready: Set<WindowId>,
+    priv readers: Map<EntityId, Set<WindowId>>,
+}
+
+pub fn Application.windows(mut app: Application) -> WindowHost {
+    WindowHost {
+        owners: app.store(), opening: Map.new(), live: Map.new(),
+        pending: Map.new(), active: .None, desired: .None,
+        ready: Set.new(), readers: Map.new(),
+    }
+}
+
+/// Reserve an identity immediately. Wait for Opened before attaching a
+/// surface or dispatching input. Only explicit activation grants focus.
+pub fn WindowHost.open(mut host: WindowHost, mut app: Application, viewport: Rect,
+    move elements: ElementTree) -> WindowId {
+    let claim = host.owners.insert(())
+    let id = WindowId { owner: claim.id() }
+    let focus = FocusTree.new(work_channel(mut app))
+    focus.set_active(false)
+    let semantics = SemanticTree.new(focus)
+    let frame = WindowFrame { elements, focus, semantics, pointer: PointerState.new() }
+    host.opening.insert(id, WindowSlot { claim, viewport, frame })
+    host.pending.insert(id, WindowChanges {})
+    id
+}
+
+pub fn WindowHost.len(host: WindowHost) -> u64 { host.live.len() }
+pub fn WindowHost.active(host: WindowHost) -> Option<WindowId> { host.active }
+pub fn WindowHost.is_live(host: WindowHost, id: WindowId) -> bool { host.live.contains(id) }
+
+pub fn WindowHost.has_work(host: WindowHost) -> bool {
+    host.pending.len() != 0 || host.ready.len() != 0 || host.active != host.desired
+}
+
+pub fn WindowHost.get_view(host: WindowHost, id: WindowId) -> Option<view WindowFrame> from { host } {
+    let .Some(slot) = host.live.get_view(id) else { return .None }
+    .Some(slot.frame)
+}
+
+/// Call inside Application.dispatch or Events.dispatch. A missing route
+/// leaves the delivery to the application's other handlers. Release notices
+/// still route by owner after their source and subscription have retired.
+pub fn WindowHost.route(host: WindowHost, delivery: Delivery) -> Option<WindowId> {
+    let id = WindowId { owner: delivery.owner }
+    if host.is_live(id) { return .Some(id) }
+    .None
+}
+
+/// A late focus loss can only withdraw that window's own activation.
+/// Requests for an opening window join its first frame.
+pub fn WindowHost.request(mut host: WindowHost, id: WindowId, request: WindowRequest) -> bool {
+    if !host.is_live(id) && !host.opening.contains(id) { return false }
+    let changes = host.pending.lookup(id) ?? WindowChanges {}
+    match request {
+        .Activate => {
+            host.desired = .Some(id)
+            return true
+        },
+        .Deactivate => {
+            if host.desired == .Some(id) { host.desired = .None }
+            return true
+        },
+        .Redraw => { changes.redraw = true },
+        .Resize(viewport) => { changes.viewport = .Some(viewport) },
+        .Close => { changes.close = true },
+    }
+    host.pending.insert(id, changes)
+    true
+}
+
+priv fn unbind_window(mut host: WindowHost, id: WindowId, tree: ElementTree) {
+    for source in tree.readers.keys_view() {
+        let .Some(windows) = host.readers.remove(source) else { continue }
+        let _ = windows.remove(id)
+        if windows.len() > 0 { host.readers.insert(source, move windows) }
+    }
+}
+
+priv fn bind_window(mut host: WindowHost, id: WindowId, tree: ElementTree) {
+    for source in tree.readers.keys_view() {
+        let windows = host.readers.remove(source) ?? Set.new<WindowId>()
+        let _ = windows.insert(id)
+        host.readers.insert(source, move windows)
+    }
+}
+
+priv fn deactivate_window(mut slot: WindowSlot, id: WindowId, mut events: Vec<WindowEvent>) {
+    slot.frame.pointer.cancel(slot.frame.elements) { event =>
+        events.push(.Pointer { id, event: event.clone() })
+        PointerResponse.Continue
+    }
+    slot.frame.focus.set_active(false)
+    events.push(.Deactivated(id))
+}
+
+priv fn sync_activation(mut host: WindowHost, mut events: Vec<WindowEvent>) {
+    if host.active == host.desired { return }
+    if host.active is .Some(old) && host.live.remove(old) is .Some(slot) {
+        deactivate_window(mut slot, old, mut events)
+        let _ = host.ready.insert(old)
+        host.live.insert(old, move slot)
+    }
+    host.active = host.desired
+    if host.active is .Some(id) && host.live.remove(id) is .Some(slot) {
+        slot.frame.focus.set_active(true)
+        let _ = host.ready.insert(id)
+        events.push(.Activated(id))
+        host.live.insert(id, move slot)
+    }
+}
+
+priv fn take_window(mut host: WindowHost, id: WindowId) -> Option<WindowSlot> {
+    if host.opening.contains(id) { return host.opening.remove(id) }
+    host.live.remove(id)
+}
+
+/// Decide each close once, before applying its resize or redraw. An accepted
+/// close can cancel an opening before a surface exists. A veto keeps all
+/// other requests. Process the resulting events in order before drawing.
+pub fn WindowHost.frame(mut host: WindowHost, mut app: Application,
+    decide: WindowId -> CloseDecision) -> Vec<WindowEvent> {
+    let events = Vec.new<WindowEvent>()
+    let order = host.pending.keys()
+    for id in order {
+        let .Some(changes) = host.pending.remove(id) else { continue }
+        let opening = host.opening.contains(id)
+        let .Some(slot) = take_window(mut host, id) else { continue }
+        if changes.close {
+            if decide(id) == .Allow {
+                if host.active == .Some(id) {
+                    deactivate_window(mut slot, id, mut events)
+                    host.active = .None
+                }
+                if host.desired == .Some(id) { host.desired = .None }
+                let _ = host.ready.remove(id)
+                unbind_window(mut host, id, slot.frame.elements)
+                let _ = host.owners.release(mut app, slot.claim)
+                events.push(.Closed(id))
+                continue
+            }
+            events.push(.CloseVetoed(id))
+        }
+        let viewport = changes.viewport ?? slot.viewport
+        if opening {
+            events.push(.Opened { id, viewport })
+        } else if viewport != slot.viewport {
+            events.push(.Resized { id, viewport })
+        }
+        if opening || viewport != slot.viewport || changes.redraw {
+            let _ = host.ready.insert(id)
+        }
+        slot.viewport = viewport
+        host.live.insert(id, move slot)
+    }
+    sync_activation(mut host, mut events)
+    events
+}
+
+/// Only the active surface accepts pointer input. Return the listener's
+/// consumption result. Queue any resulting window changes after dispatch.
+pub fn WindowHost.pointer(mut host: WindowHost, id: WindowId, input: PointerInput,
+    visit: PointerEvent -> PointerResponse) -> bool {
+    if host.active != .Some(id) { return false }
+    let .Some(slot) = host.live.remove(id) else { return false }
+    let consumed = slot.frame.pointer.dispatch(slot.frame.elements, input, visit)
+    host.live.insert(id, move slot)
+    consumed
+}
+
+/// Visit each scheduled surface once. Reconcile or update readers, lay out,
+/// refresh the pointer and sync semantics here. A returned request belongs
+/// to the next frame. Other hosts can reuse the same dirty slice.
+pub fn WindowHost.draw(mut host: WindowHost, dirty: [EntityId],
+    visit: (WindowId, Rect, mut WindowFrame) -> Option<WindowRequest>) -> u64 {
+    for source in dirty {
+        let owner = WindowId { owner: source }
+        if host.is_live(owner) { let _ = host.ready.insert(owner) }
+        if host.readers.get_view(source) is .Some(windows) {
+            for id in windows.items_view() { let _ = host.ready.insert(id) }
+        }
+    }
+    let batch = std.mem.replace(mut host.ready, Set.new())
+    let count: u64 = 0
+    for id in batch.items_view() {
+        let .Some(slot) = host.live.remove(id) else { continue }
+        unbind_window(mut host, id, slot.frame.elements)
+        let _ = slot.frame.elements.invalidate(dirty)
+        let request = visit(id, slot.viewport, mut slot.frame)
+        slot.frame.focus.set_active(host.active == .Some(id))
+        bind_window(mut host, id, slot.frame.elements)
+        host.live.insert(id, move slot)
+        if request is .Some(next) { let _ = host.request(id, next) }
+        count += 1
+    }
+    count
+}

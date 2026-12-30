@@ -1,0 +1,124 @@
+namespace fovea
+
+priv fn drag_fixture(mut state: PointerState, tree: ElementTree, payload: DragPayload) {
+    let consumed = state.dispatch(tree, pointer_sample(10.0, .Press(.Primary))) { event =>
+        if event.kind is .Press(_) && event.current == event.target {
+            PointerResponse.Drag(payload)
+        } else { PointerResponse.Continue }
+    }
+    assert consumed && state.captured() == .Some(ElementId.new(4))
+    assert state.drag_payload().is_none()
+}
+
+test "drag threshold measures displacement from press and preserves payload through accepted drop" {
+    let tree = pointer_fixture()?
+    let state = PointerState.new().with_threshold(5.0)
+    let payload = DragPayload { kind: 7, id: 38 }
+    drag_fixture(mut state, tree, payload)
+    let _ = state.dispatch(tree, pointer_sample(13.0, .Move)) { _ => PointerResponse.Continue }
+    assert state.drag_payload().is_none()
+    let trace = Vec.new<PointerEventKind>()
+    let input = PointerInput { position: Point.new(13.0, 14.0), kind: .Move }
+    let _ = state.dispatch(tree, input) { event =>
+        if event.current == event.target && event.phase == .Bubble { trace.push(event.kind) }
+        PointerResponse.Continue
+    }
+    assert state.drag_payload() == .Some(payload)
+    assert trace.len() == 4 && trace[0] == .Move && trace[1] == .DragStart(payload)
+    assert trace[2] == .DragEnter(payload) && trace[3] == .DragOver(payload)
+    trace.clear()
+    let _ = state.dispatch(tree, pointer_sample(40.0, .Move)) { event =>
+        if event.current == event.target && event.phase == .Bubble {
+            if event.kind is .DragLeave(_) | .Move { assert event.target.value() == 4 }
+            if event.kind is .DragEnter(_) | .DragOver(_) { assert event.target.value() == 2 }
+            trace.push(event.kind)
+        }
+        PointerResponse.Continue
+    }
+    assert trace.len() == 7 && trace[3] == .DragLeave(payload) && trace[4] == .DragEnter(payload)
+    assert trace[5] == .Move && trace[6] == .DragOver(payload)
+    let _ = state.dispatch(tree, pointer_sample(42.0, .Release(.Secondary))) { _ => PointerResponse.Continue }
+    assert state.drag_payload() == .Some(payload)
+    trace.clear()
+    let _ = state.dispatch(tree, pointer_sample(42.0, .Release(.Primary))) { event =>
+        if event.current == event.target && event.phase == .Bubble {
+            trace.push(event.kind)
+            if event.kind is .Drop(_) | .DragLeave(_) {
+                assert event.target.value() == 2
+            } else { assert event.target.value() == 4 }
+        }
+        if event.kind is .Drop(_) && event.phase == .Bubble {
+            PointerResponse.AcceptDrop
+        } else { PointerResponse.Continue }
+    }
+    assert trace.len() == 4 && trace[0] == .Release(.Primary) && trace[1] == .Drop(payload)
+    assert trace[2] == .DragLeave(payload) && trace[3] == .DragEnd(payload)
+    assert state.drag_payload().is_none() && state.captured().is_none()
+}
+
+test "armed drag below threshold still clicks and never offers a drop" {
+    let tree = pointer_fixture()?
+    let state = PointerState.new()
+    drag_fixture(mut state, tree, DragPayload { kind: 1, id: 3 })
+    let _ = state.dispatch(tree, pointer_sample(12.0, .Move)) { _ => PointerResponse.Continue }
+    let clicks: u64 = 0
+    let _ = state.dispatch(tree, pointer_sample(12.0, .Release(.Primary))) { event =>
+        assert !(event.kind is .Drop(_) | .DragEnd(_) | .DragCancel(_))
+        if event.kind is .Click(_) { clicks += 1 }
+        PointerResponse.Stop
+    }
+    assert clicks == 1 && state.captured().is_none()
+}
+
+test "drag rejection and release outside the window cancel once" {
+    let tree = pointer_fixture()?
+    let state = PointerState.new()
+    let payload = DragPayload { kind: 9, id: 38 }
+    let inside: f64 = 45.0
+    for x in [inside, 81.0] {
+        drag_fixture(mut state, tree, payload)
+        let _ = state.dispatch(tree, pointer_sample(50.0, .Move)) { _ => PointerResponse.Continue }
+        let drops: u64 = 0
+        let cancelled: u64 = 0
+        let _ = state.dispatch(tree, pointer_sample(x, .Release(.Primary))) { event =>
+            if event.kind is .Drop(_) { drops += 1 }
+            if event.kind == .DragCancel(payload) { cancelled += 1 }
+            assert !(event.kind is .DragEnd(_) | .Click(_))
+            PointerResponse.Stop
+        }
+        assert cancelled == 1 && state.captured().is_none()
+        assert (drops == 1) == (x < 80.0)
+    }
+}
+
+test "drag teardown and source removal retire capture without a synthetic drop" {
+    let payload = DragPayload { kind: 5, id: 12 }
+    for remove in [true, false] {
+        let tree = pointer_fixture()?
+        let state = PointerState.new()
+        drag_fixture(mut state, tree, payload)
+        let _ = state.dispatch(tree, pointer_sample(45.0, .Move)) { _ => PointerResponse.Continue }
+        let trace = Vec.new<PointerEventKind>()
+        if remove {
+            tree.reconcile(Element.new(ElementId.new(1)))?
+            let _ = tree.layout(Rect.new(0.0, 0.0, 80.0, 40.0))
+            state.refresh(tree) { event =>
+                trace.push(event.kind)
+                PointerResponse.Stop
+            }
+            assert state.hovered() == .Some(ElementId.new(1))
+        }
+        state.cancel(tree) { event =>
+            trace.push(event.kind)
+            PointerResponse.Stop
+        }
+        assert trace.len() == 5 && trace[0] == .DragLeave(payload)
+        assert trace[1] == .DragCancel(payload) && trace[2] == .Cancel(.Primary)
+        assert trace[3] == .Leave && trace[4] == .Leave
+        state.cancel(tree) { event =>
+            trace.push(event.kind)
+            PointerResponse.Continue
+        }
+        assert trace.len() == 5 && state.hovered().is_none() && state.captured().is_none()
+    }
+}

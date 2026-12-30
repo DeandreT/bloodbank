@@ -1,0 +1,252 @@
+namespace fovea
+
+@derive(Copy, Eq, Show)
+pub struct LayoutStats {
+    pub measured: u64 = 0,
+    pub arranged: u64 = 0,
+    pub reused: u64 = 0,
+}
+
+priv fn inner_size(size: Size, style: Style) -> Size {
+    Rect.new(0.0, 0.0, size.width, size.height).inset(style.insets()).size()
+}
+
+priv fn available_for(nodes: [LayoutNode], index: u64, viewport: Rect) -> Size {
+    let .Some(parent) = nodes[index].parent else { return viewport.size() }
+    let style = nodes[parent].element.style
+    let size = nodes[parent].available
+    if style.display is .Grid(count) && nodes[index].element.style.position == .Flow {
+        size.width = grid_track(size.width, count, std.num.max(0.0, style.gap))
+    }
+    let m = nodes[index].element.style.margin
+    size.width = std.num.max(0.0, size.width - m.left - m.right)
+    size.height = std.num.max(0.0, size.height - m.top - m.bottom)
+    size
+}
+
+priv fn prepare_node(mut nodes: Vec<LayoutNode>, slot: u64, viewport: Rect) {
+    let inherited = Typography {}
+    let hidden = nodes[slot].element.style.display == .Hidden
+    let opacity = bounded_length(nodes[slot].element.style.opacity, 0.0, 1.0)
+    if nodes[slot].parent is .Some(parent) {
+        inherited = nodes[parent].frame.font
+        hidden = hidden || nodes[parent].hidden
+        opacity *= nodes[parent].frame.opacity
+    }
+    let font = nodes[slot].element.style.text.resolve(inherited)
+    let offered = available_for(nodes, slot, viewport)
+    let size = nodes[slot].element.style.constrain(offered, offered, font.size)
+    let available = inner_size(size, nodes[slot].element.style)
+    if nodes[slot].hidden != hidden || nodes[slot].frame.font != font
+        || nodes[slot].available != available {
+        nodes[slot].dirty = true
+        nodes[slot].reflow = true
+    }
+    nodes[slot].available = available
+    nodes[slot].frame.font = font
+    nodes[slot].frame.opacity = opacity
+    nodes[slot].hidden = hidden
+}
+
+priv fn preferred_size(nodes: [LayoutNode], slot: u64, viewport: Rect, content: Size) -> Size {
+    let style = nodes[slot].element.style
+    let padding = style.insets()
+    let natural = Size.new(content.width + padding.left + padding.right,
+        content.height + padding.top + padding.bottom)
+    let offered = available_for(nodes, slot, viewport)
+    if slot == 0 { natural = offered }
+    style.constrain(offered, natural, nodes[slot].frame.font.size)
+}
+
+priv fn clip_children(bounds: Rect, parent: Rect, style: Style) -> Rect {
+    let clip = bounds.intersection(parent)
+    if style.overflow_x == .Visible {
+        clip.x = parent.x
+        clip.width = parent.width
+    }
+    if style.overflow_y == .Visible {
+        clip.y = parent.y
+        clip.height = parent.height
+    }
+    clip
+}
+
+priv fn scroll_limit(node: LayoutNode) -> Point {
+    let visible = inner_size(node.frame.bounds.size(), node.element.style)
+    let limit = Point {}
+    if node.element.style.overflow_x == .Scroll {
+        limit.x = std.num.max(0.0, node.frame.extent.width - visible.width)
+    }
+    if node.element.style.overflow_y == .Scroll {
+        limit.y = std.num.max(0.0, node.frame.extent.height - visible.height)
+    }
+    limit
+}
+
+priv fn clamped_scroll(node: LayoutNode, offset: Point) -> Point {
+    let limit = scroll_limit(node)
+    Point.new(bounded_length(offset.x, 0.0, limit.x), bounded_length(offset.y, 0.0, limit.y))
+}
+
+priv fn position_node(mut nodes: Vec<LayoutNode>, slot: u64, viewport: Rect) {
+    let bounds = nodes[slot].relative
+    let clip = viewport
+    if nodes[slot].parent is .Some(parent) {
+        let inner = nodes[parent].frame.bounds.inset(nodes[parent].element.style.insets())
+        bounds = bounds.translated(inner.origin().minus(nodes[parent].frame.scroll))
+        clip = nodes[parent].mask
+    }
+    let mask = clip_children(bounds.inset(nodes[slot].element.style.insets()), clip,
+        nodes[slot].element.style)
+    nodes[slot].frame.bounds = bounds
+    nodes[slot].frame.clip = clip
+    nodes[slot].mask = mask
+}
+
+priv fn arrange_node(mut nodes: Vec<LayoutNode>, slot: u64) {
+    let available = inner_size(nodes[slot].frame.bounds.size(), nodes[slot].element.style)
+    let plan = plan_flow(nodes, slot, available)
+    nodes[slot].frame.extent = plan.extent
+    let offset = clamped_scroll(nodes[slot], nodes[slot].frame.scroll)
+    nodes[slot].frame.scroll = offset
+    for place in plan.placements {
+        if nodes[place.slot].relative.size() != place.rect.size() { nodes[place.slot].reflow = true }
+        nodes[place.slot].relative = place.rect
+    }
+    nodes[slot].reflow = false
+    nodes[slot].dirty = false
+}
+
+/// Supply intrinsic sizes in content pixels. The callback runs only for
+/// invalidated leaves, including changes to inherited type or constraints.
+/// Refresh affected keys when changing a font resource or measurement policy.
+pub fn ElementTree.layout_with(mut tree: ElementTree, viewport: Rect,
+    measure: (Element, Typography, Size) -> Size) -> LayoutStats {
+    if tree.ready && viewport == tree.viewport {
+        return LayoutStats { reused: tree.nodes.len() }
+    }
+    let stats = LayoutStats {}
+    tree.viewport = viewport
+    for i in 0..tree.nodes.len() { prepare_node(mut tree.nodes, i, viewport) }
+    let i = tree.nodes.len()
+    while i > 0 {
+        i -= 1
+        if tree.nodes[i].hidden {
+            tree.nodes[i].preferred = Size {}
+            tree.nodes[i].dirty = false
+            tree.nodes[i].reflow = false
+            continue
+        }
+        if !tree.nodes[i].reflow { continue }
+        let content = Size {}
+        if tree.nodes[i].children.is_empty() {
+            if !tree.nodes[i].dirty { continue }
+            content = measure(tree.nodes[i].element, tree.nodes[i].frame.font, tree.nodes[i].available)
+            stats.measured += 1
+        } else {
+            content = plan_flow(tree.nodes, i, tree.nodes[i].available).natural
+        }
+        let preferred = preferred_size(tree.nodes, i, viewport, content)
+        tree.nodes[i].preferred = preferred
+    }
+    let root = tree.nodes[0].preferred
+    tree.nodes[0].relative = Rect.new(viewport.x, viewport.y, root.width, root.height)
+    for slot in 0..tree.nodes.len() {
+        if tree.nodes[slot].hidden { continue }
+        position_node(mut tree.nodes, slot, viewport)
+        if tree.nodes[slot].reflow {
+            arrange_node(mut tree.nodes, slot)
+            stats.arranged += 1
+        } else {
+            stats.reused += 1
+        }
+    }
+    tree.ready = true
+    stats
+}
+
+/// Fixed-cell text uses a half-em advance. A caller with shaped glyph runs
+/// can use layout_with to provide their actual metrics instead.
+pub fn ElementTree.layout(mut tree: ElementTree, viewport: Rect) -> LayoutStats {
+    tree.layout_with(viewport) { element, font, _ =>
+        let size = element.intrinsic()
+        if !element.content().is_empty() {
+            let width = 0.0
+            let height = font.line_height
+            for code in element.content().chars() {
+                if code == '\n' {
+                    size.width = std.num.max(size.width, width)
+                    width = 0.0
+                    height += font.line_height
+                } else {
+                    width += font.size * 0.5
+                }
+            }
+            size.width = std.num.max(size.width, width)
+            size.height = std.num.max(size.height, height)
+        }
+        size
+    }
+}
+
+pub fn ElementTree.max_scroll(tree: ElementTree, id: ElementId) -> Option<Point> {
+    if !tree.ready { return .None }
+    let .Some(slot) = tree.index.lookup(id) else { return .None }
+    if tree.nodes[slot].hidden { return .None }
+    .Some(scroll_limit(tree.nodes[slot]))
+}
+
+/// Return the unconsumed delta for scroll chaining. Moving a viewport only
+/// changes window-space bounds and masks, never intrinsic measurements.
+pub fn ElementTree.scroll_by(mut tree: ElementTree, id: ElementId, delta: Point) -> Point {
+    if !tree.ready { return delta }
+    let .Some(slot) = tree.index.lookup(id) else { return delta }
+    if tree.nodes[slot].hidden { return delta }
+    let old = tree.nodes[slot].frame.scroll
+    let next = clamped_scroll(tree.nodes[slot], old.plus(delta))
+    if next == old { return delta }
+    tree.nodes[slot].frame.scroll = next
+    let end = tree.nodes[slot].end
+    let viewport = tree.viewport
+    for i in (slot + 1)..end {
+        if !tree.nodes[i].hidden { position_node(mut tree.nodes, i, viewport) }
+    }
+    delta.minus(next.minus(old))
+}
+
+pub fn ElementTree.scroll_at(mut tree: ElementTree, point: Point, delta: Point) -> Point {
+    let .Some(id) = tree.hit_test(point) else { return delta }
+    let path = tree.path(id)
+    let left = delta
+    let i = path.len()
+    while i > 0 && left != Point.new(0.0, 0.0) {
+        i -= 1
+        left = tree.scroll_by(path[i], left)
+    }
+    left
+}
+
+priv fn reveal_delta(start: f64, end: f64, near: f64, far: f64) -> f64 {
+    if start < near && end > far { return 0.0 }
+    if start < near { return start - near }
+    if end > far { return end - far }
+    0.0
+}
+
+pub fn ElementTree.reveal(mut tree: ElementTree, id: ElementId) -> bool {
+    if !tree.ready { return false }
+    let .Some(slot) = tree.index.lookup(id) else { return false }
+    if tree.nodes[slot].hidden { return false }
+    let next = tree.nodes[slot].parent
+    let moved = false
+    while next is .Some(parent) {
+        let target = tree.nodes[slot].frame.bounds
+        let inner = tree.nodes[parent].frame.bounds.inset(tree.nodes[parent].element.style.insets())
+        let delta = Point.new(reveal_delta(target.x, target.right(), inner.x, inner.right()),
+            reveal_delta(target.y, target.bottom(), inner.y, inner.bottom()))
+        let key = tree.nodes[parent].element.id
+        if tree.scroll_by(key, delta) != delta { moved = true }
+        next = tree.nodes[parent].parent
+    }
+    moved
+}

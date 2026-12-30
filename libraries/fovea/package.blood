@@ -1,0 +1,10 @@
+Package {
+    name: "fovea"
+    toolchain: "0.0.27"
+    src: "."
+    caps: []
+    batches: [
+        Batch { name: "fovea", include: ["*.blood"], exclude: ["*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["*_tests.blood"] }
+    ]
+}

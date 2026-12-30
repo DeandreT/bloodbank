@@ -47,7 +47,9 @@ creates the snapshot. Subsequent checks, lint, tests and builds use
 
 The [suite runner](.github/ci/check.py) checks, lints and runs native tests in
 every library root. Efferent, Graft and Perfusion also run their deterministic
-fixtures on the VM. The six [workflow libraries](README.md#workflows) run
+fixtures on the VM. [Fovea](libraries/fovea/README.md#explore-the-package)
+runs tests tagged `vm` on the VM and the remaining tests natively.
+The six [workflow libraries](README.md#workflows) run
 their full suites on both engines. CI builds and runs the Tetramer demo, Porta and Serotype
 catalogs, Perfusion completions, the Venogram scanner and Aliquot’s buffered
 example with its README function. It also tests Antigen URNs, Perfusion
