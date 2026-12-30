@@ -1,0 +1,163 @@
+namespace vesicle
+
+priv fn limits() -> Limits {
+    Limits { entries: 2, name: 16, data: 3, total_names: 4, total_data: 6 }
+}
+
+priv fn header(mut out: Vec<u8>, size: u64, length: u64) {
+    out.push_bytes("07070100000001000081A400000002000000030000000100000004")
+    out.push_hex(size, 8, .Lower)
+    out.push_bytes("00000005000000060000000700000008")
+    out.push_hex(length, 8, .Lower)
+    out.push_bytes("00000000")
+}
+
+priv fn sample(entries: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..entries {
+        header(mut out, 3, 2)
+        out.push_bytes(b"a\x00abc\x00")
+    }
+    header(mut out, 0, 11)
+    out.push_bytes(b"TRAILER!!!\x00\x00\x00\x00")
+    out
+}
+
+test "borrowed binary entry, metadata, exact trailer and untouched suffix" {
+    let bytes = sample(1)
+    bytes[110] = 255
+    bytes.push(42)
+    let r = Reader.new(bytes, limits())
+    let .Entry(e) = r.next()? else { assert false; return }
+    assert e.name_size == 2 && e.name.len == 1 && e.name[0] == 255
+    assert std.bytes.eq(e.data, "abc")
+    assert e.ino == 1 && e.mode == 0x81a4 && e.uid == 2 && e.gid == 3
+    assert e.nlink == 1 && e.mtime == 4
+    assert e.dev_major == 5 && e.dev_minor == 6 && e.rdev_major == 7 && e.rdev_minor == 8
+    assert r.next()? is .Trailer(240)
+    assert r.next()? is .Trailer(240)
+}
+
+test "every proper prefix fails before a complete trailer" {
+    let bytes = sample(1)
+    for n in 0..bytes.len() {
+        let r = Reader.new(bytes[..n], limits())
+        if n >= 116 { assert r.next()? is .Entry(_) }
+        assert (try r.next()).is_err()
+        assert (try r.next()).is_err()
+    }
+}
+
+test "all thirteen fields require exactly eight hexadecimal digits" {
+    for i in 6..110 {
+        let bytes = sample(1)
+        bytes[i] = 103
+        let r = Reader.new(bytes, limits())
+        assert (try r.next()) is .Err(.Hex)
+    }
+}
+
+priv fn refused(bytes: [u8], l: Limits) -> Option<Error> {
+    let r = Reader.new(bytes, l)
+    (try r.next()).err()
+}
+
+test "unsupported magic, checksum, malformed name, padding and trailer payload" {
+    let bytes = sample(1)
+    bytes[5] = 50
+    assert refused(bytes, limits()) is .Some(.Magic)
+    bytes[5] = 49
+    bytes[109] = 49
+    assert refused(bytes, limits()) is .Some(.Checksum)
+    bytes[109] = 48
+    bytes[111] = 120
+    assert refused(bytes, limits()) is .Some(.Name)
+    bytes[111] = 0
+    bytes[115] = 1
+    assert refused(bytes, limits()) is .Some(.Padding)
+    let trailer = sample(0)
+    trailer[123] = 1
+    assert refused(trailer, limits()) is .Some(.Padding)
+    trailer[123] = 0
+    trailer[61] = 49
+    assert refused(trailer, limits()) is .Some(.TrailerData)
+}
+
+test "Linux extended names require an all-zero suffix" {
+    let bytes: Vec<u8> = []
+    header(mut bytes, 0, 4)
+    bytes.push_bytes(b"a\x00\x00\x00\x00\x00")
+    let l = limits()
+    assert refused(bytes, l) is .Some(.Name)
+    l.extra_nuls = true
+    let r = Reader.new(bytes, l)
+    assert r.next()? is .Entry(e) && e.name_size == 4 && std.bytes.eq(e.name, "a")
+    assert (try r.next()) is .Err(.MissingTrailer)
+    bytes[112] = 98
+    assert refused(bytes, l) is .Some(.Name)
+}
+
+test "exact budgets permit the trailer and independent cumulative limits refuse the second entry" {
+    let bytes = sample(2)
+    let l = limits()
+    l.name = 2
+    let r = Reader.new(bytes, l)
+    assert r.next()? is .Entry(_)
+    assert r.next()? is .Entry(_)
+    assert r.next()? is .Trailer(356)
+    l.entries = 1
+    let count = Reader.new(bytes, l)
+    assert count.next()? is .Entry(_)
+    assert (try count.next()) is .Err(.EntryLimit)
+    l.entries = 2
+    l.total_names = 3
+    let names = Reader.new(bytes, l)
+    assert names.next()? is .Entry(_)
+    assert (try names.next()) is .Err(.TotalNamesLimit)
+    l.total_names = 4
+    l.total_data = 5
+    let data = Reader.new(bytes, l)
+    assert data.next()? is .Entry(_)
+    assert (try data.next()) is .Err(.TotalDataLimit)
+}
+
+test "maximal lengths cannot wrap or skip missing bytes" {
+    let bytes: Vec<u8> = []
+    header(mut bytes, 0xffffffff, 2)
+    bytes.push_bytes(b"a\x00")
+    let l = limits()
+    assert refused(bytes, l) is .Some(.DataLimit)
+    l.data = std.u64.MAX
+    l.total_data = std.u64.MAX
+    assert refused(bytes, l) is .Some(.Truncated)
+    let huge: Vec<u8> = []
+    header(mut huge, 0, 0xffffffff)
+    assert refused(huge, l) is .Some(.NameLimit)
+    l.name = std.u64.MAX
+    assert refused(huge, l) is .Some(.Truncated)
+}
+
+test "zero budgets admit only the canonical trailer" {
+    let l = Limits { entries: 0, name: 0, data: 0, total_names: 0, total_data: 0 }
+    let bytes = sample(0)
+    let r = Reader.new(bytes, l)
+    assert r.next()? is .Trailer(124)
+    bytes[110] = 97
+    assert refused(bytes, l) is .Some(.EntryLimit)
+    l.entries = 1
+    assert refused(bytes, l) is .Some(.NameLimit)
+    let empty: Vec<u8> = []
+    header(mut empty, 0, 0)
+    assert refused(empty, l) is .Some(.Name)
+}
+
+test "extended trailer consumes only declared zeros and alignment" {
+    let bytes: Vec<u8> = []
+    header(mut bytes, 0, 13)
+    bytes.push_bytes(b"TRAILER!!!\x00\x00\x00\x00extra")
+    let l = limits()
+    assert refused(bytes, l) is .Some(.Name)
+    l.extra_nuls = true
+    let r = Reader.new(bytes, l)
+    assert r.next()? is .Trailer(124)
+}

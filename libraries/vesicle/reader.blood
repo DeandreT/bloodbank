@@ -1,0 +1,122 @@
+namespace vesicle
+
+/// Inclusive ceilings for ordinary entries. Name lengths include all terminating zeros.
+@derive(Copy)
+pub struct Limits {
+    pub entries: u64
+    pub name: u64
+    pub data: u64
+    pub total_names: u64
+    pub total_data: u64
+    pub extra_nuls: bool = false
+}
+
+@derive(Copy)
+pub enum Error {
+    MissingTrailer, Truncated, Magic, Hex, Checksum, Name, Padding, TrailerData,
+    EntryLimit, NameLimit, DataLimit, TotalNamesLimit, TotalDataLimit,
+}
+
+/// The name excludes terminators. Both slices borrow the original archive.
+pub struct Entry {
+    pub name: [u8]
+    pub name_size: u64
+    pub data: [u8]
+    pub ino: u32
+    pub mode: u32
+    pub uid: u32
+    pub gid: u32
+    pub nlink: u32
+    pub mtime: u32
+    pub dev_major: u32
+    pub dev_minor: u32
+    pub rdev_major: u32
+    pub rdev_minor: u32
+}
+
+/// Trailer carries the first offset after its four-byte alignment.
+pub enum Record { Entry(Entry), Trailer(u64) }
+
+pub struct Reader {
+    priv bytes: [u8]
+    priv offset: u64
+    priv left: Limits
+    priv done: bool
+}
+
+pub fn Reader.new(bytes: [u8], limits: Limits) -> Reader {
+    Reader { bytes, offset: 0, left: limits, done: false }
+}
+
+priv fn field(mut input: std.bytes.Reader) -> u32 fails { Error } {
+    let .Some(raw) = input.take(8) else { fail .Truncated }
+    let at: u64 = 0
+    let value = std.bytes.parse_u64(raw, 16, mut at) catch { _ => fail .Hex }
+    if at != 8 { fail .Hex }
+    value.to_u32()
+}
+
+priv fn align(mut input: std.bytes.Reader) fails { Error } {
+    let .Some(pad) = input.take((4 - input.pos() % 4) % 4) else { fail .Truncated }
+    for b in pad {
+        if b != 0 { fail .Padding }
+    }
+}
+
+/// Read one complete record. Errors leave the reader unchanged. The trailer is sticky.
+pub fn Reader.next(mut r: Reader) -> Record fails { Error } {
+    if r.done { return .Trailer(r.offset) }
+    let input = std.bytes.Reader.new(r.bytes)
+    let .Some(_) = input.seek(r.offset) else { fail .Truncated }
+    if input.is_empty() { fail .MissingTrailer }
+    let .Some(magic) = input.take(6) else { fail .Truncated }
+    if !std.bytes.eq(magic, "070701") { fail .Magic }
+    let ino = field(mut input)?
+    let mode = field(mut input)?
+    let uid = field(mut input)?
+    let gid = field(mut input)?
+    let nlink = field(mut input)?
+    let mtime = field(mut input)?
+    let size = field(mut input)?.to_u64()
+    let dev_major = field(mut input)?
+    let dev_minor = field(mut input)?
+    let rdev_major = field(mut input)?
+    let rdev_minor = field(mut input)?
+    let length = field(mut input)?.to_u64()
+    if field(mut input)? != 0 { fail .Checksum }
+    if length == 0 { fail .Name }
+    // The fixed trailer is readable even with zero entry and byte budgets.
+    if length > r.left.name && length != 11 { fail .NameLimit }
+    let name_at = input.pos()
+    let .Some(raw) = input.take(length) else { fail .Truncated }
+    let end = std.bytes.find_byte(raw, 0, length, 0)
+    if end == length || (!r.left.extra_nuls && end != length - 1) { fail .Name }
+    for b in raw[end..] {
+        if b != 0 { fail .Name }
+    }
+    let name = raw[..end]
+    align(mut input)?
+    if std.bytes.eq(name, "TRAILER!!!") {
+        if size != 0 { fail .TrailerData }
+        r.offset = input.pos()
+        r.done = true
+        return .Trailer(input.pos())
+    }
+    if r.left.entries == 0 { fail .EntryLimit }
+    if length > r.left.name { fail .NameLimit }
+    if size > r.left.data { fail .DataLimit }
+    if length > r.left.total_names { fail .TotalNamesLimit }
+    if size > r.left.total_data { fail .TotalDataLimit }
+    let data_at = input.pos()
+    let .Some(_) = input.skip(size) else { fail .Truncated }
+    align(mut input)?
+    r.offset = input.pos()
+    r.left.entries -= 1
+    r.left.total_names -= length
+    r.left.total_data -= size
+    .Entry(Entry {
+        name: r.bytes[name_at..name_at + end], name_size: length,
+        data: r.bytes[data_at..data_at + size], ino, mode, uid, gid, nlink, mtime,
+        dev_major, dev_minor, rdev_major, rdev_minor,
+    })
+}
