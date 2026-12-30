@@ -240,6 +240,8 @@ pub fn Engine.reader(e: Engine) -> Reader {
     Reader { decoder: e.decoder(), chunk: std.bytes.Bytes.new(), ready: [0; 3] }
 }
 
+/// Discard this reader after a DecodeError. A later read can combine symbols
+/// from either side of a rejected byte. Start fresh at a known input boundary.
 pub fn Reader.read(mut r: Reader, mut dst: [u8]) -> u64 needs { Input } fails { DecodeError, std.sys.IoError } {
     if dst.len == 0 { return 0 }
     while r.start == r.end {

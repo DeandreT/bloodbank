@@ -203,7 +203,7 @@ test "use one mapping for a slice and a bounded input" {
 honor the engine setting. `tail.at` and `tail.byte` identify the original
 last symbol; `tail.discarded` contains its unused low bits. A rejected tail
 emits no bytes. Use the same strategy for every `read_with` and `finish_with`
-on one extent. The reader remembers terminal errors across retries.
+on one extent. `ExtentReader` remembers terminal errors across retries.
 `AlphabetDecoder` uses the configured alphabet and tail policy. The owned
 vector, incremental `Decoder` and service `Reader` use that default.
 
@@ -238,6 +238,13 @@ For pull access, implement `globin.Input.receive` in your application.
 Append a chunk to the supplied empty buffer and leave
 it empty at EOF. Call `e.reader().read` on a stored reader with a mutable
 slice. Each read returns up to three bytes; zero on a nonempty slice means EOF.
+
+Discard the service `Reader` after a `DecodeError`. It can advance past an
+invalid byte while keeping earlier symbols from the same group. For example,
+`a!WNl` fails at offset 1, but a second read can combine `a` with `WNl` and
+return `ice`. Those bytes do not validate the rejected input. Start a fresh
+reader at a known input boundary. If records share a source and you know
+each encoded length, use `read_extent` to keep the next record available.
 
 Keep one `Output` provider. `write` returns the input count accepted (up to
 three). On error it accepts none of this slice, but earlier output may have

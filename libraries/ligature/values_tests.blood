@@ -96,6 +96,46 @@ test "one-byte input decodes ordinary values once and replays original reference
     assert Writer.finish(move w)? == s
 }
 
+test "generated text and attributes stay literal under predefined name overrides" {
+    let refs = References.new(3)
+    for key in ["amp", "lt", "gt", "quot", "apos"] { refs.define(key, "and")? }
+    let value = "&<>\"'雪&amp;"
+    let w = Writer.with_references(refs)
+    w.start("r", [Field { name: "a", value: value.clone() }])?
+    w.text(value)?
+    w.quoted_text(value)?
+    w.reference("&amp;")?
+    w.end("r")?
+    let wire = Writer.finish(move w)?
+    let r = Reader.with_references(refs)
+    r.push(wire)?
+    r.finish()
+    let root = item(mut r)?
+    assert root.attributes[0].value == value
+    let text = ""
+    let replay = Writer.with_references(refs)
+    replay.write(root)?
+    while r.next()? is .Item { event } {
+        if event.kind == Kind.Reference || event.kind == Kind.Text { text.push(event.value) }
+        replay.write(event)?
+    }
+    assert text == "${value}${value}and"
+    assert Writer.finish(move replay)? == wire
+}
+
+test "only overridden escapes change in generated ordinary content" {
+    let refs = References.new(0)
+    refs.define("amp", "and")?
+    let w = Writer.with_references(refs)
+    w.start("r", [Field { name: "xmlns:p", value: "a&b" }])?
+    w.empty("p:x", [Field { name: "a", value: "&<" }])?
+    w.text("&<>\"'")?
+    w.quoted_text("&<>\"'")?
+    w.end("r")?
+    let wire = Writer.finish(move w)?
+    assert wire == "<r xmlns:p=\"a&amp;b\"><p:x a=\"&#38;&lt;\"/>&#38;&lt;&gt;\"'&#38;&lt;&gt;&quot;&apos;</r>"
+}
+
 test "literal replacements preserve controls, named precedence and numeric decoding" {
     let refs = References.new()
     refs.define("unit", "&amp;\r")?

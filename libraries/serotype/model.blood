@@ -161,7 +161,9 @@ impl Deserialize for () {
 impl<A: Serialize, B: Serialize> Serialize for (A, B) {
     fn serialize(x: Self) -> Value fails { Error } {
         let (a, b) = x
-        .Sequence([to_value(a)?, to_value(b)?])
+        let first = to_value(a) catch { e => fail e.at("[0]") }
+        let second = to_value(b) catch { e => fail e.at("[1]") }
+        .Sequence([move first, move second])
     }
 }
 
@@ -169,7 +171,9 @@ impl<A: Deserialize, B: Deserialize> Deserialize for (A, B) {
     fn deserialize(v: Value) -> (A, B) fails { Error } {
         let .Sequence(items) = v else { fail invalid("expected pair") }
         if items.len() != 2 { fail invalid("expected two elements") }
-        (from_value<A>(items[0])?, from_value<B>(items[1])?)
+        let first = from_value<A>(items[0]) catch { e => fail e.at("[0]") }
+        let second = from_value<B>(items[1]) catch { e => fail e.at("[1]") }
+        (move first, move second)
     }
 }
 

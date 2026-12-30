@@ -159,6 +159,31 @@ impl Deserialize for Minute {
 }
 
 @derive(serotype.Serialize, serotype.Deserialize)
+priv struct Interval {
+    pub bounds: (Minute, Minute)
+}
+
+test "pair errors identify the failed component inside its field" {
+    let first = try decode_json<Interval>(r#"{"bounds":["60","2"]}"#)
+    assert first is .Err(e) && e.detail.path == ".bounds[0]" && e.detail.message == "minute out of range"
+    let second = try decode_json<Interval>(r#"{"bounds":["2","60"]}"#)
+    assert second is .Err(e) && e.detail.path == ".bounds[1]" && e.detail.message == "minute out of range"
+    let bad = Minute { n: 60 }
+    let valid = Minute { n: 2 }
+    let left = try to_value(Interval { bounds: (bad, valid) })
+    assert left is .Err(e) && e.path == ".bounds[0]"
+    let right = try to_value(Interval { bounds: (valid, bad) })
+    assert right is .Err(e) && e.path == ".bounds[1]"
+}
+
+test "pair shape errors stay at the field" {
+    let short = try decode_json<Interval>(r#"{"bounds":["2"]}"#)
+    assert short is .Err(e) && e.detail.path == ".bounds" && e.detail.message == "expected two elements"
+    let scalar = try decode_json<Interval>(r#"{"bounds":2}"#)
+    assert scalar is .Err(e) && e.detail.path == ".bounds" && e.detail.message == "expected pair"
+}
+
+@derive(serotype.Serialize, serotype.Deserialize)
 priv struct Departure {
     pub minute: Minute
     @serotype.Serialize(skip_read)
