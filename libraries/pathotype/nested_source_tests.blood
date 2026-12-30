@@ -1,0 +1,75 @@
+namespace pathotype
+
+@derive(pathotype.Error)
+@pathotype.Error(message: "unavailable")
+priv struct ShelfFault {
+    priv number: u64,
+    priv label: str,
+}
+
+@deriver(pathotype.derive_source, attr_owner: pathotype.Error, uses: [std.Option])
+priv trait ShelfInspection {
+    fn source(x: Self) -> Option<view ShelfFault> from { x }
+}
+
+@derive(pathotype.Error, ShelfInspection)
+@pathotype.Error(message: "unavailable")
+priv struct LoanFault {
+    priv source: Option<ShelfFault>,
+}
+
+@derive(pathotype.Error, pathotype.Convert, ShelfInspection)
+@pathotype.Error(transparent, convert)
+priv struct CatalogueFault {
+    priv detail: LoanFault,
+}
+
+@deriver(pathotype.derive_source, attr_owner: pathotype.Error, uses: [std.Option])
+priv trait CatalogueInspection {
+    fn source(x: Self) -> Option<view CatalogueFault> from { x }
+}
+
+@derive(pathotype.Error, pathotype.Convert, CatalogueInspection)
+@pathotype.Error(message: "unavailable", convert)
+priv struct SearchFault {
+    priv source: CatalogueFault,
+}
+
+priv fn search_failure(move shelf: Option<ShelfFault>) -> SearchFault {
+    let catalogue = CatalogueFault.from_source(LoanFault { source: shelf })
+    SearchFault.from_source(move catalogue)
+}
+
+priv fn shelf_of(catalogue: CatalogueFault) -> Option<view ShelfFault> from { catalogue } {
+    ShelfInspection.source(catalogue)
+}
+
+test "equal messages preserve both typed hops through a transparent conversion" (seed: u64, mut t: std.Tape) {
+    let number = t.pick_any()
+    let label = t.utf8(40)
+    let fault = search_failure(.Some(ShelfFault { number, label: label.clone() }))
+    let snapshot = Error.report(fault)
+    let .Some(catalogue) = CatalogueInspection.source(fault) else { fail NotFound {} }
+    let .Some(shelf) = shelf_of(catalogue) else { fail NotFound {} }
+    assert shelf.number == number && shelf.label == label
+    assert snapshot.len() == 3
+    assert snapshot.current.tag == "SearchFault"
+    assert snapshot.source().get()?.tag == "LoanFault"
+    assert snapshot.root().tag == "ShelfFault"
+    assert snapshot.chain("/") == "unavailable/unavailable/unavailable"
+    let SearchFault { source } = move fault
+    let CatalogueFault { detail } = move source
+    let leaf = move detail.source
+    let owned = leaf.get()?
+    assert owned.number == number && owned.label == label
+}
+
+test "an absent optional leaf ends typed lookup without losing its enclosing cause" {
+    let fault = search_failure(.None)
+    let .Some(catalogue) = CatalogueInspection.source(fault) else { fail NotFound {} }
+    assert shelf_of(catalogue).is_none()
+    let report = Error.report(fault)
+    assert report.len() == 2 && report.root().tag == "LoanFault"
+    assert report.at(2).is_none()
+    assert report.chain("/") == "unavailable/unavailable"
+}

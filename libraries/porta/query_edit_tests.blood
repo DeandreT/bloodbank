@@ -1,0 +1,52 @@
+namespace porta
+
+priv fn check_rejected_authority_edits(mut url: Url) {
+    let before = url.clone()
+    assert (try url.set_detailed(.Port, "65536")).err() == .Some(.InvalidPort { at: 4 })
+    assert url == before && url.as_str() == before.as_str() && url.port() == before.port()
+    assert (try url.set_host(.Some("[::1]:80"))).err() == .Some(.InvalidComponent)
+    assert url == before && url.as_str() == before.as_str() && url.port() == before.port()
+    assert (try url.set_host(.None)).err() == .Some(.MissingHost)
+    assert url == before && url.as_str() == before.as_str() && url.port() == before.port()
+}
+
+test "query edits preserve repeated fields and original escapes across rejected authority edits" (seed: u64, mut t: std.Tape) {
+    let port = t.uint_span(1024, 65535).to_u16()
+    let url = parse("https://editor@[2001:db8::1]/a%2Fb?tag=%2b&tag=+#part")?
+    url.set_port(.Some(port))?
+    let expected: Vec<std.url.Param> = [
+        std.url.Param { key: "tag", value: "+" },
+        std.url.Param { key: "tag", value: " " },
+    ]
+    let key = t.utf8(12)
+    let count = t.uint_span(2, 6)
+    for i in 0..count {
+        let value = "${t.utf8(16)}&=+#%"
+        if i % 2 == 0 {
+            url.append_pair(key, value)?
+        } else {
+            let batch: Vec<std.url.Param> = [std.url.Param { key: key.clone(), value: value.clone() }]
+            url.append_pairs(batch)?
+        }
+        expected.push(std.url.Param { key: key.clone(), value: move value })
+        assert url.query_pairs() == expected
+        assert url.as_str().starts_with("https://editor@[2001:db8::1]:${port.to_u64()}/a%2Fb?tag=%2b&tag=+&")
+        assert url.fragment() == .Some("part")
+    }
+    check_rejected_authority_edits(mut url)
+    url.set_pairs(expected)?
+    assert url.query_pairs() == expected
+    assert url.port() == .Some(port)
+    assert url.as_str().contains("?tag=%2B&tag=+&")
+    assert parse(url.as_str())? == url
+}
+
+test "a rejected port edit preserves an explicit empty query before the next append" {
+    let url = parse("https://example.org:65535/p?#")?
+    check_rejected_authority_edits(mut url)
+    assert url.as_str() == "https://example.org:65535/p?#"
+    url.append_pair("", "%2B")?
+    url.append_pair("", "+ ")?
+    assert url.as_str() == "https://example.org:65535/p?=%252B&=%2B+#"
+    assert url.port() == .Some(65535)
+}

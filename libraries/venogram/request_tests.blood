@@ -1,0 +1,96 @@
+namespace venogram
+
+@derive(Copy)
+priv struct RequestTarget { priv number: u64 }
+
+impl LogTarget for RequestTarget {
+    fn accepts(_target: Self, _metadata: Metadata) -> bool { true }
+
+    fn send(target: Self, move snapshot: LogSnapshot) -> LogDelivery {
+        let nested = snapshot.event.metadata.name == "declined"
+        let depth: u64 = if nested { 2 } else { 1 }
+        assert snapshot.path.len() == depth
+        assert snapshot.path[0].record.parent.is_none()
+        if snapshot.path[0].record.find("request") is .Some(.Unsigned(number)) {
+            assert number == target.number
+        } else { assert false }
+        if nested {
+            assert snapshot.path[1].record.parent == snapshot.path[0].record.id
+            assert snapshot.path[1].record.metadata.name == "lookup"
+        }
+        assert snapshot.event.parent == snapshot.path[depth - 1].record.id
+        LogDelivery { emitted: true }
+    }
+}
+
+priv struct LookupFailure { priv request: u64 }
+
+priv fn decline_lookup(ctx: LogPoll<RequestTarget>, number: u64) -> Option<u64>
+    needs { Context } fails { LookupFailure } {
+    ctx.event_lazy(site(.Warn, "catalogue", "declined"), .Current) { [] }
+    fail LookupFailure { request: number }
+}
+
+priv fn check_next_request(adapter: LogAdapter, previous: Option<Id>, number: u64) needs { Context } {
+    let next = adapter.bind(RequestTarget { number }, site(.Info, "catalogue", "request"),
+        [field("request", .Unsigned(number))], number)
+    assert next.id().is_some() && next.id() != previous
+    let ready: Option<u64> = next.poll_with { state, ctx =>
+        ctx.event_lazy(site(.Info, "catalogue", "found"), .Current) { [] }
+        .Some(state)
+    }
+    assert ready == .Some(number)
+    let final_number = next.close()
+    assert final_number == number && Context.current().is_none()
+    let counts = adapter.counts()
+    assert counts.opened == counts.closed && counts.entered == counts.exited
+    assert counts.live == 0 && counts.retained == 0
+    assert counts.refused == 0 && counts.missing == 0
+}
+
+test "cancelling after any number of yields releases the only slot for a fresh request" (seed: u64, mut t: std.Tape) {
+    let turns = t.pick(9)
+    let number = t.pick(1000)
+    let adapter = LogAdapter.new(1)
+    defer adapter.close()
+    provide { Context.Local } {
+        let task = adapter.bind(RequestTarget { number }, site(.Info, "catalogue", "request"),
+            [field("request", .Unsigned(number))], 0u64)
+        let original = task.id()
+        for _ in 0..turns {
+            let pending: Option<u64> = task.poll_with { state, ctx =>
+                state += 1
+                ctx.event_lazy(site(.Info, "catalogue", "waiting"), .Current) { [] }
+                .None
+            }
+            assert pending.is_none() && Context.current().is_none()
+        }
+        let cancelled = task.close()
+        assert cancelled == turns && Context.current().is_none()
+        check_next_request(adapter, original, number + 1)
+        let counts = adapter.counts()
+        assert counts.opened == 2 && counts.entered == turns + 1 && counts.emitted == turns + 1
+    }
+}
+
+test "a failed child unwinds both scopes before the next request chooses its parent" {
+    let adapter = LogAdapter.new(2)
+    defer adapter.close()
+    provide { Context.Local } {
+        let task = adapter.bind(RequestTarget { number: 16 }, site(.Info, "catalogue", "request"),
+            [field("request", .Unsigned(16))], 16u64)
+        let original = task.id()
+        let failed: Result<Option<u64>, LookupFailure> = try task.poll_with({ state, ctx =>
+            let number = state
+            ctx.child(site(.Info, "catalogue", "lookup"), [], { => decline_lookup(ctx, number)? })?
+        })
+        if failed is .Err(problem) { assert problem.request == 16 } else { assert false }
+        assert Context.current().is_none()
+        assert adapter.counts().live == 1 && adapter.counts().closed == 1
+        let value = task.close()
+        assert value == 16
+        check_next_request(adapter, original, 17)
+        let counts = adapter.counts()
+        assert counts.opened == 3 && counts.entered == 3 && counts.emitted == 2
+    }
+}

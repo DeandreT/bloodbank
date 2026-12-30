@@ -1,0 +1,47 @@
+namespace chimerism
+
+// A failed chunk tentatively narrows both ends before reversing direction.
+// Vary the partitions before and after the rejection independently.
+test "retrying a rejected middle chunk preserves every partition of the observation" (seed: u64, mut t: std.Tape) {
+    let prefix = t.bytes(6)
+    let suffix = t.bytes(6)
+    let original = std.bytes.Bytes.new()
+    let replacement = std.bytes.Bytes.new()
+    let seen = std.bytes.Bytes.new()
+    for byte in prefix {
+        original.push_byte(if t.pick(2) == 0 { byte } else { 0 })
+        replacement.push_byte(byte)
+        seen.push_byte(byte)
+    }
+    original.push_str("aaa")
+    replacement.push_str("bbb")
+    let cut = t.pick(4)
+    for i in 0..3 {
+        if i < cut { seen.push_str("b") } else { seen.push_str("a") }
+    }
+    for byte in suffix {
+        original.push_byte(byte)
+        replacement.push_byte(if t.pick(2) == 0 { byte } else { 0 })
+        seen.push_byte(byte)
+    }
+    let expected = cuts(original, replacement, seen)?
+    let start = prefix.len()
+    let end = start + 3
+    let a = original.view_of()
+    let b = replacement.view_of()
+    let c = seen.view_of()
+    for left in 0..=start {
+        for right in end..=c.len() {
+            let scan = Scan.new()
+            scan.push(a[..left], b[..left], c[..left])?
+            scan.push(a[left..start], b[left..start], c[left..start])?
+            let before = scan.cuts()
+            let rejected = try scan.push("aaa", "bbb", "bab")
+            assert rejected.err() == .Some(Error.OutOfOrder { at: start + 2 })
+            assert scan.cuts() == before
+            scan.push(a[start..right], b[start..right], c[start..right])?
+            scan.push(a[right..], b[right..], c[right..])?
+            assert scan.cuts() == expected
+        }
+    }
+}

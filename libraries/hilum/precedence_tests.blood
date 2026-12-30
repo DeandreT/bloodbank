@@ -1,0 +1,86 @@
+namespace hilum
+
+test "an inherited limit keeps its source across aliases and unrelated child edits" (seed: u64, mut t: std.Tape) {
+    let c = Command.new(cli.Header { name: "press" })
+    c.arg(cli.ROOT_CMD, Arg {
+        id: "limit", aliases: ["cap"], env: "LIMIT", fallback: .Some("1"),
+        parser: .Unsigned { low: 1, high: 99 },
+    })
+    let print_id = c.sub(cli.ROOT_CMD, "print", ["p"], "Print pages")
+    c.arg(print_id, Arg { id: "title", required: true })
+    c.children(cli.ROOT_CMD, .Required, ChildOptions {})
+
+    let limit = t.uint_span(2, 99)
+    let child = if t.pick(2) == 0 { "print" } else { "p" }
+    let name = if t.pick(2) == 0 { "limit" } else { "cap" }
+    let before = t.pick(2) == 0
+    let fragments: Vec<str> = ["", "one two", "'α'", "\"draft\"", "a=b", "--help", "p"]
+    let title = "${fragments[t.pick(fragments.len())]} ${fragments[t.pick(fragments.len())]}"
+    let origins: Vec<Source> = [.Default, .Environment, .CommandLine]
+    for origin in origins {
+        let env: Vec<cli.EnvVal> = []
+        if origin != .Default {
+            let value = if origin == .CommandLine { "invalid" } else { "$limit" }
+            env.push(cli.EnvVal { name: "LIMIT", value: move value })
+        }
+        let args: Vec<str> = []
+        if before && origin == .CommandLine { args.push("--$name=$limit") }
+        args.push(child.clone())
+        if !before && origin == .CommandLine { args.push("--$name=$limit") }
+        args.push("--title=$title")
+        let m = c.parse_with(args, env)?
+        assert m.child(cli.ROOT_CMD) == .Some(print_id)
+        assert m.values(print_id, "title") == [title.clone()]
+        assert m.source(cli.ROOT_CMD, "limit") == .Some(origin)
+        let expected = if origin == .Default { 1u64 } else { limit }
+        assert m.read<u64>(cli.ROOT_CMD, "limit")? == expected
+        c.update(mut m, ["p", "--title=final"])?
+        assert m.values(print_id, "title") == ["final"]
+        assert m.read<u64>(cli.ROOT_CMD, "limit")? == expected
+        assert m.source(cli.ROOT_CMD, "limit") == .Some(origin)
+        assert m.present(cli.ROOT_CMD, "limit") == (origin != .Default)
+        if origin == .CommandLine {
+            let position = if before { 1u64 } else { 2u64 }
+            assert m.indices(cli.ROOT_CMD, "limit") == [position]
+            assert m.occurrences(cli.ROOT_CMD, "limit") == 1
+        } else {
+            assert m.indices(cli.ROOT_CMD, "limit").is_empty()
+            assert m.occurrences(cli.ROOT_CMD, "limit") == 0
+        }
+    }
+}
+
+test "an invalid child switch preserves inherited origin and literal occurrence boundaries" {
+    let c = Command.new(cli.Header { name: "index" })
+    c.arg(cli.ROOT_CMD, Arg { id: "section", env: "SECTION" })
+    let add = c.sub(cli.ROOT_CMD, "add", [], "Add entries")
+    c.arg(add, Arg { id: "entry", action: .Append, arity: 2 })
+    let trim = c.sub(cli.ROOT_CMD, "trim", ["cut"], "Trim entries")
+    c.arg(trim, Arg { id: "keep", parser: .Unsigned { low: 1, high: 8 }, required: true })
+    let m = c.parse_with(
+        ["add", "--entry=one two", "x'y", "--entry=", "a=b"],
+        [cli.EnvVal { name: "SECTION", value: "old" }],
+    )?
+    let invalid: Vec<str> = ["0", "9", ""]
+    for bad in invalid {
+        let rejected = try {
+            c.update(mut m, ["--section=new", "cut", "--keep=$bad"])?
+            false
+        } catch {
+            u => u.code == 2 && u.kind is .Error { err: .InvalidValue { .. } },
+        }
+        assert rejected
+        assert m.child(cli.ROOT_CMD) == .Some(add)
+        assert m.source(cli.ROOT_CMD, "section") is .Some(.Environment)
+        assert m.values(cli.ROOT_CMD, "section") == ["old"]
+        assert m.value_groups(add, "entry") == [["one two", "x'y"], ["", "a=b"]]
+        assert m.indices(add, "entry") == [3, 3, 5, 5]
+        assert m.source(trim, "keep").is_none()
+    }
+    c.update(mut m, ["--section=new", "cut", "--keep=8"])?
+    assert m.child(cli.ROOT_CMD) == .Some(trim)
+    assert m.read<u64>(trim, "keep")? == 8
+    assert m.source(cli.ROOT_CMD, "section") is .Some(.CommandLine)
+    assert m.values(cli.ROOT_CMD, "section") == ["new"]
+    assert m.value_groups(add, "entry").is_empty()
+}
