@@ -1,0 +1,160 @@
+namespace receiver
+
+priv fn record(first: str, second: str) -> Vec<u8> fails { hematocrit.Error } {
+    let wire = hematocrit.encode(.Gzip, first, 0)?
+    wire.push_bytes(hematocrit.encode(.Gzip, second, hematocrit.FAST)?)
+    wire
+}
+
+// Only the draft descriptor closes while the draft name is present.
+// Keep the observations outside the directory whose contents we check.
+priv layer Observe: std.sim.Disk needs { std.sim.Disk } {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let result = std.sim.Disk.run(op)?
+        if op is .Close { .. } {
+            let pending = std.sim.Disk.run(.Exists { path: "/inbox/draft" })?
+            if pending is .Flag(true) {
+                let _ = std.sim.Disk.run(.CreateDir { path: "/closed" })?
+            }
+        }
+        if op is .Rename { to, .. } {
+            if to == "/inbox/current" {
+                let previous = std.sim.Disk.run(.Exists { path: "/published" })?
+                assert previous is .Flag(false)
+                let _ = std.sim.Disk.run(.CreateDir { path: "/published" })?
+            }
+        }
+        result
+    }
+
+    fn crash(seed: u64) { std.sim.Disk.crash(seed) }
+    fn crash_from(mut t: std.Tape) { std.sim.Disk.crash_from(mut t) }
+    fn faults(f: std.sim.SimFsFaults) { std.sim.Disk.faults(f) }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        std.sim.Disk.faults_from(mut t, max_eio_op, max_space)
+    }
+}
+
+priv fn check_readers(old: std.os.Fd, expected: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert std.sys.Fs.list("/inbox")?.len() == 1
+    assert !std.sys.Fs.exists("/inbox/draft")?
+    assert std.bytes.eq(std.sys.Fs.read("/inbox/current")?, expected)
+    assert std.sys.Fs.size(old)? == 3
+    assert std.bytes.eq(std.sys.Fs.read_exact_at(old, 0, 3)?, b"old")
+}
+
+test "a bad second trailer keeps the old file and a retry replaces it once" {
+    provide { std.sim.SimDisk, Observe, std.sys.SimFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/inbox")?
+        std.sys.write_text("/inbox/current", "old")?
+        let old = std.sys.Fs.open("/inbox/current", .Read)?
+        defer std.sys.Fs.close(move old)?
+        let original = std.sys.Fs.stat_fd(old)?.file_id()
+        assert original is .Some(_)
+
+        let wire = record("00a", "Bff42")?
+        let crc = wire.len() - 8
+        wire[crc] = wire[crc] ^ 1
+        let rejected = try {
+            publish("/inbox", wire)?
+            false
+        } catch {
+            hematocrit.Error.ChecksumMismatch => true,
+            _ => ?,
+        }
+        assert rejected
+        assert std.sys.Fs.exists("/closed")?
+        assert !std.sys.Fs.exists("/published")?
+        assert std.sys.Fs.stat("/inbox/current")?.file_id() == original
+        check_readers(old, "old")?
+
+        std.sys.Fs.remove_tree("/closed")?
+        wire[crc] = wire[crc] ^ 1
+        publish("/inbox", wire)?
+        assert std.sys.Fs.exists("/closed")?
+        assert std.sys.Fs.exists("/published")?
+        let replacement = std.sys.Fs.stat("/inbox/current")?.file_id()
+        assert replacement is .Some(_) && replacement != original
+        check_readers(old, b"\x00\xab\xff\x42")?
+    }
+}
+
+test "invalid pairs and incomplete records never publish" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/inbox")?
+        let bad = record("01a", "z")?
+        let invalid_digit = try {
+            publish("/inbox", bad)?
+            false
+        } catch {
+            tetramer.Error.InvalidCharacter { byte, .. } => byte == 122,
+            _ => ?,
+        }
+        assert invalid_digit && std.sys.Fs.list("/inbox")?.is_empty()
+        let odd = record("01", "2")?
+        let incomplete = try {
+            publish("/inbox", odd)?
+            false
+        } catch {
+            tetramer.Error.OddLength => true,
+            _ => ?,
+        }
+        assert incomplete && std.sys.Fs.list("/inbox")?.is_empty()
+        let one = hematocrit.encode(.Gzip, b"01", 0)?
+        let missing = try {
+            publish("/inbox", one)?
+            false
+        } catch {
+            Error.ExpectedTwoMembers => true,
+            _ => ?,
+        }
+        assert missing && std.sys.Fs.list("/inbox")?.is_empty()
+    }
+}
+
+test "an exact output budget drains across chunks and an extra pair rolls back" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/inbox")?
+        let expected: Vec<u8> = Vec.filled(512, 171)
+        let digits = tetramer.encode(expected)
+        let wire = record(digits[0..513], digits[513..1024])?
+        publish("/inbox", wire)?
+        assert std.sys.Fs.read("/inbox/current")? == expected
+        let excessive = record(digits, "00")?
+        let limited = try {
+            publish("/inbox", excessive)?
+            false
+        } catch {
+            hematocrit.Error.OutputLimit => true,
+            _ => ?,
+        }
+        assert limited
+        assert std.sys.Fs.list("/inbox")?.len() == 1
+        assert std.sys.Fs.read("/inbox/current")? == expected
+    }
+}
+
+test "input and member limits reject oversized records" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/inbox")?
+        let oversized: Vec<u8> = Vec.filled(4097, 0)
+        let input_limit = try {
+            publish("/inbox", oversized)?
+            false
+        } catch {
+            Error.InputLimit => true,
+            _ => ?,
+        }
+        assert input_limit && std.sys.Fs.list("/inbox")?.is_empty()
+        let three = record("00", "ff")?
+        three.push_bytes(hematocrit.encode(.Gzip, b"42", 0)?)
+        let member_limit = try {
+            publish("/inbox", three)?
+            false
+        } catch {
+            hematocrit.Error.MemberLimit => true,
+            _ => ?,
+        }
+        assert member_limit && std.sys.Fs.list("/inbox")?.is_empty()
+    }
+}

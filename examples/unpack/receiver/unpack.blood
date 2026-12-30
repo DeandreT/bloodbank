@@ -1,0 +1,50 @@
+namespace receiver
+
+pub enum Error { InputLimit, ExpectedTwoMembers }
+
+// The two members form one sequence of hex digits. A pair can straddle
+// either a decoder output boundary or a member boundary.
+priv fn unpack(wire: [u8], fd: std.os.Fd)
+    needs { std.sys.Fs } fails { Error, hematocrit.Error, tetramer.Error, std.sys.IoError } {
+    let decoder = hematocrit.Decoder.multi_gzip(hematocrit.Limits {
+        output: 1024, members: 2, blocks: 32, header: 128,
+    })
+    let digits = [0u8; 16]
+    let bytes = [0u8; 8]
+    let carry: u64 = 0
+    let at: u64 = 0
+    loop {
+        let end = std.num.min(at + 7, wire.len())
+        let step = decoder.push_into(wire[at..end], mut digits[carry..16])?
+        at += step.consumed
+        let available = carry + step.written
+        let pairs = available / 2
+        if pairs > 0 {
+            tetramer.decode_into(digits[0..pairs * 2], mut bytes[0..pairs])?
+            std.sys.Fs.write_all(fd, bytes[0..pairs])?
+        }
+        carry = available % 2
+        if carry == 1 { digits[0] = digits[available - 1] }
+        if at == wire.len() && step.status != .NeedOutput { break }
+        if !step.progressed() { fail hematocrit.Error.InvalidProgress }
+    }
+    let _ = decoder.finish()?
+    if decoder.member_count() != 2 { fail .ExpectedTwoMembers }
+    if carry != 0 { fail tetramer.Error.OddLength }
+}
+
+/// Replace current in a private directory only after both members validate.
+pub fn publish(parent: str, wire: [u8])
+    needs { std.sys.Fs, std.sys.Random }
+    fails { Error, hematocrit.Error, tetramer.Error, std.sys.IoError } {
+    if wire.len() > 4096 { fail .InputLimit }
+    let options = styptic.Options { prefix: "draft", random_chars: 0 }
+    let file = options.named_in(parent)?
+    let (path, fd) = styptic.File.into_parts(move file)
+    defer styptic.Path.close(move path)?
+    {
+        defer std.sys.Fs.close(move fd)?
+        unpack(wire, fd)?
+    }
+    path.persist(std.path.join(parent, "current"))?
+}

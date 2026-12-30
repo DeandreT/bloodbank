@@ -135,6 +135,18 @@ def stage_workspace(name, source, root):
     """Match the source sets and grants in the standalone example guides."""
     library = LIBRARIES / name
     member = root / name
+    if source.name == "unpack":
+        shutil.copy(source / "workspace.blood", root)
+        shutil.copytree(source / "receiver", root / "receiver")
+        stage_member("hematocrit", root)
+        stage_member("styptic", root)
+        shutil.copy(LIBRARIES / "hematocrit/blood-lint.json", root)
+        for src, dest in (("styptic/os", "styptic/os"), ("tetramer/lib", "tetramer")):
+            (root / dest).mkdir()
+            for file in (LIBRARIES / src).glob("*.blood"):
+                if not file.name.endswith("_tests.blood"):
+                    shutil.copy(file, root / dest)
+        return
     if source.name == "scanner":
         shutil.copytree(source, root / "scanner")
         shutil.copy(source.parent / "workspace.blood", root)
@@ -215,6 +227,7 @@ def main():
         Path("examples/porta"): ("porta", "catalog/main_tests.blood", "catalog.main"),
         Path("examples/perfusion"): ("perfusion", "frames/recovery_tests.blood", None),
         Path("examples/upload"): ("afferent", "relay/body_tests.blood", None),
+        Path("examples/unpack"): ("hematocrit", "receiver/unpack_tests.blood", None),
         Path("examples/perfusion/completions"): ("perfusion", None, "completions.main"),
         Path("examples/venogram/scanner"): ("venogram", "scanner/main_tests.blood", "scanner.main"),
         Path("examples/urn"): ("antigen", "urn/urn_tests.blood", None),
@@ -238,7 +251,7 @@ def main():
                     root.mkdir()
                     stage_workspace(name, path, root)
                     groups = [] if target is None else [("native", [target])]
-                    verify(root, work, groups, run, entry, lock=path.name == "completions")
+                    verify(root, work, groups, run, entry, lock=path.name in {"completions", "unpack"})
 
 
 if __name__ == "__main__":

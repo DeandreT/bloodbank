@@ -53,6 +53,10 @@ Run `blood pkg lock` and review `package.lock`.
 | [Tetramer](libraries/tetramer/README.md) | Convert bytes to and from hexadecimal text. | `libraries/tetramer/lib` |
 | [Vesicle](libraries/vesicle/README.md) | Inspect a bounded newc archive and locate its trailer. | `libraries/vesicle` |
 
+The [Unpack example](examples/unpack/README.md) decodes hexadecimal data across
+two gzip members and replaces a file only after both trailers and the final
+byte pair pass validation.
+
 ## Workflows
 
 | Library | Use it to | Git path |

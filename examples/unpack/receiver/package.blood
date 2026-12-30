@@ -1,0 +1,9 @@
+Package {
+    name: "receiver"
+    caps: [.Fs, .Env, .Random]
+    deps: [
+        Dep { name: "hematocrit", caps: [] }
+        Dep { name: "tetramer", caps: [] }
+        Dep { name: "styptic", caps: [.Fs, .Env, .Random] }
+    ]
+}
