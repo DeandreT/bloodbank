@@ -1,5 +1,9 @@
 namespace efferent
 
+/// Response field blocks in wire order. Informational and final blocks include :status.
+@derive(Copy, Eq)
+pub enum H2Section { Informational, Final, Trailers }
+
 priv fn request_fields(wire: http.ClientRequest, url: http.Url) -> Vec<http.H2Field> fails { Error } {
     let message = http.H2Message.request(wire.method, url) catch { http.BadUrl { .. } => fail .Url }
     let http.H2Message { headers, .. } = move message
@@ -123,10 +127,59 @@ priv fn cancel_h2(mut socket: http.H2Socket, id: u32, total: u64)
     }
 }
 
+priv fn pending_h2_head(wire: http.ClientRequest) -> Head {
+    Head { status: 0, headers: http.ClientHeaders.new(), url: wire.url.clone(), method: wire.method, redirects: 0 }
+}
+
+// Only the socket loop releases receive credit and changes upload state.
+@derive(Copy)
+priv enum H2Delivery {
+    Continue,
+    Final,
+    Data { consumed: u64, end_stream: bool },
+    Done,
+}
+
+priv fn deliver_h2(
+    wire: http.ClientRequest, id: u32, move event: http.H2StreamEvent, mut head: Head, remaining: u64,
+    observe: (H2Section, [http.H2Field]) -> bool, consume: (Head, [u8]) -> bool,
+) -> H2Delivery fails { Error } {
+    match move event {
+        .Informational { stream, headers } => {
+            if stream != id || head.status != 0 { fail .Transport }
+            if !observe(.Informational, headers) { fail .Cancelled }
+            .Continue
+        },
+        .Headers { stream, headers, end_stream } => {
+            if stream != id || head.status != 0 { fail .Transport }
+            head = response_head(wire, headers)?
+            if !observe(.Final, headers) { fail .Cancelled }
+            if end_stream { .Done } else { .Final }
+        },
+        .Data { stream, bytes, end_stream } => {
+            if stream != id || head.status == 0 { fail .Transport }
+            if bytes.len() > remaining { fail .TooLarge }
+            if !bytes.is_empty() && !consume(head, bytes) { fail .Cancelled }
+            .Data { consumed: bytes.len(), end_stream }
+        },
+        .Trailers { stream, trailers } => {
+            if stream != id || head.status == 0 { fail .Transport }
+            if !observe(.Trailers, trailers) { fail .Cancelled }
+            .Done
+        },
+        .Reset { .. } => fail .Transport,
+        .GoAway { last, code } => {
+            if code != 0 || last < id { fail .Transport }
+            .Continue
+        },
+    }
+}
+
 /// One stream per connection. No retry or redirect can re-enter the producer.
 priv fn exchange_h2<E>(
     wire: http.ClientRequest, limit: u64, mut upload: Upload, empty: bool,
-    next: u64 -> Result<Chunk, E> from {}, consume: (Head, [u8]) -> bool,
+    next: u64 -> Result<Chunk, E> from {},
+    observe: (H2Section, [http.H2Field]) -> bool, consume: (Head, [u8]) -> bool,
 ) -> UploadFlow<Head, E> from {}
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
     fails { Error } {
@@ -141,7 +194,7 @@ priv fn exchange_h2<E>(
     let id = socket.open_stream(move fields, empty) catch { err => fail .Header }
     errdefer cancel_h2(mut socket, id, total)
     let sending = !empty
-    let head = Head { status: 0, headers: http.ClientHeaders.new(), url: wire.url.clone(), method: wire.method, redirects: 0 }
+    let head = pending_h2_head(wire)
     let seen: u64 = 0
     let idle = until(std.sys.Clock.now(), wire.timeout.idle_ms)
     let headers_due = until(std.sys.Clock.now(), wire.timeout.headers_ms)
@@ -178,36 +231,23 @@ priv fn exchange_h2<E>(
         if now >= due { fail .Timeout(phase) }
         let poll = poll_h2(mut socket, std.num.min(total, due), phase, probe)?
         let .Some(event) = h2_event(move poll, phase, mut probe)? else { continue }
-        match move event {
-            .Headers { stream, headers, end_stream } => {
-                if stream != id || head.status != 0 { fail .Transport }
-                head = response_head(wire, headers)?
-                if end_stream { break }
+        match deliver_h2(wire, id, move event, mut head, limit - seen, observe, consume)? {
+            .Continue => continue,
+            .Done => break,
+            .Final => {
                 if sending && head.status >= 300 {
                     socket.send_data(id, b"", true) catch { err => fail .Transport }
                     sending = false
                 }
                 idle = until(std.sys.Clock.now(), wire.timeout.idle_ms)
             },
-            .Data { stream, bytes, end_stream } => {
-                if stream != id || head.status == 0 { fail .Transport }
-                if bytes.len() > limit - seen { fail .TooLarge }
-                if !bytes.is_empty() {
-                    seen += bytes.len()
-                    if !consume(head, bytes) { fail .Cancelled }
-                    socket.release_stream_capacity(id, bytes.len()) catch { err => fail .Transport }
+            .Data { consumed, end_stream } => {
+                if consumed > 0 {
+                    seen += consumed
+                    socket.release_stream_capacity(id, consumed) catch { err => fail .Transport }
                     idle = until(std.sys.Clock.now(), wire.timeout.idle_ms)
                 }
                 if end_stream { break }
-            },
-            .Trailers { stream, .. } => {
-                if stream != id || head.status == 0 { fail .Transport }
-                break
-            },
-            .Informational { .. } => (),
-            .Reset { .. } => fail .Transport,
-            .GoAway { last, code } => {
-                if code != 0 || last < id { fail .Transport }
             },
         }
     }
@@ -220,6 +260,15 @@ priv fn exchange_h2<E>(
 pub fn Request.stream_h2(move r: Request, consume: (Head, [u8]) -> bool) -> Head
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
     fails { Error } {
+    r.stream_h2_with_headers({ _section, _fields => true }, consume)?
+}
+
+/// Borrow each decoded block before reading the next event. Return false to cancel.
+/// Repeated fields stay separate. Only the final block contributes to the returned Head.
+pub fn Request.stream_h2_with_headers(
+    move r: Request, observe: (H2Section, [http.H2Field]) -> bool, consume: (Head, [u8]) -> bool,
+) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { Error } {
     let body = std.mem.replace<http.ClientBody>(mut r.wire.body, .Empty)
     let prefix: Vec<u8> = match move body {
         .Empty => [],
@@ -229,7 +278,7 @@ pub fn Request.stream_h2(move r: Request, consume: (Head, [u8]) -> bool) -> Head
     let empty = prefix.is_empty()
     let upload = Upload { media: "", prefix, limit: r.policy.max_upload_bytes }
     let flow = exchange_h2<Error>(r.wire, r.policy.max_response_bytes, mut upload, empty,
-        { _ask => .Err(Error.Transport) }, consume)?
+        { _ask => .Err(Error.Transport) }, observe, consume)?
     legacy_upload(move flow)?
 }
 
@@ -250,13 +299,23 @@ pub fn Request.upload_h2(
     next: u64 -> Result<Chunk, Error>, consume: (Head, [u8]) -> bool,
 ) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
     fails { Error } {
-    let flow = upload_h2_flow<Error>(move r, move upload, { ask => owned_pull(next(ask)) }, consume)?
+    r.upload_h2_with_headers(move upload, next, { _section, _fields => true }, consume)?
+}
+
+/// Observe response fields during an upload, including hints before an early refusal.
+pub fn Request.upload_h2_with_headers(
+    move r: Request, move upload: Upload, next: u64 -> Result<Chunk, Error>,
+    observe: (H2Section, [http.H2Field]) -> bool, consume: (Head, [u8]) -> bool,
+) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { Error } {
+    let flow = upload_h2_flow<Error>(move r, move upload, { ask => owned_pull(next(ask)) }, observe, consume)?
     legacy_upload(move flow)?
 }
 
 priv fn upload_h2_flow<E>(
     move r: Request, move upload: Upload,
-    next: u64 -> Result<Chunk, E> from {}, consume: (Head, [u8]) -> bool,
+    next: u64 -> Result<Chunk, E> from {},
+    observe: (H2Section, [http.H2Field]) -> bool, consume: (Head, [u8]) -> bool,
 ) -> UploadFlow<Head, E> from {}
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
     fails { Error } {
@@ -264,7 +323,7 @@ priv fn upload_h2_flow<E>(
     upload.limit = std.num.min(upload.limit, r.policy.max_upload_bytes)
     if upload.prefix.len() > upload.limit || upload.suffix.len() > upload.limit - upload.prefix.len() { fail .TooLarge }
     r.wire.headers.set("Content-Type", upload.media) catch { err => fail .Header }
-    exchange_h2(r.wire, r.policy.max_response_bytes, mut upload, false, next, consume)?
+    exchange_h2(r.wire, r.policy.max_response_bytes, mut upload, false, next, observe, consume)?
 }
 
 /// Upload over HTTP/2 while keeping a caller-defined producer error separate from client failures.
@@ -273,6 +332,15 @@ pub fn Request.try_upload_h2<E>(
     next: u64 -> Result<Chunk, E> from {}, consume: (Head, [u8]) -> bool,
 ) -> Result<Head, UploadError<E>> from {}
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
-    let outcome = try upload_h2_flow(move r, move upload, next, consume)
+    r.try_upload_h2_with_headers<E>(move upload, next, { _section, _fields => true }, consume)
+}
+
+/// Observer cancellation is a client error. Producer failures retain their original type.
+pub fn Request.try_upload_h2_with_headers<E>(
+    move r: Request, move upload: Upload, next: u64 -> Result<Chunk, E> from {},
+    observe: (H2Section, [http.H2Field]) -> bool, consume: (Head, [u8]) -> bool,
+) -> Result<Head, UploadError<E>> from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let outcome = try upload_h2_flow(move r, move upload, next, observe, consume)
     upload_result(move outcome)
 }

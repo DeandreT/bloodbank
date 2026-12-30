@@ -535,7 +535,8 @@ the blank line, and no additional field payload cap. Exceeding a cap gives
 This reader accepts `multipart/form-data` with one boundary parameter (1–70
 ASCII letters, digits, dots, underscores or hyphens; quotes optional). Use
 CRLF lines, one `Content-Disposition: form-data` with `name` and optional
-`filename`, and optionally one `Content-Type`. Parameters are tokens or simple
-quoted UTF-8 strings without escapes or semicolons. Other part headers, nested
+`filename`, and optionally one `Content-Type`. A name or filename can be a
+token or a quoted UTF-8 string without escapes. Semicolons inside quotes
+are literal, so `filename="a;b.csv"` yields `a;b.csv`. Other part headers, nested
 decoding, preambles and epilogues are unsupported. The closing delimiter may
 end at EOF or have a single CRLF. See [multipart_tests.blood](multipart_tests.blood).
