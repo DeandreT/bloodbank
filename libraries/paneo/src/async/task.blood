@@ -1,0 +1,116 @@
+namespace paneo
+
+/// Workers own their results. Only the application thread can publish them.
+pub struct Completion<I, R> {
+    pub ticket: I,
+    pub result: R,
+}
+
+/// An application-local ticket. It carries no claim on the target.
+@derive(Copy)
+pub struct TaskId<T, R> {
+    priv queue: u64,
+    priv serial: u64,
+}
+
+pub struct TaskQueue<T, R> {
+    priv number: u64,
+    priv next: u64,
+    priv targets: Map<u64, WeakEntity<T>>,
+    priv ready: Map<u64, R>,
+}
+
+// Reserve identities from the same sequence as application event streams.
+priv fn work_channel(mut app: Application) -> u64 {
+    let number = app.observers.next
+    app.observers.next += 1
+    number
+}
+
+pub fn Application.tasks<T, R>(mut app: Application) -> TaskQueue<T, R> {
+    TaskQueue { number: work_channel(mut app), next: 1, targets: Map.new(), ready: Map.new() }
+}
+
+pub fn TaskQueue.start<T, R>(mut tasks: TaskQueue<T, R>, target: WeakEntity<T>) -> TaskId<T, R> {
+    let serial = tasks.next
+    tasks.next += 1
+    tasks.targets.insert(serial, target)
+    TaskId { queue: tasks.number, serial }
+}
+
+pub fn TaskQueue.len<T, R>(tasks: TaskQueue<T, R>) -> u64 { tasks.targets.len() }
+pub fn TaskQueue.is_empty<T, R>(tasks: TaskQueue<T, R>) -> bool { tasks.targets.len() == 0 }
+pub fn TaskQueue.has_ready<T, R>(tasks: TaskQueue<T, R>) -> bool { tasks.ready.len() != 0 }
+
+/// Forget both the pending request and any result already staged for the frame.
+pub fn TaskQueue.cancel<T, R>(mut tasks: TaskQueue<T, R>, id: TaskId<T, R>) -> bool {
+    if id.queue != tasks.number || tasks.targets.remove(id.serial).is_none() { return false }
+    let _ = tasks.ready.shift_remove(id.serial)
+    true
+}
+
+/// Signal a dedicated producer as well. Its token stays with the caller's scope.
+pub fn TaskQueue.cancel_worker<T, R>(mut tasks: TaskQueue<T, R>, id: TaskId<T, R>,
+    token: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } {
+    if !tasks.cancel(id) { return false }
+    token.cancel()
+    true
+}
+
+pub fn TaskQueue.clear<T, R>(mut tasks: TaskQueue<T, R>) {
+    tasks.targets = Map.new()
+    tasks.ready = Map.new()
+}
+
+/// First result wins. No model code runs on this path.
+pub fn TaskQueue.complete<T, R>(mut tasks: TaskQueue<T, R>, id: TaskId<T, R>, move result: R) -> bool {
+    if id.queue != tasks.number || !tasks.targets.contains(id.serial) || tasks.ready.contains(id.serial) {
+        return false
+    }
+    tasks.ready.insert(id.serial, move result)
+    true
+}
+
+/// Drain a dedicated worker channel without waiting for unfinished work.
+pub fn TaskQueue.collect<T: std.Portable, R: std.Portable>(mut tasks: TaskQueue<T, R>,
+    inbox: std.sync.Channel<Completion<TaskId<T, R>, R>>) -> u64 {
+    let batch = Vec.new<Completion<TaskId<T, R>, R>>()
+    let _ = inbox.drain(mut batch)
+    let accepted: u64 = 0
+    for message in move batch {
+        if tasks.complete(message.ticket, move message.result) { accepted += 1 }
+    }
+    accepted
+}
+
+/// Commit in completion order. Jobs for other stores wait for their own
+/// frame; a retired target is discarded even if its worker is still running.
+/// Models and staged results must outlive the callback's temporary borrows.
+pub fn TaskQueue.frame<T: std.Storable, R: std.Storable>(mut tasks: TaskQueue<T, R>,
+    mut app: Application, mut store: Store<T>, apply: (mut T, R) -> ()) -> u64 {
+    let order = tasks.ready.keys()
+    let pending = tasks.targets.keys()
+    for serial in pending {
+        let .Some(target) = tasks.targets.lookup(serial) else { continue }
+        if !app.is_alive(target.id()) {
+            let _ = tasks.targets.remove(serial)
+            let _ = tasks.ready.remove(serial)
+        }
+    }
+    let remaining = Map.new<u64, R>()
+    let applied: u64 = 0
+    for serial in order {
+        let .Some(target) = tasks.targets.lookup(serial) else { continue }
+        let .Some(result) = tasks.ready.remove(serial) else { continue }
+        let .Some(entity) = store.upgrade(target) else {
+            remaining.insert(serial, move result)
+            continue
+        }
+        let _ = tasks.targets.remove(serial)
+        let _ = store.update(mut app, entity) { mut model => apply(mut model, result) }
+        let _ = store.release(mut app, entity)
+        applied += 1
+    }
+    tasks.ready = move remaining
+    applied
+}

@@ -1,0 +1,99 @@
+namespace paneo
+
+test "one load serves distinct readers and publishes a borrowed value next frame" {
+    let app = Application.new()
+    let panels = app.store<u64>()
+    let a = panels.insert(1)
+    let b = panels.insert(2)
+    let cache = app.asset_cache<str, str>()
+    let .Start { token } = cache.request(app, "heading", a.id()) else { assert false; return }
+    assert cache.request(app, "heading", a.id()) is .Shared { .. }
+    let inbox = std.sync.Channel.unbounded<Completion<AssetToken<str>, str>>()
+    defer std.sync.Channel.release(move inbox)
+    assert inbox.try_send(Completion { ticket: token, result: "Notes" }).is_ok()
+    assert inbox.try_send(Completion { ticket: token, result: "Duplicate" }).is_ok()
+    assert cache.collect(inbox) == 1 && cache.has_ready()
+    assert cache.get_view("heading").is_none()
+    assert cache.request(app, "heading", b.id()) is .Shared { .. }
+    assert app.take_dirty().is_empty()
+    assert cache.frame(mut app) == 1
+    assert app.is_dirty(a.id()) && app.is_dirty(b.id())
+    assert cache.get_view("heading") is .Some(text) && text == "Notes"
+    assert cache.request(app, "heading", a.id()) is .Ready
+    assert !cache.complete(token, "late") && !cache.has_ready()
+    assert cache.evict("heading") && cache.get_view("heading").is_none()
+}
+
+test "the last cancellation revokes a staged load even after repeated requests" {
+    let app = Application.new()
+    let panels = app.store<u64>()
+    let a = panels.insert(1)
+    let b = panels.insert(2)
+    let cache = app.asset_cache<u64, u64>()
+    let .Start { token } = cache.request(app, 7, a.id()) else { assert false; return }
+    assert cache.request(app, 7, a.id()) is .Shared { .. }
+    assert cache.request(app, 7, b.id()) is .Shared { .. }
+    assert cache.cancel(token, a.id()) && !cache.cancel(token, a.id())
+    assert cache.is_pending(token) && cache.complete(token, 5)
+    assert cache.cancel(token, b.id()) && !cache.is_pending(token)
+    assert !cache.has_ready() && !cache.complete(token, 6)
+    assert cache.frame(mut app) == 0 && app.take_dirty().is_empty()
+}
+
+test "eviction and teardown leave no path from a stale ticket to a new reader" {
+    let app = Application.new()
+    let panels = app.store<u64>()
+    let a = panels.insert(1)
+    let b = panels.insert(2)
+    let cache = app.asset_cache<u64, u64>()
+    let .Start { token } = cache.request(app, 1, a.id()) else { assert false; return }
+    assert cache.evict(1)
+    let .Start { token: second } = cache.request(app, 1, a.id()) else { assert false; return }
+    assert !cache.complete(token, 0) && cache.complete(second, 1)
+    let _ = panels.release(mut app, a)
+    assert cache.request(app, 1, a.id()) is .Released
+    let .Start { token: third } = cache.request(app, 1, b.id()) else { assert false; return }
+    assert !cache.complete(second, 2) && cache.frame(mut app) == 0
+    cache.clear()
+    let .Start { token: fourth } = cache.request(app, 1, b.id()) else { assert false; return }
+    assert !cache.complete(third, 3) && cache.complete(fourth, 4)
+    let _ = panels.release(mut app, b)
+    assert cache.frame(mut app) == 0 && !cache.is_pending(fourth)
+    assert cache.get_view(1).is_none() && app.take_dirty().is_empty()
+}
+
+test "shared requests publish exactly to the surviving audience" (seed: u64, mut t: std.Tape) {
+    let app = Application.new()
+    let panels = app.store<u64>()
+    let cache = app.asset_cache<u64, u64>()
+    let first = panels.insert(0)
+    let .Start { token } = cache.request(app, seed, first.id()) else { assert false; return }
+    let readers = Vec.new<Entity<u64>>()
+    readers.push(move first)
+    for i in 1..12 {
+        let panel = panels.insert(i)
+        for _ in 0..(1 + t.pick(4)) {
+            assert cache.request(app, seed, panel.id()) is .Shared { .. }
+        }
+        readers.push(move panel)
+    }
+    assert cache.complete(token, seed)
+    let expected = Set.new<EntityId>()
+    for panel in readers {
+        let action = t.pick(3)
+        if action == 0 {
+            assert cache.cancel(token, panel.id())
+        } else if action == 1 {
+            let _ = panels.release(mut app, panel)
+        } else {
+            let _ = expected.insert(panel.id())
+        }
+    }
+    let count = cache.frame(mut app)
+    assert (count == 1) == (expected.len() > 0)
+    assert cache.get_view(seed).is_some() == (expected.len() > 0)
+    let dirty = app.take_dirty()
+    assert dirty.len() == expected.len()
+    for id in dirty { assert expected.contains(id) }
+    assert cache.frame(mut app) == 0 && app.take_dirty().is_empty()
+}

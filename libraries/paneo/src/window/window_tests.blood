@@ -1,0 +1,251 @@
+namespace paneo
+
+priv fn window_fixture(mut host: WindowHost, mut app: Application, source: EntityId)
+    -> WindowId fails { TreeError } {
+    let root = Element.text(ElementId.new(1), "initial").watch(source)
+    let tree = ElementTree.new(move root)?
+    host.open(mut app, Rect.new(0.0, 0.0, 200.0, 80.0), move tree)
+}
+
+priv fn draw_windows(mut host: WindowHost, dirty: [EntityId]) -> u64 {
+    host.draw(dirty) { _, viewport, mut frame =>
+        let _ = frame.elements.layout(viewport)
+        .None
+    }
+}
+
+test "window edits coalesce without visiting, measuring or painting a sibling" {
+    let app = Application.new()
+    let labels = app.store<str>()
+    let title = labels.insert("first")
+    let status = labels.insert("second")
+    let host = app.windows()
+    let left = window_fixture(mut host, mut app, title.id())?
+    let right = window_fixture(mut host, mut app, status.id())?
+    assert host.len() == 0 && host.has_work()
+    let opened = host.frame(mut app) { _ => CloseDecision.Allow }
+    assert opened.len() == 2 && host.len() == 2
+    assert draw_windows(mut host, []) == 2 && !host.has_work()
+    let key = ElementId.new(1)
+    let token = app.observe(title.id(), left.owner())
+    let other = app.observe(title.id(), status.id())
+    let _ = labels.update(mut app, title) { mut text => text.push("!") }
+    let _ = labels.update(mut app, title) { mut text => text.push("?") }
+    let routed: u64 = 0
+    let external: u64 = 0
+    let notices = app.dispatch(8) { _, delivery, change =>
+        assert change == .Updated
+        if host.route(delivery) is .Some(id) {
+            assert id == left && delivery.subscription == token
+            routed += 1
+            assert host.request(id, .Redraw)
+            assert host.request(id, .Redraw)
+        } else {
+            assert delivery.subscription == other
+            external += 1
+        }
+    }
+    assert notices == 1 && routed == 1 && external == 1
+    let events = host.frame(mut app) { _ => CloseDecision.Allow }
+    assert events.is_empty()
+    let dirty = app.take_dirty()
+    let measured: u64 = 0
+    let painted: u64 = 0
+    let draws = host.draw(dirty) { id, viewport, mut frame =>
+        assert id == left
+        let updates = frame.elements.update_readers(dirty) { element, mut text, _, _ =>
+            assert element == key
+            if labels.read(title) is .Some(value) { text = value.to_owned() }
+        }
+        assert updates == 1
+        let stats = frame.elements.layout_with(viewport) { element, _, available =>
+            measured += 1
+            assert element.content() == "first!?"
+            available
+        }
+        assert stats.measured == 1 && stats.arranged == 1
+        frame.elements.paint { element, _ =>
+            painted += 1
+            assert element.content() == "first!?"
+        }
+        .None
+    }
+    assert draws == 1 && measured == 1 && painted == 1
+    assert host.get_view(right) is .Some(sibling) && sibling.elements.bounds(key).is_some()
+    assert draw_windows(mut host, []) == 0
+    Store.close(move labels, mut app)
+}
+
+test "window reader changes follow reconciliation and shared sources reach both windows" {
+    let app = Application.new()
+    let models = app.store<u64>()
+    let shared = models.insert(0)
+    let local = models.insert(1)
+    let host = app.windows()
+    let left = window_fixture(mut host, mut app, shared.id())?
+    let right = window_fixture(mut host, mut app, shared.id())?
+    let _ = host.frame(mut app) { _ => CloseDecision.Allow }
+    assert draw_windows(mut host, []) == 2
+    app.notify(shared.id())
+    let both = app.take_dirty()
+    let draws = host.draw(both) { id, viewport, mut frame =>
+        if id == left {
+            let next = Element.new(ElementId.new(1)).watch(local.id())
+            let result = try frame.elements.reconcile(move next)
+            assert result.is_ok()
+        }
+        let _ = frame.elements.layout(viewport)
+        .None
+    }
+    assert draws == 2
+    app.notify(shared.id())
+    let dirty = app.take_dirty()
+    let updated = host.draw(dirty) { id, viewport, mut frame =>
+        assert id == right
+        let stats = frame.elements.layout(viewport)
+        assert stats.measured == 1
+        Option.Some(WindowRequest.Redraw)
+    }
+    assert updated == 1 && host.has_work()
+    assert draw_windows(mut host, []) == 0
+    let _ = host.frame(mut app) { _ => CloseDecision.Allow }
+    assert draw_windows(mut host, []) == 1
+    app.notify(local.id())
+    let local_dirty = app.take_dirty()
+    let visited = host.draw(local_dirty) { id, _, _ =>
+        assert id == left
+        .None
+    }
+    assert visited == 1
+    Store.close(move models, mut app)
+}
+
+test "window focus transfer cancels capture and restores the selected control" {
+    let app = Application.new()
+    let models = app.store<u64>()
+    let model = models.insert(1)
+    let host = app.windows()
+    let a = window_fixture(mut host, mut app, model.id())?
+    let b = window_fixture(mut host, mut app, model.id())?
+    assert host.request(a, .Activate)
+    let _ = host.frame(mut app) { _ => CloseDecision.Allow }
+    let draws = host.draw([]) { id, viewport, mut frame =>
+        let root = frame.focus.root()
+        assert frame.focus.focus(root)
+        assert frame.focus.is_active() == (id == a)
+        let _ = frame.elements.layout(viewport)
+        .None
+    }
+    assert draws == 2
+    let press = PointerInput { position: Point.new(2.0, 2.0), kind: .Press(.Primary) }
+    let captured = host.pointer(a, press) { event =>
+        if event.kind is .Press(_) { PointerResponse.Capture } else { PointerResponse.Continue }
+    }
+    assert captured
+    assert host.request(b, .Activate)
+    assert host.request(a, .Deactivate)
+    assert host.request(b, .Activate)
+    assert host.active() == .Some(a)
+    let events = host.frame(mut app) { _ => CloseDecision.Allow }
+    let cancelled: u64 = 0
+    for event in events {
+        if event is .Pointer { id, event: input } {
+            assert id == a
+            if input.kind is .Cancel(.Primary) && input.phase == .Bubble { cancelled += 1 }
+        }
+    }
+    assert cancelled == 1 && host.active() == .Some(b)
+    assert host.get_view(a) is .Some(old) && old.pointer.captured().is_none() && old.focus.focused().is_none()
+    assert host.get_view(b) is .Some(current) && current.focus.focused() == .Some(current.focus.root())
+    let ignored = host.pointer(a, press) { _ =>
+        assert false
+        PointerResponse.Continue
+    }
+    assert !ignored
+    assert host.request(a, .Activate)
+    let _ = host.frame(mut app) { _ => CloseDecision.Allow }
+    assert host.get_view(a) is .Some(restored) && restored.focus.focused() == .Some(restored.focus.root())
+    assert draw_windows(mut host, []) == 2
+    Store.close(move models, mut app)
+}
+
+test "window veto retains subscriptions and accepted close retires queued events" {
+    let app = Application.new()
+    let models = app.store<u64>()
+    let model = models.insert(1)
+    let host = app.windows()
+    let a = window_fixture(mut host, mut app, model.id())?
+    let b = window_fixture(mut host, mut app, model.id())?
+    assert host.request(a, .Activate)
+    let _ = host.frame(mut app) { _ => CloseDecision.Allow }
+    assert draw_windows(mut host, []) == 2
+    let messages = app.events<str>()
+    let token = messages.subscribe(mut app, model.id(), a.owner())
+    let sibling = messages.subscribe(mut app, model.id(), b.owner())
+    let final_size = Rect.new(0.0, 0.0, 360.0, 100.0)
+    assert host.request(a, .Resize(Rect.new(0.0, 0.0, 240.0, 90.0)))
+    assert host.request(a, .Close)
+    assert host.request(a, .Resize(final_size))
+    assert host.request(a, .Close)
+    let decisions: u64 = 0
+    let veto = host.frame(mut app) { id =>
+        assert id == a
+        decisions += 1
+        CloseDecision.Veto
+    }
+    assert decisions == 1 && veto.len() == 2
+    assert veto[0] == .CloseVetoed(a) && veto[1] == .Resized { id: a, viewport: final_size }
+    assert host.active() == .Some(a) && app.is_subscribed(token)
+    let resized = host.draw([]) { id, viewport, mut frame =>
+        assert id == a && viewport == final_size
+        let _ = frame.elements.layout(viewport)
+        Option.Some(WindowRequest.Close)
+    }
+    assert resized == 1 && host.is_live(a)
+    messages.emit(app, model.id(), "pending")
+    let _ = host.frame(mut app) { _ => CloseDecision.Allow }
+    assert !host.is_live(a) && !app.is_alive(a.owner()) && !app.is_subscribed(token)
+    assert host.active().is_none() && host.is_live(b)
+    let replacement = window_fixture(mut host, mut app, model.id())?
+    let _ = host.frame(mut app) { _ => CloseDecision.Allow }
+    assert replacement != a && !host.request(a, .Activate) && !host.request(a, .Close)
+    let _ = messages.subscribe(mut app, model.id(), replacement.owner())
+    let received: u64 = 0
+    let drained = messages.dispatch(mut app, 8) { _, _, delivery, payload =>
+        assert host.route(delivery) == .Some(b) && delivery.subscription == sibling
+        assert payload == "pending"
+        received += 1
+    }
+    assert drained == 1 && received == 1
+    assert draw_windows(mut host, []) == 1
+    Events.close(move messages, mut app)
+    Store.close(move models, mut app)
+}
+
+test "window release notices reach both owners before deferred close" {
+    let app = Application.new()
+    let models = app.store<u64>()
+    let source = models.insert(1)
+    let host = app.windows()
+    let a = window_fixture(mut host, mut app, source.id())?
+    let b = window_fixture(mut host, mut app, source.id())?
+    let _ = host.frame(mut app) { _ => CloseDecision.Allow }
+    assert draw_windows(mut host, []) == 2
+    let first = app.on_release(source.id(), a.owner())
+    let second = app.on_release(source.id(), b.owner())
+    let _ = models.release(mut app, source)
+    let delivered = Vec.new<WindowId>()
+    let notices = app.dispatch(1) { context, delivery, change =>
+        assert change == .Released && !context.is_subscribed(delivery.subscription)
+        assert host.is_live(a) && host.is_live(b)
+        if host.route(delivery) is .Some(id) {
+            delivered.push(id)
+            if delivery.subscription == first { assert host.request(id, .Close) }
+            if delivery.subscription == second { assert host.request(id, .Redraw) }
+        }
+    }
+    assert notices == 1 && delivered.len() == 2 && delivered[0] == a && delivered[1] == b
+    let events = host.frame(mut app) { _ => CloseDecision.Allow }
+    assert events.len() == 1 && events[0] == .Closed(a)
+    assert draw_windows(mut host, []) == 1 && host.is_live(b)
+}

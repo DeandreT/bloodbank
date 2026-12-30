@@ -1,0 +1,50 @@
+namespace paneo
+
+test "fixed and weighted tracks resolve spans with independent gaps" {
+    let grid = Grid.new(Size.new(350.0, 130.0),
+        [GridTrack.Fixed(30.0), .Flex(1.0), .Flex(2.0)],
+        [GridTrack.Flex(1.0), .Fixed(25.0)], Size.new(10.0, 5.0))?
+    let first = grid.bounds(GridCell { column: 0, row: 0 })?
+    let middle = grid.bounds(GridCell { column: 1, row: 1 })?
+    let right = grid.bounds(GridCell { column: 2, row: 0, row_span: 2 })?
+    let wide = grid.bounds(GridCell { column: 0, row: 0, column_span: 2 })?
+    assert first == Rect.new(0.0, 0.0, 30.0, 100.0)
+    assert middle == Rect.new(40.0, 105.0, 100.0, 25.0)
+    assert right == Rect.new(150.0, 0.0, 200.0, 130.0)
+    assert wide == Rect.new(0.0, 0.0, 140.0, 100.0)
+}
+
+test "explicit placement retains decoration, margin, children and hit order" {
+    let grid = Grid.new(Size.new(100.0, 60.0),
+        [GridTrack.Fixed(30.0), .Flex(1.0)], [GridTrack.Fixed(20.0), .Flex(1.0)], Size {})?
+    let root = grid.container(ElementId.new(0))
+    let back = Element.new(ElementId.new(1))
+    root.push(grid.place(GridCell { column: 0, row: 0, column_span: 2, row_span: 2 }, move back)?)
+    let panel = Element.new(ElementId.new(2)).with_style(Style {
+        margin: Insets.all(2.0), background: .Some(0x123456ff),
+    }).with_child(Element.text(ElementId.new(3), "Cell"))
+    let placed = grid.place(GridCell { column: 1, row: 1 }, move panel)?
+    assert placed.style().background == .Some(0x123456ff)
+    root.push(move placed)
+    let tree = ElementTree.new(move root)?
+    let _ = tree.layout(Rect.new(7.0, 9.0, 150.0, 100.0))
+    assert tree.bounds(ElementId.new(2)) == .Some(Rect.new(39.0, 31.0, 66.0, 36.0))
+    assert tree.hit_test(Point.new(38.0, 31.0)) == .Some(ElementId.new(1))
+    assert tree.hit_test(Point.new(39.0, 31.0)) == .Some(ElementId.new(3))
+    assert tree.hit_test(Point.new(40.0, 58.0)) == .Some(ElementId.new(2))
+}
+
+test "invalid tracks and out of bounds spans fail before placement" {
+    let size = Size.new(10.0, 20.0)
+    let invalid = try Grid.new(size, [GridTrack.Flex(0.0)], [GridTrack.Fixed(1.0)], Size {})
+    assert invalid is .Err(.InvalidTrack)
+    let negative = try Grid.new(size, [GridTrack.Flex(1.0)], [GridTrack.Fixed(1.0)], Size.new(-2.0, 0.0))
+    assert negative is .Err(.InvalidSize)
+    let grid = Grid.new(size, [GridTrack.Fixed(15.0), .Flex(1.0)], [GridTrack.Flex(1.0)], Size {})?
+    let empty = grid.bounds(GridCell { column: 1, row: 0 })?
+    assert empty == Rect.new(15.0, 0.0, 0.0, 20.0)
+    let zero = try grid.bounds(GridCell { column: 0, row: 0, row_span: 0 })
+    let past = try grid.bounds(GridCell { column: 1, row: 0, column_span: std.u64.MAX })
+    let outside = try grid.bounds(GridCell { column: 0, row: 1 })
+    assert zero is .Err(.InvalidCell) && past is .Err(.InvalidCell) && outside is .Err(.InvalidCell)
+}

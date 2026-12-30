@@ -1,0 +1,61 @@
+namespace paneo
+
+test "retirement between store frames drops only the retired reply and spends its ticket" {
+    let app = Application.new()
+    let left = app.store<str>()
+    let right = app.store<str>()
+    let a1 = left.insert("first")
+    let b1 = right.insert("second")
+    let a2 = left.insert("third")
+    let retired = app.observe(a1.id(), b1.id())
+    let _ = app.observe(b1.id(), a2.id())
+    let _ = app.observe(a2.id(), b1.id())
+    let queue = app.tasks<str, str>()
+    let first = queue.start(a1.weak())
+    let second = queue.start(b1.weak())
+    let third = queue.start(a2.weak())
+    assert queue.complete(first, " discarded")
+    assert queue.complete(second, " ready")
+    assert queue.complete(third, " saved")
+    assert app.take_dirty().is_empty() && !app.has_notifications()
+
+    let applied = Vec.new<str>()
+    let right_count = queue.frame(mut app, mut right) { mut label, reply =>
+        label.push(reply)
+        applied.push(label.clone())
+    }
+    assert right_count == 1 && queue.len() == 2 && queue.has_ready()
+    assert applied.len() == 1 && applied[0] == "second ready"
+    assert right.owners(b1) == 1 && !queue.complete(second, " duplicate")
+    let right_dirty = app.take_dirty()
+    assert right_dirty.len() == 1 && right_dirty[0] == b1.id()
+
+    // Removing the first slot moves the surviving entry before its frame.
+    assert left.release(mut app, a1) is .Final { value } && value == "first"
+    assert !app.is_subscribed(retired) && !app.is_alive(a1.id())
+    assert app.take_dirty().is_empty()
+    let left_count = queue.frame(mut app, mut left) { mut label, reply =>
+        label.push(reply)
+        applied.push(label.clone())
+    }
+    assert left_count == 1 && queue.is_empty() && !queue.has_ready()
+    assert applied.len() == 2 && applied[1] == "third saved"
+    assert left.owners(a2) == 1 && left.read(a2) is .Some(text) && text == "third saved"
+    let left_dirty = app.take_dirty()
+    assert left_dirty.len() == 1 && left_dirty[0] == a2.id()
+
+    let delivered = Vec.new<EntityId>()
+    let notices = app.dispatch(8) { _, delivery, change =>
+        assert change == .Updated
+        delivered.push(delivery.source)
+    }
+    assert notices == 2 && delivered.len() == 2
+    assert delivered[0] == b1.id() && delivered[1] == a2.id()
+    assert !queue.complete(first, " late") && !queue.cancel(first)
+    assert !queue.complete(third, " duplicate")
+    let idle = queue.frame(mut app, mut left) { _, _ => assert false }
+    assert idle == 0 && queue.is_empty() && !queue.has_ready()
+    assert !app.has_notifications() && app.take_dirty().is_empty()
+    Store.close(move left, mut app)
+    Store.close(move right, mut app)
+}

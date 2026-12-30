@@ -1,0 +1,291 @@
+namespace paneo
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Modifiers {
+    pub control: bool = false,
+    pub alt: bool = false,
+    pub shift: bool = false,
+    pub platform: bool = false,
+    pub function: bool = false,
+}
+
+/// The adapter supplies a logical key and preserves generated text separately.
+/// A replay carries the original text even when modifiers altered the glyph.
+@derive(Eq, Show)
+pub struct Keystroke {
+    pub key: str,
+    pub modifiers: Modifiers = .{},
+    pub text: Option<str> = .None,
+}
+
+pub fn Keystroke.matches(stroke: Keystroke, other: Keystroke) -> bool {
+    stroke.key == other.key && stroke.modifiers == other.modifiers
+}
+
+pub fn Keystroke.parse(text: str) -> Keystroke fails { KeyError } {
+    let modifiers = Modifiers {}
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if key_space(text.byte(i)) { fail .InvalidStroke }
+        if text.byte(i) != '-' || i + 1 == text.len() { continue }
+        let part: view str = text[start..i]
+        if part == "ctrl" && !modifiers.control {
+            modifiers.control = true
+        } else if part == "alt" && !modifiers.alt {
+            modifiers.alt = true
+        } else if part == "shift" && !modifiers.shift {
+            modifiers.shift = true
+        } else if (part == "cmd" || part == "platform") && !modifiers.platform {
+            modifiers.platform = true
+        } else if part == "fn" && !modifiers.function {
+            modifiers.function = true
+        } else { fail .InvalidStroke }
+        start = i + 1
+    }
+    let key = text[start..text.len()].clone()
+    if key.is_empty() || (key.len() > 1 && key.ends_with("-")) { fail .InvalidStroke }
+    Keystroke { key: move key, modifiers }
+}
+
+@derive(Eq, Show)
+pub struct KeyChord { priv strokes: Vec<Keystroke> }
+
+pub fn KeyChord.parse(text: str) -> KeyChord fails { KeyError } {
+    let strokes = Vec.new<Keystroke>()
+    for word in key_words(text) { strokes.push(Keystroke.parse(word)?) }
+    KeyChord.from_strokes(move strokes)?
+}
+
+pub fn KeyChord.from_strokes(move strokes: Vec<Keystroke>) -> KeyChord fails { KeyError } {
+    if strokes.is_empty() { fail .EmptyChord }
+    for stroke in mut strokes {
+        if stroke.key.is_empty() { fail .InvalidStroke }
+        stroke.text = .None
+    }
+    KeyChord { strokes: move strokes }
+}
+
+pub fn KeyChord.strokes(chord: KeyChord) -> [Keystroke] { chord.strokes.view_of() }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BindingId { priv serial: u64 }
+
+priv enum KeyRule<A> { Bind(A), Unbind, Exclude(A) }
+
+priv struct KeyBinding<A> {
+    priv id: BindingId,
+    priv chord: KeyChord,
+    priv selector: KeySelector,
+    priv rule: KeyRule<A>,
+}
+
+@derive(Eq, Show)
+pub enum KeyEffect<A> { Action(A), Replay(Keystroke) }
+
+/// One instance per input stream. The clock is monotonic milliseconds from
+/// the adapter. Pending input belongs to one focus path and context revision.
+pub struct Keymap<A> {
+    priv bindings: Vec<KeyBinding<A>>,
+    priv next: u64,
+    priv timeout_ms: u64,
+    priv pending: Vec<Keystroke>,
+    priv deadline: Option<u64>,
+    priv root: Option<FocusId>,
+    priv revision: u64,
+}
+
+pub fn Keymap.new<A>(timeout_ms: u64) -> Keymap<A> {
+    Keymap {
+        bindings: [], next: 1, timeout_ms, pending: [], deadline: .None,
+        root: .None, revision: 0,
+    }
+}
+
+pub fn Keymap.pending<A>(keys: Keymap<A>) -> [Keystroke] { keys.pending.view_of() }
+pub fn Keymap.deadline<A>(keys: Keymap<A>) -> Option<u64> { keys.deadline }
+
+pub fn Keymap.cancel<A>(mut keys: Keymap<A>) {
+    keys.pending.clear()
+    keys.deadline = .None
+}
+
+/// Call on focus notifications to disarm the adapter timer immediately.
+/// press and expire also perform this check before delivering any input.
+pub fn Keymap.sync_focus<A>(mut keys: Keymap<A>, tree: FocusTree) -> bool {
+    if keys.root == .Some(tree.root()) && keys.revision == tree.revision() { return false }
+    let canceled = !keys.pending.is_empty()
+    keys.cancel()
+    keys.root = .Some(tree.root())
+    keys.revision = tree.revision()
+    canceled
+}
+
+priv fn install_key<A>(mut keys: Keymap<A>, move chord: KeyChord, move selector: KeySelector,
+    move rule: KeyRule<A>) -> BindingId {
+    let id = BindingId { serial: keys.next }
+    keys.next += 1
+    if !keys.pending.is_empty() && chord_agrees(chord, keys.pending, 0) { keys.cancel() }
+    keys.bindings.push(KeyBinding { id, chord: move chord, selector: move selector, rule: move rule })
+    id
+}
+
+pub fn Keymap.bind<A>(mut keys: Keymap<A>, move chord: KeyChord, move selector: KeySelector,
+    move action: A) -> BindingId {
+    install_key(mut keys, move chord, move selector, .Bind(move action))
+}
+
+pub fn Keymap.bind_text<A>(mut keys: Keymap<A>, chord: str, selector: str,
+    move action: A) -> BindingId fails { KeyError } {
+    let sequence = KeyChord.parse(chord)?
+    let condition = KeySelector.parse(selector)?
+    keys.bind(move sequence, move condition, move action)
+}
+
+/// Suppress lower-ranked definitions of precisely this sequence.
+pub fn Keymap.unbind<A>(mut keys: Keymap<A>, move chord: KeyChord, move selector: KeySelector) -> BindingId {
+    install_key(mut keys, move chord, move selector, .Unbind)
+}
+
+/// Suppress this payload while allowing an older, different command to surface.
+pub fn Keymap.exclude<A>(mut keys: Keymap<A>, move chord: KeyChord, move selector: KeySelector,
+    move action: A) -> BindingId {
+    install_key(mut keys, move chord, move selector, .Exclude(move action))
+}
+
+pub fn Keymap.remove<A>(mut keys: Keymap<A>, id: BindingId) -> bool {
+    for i in 0..keys.bindings.len() {
+        if keys.bindings[i].id == id {
+            let affected = !keys.pending.is_empty() && chord_agrees(keys.bindings[i].chord, keys.pending, 0)
+            if (try keys.bindings.remove(i)).is_err() { return false }
+            if affected { keys.cancel() }
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct KeyRank {
+    priv index: u64,
+    priv depth: u64,
+}
+
+/// Most local first; last registration wins ties. Each sequence has one
+/// effective definition, including while testing for longer continuations.
+priv fn active_keys<A: std.Eq + std.Clone>(keys: Keymap<A>, contexts: [KeyContext],
+    first: Option<view Keystroke>) -> Vec<u64> {
+    let ranked = Vec.new<KeyRank>()
+    for index in 0..keys.bindings.len() {
+        if first is .Some(stroke) && !keys.bindings[index].chord.strokes[0].matches(stroke) { continue }
+        if keys.bindings[index].selector.depth(contexts) is .Some(depth) {
+            ranked.push(KeyRank { index, depth })
+        }
+    }
+    ranked.sort_by { a, b =>
+        if a.depth == b.depth { std.Ord.cmp(b.index, a.index) } else { std.Ord.cmp(b.depth, a.depth) }
+    }
+    let active = Vec.new<u64>()
+    let masks = Vec.new<u64>()
+    for rank in ranked {
+        let index = rank.index
+        if keys.bindings[index].rule is .Bind(action) {
+            let blocked = false
+            for mask in masks {
+                if keys.bindings[mask].chord != keys.bindings[index].chord { continue }
+                match keys.bindings[mask].rule {
+                    .Bind(_) | .Unbind => { blocked = true },
+                    .Exclude(other) => { blocked = action == other },
+                }
+                if blocked { break }
+            }
+            if blocked { continue }
+            active.push(index)
+        }
+        masks.push(index)
+    }
+    active
+}
+
+pub fn Keymap.bindings_for<A: std.Eq + std.Clone>(keys: Keymap<A>, tree: FocusTree, action: A) -> Vec<KeyChord> {
+    let result = Vec.new<KeyChord>()
+    if !tree.is_active() { return result }
+    let contexts = tree.contexts()
+    for index in active_keys(keys, contexts, .None) {
+        if keys.bindings[index].rule is .Bind(payload) && payload == action {
+            result.push(keys.bindings[index].chord.clone())
+        }
+    }
+    result
+}
+
+priv fn chord_agrees(chord: KeyChord, pending: [Keystroke], start: u64) -> bool {
+    for i in 0..chord.strokes.len() {
+        if start + i == pending.len() { break }
+        if !chord.strokes[i].matches(pending[start + i]) { return false }
+    }
+    true
+}
+
+/// Resolve the longest complete prefix on failure or timeout. Reconsider
+/// unconsumed strokes from the beginning so a suffix can start another chord.
+priv fn resolve_keys<A: std.Eq + std.Clone>(mut keys: Keymap<A>, contexts: [KeyContext],
+    now_ms: u64, flush: bool, mut output: Vec<KeyEffect<A>>) {
+    let start: u64 = 0
+    keys.deadline = .None
+    while start < keys.pending.len() {
+        let remaining = keys.pending.len() - start
+        let best = Option<u64>.None
+        let length: u64 = 0
+        let longer = false
+        for index in active_keys(keys, contexts, keys.pending.get_view(start)) {
+            if !chord_agrees(keys.bindings[index].chord, keys.pending, start) { continue }
+            let count = keys.bindings[index].chord.strokes.len()
+            if count > remaining {
+                longer = true
+            } else if count > length {
+                length = count
+                best = .Some(index)
+            }
+        }
+        if longer && !flush && keys.timeout_ms > 0 {
+            let wait = std.num.min(keys.timeout_ms, std.u64.MAX - now_ms)
+            keys.deadline = .Some(now_ms + wait)
+            break
+        }
+        if best is .Some(index) {
+            if keys.bindings[index].rule is .Bind(action) {
+                output.push(.Action(action.clone()))
+                start += length
+                continue
+            }
+        }
+        output.push(.Replay(keys.pending[start].clone()))
+        start += 1
+    }
+    if start == keys.pending.len() {
+        keys.pending.clear()
+    } else if start > 0 {
+        keys.pending = keys.pending.slice(start, keys.pending.len())
+    }
+}
+
+pub fn Keymap.expire<A: std.Eq + std.Clone>(mut keys: Keymap<A>, tree: FocusTree,
+    now_ms: u64) -> Vec<KeyEffect<A>> {
+    let _ = keys.sync_focus(tree)
+    let output = Vec.new<KeyEffect<A>>()
+    if keys.deadline is .Some(due) && now_ms >= due {
+        let contexts = tree.contexts()
+        resolve_keys(mut keys, contexts, now_ms, true, mut output)
+    }
+    output
+}
+
+pub fn Keymap.press<A: std.Eq + std.Clone>(mut keys: Keymap<A>, tree: FocusTree,
+    move stroke: Keystroke, now_ms: u64) -> Vec<KeyEffect<A>> {
+    let output = keys.expire(tree, now_ms)
+    if !tree.is_active() { return output }
+    keys.pending.push(move stroke)
+    let contexts = tree.contexts()
+    resolve_keys(mut keys, contexts, now_ms, false, mut output)
+    output
+}

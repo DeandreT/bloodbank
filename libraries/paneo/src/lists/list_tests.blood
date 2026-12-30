@@ -1,0 +1,163 @@
+namespace paneo
+
+test "measured edits and block moves keep the same partially visible item" {
+    let list = VirtualList.new(20, 10.0, 30.0)?
+    list.splice_measured(4, 2, [18.0, 24.0])?
+    assert list.scroll_by(65.0) == 0.0
+    assert list.anchor() == .Some(ListAnchor { index: 5, inset: 7.0 })
+    list.move_rows(4, 2, 9)?
+    assert list.anchor() == .Some(ListAnchor { index: 10, inset: 7.0 })
+    assert list.height(9) == .Some(18.0) && list.height(10) == .Some(24.0)
+    assert list.offset() == 115.0 && list.extent() == 222.0
+    list.move_rows(0, 3, 12)?
+    assert list.offset() == 85.0 && list.index_at(0.0) == .Some(7)
+    list.splice_measured(1, 1, [5.0, 12.0])?
+    assert list.anchor() == .Some(ListAnchor { index: 8, inset: 7.0 })
+    assert list.offset() == 92.0 && list.len() == 21
+    list.splice_measured(7, 3, [15.0])?
+    assert list.anchor() == .Some(ListAnchor { index: 7 })
+    assert list.height(7) == .Some(15.0)
+}
+
+test "moving the first visible row from the bottom honors end following" {
+    let list = VirtualList.new(5, 10.0, 20.0)?
+    assert list.scroll_by(30.0) == 0.0
+    assert list.anchor() == .Some(ListAnchor { index: 3 })
+    list.move_rows(3, 1, 0)?
+    assert list.offset() == 0.0 && list.anchor() == .Some(ListAnchor { index: 0 })
+
+    list.follow_end(true)
+    list.move_rows(3, 1, 0)?
+    assert list.offset() == 30.0 && list.offset() == list.max_offset()
+    assert list.scroll_by(-5.0) == 0.0
+    list.move_rows(2, 1, 0)?
+    assert list.anchor() == .Some(ListAnchor { index: 0, inset: 5.0 })
+}
+
+test "measured replacement restores the removed anchor position unless pinned" {
+    let list = VirtualList.new(5, 10.0, 20.0)?
+    assert list.scroll_by(30.0) == 0.0
+    // The estimated replacement temporarily shortens the list before measurement.
+    list.splice_measured(3, 2, [35.0])?
+    assert list.offset() == 30.0 && list.anchor() == .Some(ListAnchor { index: 3 })
+    assert list.max_offset() == 45.0
+
+    let following = VirtualList.new(5, 10.0, 20.0)?
+    following.follow_end(true)
+    following.splice_measured(3, 2, [35.0])?
+    assert following.offset() == 45.0 && following.offset() == following.max_offset()
+}
+
+test "invalid measured mutations do not alter the surviving window" {
+    let list = VirtualList.new(8, 20.0, 40.0)?
+    list.measure(1, 27.0)?
+    assert list.scroll_by(49.0) == 0.0
+    let before = list.anchor()
+    let bad = try list.splice_measured(1, 1, [21.0, 0.0, 16.0])
+    assert bad is .Err(.InvalidHeight)
+    let far = try list.move_rows(1, 2, 7)
+    assert far is .Err(.InvalidRange)
+    let wide = try list.move_rows(0, std.u64.MAX, 1)
+    assert wide is .Err(.InvalidRange)
+    assert list.anchor() == before && list.height(1) == .Some(27.0)
+    assert list.len() == 8 && list.extent() == 167.0
+    assert !list.restore_anchor(ListAnchor { index: 8 })
+    assert list.anchor() == before
+}
+
+test "a large adjacent exchange shifts only the displaced row" {
+    let list = VirtualList.new(1000000, 12.0, 48.0)?
+    list.measure(7, 31.0)?
+    list.measure(600000, 25.0)?
+    list.measure(900007, 19.0)?
+    assert list.restore_anchor(ListAnchor { index: 600000, inset: 8.0 })
+    list.move_rows(7, 900000, 8)?
+    assert list.height(7) == .Some(19.0) && list.height(8) == .Some(31.0)
+    assert list.height(600001) == .Some(25.0)
+    assert list.anchor() == .Some(ListAnchor { index: 600001, inset: 8.0 })
+    list.move_rows(8, 900000, 7)?
+    assert list.height(900007) == .Some(19.0) && list.measured_count() == 3
+    assert list.anchor() == .Some(ListAnchor { index: 600000, inset: 8.0 })
+}
+
+test "nonuniform million row selections reveal the active edge in either direction" {
+    let list = VirtualList.new(1000000, 10.0, 40.0)?
+    list.measure(1, 16.0)?
+    list.measure(999995, 26.0)?
+    list.measure(999996, 14.0)?
+    assert list.reveal_selection(1, 999996)
+    assert list.offset() == 9999956.0
+    assert list.index_at(0.0) == .Some(999995) && list.index_at(39.5) == .Some(999996)
+    assert list.reveal_selection(999996, 1)
+    assert list.offset() == 10.0
+    assert list.reveal_selection(1, 2) && list.offset() == 10.0
+    assert list.reveal_selection(999995, 999996) && list.offset() == 9999956.0
+    assert !list.reveal_selection(0, 1000000) && list.offset() == 9999956.0
+    assert list.measured_count() == 3
+    list.measure(1, 100.0)?
+    assert list.reveal_selection(999995, 1) && list.offset() == 10.0
+    assert list.reveal_selection(0, 1) && list.offset() == 70.0
+}
+
+test "visible measurement discovers short rows and stops immediately at a tall one" {
+    let list = VirtualList.new(1000000, 20.0, 50.0)?
+    assert list.scroll_to(200000, .Start)
+    let calls = Vec.new<u64>()
+    let heights: [f64; 4] = [5.0, 15.0, 11.0, 19.0]
+    let measured = list.measure_visible({ index =>
+        calls.push(index)
+        heights[index - 200000]
+    })?
+    assert measured == 4 && calls.len() == 4
+    for i in 0..4 { assert calls[i] == 200000 + i }
+    assert list.visible(0.0) == VisibleRange { start: 200000, end: 200004 }
+    let tall = list.measure_visible({ index =>
+        assert index == 200000
+        90.0
+    })?
+    assert tall == 1 && list.index_at(49.0) == .Some(200000)
+    let _ = list.scroll_by(60.0)
+    let _ = list.measure_visible({ index => if index == 200000 { 12.0 } else { 20.0 } })?
+    assert list.anchor() == .Some(ListAnchor { index: 200000 })
+    list.resize(0.0)?
+    let empty = list.measure_visible({ _ => 0.0 })?
+    assert empty == 0
+}
+
+test "measuring from a pinned end expands backward and reverses a bad batch" {
+    let list = VirtualList.new(1000, 10.0, 20.0)?
+    list.follow_end(true)
+    let order = Vec.new<u64>()
+    let count = list.measure_visible({ index =>
+        order.push(index)
+        5.0
+    })?
+    assert count == 4 && order[0] == 999 && order[3] == 996
+    assert list.offset() == 9960.0 && list.offset() == list.max_offset()
+    let invalid = try list.measure_visible({ index => if index == 998 { -1.0 } else { 7.0 } })
+    assert invalid is .Err(.InvalidHeight)
+    assert list.offset() == 9960.0 && list.height(999) == .Some(5.0)
+    list.splice_measured(1000, 0, [40.0, 2.0])?
+    assert list.offset() == 10002.0 && list.offset() == list.max_offset()
+    assert list.index_at(19.5) == .Some(1001)
+}
+
+test "moving a measured block preserves row identity and order" (seed: u64, mut t: std.Tape) {
+    let list = VirtualList.new(32, 10.0, 1.0)?
+    for i in 0..32 { list.measure(i, 2.0 + i.to_f64())? }
+    let anchor = seed % 32
+    assert list.restore_anchor(ListAnchor { index: anchor, inset: 0.5 })
+    let start = t.pick(32)
+    let count = 1 + t.pick(32 - start)
+    let destination = t.pick(33 - count)
+    let order = Vec.new<u64>()
+    for i in 0..32 {
+        if i < start || i >= start + count { order.push(i) }
+    }
+    for i in 0..count { order.insert(destination + i, start + i)? }
+    list.move_rows(start, count, destination)?
+    for i in 0..32 {
+        assert list.height(i) == .Some(2.0 + order[i].to_f64())
+        if order[i] == anchor { assert list.anchor() == .Some(ListAnchor { index: i, inset: 0.5 }) }
+    }
+}

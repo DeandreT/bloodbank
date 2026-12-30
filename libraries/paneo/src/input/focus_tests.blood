@@ -1,0 +1,115 @@
+namespace paneo
+
+test "focus moves between siblings without leaving the shared branch" {
+    let tree = FocusTree.new(41)
+    let root = tree.root()
+    let panel = tree.add(root, .None) ?? root
+    let first = tree.add(panel, .Some(0)) ?? root
+    let second = tree.add(panel, .Some(0)) ?? root
+    let .Some(handle) = tree.handle(panel) else {
+        assert false
+        return
+    }
+    assert tree.focus(first)
+    assert handle.contains_focus(tree) && !handle.is_focused(tree)
+    let enter = tree.take_events()
+    assert enter.len() == 4
+    assert enter[0].kind == .Enter && enter[0].id == root
+    assert enter[1].id == panel && enter[2].id == first
+    assert enter[3].kind == .Focus && enter[3].previous.is_none()
+    let version = tree.revision()
+    assert tree.focus(first) && tree.revision() == version
+    assert tree.take_events().is_empty()
+    assert tree.focus(second)
+    let switch = tree.take_events()
+    assert switch.len() == 4
+    assert switch[0].kind == .Blur && switch[0].id == first
+    assert switch[1].kind == .Leave && switch[1].id == first
+    assert switch[2].kind == .Enter && switch[2].id == second
+    assert switch[3].kind == .Focus && switch[3].id == second
+    for event in switch {
+        assert event.previous == .Some(first) && event.current == .Some(second)
+    }
+    assert handle.focus(mut tree)
+    assert handle.is_focused(tree)
+    let up = tree.take_events()
+    assert up.len() == 3 && up[2].id == panel && up[2].kind == .Focus
+}
+
+test "tab ties use tree order in either direction and skip disabled subtrees" {
+    let tree = FocusTree.new(42)
+    let root = tree.root()
+    let group = tree.add(root, .None) ?? root
+    let sibling = tree.add(root, .Some(2)) ?? root
+    let child = tree.add(group, .Some(2)) ?? root
+    let ahead = tree.add(root, .Some(1)) ?? root
+    let manual = tree.add(root, .Some(-1)) ?? root
+    assert tree.tab(false) == .Some(ahead)
+    assert tree.tab(false) == .Some(child)
+    assert tree.tab(false) == .Some(sibling)
+    assert tree.tab(false) == .Some(ahead)
+    assert tree.tab(true) == .Some(sibling)
+    assert tree.tab(true) == .Some(child)
+    assert tree.set_enabled(group, false)
+    assert tree.focused().is_none() && !tree.focus(child)
+    assert tree.tab_within(group, false).is_none()
+    assert tree.tab(true) == .Some(sibling)
+    assert tree.focus(manual)
+    assert tree.set_tab_index(manual, .Some(0))
+    assert tree.tab(true) == .Some(sibling)
+    assert tree.set_enabled(group, true)
+    assert tree.tab_within(group, false) == .Some(child)
+    assert tree.tab_within(group, true) == .Some(child)
+}
+
+test "reparenting changes ancestor notifications without blurring the leaf" {
+    let tree = FocusTree.new(43)
+    let root = tree.root()
+    let old = tree.add(root, .None) ?? root
+    let next = tree.add(root, .None) ?? root
+    let leaf = tree.add(old, .Some(0)) ?? root
+    assert tree.focus(leaf)
+    let _ = tree.take_events()
+    assert !tree.reparent(old, leaf)
+    assert !tree.reparent(root, next)
+    assert tree.reparent(leaf, next)
+    let changes = tree.take_events()
+    assert changes.len() == 2
+    assert changes[0].kind == .Leave && changes[0].id == old
+    assert changes[1].kind == .Enter && changes[1].id == next
+    assert tree.focused() == .Some(leaf)
+    assert tree.remove(old) && !tree.remove(old)
+    assert tree.focused() == .Some(leaf)
+    assert !tree.remove(root)
+}
+
+test "inactive windows restore live focus only and stale handles cannot retarget" {
+    let tree = FocusTree.new(44)
+    let root = tree.root()
+    let parent = tree.add(root, .None) ?? root
+    let leaf = tree.add(parent, .Some(0)) ?? root
+    let .Some(handle) = tree.handle(leaf) else {
+        assert false
+        return
+    }
+    assert handle.focus(mut tree)
+    tree.set_active(false)
+    assert tree.focused().is_none() && tree.tab(false).is_none()
+    tree.set_active(true)
+    assert handle.is_focused(tree)
+    let _ = tree.take_events()
+    assert tree.remove(parent)
+    let changes = tree.take_events()
+    assert changes.len() == 6 && changes[0].kind == .Blur
+    assert changes[4].kind == .Removed && changes[5].kind == .Removed
+    assert tree.focused().is_none() && !tree.contains(leaf)
+    let replacement = tree.add(root, .Some(0)) ?? root
+    assert replacement != leaf && !handle.focus(mut tree)
+    let other = FocusTree.new(45)
+    assert !other.focus(root) && !tree.contains(other.root())
+    assert tree.focus(replacement)
+    tree.set_active(false)
+    assert tree.remove(replacement)
+    tree.set_active(true)
+    assert tree.focused().is_none()
+}

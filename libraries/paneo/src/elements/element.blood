@@ -1,0 +1,317 @@
+namespace paneo
+
+/// A stable key within one element tree, independent of sibling order.
+@derive(Copy, Eq, Hash, Show)
+pub struct ElementId { priv raw: u64 }
+
+pub fn ElementId.new(value: u64) -> ElementId { ElementId { raw: value } }
+pub fn ElementId.value(id: ElementId) -> u64 { id.raw }
+
+pub struct Element {
+    priv id: ElementId,
+    priv style: Style,
+    priv content: str,
+    priv intrinsic: Size,
+    priv sources: Vec<EntityId>,
+    priv children: Vec<Element>,
+}
+
+pub fn Element.new(id: ElementId) -> Element {
+    Element { id, style: Style {}, content: "", intrinsic: Size {}, sources: [], children: [] }
+}
+
+pub fn Element.text(id: ElementId, move text: str) -> Element {
+    Element { content: move text, ..Element.new(id) }
+}
+
+pub fn Element.id(element: Element) -> ElementId { element.id }
+pub fn Element.content(element: Element) -> view str from { element } { element.content }
+pub fn Element.style(element: Element) -> view Style from { element } { element.style }
+pub fn Element.intrinsic(element: Element) -> Size { element.intrinsic }
+
+pub fn Element.with_style(move element: Element, move style: Style) -> Element {
+    element.style = move style
+    element
+}
+
+pub fn Element.with_intrinsic(move element: Element, size: Size) -> Element {
+    element.intrinsic = size
+    element
+}
+
+pub fn Element.watch(move element: Element, source: EntityId) -> Element {
+    if !element.sources.contains(source) { element.sources.push(source) }
+    element
+}
+
+pub fn Element.push(mut element: Element, move child: Element) {
+    element.children.push(move child)
+}
+
+pub fn Element.with_child(move element: Element, move child: Element) -> Element {
+    element.push(move child)
+    element
+}
+
+@derive(Copy, Eq, Show)
+pub enum TreeError { Duplicate(ElementId) }
+
+@derive(Copy, Eq, Show)
+pub enum ElementChange { Mounted(ElementId), Updated(ElementId), Unmounted(ElementId) }
+
+/// Bounds are in window coordinates. Clip is the inherited mask. Extent
+/// measures scrollable content from the inside of the border and padding.
+@derive(Eq)
+pub struct LayoutBox {
+    pub bounds: Rect = Rect {},
+    pub clip: Rect = Rect {},
+    pub font: Typography = Typography {},
+    pub opacity: f64 = 1.0,
+    pub scroll: Point = Point {},
+    pub extent: Size = Size {},
+}
+
+pub fn LayoutBox.visible(frame: LayoutBox) -> Rect { frame.bounds.intersection(frame.clip) }
+
+priv struct LayoutNode {
+    priv element: Element,
+    priv parent: Option<u64>,
+    priv children: Vec<u64>,
+    // Exclusive end of this subtree in preorder.
+    priv end: u64,
+    priv dirty: bool = true,
+    priv reflow: bool = true,
+    priv available: Size = Size {},
+    priv preferred: Size = Size {},
+    priv relative: Rect = Rect {},
+    priv frame: LayoutBox = LayoutBox {},
+    priv mask: Rect = Rect {},
+    priv hidden: bool = false,
+}
+
+pub struct ElementTree {
+    priv nodes: Vec<LayoutNode>,
+    priv index: Map<ElementId, u64>,
+    priv readers: Map<EntityId, Vec<u64>>,
+    priv changes: Vec<ElementChange>,
+    priv viewport: Rect,
+    priv ready: bool,
+}
+
+priv fn mount_element(mut tree: ElementTree, parent: Option<u64>, move element: Element)
+    -> u64 fails { TreeError } {
+    let id = element.id
+    if tree.index.contains(id) { fail .Duplicate(id) }
+    let slot = tree.nodes.len()
+    tree.index.insert(id, slot)
+    tree.changes.push(.Mounted(id))
+    for source in element.sources {
+        let targets = tree.readers.remove(source) ?? Vec.new<u64>()
+        targets.push(slot)
+        tree.readers.insert(source, move targets)
+    }
+    let children = std.mem.take(mut element.children)
+    tree.nodes.push(LayoutNode { element: move element, parent, children: [], end: 0 })
+    for child in move children {
+        let index = mount_element(mut tree, .Some(slot), move child)?
+        tree.nodes[slot].children.push(index)
+    }
+    let end = tree.nodes.len()
+    tree.nodes[slot].end = end
+    slot
+}
+
+pub fn ElementTree.new(move root: Element) -> ElementTree fails { TreeError } {
+    let tree = ElementTree {
+        nodes: [], index: Map.new(), readers: Map.new(), changes: [],
+        viewport: Rect {}, ready: false,
+    }
+    let _ = mount_element(mut tree, .None, move root)?
+    tree
+}
+
+pub fn ElementTree.len(tree: ElementTree) -> u64 { tree.nodes.len() }
+
+pub fn ElementTree.take_changes(mut tree: ElementTree) -> Vec<ElementChange> {
+    std.mem.take(mut tree.changes)
+}
+
+pub fn ElementTree.path(tree: ElementTree, id: ElementId) -> Vec<ElementId> {
+    let result = Vec.new<ElementId>()
+    let next = tree.index.lookup(id)
+    while next is .Some(slot) {
+        result.push(tree.nodes[slot].element.id)
+        next = tree.nodes[slot].parent
+    }
+    result.reverse()
+    result
+}
+
+priv fn same_children(old: ElementTree, a: u64, next: ElementTree, b: u64) -> bool {
+    let left = old.nodes[a].children.view_of()
+    let right = next.nodes[b].children.view_of()
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if old.nodes[left[i]].element.id != next.nodes[right[i]].element.id { return false }
+    }
+    true
+}
+
+priv fn parent_key(tree: ElementTree, slot: u64) -> Option<ElementId> {
+    let .Some(parent) = tree.nodes[slot].parent else { return .None }
+    .Some(tree.nodes[parent].element.id)
+}
+
+/// Validate the entire replacement before touching the mounted tree. Preserve
+/// measurements by key and retire children before their parents.
+pub fn ElementTree.reconcile(mut tree: ElementTree, move root: Element) fails { TreeError } {
+    let next = ElementTree.new(move root)?
+    next.changes = std.mem.take(mut tree.changes)
+    next.viewport = tree.viewport
+    let i = tree.nodes.len()
+    while i > 0 {
+        i -= 1
+        let id = tree.nodes[i].element.id
+        if !next.index.contains(id) { next.changes.push(.Unmounted(id)) }
+    }
+    for slot in 0..next.nodes.len() {
+        let id = next.nodes[slot].element.id
+        let .Some(old) = tree.index.lookup(id) else {
+            next.changes.push(.Mounted(id))
+            continue
+        }
+        let previous = tree.nodes[old].element
+        let current = next.nodes[slot].element
+        let changed = previous.style != current.style || previous.content != current.content
+            || previous.intrinsic != current.intrinsic || previous.sources != current.sources
+            || parent_key(tree, old) != parent_key(next, slot) || !same_children(tree, old, next, slot)
+        if changed { next.changes.push(.Updated(id)) }
+        next.nodes[slot].frame = tree.nodes[old].frame.clone()
+        next.nodes[slot].available = tree.nodes[old].available
+        next.nodes[slot].preferred = tree.nodes[old].preferred
+        next.nodes[slot].relative = tree.nodes[old].relative
+        next.nodes[slot].hidden = tree.nodes[old].hidden
+        next.nodes[slot].dirty = changed || tree.nodes[old].dirty
+        next.nodes[slot].reflow = changed || tree.nodes[old].reflow
+    }
+    let n = next.nodes.len()
+    while n > 0 {
+        n -= 1
+        if next.nodes[n].reflow && next.nodes[n].parent is .Some(parent) {
+            next.nodes[parent].reflow = true
+        }
+    }
+    tree = move next
+}
+
+priv fn mark_element(mut tree: ElementTree, slot: u64) {
+    tree.ready = false
+    tree.nodes[slot].dirty = true
+    let next = Option.Some(slot)
+    while next is .Some(index) {
+        if tree.nodes[index].reflow { break }
+        tree.nodes[index].reflow = true
+        next = tree.nodes[index].parent
+    }
+}
+
+priv fn affected_slots(tree: ElementTree, changed: [EntityId]) -> Set<u64> {
+    let targets = Set.new<u64>()
+    for source in changed {
+        if tree.readers.get_view(source) is .Some(slots) {
+            for slot in slots { let _ = targets.insert(slot) }
+        }
+    }
+    targets
+}
+
+/// Dirty only readers and their layout ancestors. The caller can distribute
+/// the same application change batch to any number of windows.
+pub fn ElementTree.invalidate(mut tree: ElementTree, changed: [EntityId]) -> u64 {
+    let targets = affected_slots(tree, changed)
+    for slot in targets.items_view() { mark_element(mut tree, slot) }
+    targets.len()
+}
+
+/// Recompute bound element properties without rebuilding the surrounding
+/// tree. A reader that depends on several changed entities runs once.
+pub fn ElementTree.update_readers(mut tree: ElementTree, changed: [EntityId],
+    update: (ElementId, mut str, mut Size, mut Style) -> ()) -> u64 {
+    let targets = affected_slots(tree, changed)
+    for slot in targets.items_view() {
+        let id = tree.nodes[slot].element.id
+        update_properties(mut tree.nodes[slot].element, update)
+        tree.changes.push(.Updated(id))
+        mark_element(mut tree, slot)
+    }
+    targets.len()
+}
+
+priv fn update_properties(mut element: Element, update: (ElementId, mut str, mut Size, mut Style) -> ()) {
+    update(element.id, mut element.content, mut element.intrinsic, mut element.style)
+}
+
+pub fn ElementTree.refresh(mut tree: ElementTree, id: ElementId) -> bool {
+    let .Some(slot) = tree.index.lookup(id) else { return false }
+    mark_element(mut tree, slot)
+    true
+}
+
+pub fn ElementTree.set_text(mut tree: ElementTree, id: ElementId, move text: str) -> bool {
+    let .Some(slot) = tree.index.lookup(id) else { return false }
+    if tree.nodes[slot].element.content == text { return false }
+    tree.nodes[slot].element.content = move text
+    tree.changes.push(.Updated(id))
+    mark_element(mut tree, slot)
+    true
+}
+
+pub fn ElementTree.set_style(mut tree: ElementTree, id: ElementId, move style: Style) -> bool {
+    let .Some(slot) = tree.index.lookup(id) else { return false }
+    if tree.nodes[slot].element.style == style { return false }
+    tree.nodes[slot].element.style = move style
+    tree.changes.push(.Updated(id))
+    mark_element(mut tree, slot)
+    true
+}
+
+pub fn ElementTree.frame(tree: ElementTree, id: ElementId) -> Option<view LayoutBox> from { tree } {
+    if !tree.ready { return .None }
+    let .Some(slot) = tree.index.lookup(id) else { return .None }
+    if tree.nodes[slot].hidden { return .None }
+    .Some(tree.nodes[slot].frame)
+}
+
+pub fn ElementTree.bounds(tree: ElementTree, id: ElementId) -> Option<Rect> {
+    let .Some(frame) = tree.frame(id) else { return .None }
+    .Some(frame.bounds)
+}
+
+/// Prepare hit regions or other per-frame resources in document order.
+pub fn ElementTree.prepaint(tree: ElementTree, visit: (Element, LayoutBox) -> ()) {
+    if !tree.ready { return }
+    for node in tree.nodes {
+        if !node.hidden && !node.frame.visible().is_empty() {
+            visit(node.element, node.frame)
+        }
+    }
+}
+
+pub fn ElementTree.paint(tree: ElementTree, visit: (Element, LayoutBox) -> ()) {
+    tree.prepaint { element, frame =>
+        if frame.opacity > 0.0 { visit(element, frame) }
+    }
+}
+
+pub fn ElementTree.hit_test(tree: ElementTree, point: Point) -> Option<ElementId> {
+    if !tree.ready { return .None }
+    let i = tree.nodes.len()
+    while i > 0 {
+        i -= 1
+        if !tree.nodes[i].hidden && tree.nodes[i].element.style.hit_test
+            && tree.nodes[i].frame.visible().contains(point) {
+            return .Some(tree.nodes[i].element.id)
+        }
+    }
+    .None
+}

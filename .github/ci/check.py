@@ -44,7 +44,7 @@ def test_groups(root):
             "host_tests.blood", "navigation_tests.blood", "storage_tests.blood", "windowless_tests.blood"
         ]
         return
-    if name == "fovea":
+    if name == "paneo":
         # The task suite mixes a deterministic fiber with host operations.
         # Complementary filters also cover new tests in the package.
         yield "native", ["--skip-tag", "vm"]

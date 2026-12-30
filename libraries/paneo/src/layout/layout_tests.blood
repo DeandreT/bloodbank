@@ -1,0 +1,125 @@
+namespace paneo
+
+priv fn sized_child(raw: u64, width: f64, height: f64) -> Element {
+    Element.new(ElementId.new(raw)).with_style(Style.fixed(Size.new(width, height)))
+}
+
+test "flex redistributes growth and shrinkage after limits freeze" {
+    let root = Element.new(ElementId.new(0)).with_style(Style {
+        display: .Row, padding: Insets.all(5.0), gap: 10.0, align: .Center,
+    })
+    let a = ElementId.new(1)
+    let b = ElementId.new(2)
+    root.push(Element.new(a).with_style(Style {
+        width: .Px(40.0), height: .Px(20.0), max_size: Size.new(50.0, 100.0),
+        min_size: Size.new(35.0, 0.0), grow: 1.0, shrink: 1.0,
+    }))
+    root.push(Element.new(b).with_style(Style {
+        basis: .Px(40.0), grow: 1.0, shrink: 1.0, align_self: .Some(.Stretch),
+    }))
+    let tree = ElementTree.new(move root)?
+    let _ = tree.layout(Rect.new(0.0, 0.0, 150.0, 60.0))
+    assert tree.bounds(a) == .Some(Rect.new(5.0, 20.0, 50.0, 20.0))
+    assert tree.bounds(b) == .Some(Rect.new(65.0, 5.0, 80.0, 50.0))
+    let _ = tree.layout(Rect.new(0.0, 0.0, 80.0, 60.0))
+    assert tree.bounds(a) == .Some(Rect.new(5.0, 20.0, 35.0, 20.0))
+    assert tree.bounds(b) == .Some(Rect.new(50.0, 5.0, 25.0, 50.0))
+}
+
+test "wrapped rows justify each line and ignore absolute overlays" {
+    let root = Element.new(ElementId.new(0)).with_style(Style {
+        display: .Row, wrap: true, gap: 5.0, justify: .Between, align: .End,
+    })
+    root.push(sized_child(1, 40.0, 15.0))
+    root.push(sized_child(2, 45.0, 20.0))
+    root.push(sized_child(3, 20.0, 10.0))
+    root.push(Element.new(ElementId.new(4)).with_style(Style {
+        position: .Absolute(Point.new(12.0, 3.0)), width: .Fraction(0.5), height: .Px(5.0),
+    }))
+    let tree = ElementTree.new(move root)?
+    let _ = tree.layout(Rect.new(1.0, 2.0, 100.0, 50.0))
+    assert tree.bounds(ElementId.new(1)) == .Some(Rect.new(1.0, 7.0, 40.0, 15.0))
+    assert tree.bounds(ElementId.new(2)) == .Some(Rect.new(56.0, 2.0, 45.0, 20.0))
+    assert tree.bounds(ElementId.new(3)) == .Some(Rect.new(1.0, 27.0, 20.0, 10.0))
+    assert tree.bounds(ElementId.new(4)) == .Some(Rect.new(13.0, 5.0, 50.0, 5.0))
+}
+
+test "nested percentages use the final flex allocation" {
+    let root = Element.new(ElementId.new(0)).with_style(Style { display: .Row })
+    for i in 1..3 {
+        let leaf = Element.new(ElementId.new(10 + i)).with_style(Style {
+            width: .Fraction(0.5), height: .Fraction(0.5),
+        })
+        root.push(Element.new(ElementId.new(i)).with_style(Style {
+            basis: .Px(0.0), grow: 1.0, padding: Insets.all(2.0),
+        }).with_child(move leaf))
+    }
+    let tree = ElementTree.new(move root)?
+    let _ = tree.layout(Rect.new(0.0, 0.0, 200.0, 60.0))
+    assert tree.bounds(ElementId.new(11)) == .Some(Rect.new(2.0, 2.0, 48.0, 28.0))
+    assert tree.bounds(ElementId.new(12)) == .Some(Rect.new(102.0, 2.0, 48.0, 28.0))
+}
+
+test "grid tracks honor gaps and derive each row height from its children" {
+    let root = Element.new(ElementId.new(0)).with_style(Style { display: .Grid(2), gap: 4.0 })
+    root.push(Element.new(ElementId.new(1)).with_intrinsic(Size.new(5.0, 10.0)))
+    root.push(Element.new(ElementId.new(2)).with_style(Style { height: .Px(25.0) }))
+    root.push(Element.new(ElementId.new(3)).with_style(Style {
+        margin: Insets.all(2.0), height: .Px(10.0),
+    }))
+    let tree = ElementTree.new(move root)?
+    let _ = tree.layout(Rect.new(0.0, 0.0, 104.0, 80.0))
+    assert tree.bounds(ElementId.new(1)) == .Some(Rect.new(0.0, 0.0, 50.0, 25.0))
+    assert tree.bounds(ElementId.new(2)) == .Some(Rect.new(54.0, 0.0, 50.0, 25.0))
+    assert tree.bounds(ElementId.new(3)) == .Some(Rect.new(2.0, 31.0, 46.0, 10.0))
+}
+
+test "font overrides inherit across nested containers and updates invalidate descendants" {
+    let id = ElementId.new(3)
+    let leaf = Element.text(id, "abc\nz").with_style(Style {
+        width: .Em(4.0), text: TextStyle { weight: .Some(700) },
+    })
+    let branch = Element.new(ElementId.new(2)).with_child(move leaf)
+    let root = Element.new(ElementId.new(1)).with_style(Style {
+        text: TextStyle { size: .Some(14.0), line_height: .Some(19.0), family: .Some(11) },
+    }).with_child(move branch)
+    let tree = ElementTree.new(move root)?
+    let window = Rect.new(0.0, 0.0, 200.0, 100.0)
+    let _ = tree.layout(window)
+    assert tree.bounds(id) == .Some(Rect.new(0.0, 0.0, 56.0, 38.0))
+    assert tree.frame(id) is .Some(frame) && frame.font.family == 11 && frame.font.weight == 700
+    assert tree.set_style(ElementId.new(1), Style {
+        text: TextStyle { size: .Some(18.0), line_height: .Some(25.0) },
+    })
+    assert tree.layout(window).measured == 1
+    assert tree.bounds(id) == .Some(Rect.new(0.0, 0.0, 72.0, 50.0))
+    assert tree.set_text(id, "x")
+    assert !tree.set_text(id, "x")
+    let _ = tree.layout(window)
+    assert tree.bounds(id) == .Some(Rect.new(0.0, 0.0, 72.0, 25.0))
+}
+
+test "nested scroll chains excess motion and keeps clipping and hits synchronized" {
+    let root = ElementId.new(0)
+    let inner = ElementId.new(1)
+    let first = ElementId.new(2)
+    let last = ElementId.new(3)
+    let panel = Element.new(inner).with_style(Style { height: .Px(40.0), overflow_y: .Scroll })
+        .with_child(sized_child(2, 80.0, 40.0)).with_child(sized_child(3, 80.0, 40.0))
+    let outer = Element.new(root).with_style(Style { overflow_y: .Scroll })
+        .with_child(move panel).with_child(sized_child(4, 80.0, 40.0))
+    let tree = ElementTree.new(move outer)?
+    let window = Rect.new(0.0, 0.0, 80.0, 60.0)
+    let _ = tree.layout(window)
+    assert tree.max_scroll(inner) == .Some(Point.new(0.0, 40.0))
+    assert tree.max_scroll(root) == .Some(Point.new(0.0, 20.0))
+    assert tree.frame(last) is .Some(frame) && frame.visible().is_empty()
+    assert tree.hit_test(Point.new(1.0, 42.0)) == .Some(ElementId.new(4))
+    assert tree.scroll_at(Point.new(5.0, 5.0), Point.new(2.0, 70.0)) == Point.new(2.0, 10.0)
+    assert tree.hit_test(Point.new(5.0, 5.0)) == .Some(last)
+    assert tree.frame(last) is .Some(scrolled) && scrolled.visible() == Rect.new(0.0, 0.0, 80.0, 20.0)
+    assert tree.reveal(first)
+    assert tree.bounds(first) == .Some(Rect.new(0.0, 0.0, 80.0, 40.0))
+    assert !tree.reveal(first)
+    assert tree.layout(window).measured == 0
+}

@@ -1,0 +1,240 @@
+namespace paneo
+
+/// Subscription identity is independent of registration order in a collection.
+@derive(Copy, Eq, Hash, Show)
+pub struct Subscription {
+    priv number: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Change { Updated, Released }
+
+@derive(Copy, Eq)
+priv enum Interest { Updates, Release, Events { channel: u64 } }
+
+@derive(Copy)
+priv struct Observer {
+    priv source: EntityId,
+    priv owner: EntityId,
+    priv interest: Interest,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Delivery {
+    pub subscription: Subscription,
+    pub source: EntityId,
+    pub owner: EntityId,
+}
+
+priv struct PendingUpdate {
+    priv next: u64,
+    priv recipients: Vec<Subscription>,
+}
+
+priv enum Notice { Updated(EntityId), Released(Vec<Subscription>) }
+
+priv struct Observations {
+    priv next: u64,
+    priv registrations: Map<Subscription, Observer>,
+    priv by_source: Map<EntityId, Vec<Subscription>>,
+    priv by_owner: Map<EntityId, Vec<Subscription>>,
+    priv pending: Map<EntityId, PendingUpdate>,
+    priv queue: std.VecDeque<Notice>,
+    priv dispatching: bool,
+}
+
+priv fn new_observations() -> Observations {
+    Observations {
+        next: 1,
+        registrations: Map.new(),
+        by_source: Map.new(),
+        by_owner: Map.new(),
+        pending: Map.new(),
+        queue: std.VecDeque.new(),
+        dispatching: false,
+    }
+}
+
+priv fn add_observer(mut index: Map<EntityId, Vec<Subscription>>, id: EntityId, token: Subscription) {
+    let members = index.remove(id) ?? Vec.new()
+    members.push(token)
+    index.insert(id, move members)
+}
+
+priv fn remove_observer(mut index: Map<EntityId, Vec<Subscription>>, id: EntityId, token: Subscription) {
+    let .Some(members) = index.remove(id) else { return }
+    let remaining = [item for item in members if item != token]
+    if !remaining.is_empty() { index.insert(id, move remaining) }
+}
+
+priv fn register_observer(mut app: Application, source: EntityId, owner: EntityId,
+    interest: Interest) -> Subscription {
+    if !app.is_alive(source) || !app.is_alive(owner) { return Subscription { number: 0 } }
+    let token = Subscription { number: app.observers.next }
+    app.observers.next += 1
+    app.observers.registrations.insert(token, Observer { source, owner, interest })
+    add_observer(mut app.observers.by_source, source, token)
+    add_observer(mut app.observers.by_owner, owner, token)
+    token
+}
+
+pub fn Application.observe(mut app: Application, source: EntityId, owner: EntityId) -> Subscription {
+    register_observer(mut app, source, owner, .Updates)
+}
+
+pub fn Application.on_release(mut app: Application, source: EntityId, owner: EntityId) -> Subscription {
+    register_observer(mut app, source, owner, .Release)
+}
+
+priv fn cancel_observer(mut state: Observations, token: Subscription) -> bool {
+    let .Some(item) = state.registrations.remove(token) else { return false }
+    remove_observer(mut state.by_source, item.source, token)
+    remove_observer(mut state.by_owner, item.owner, token)
+    true
+}
+
+pub fn Application.unsubscribe(mut app: Application, token: Subscription) -> bool {
+    cancel_observer(mut app.observers, token)
+}
+
+pub fn Application.is_subscribed(app: Application, token: Subscription) -> bool {
+    app.observers.registrations.contains(token)
+}
+
+priv fn recipients(state: Observations, source: EntityId, interest: Interest) -> Vec<Subscription> {
+    let .Some(tokens) = state.by_source.get_view(source) else { return [] }
+    let result = Vec.new<Subscription>()
+    for token in tokens {
+        if state.registrations.lookup(token) is .Some(item) && item.interest == interest {
+            result.push(token)
+        }
+    }
+    result
+}
+
+priv fn enqueue_change(mut state: Observations, source: EntityId) {
+    // Keep the first edit's queue position and the last edit's audience.
+    // Cancellations alone need no refresh: dispatch checks each token again.
+    if state.pending.get_view(source) is .Some(update) && update.next == state.next { return }
+    let targets = recipients(state, source, .Updates)
+    if targets.is_empty() { return }
+    if !state.pending.contains(source) { state.queue.push_back(.Updated(source)) }
+    state.pending.insert(source, PendingUpdate { next: state.next, recipients: move targets })
+}
+
+priv fn retire_observers(mut state: Observations, id: EntityId) {
+    if state.by_owner.remove(id) is .Some(owned) {
+        for token in owned { let _ = cancel_observer(mut state, token) }
+    }
+    let .Some(tokens) = state.by_source.remove(id) else { return }
+    let targets = Vec.new<Subscription>()
+    for token in tokens {
+        let .Some(item) = state.registrations.lookup(token) else { continue }
+        if item.interest == .Release {
+            targets.push(token)
+        } else {
+            let _ = cancel_observer(mut state, token)
+        }
+    }
+    if !targets.is_empty() {
+        state.queue.push_back(.Released(move targets))
+    }
+}
+
+/// Drain up to `limit` notices. Reentrant calls leave delivery to the outer turn.
+/// Cancellation takes effect immediately, including between two callbacks.
+pub fn Application.dispatch(mut app: Application, limit: u64,
+    receive: (mut Application, Delivery, Change) -> ()) -> u64 {
+    if app.observers.dispatching { return 0 }
+    app.observers.dispatching = true
+    let count: u64 = 0
+    while count < limit {
+        let .Some(notice) = app.observers.queue.pop_front() else { break }
+        count += 1
+        let change = Change.Updated
+        let targets = match move notice {
+            .Updated(source) => {
+                let .Some(update) = app.observers.pending.remove(source) else { continue }
+                move update.recipients
+            },
+            .Released(tokens) => {
+                change = .Released
+                move tokens
+            },
+        }
+        for token in targets {
+            let .Some(item) = app.observers.registrations.lookup(token) else { continue }
+            if change == .Released { let _ = app.unsubscribe(token) }
+            let delivery = Delivery { subscription: token, source: item.source, owner: item.owner }
+            receive(mut app, delivery, change)
+        }
+    }
+    app.observers.dispatching = false
+    count
+}
+
+pub fn Application.has_notifications(app: Application) -> bool {
+    !app.observers.queue.is_empty()
+}
+
+priv struct Emission<E> {
+    priv recipients: Vec<Subscription>,
+    priv payload: E,
+}
+
+/// A typed FIFO stream. Each payload is owned once and lent to its receivers.
+pub struct Events<E> {
+    priv channel: u64,
+    priv queue: std.VecDeque<Emission<E>>,
+    priv dispatching: bool,
+}
+
+pub fn Application.events<E>(mut app: Application) -> Events<E> {
+    let channel = app.observers.next
+    app.observers.next += 1
+    Events { channel, queue: std.VecDeque.new(), dispatching: false }
+}
+
+pub fn Events.subscribe<E>(events: Events<E>, mut app: Application,
+    source: EntityId, owner: EntityId) -> Subscription {
+    register_observer(mut app, source, owner, .Events { channel: events.channel })
+}
+
+pub fn Events.emit<E>(mut events: Events<E>, app: Application, source: EntityId, move payload: E) {
+    let targets = recipients(app.observers, source, .Events { channel: events.channel })
+    if targets.is_empty() { return }
+    events.queue.push_back(Emission { recipients: move targets, payload: move payload })
+}
+
+pub fn Events.len<E>(events: Events<E>) -> u64 { events.queue.len() }
+pub fn Events.is_empty<E>(events: Events<E>) -> bool { events.queue.is_empty() }
+
+/// Reentrant emission requires owned payloads independent of callback borrows.
+pub fn Events.dispatch<E: std.Storable>(mut events: Events<E>, mut app: Application, limit: u64,
+    receive: (mut Application, mut Events<E>, Delivery, E) -> ()) -> u64 {
+    if events.dispatching { return 0 }
+    events.dispatching = true
+    let count: u64 = 0
+    while count < limit {
+        let .Some(message) = events.queue.pop_front() else { break }
+        count += 1
+        for token in message.recipients {
+            let .Some(item) = app.observers.registrations.lookup(token) else { continue }
+            let delivery = Delivery { subscription: token, source: item.source, owner: item.owner }
+            receive(mut app, mut events, delivery, message.payload)
+        }
+    }
+    events.dispatching = false
+    count
+}
+
+/// Discard queued payloads and remove registrations for this stream only.
+pub fn Events.close<E>(move events: Events<E>, mut app: Application) {
+    let interest = Interest.Events { channel: events.channel }
+    let keys = app.observers.registrations.keys()
+    for token in keys {
+        if app.observers.registrations.lookup(token) is .Some(item) && item.interest == interest {
+            let _ = app.unsubscribe(token)
+        }
+    }
+}

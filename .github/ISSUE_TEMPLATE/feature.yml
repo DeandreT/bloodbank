@@ -32,7 +32,6 @@ body:
         - citrate
         - crossmatch
         - efferent
-        - fovea
         - globin
         - graft
         - hematocrit
@@ -40,6 +39,7 @@ body:
         - intima
         - leukogram
         - ligature
+        - paneo
         - pathotype
         - perfusion
         - porta

@@ -1,0 +1,119 @@
+namespace paneo
+
+test "semantic edits use the bound control route and stale requests never edit a replacement" {
+    let root = ElementId.new(0)
+    let id = ElementId.new(1)
+    let elements = ElementTree.new(Element.new(root).with_child(Element.text(id, "Title")))?
+    let viewport = Rect.new(0.0, 0.0, 140.0, 60.0)
+    let _ = elements.layout(viewport)
+    let focus = FocusTree.new(12)
+    let window = focus.root()
+    let field = focus.add(window, .Some(0)) ?? window
+    let tree = SemanticTree.new(focus)
+    let data = Map.new<ElementId, Semantics>()
+    data.insert(id, Semantics {
+        role: .TextField { editable: true }, name: "Title", value: "A", focus: .Some(field),
+    })
+    let _ = tree.sync(elements, focus, data)?
+    let .Some(target) = tree.hit_test(Point.new(2.0, 2.0)) else { assert false; return }
+    let moved = tree.dispatch(elements, mut focus, data, target, .Focus) { _, _ => .Ignore }
+    assert moved == .Handled && focus.focused() == .Some(field)
+    let title = "A"
+    let edited = tree.dispatch(elements, mut focus, data, target, .SetText("Café")) { visit, action =>
+        if visit.current == field && visit.phase == .Bubble && action is .SetText(text) {
+            title = text.clone()
+            ActionFlow.Stop
+        } else { ActionFlow.Ignore }
+    }
+    assert edited == .Stop && title == "Café"
+    let wrong = tree.dispatch(elements, mut focus, data, target, .Toggle) { _, _ => .Stop }
+    assert wrong == .Ignore
+    data.insert(id, Semantics {
+        role: .TextField { editable: false }, name: "Title", value: title.clone(), focus: .Some(field),
+    })
+    let queued = tree.dispatch(elements, mut focus, data, target, .SetText("B")) { _, _ => .Stop }
+    assert queued == .Ignore
+    let _ = tree.sync(elements, focus, data)?
+    assert tree.node(id) is .Some(n) && n.data.value == title && !n.supports(.SetText("B"))
+    elements.reconcile(Element.new(root))?
+    let _ = elements.layout(viewport)
+    let gone = tree.dispatch(elements, mut focus, data, target, .Focus) { _, _ => .Stop }
+    assert gone == .Ignore
+    let removed = tree.sync(elements, focus, data)?
+    assert removed.removed.len() == 1 && removed.removed[0] == target && tree.focused().is_none()
+    elements.reconcile(Element.new(root).with_child(Element.text(id, "New title")))?
+    let _ = elements.layout(viewport)
+    let _ = tree.sync(elements, focus, data)?
+    let stale = tree.dispatch(elements, mut focus, data, target, .Focus) { _, _ => .Stop }
+    assert stale == .Ignore
+    let .Some(replacement) = tree.hit_test(Point.new(2.0, 2.0)) else { assert false; return }
+    assert replacement != target && focus.remove(field)
+    let unbound = tree.dispatch(elements, mut focus, data, replacement, .Focus) { _, _ => .Stop }
+    assert unbound == .Ignore
+    let other = focus.add(window, .Some(0)) ?? window
+    data.insert(id, Semantics { role: .Button, name: "Rename", focus: .Some(other) })
+    let rebound = tree.sync(elements, focus, data)?
+    assert rebound.removed.len() == 1 && rebound.removed[0] == replacement
+    let old = tree.dispatch(elements, mut focus, data, replacement, .Focus) { _, _ => .Stop }
+    assert old == .Ignore && focus.focused().is_none()
+}
+
+test "scroll clipping guards queued actions and fresh hit regions" {
+    let root = ElementId.new(0)
+    let id = ElementId.new(1)
+    let container = Element.new(root).with_style(Style { overflow_y: .Scroll })
+    container.push(Element.text(id, "Run"))
+    container.push(Element.text(ElementId.new(2), "Next"))
+    let elements = ElementTree.new(move container)?
+    let _ = elements.layout(Rect.new(5.0, 10.0, 80.0, 20.0))
+    let focus = FocusTree.new(13)
+    let tree = SemanticTree.new(focus)
+    let data = Map.new<ElementId, Semantics>()
+    data.insert(id, Semantics { role: .Button, name: "Run", focus: .Some(focus.root()) })
+    let _ = tree.sync(elements, focus, data)?
+    let .Some(target) = tree.hit_test(Point.new(5.0, 10.0)) else { assert false; return }
+    let _ = elements.scroll_by(root, Point.new(0.0, 12.0))
+    let _ = tree.sync(elements, focus, data)?
+    assert tree.hit_test(Point.new(5.0, 17.0)) == .Some(target)
+    assert tree.hit_test(Point.new(5.0, 18.0)).is_none()
+    let _ = elements.scroll_by(root, Point.new(0.0, 8.0))
+    let blocked = tree.dispatch(elements, mut focus, data, target, .Activate) { _, _ => .Handled }
+    assert blocked == .Ignore
+    let _ = tree.sync(elements, focus, data)?
+    assert tree.node(id) is .Some(n) && n.visible.is_empty() && !n.supports(.Activate)
+    assert tree.hit_test(Point.new(5.0, 10.0)).is_none()
+}
+
+test "semantic hit regions follow independent axis clips through an undescribed parent" (seed: u64, mut t: std.Tape) {
+    let id = ElementId.new(2)
+    let width = (1 + t.pick(40)).to_f64()
+    let height = (1 + t.pick(40)).to_f64()
+    let x = t.pick(50).to_f64()
+    let y = t.pick(50).to_f64()
+    let clip_x = t.pick(2) == 0
+    let clip_y = t.pick(2) == 0
+    let box = Element.new(ElementId.new(1)).with_style(Style {
+        width: .Px(width), height: .Px(height),
+        overflow_x: if clip_x { Overflow.Clip } else { Overflow.Visible },
+        overflow_y: if clip_y { Overflow.Clip } else { Overflow.Visible },
+    })
+    box.push(Element.new(id).with_style(Style {
+        position: .Absolute(Point.new(x, y)), width: .Px(20.0), height: .Px(20.0),
+    }))
+    let elements = ElementTree.new(Element.new(ElementId.new(0)).with_child(move box))?
+    let _ = elements.layout(Rect.new(0.0, 0.0, 60.0, 60.0))
+    let focus = FocusTree.new(seed)
+    let tree = SemanticTree.new(focus)
+    let data = Map.new<ElementId, Semantics>()
+    data.insert(id, Semantics { role: .Link, name: "Read", focus: .Some(focus.root()) })
+    let _ = tree.sync(elements, focus, data)?
+    let offsets: [f64; 3] = [0.0, 19.0, 20.0]
+    for dx in offsets {
+        for dy in offsets {
+            let p = Point.new(x + dx, y + dy)
+            let inside = dx < 20.0 && dy < 20.0 && p.x < 60.0 && p.y < 60.0
+                && (!clip_x || p.x < width) && (!clip_y || p.y < height)
+            assert tree.hit_test(p).is_some() == inside
+        }
+    }
+}
