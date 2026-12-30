@@ -14,6 +14,15 @@ priv layer RestrictedDisk: std.sim.Disk needs { std.sim.Disk } {
         }
         if op is .Rename { to, .. } {
             if to == "/other/report" { fail std.sys.io_of(std.os.EXDEV, to) }
+            if to == "/lab/in-place" { fail std.sys.io(.Denied, to) }
+        }
+        if op is .Stat { path } {
+            if path == "/lab/work" || path == "/lab/busy-dir" {
+                if std.sim.Disk.run(.Exists { path: "/failed-stat" })? is .Flag(false) {
+                    let _ = std.sim.Disk.run(.CreateDir { path: "/failed-stat" })?
+                    fail std.sys.io(.Denied, path)
+                }
+            }
         }
         if op is .Remove { path } {
             if path == "/lab/stage" {
@@ -22,6 +31,21 @@ priv layer RestrictedDisk: std.sim.Disk needs { std.sim.Disk } {
             }
         }
         let result = std.sim.Disk.run(op)?
+        if op is .Link { from, to } {
+            if to == "/lab/committed" {
+                let _ = std.sim.Disk.run(.Remove { path: from.clone() })?
+                let _ = std.sim.Disk.run(.Write { path: from.clone(), bytes: std.bytes.of_str("replacement") })?
+            }
+        }
+        if op is .CreateDir { path } {
+            if path == "/lab/busy-dir" {
+                let _ = std.sim.Disk.run(.Write { path: "/lab/busy-dir/other", bytes: std.bytes.of_str("keep") })?
+            }
+            if path == "/lab/changed" {
+                let _ = std.sim.Disk.run(.Remove { path: path.clone() })?
+                let _ = std.sim.Disk.run(.Write { path: path.clone(), bytes: std.bytes.of_str("keep") })?
+            }
+        }
         if op is .Close { .. } {
             let _ = std.sim.Disk.run(.CreateDir { path: "/closed" })?
         }
@@ -33,6 +57,80 @@ priv layer RestrictedDisk: std.sim.Disk needs { std.sim.Disk } {
     fn faults(f: std.sim.SimFsFaults) { std.sim.Disk.faults(f) }
     fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
         std.sim.Disk.faults_from(mut t, max_eio_op, max_space)
+    }
+}
+
+test "a text hard link refuses rename and the original name can publish in place" {
+    provide { std.sim.SimDisk, RestrictedDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        {
+            let opts = Options { prefix: "in-place", random_chars: 0 }
+            let f = opts.named_in("/lab")?
+            defer { let _ = File.close_quiet(move f) }
+            f.write_all("saved")?
+            let source = std.path.OsPath.from_str(f.path())
+            std.sys.Fs.link_os(source, std.path.OsPath.from_str("/lab/alias"))?
+            let refused = try f.persist("/lab/alias")
+            assert refused is .Err(std.sys.IoError { kind: .Exists, .. })
+            assert f.path() == "/lab/in-place"
+            f.persist("/lab/in-place")?
+            assert (try f.persist("/lab/again")) is .Err(std.sys.IoError { kind: .Invalid, .. })
+        }
+        assert std.sys.Fs.read_text("/lab/in-place")? == "saved"
+        assert std.sys.Fs.read_text("/lab/alias")? == "saved"
+    }
+}
+
+test "a committed text link leaves a replacement source intact through close" {
+    provide { std.sim.SimDisk, RestrictedDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        let opts = Options { prefix: "draft", random_chars: 0, cleanup: false }
+        let f = opts.named_in("/lab")?
+        {
+            errdefer { let _ = File.close_quiet(move f) }
+            f.write_all("saved")?
+            assert f.persist_new("/lab/committed")? == .Some(std.sys.io(.Denied, "/lab/draft"))
+            assert f.path() == "/lab/draft"
+            assert (try f.persist_new("/lab/again")) is .Err(std.sys.IoError { kind: .Invalid, .. })
+        }
+        assert File.close_quiet(move f) == .Some(std.sys.io(.Denied, "/lab/draft"))
+        assert std.sys.Fs.read_text("/lab/draft")? == "replacement"
+        assert std.sys.Fs.read_text("/lab/committed")? == "saved"
+        assert !std.sys.Fs.exists("/lab/again")?
+    }
+}
+
+priv fn attempt_directory(leaf: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let opts = Options { random_chars: 0, cleanup: false }
+    let dir = opts.directory_with_os(std.path.OsPath.from_str("/lab"),
+        std.path.OsPath.from_str(leaf), std.path.OsPath.new())?
+    let _ = OsDirectory.keep(move dir)
+}
+
+priv fn expected_directory_error(path: str) -> std.sys.IoError {
+    if std.path.host_flavor() is .Posix { return std.sys.io(.Denied, path) }
+    std.sys.io(.Invalid, std.path.OsPath.from_str("/lab").display_safe())
+}
+
+test "failed byte directory acquisition rolls back even with cleanup disabled" {
+    provide { std.sim.SimDisk, RestrictedDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        assert (try attempt_directory("work")).err() == .Some(expected_directory_error("/lab/work"))
+        assert std.sys.Fs.list("/lab")?.is_empty()
+    }
+}
+
+test "directory rollback preserves the first error, nested data and replacement files" {
+    provide { std.sim.SimDisk, RestrictedDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/lab")?
+        assert (try attempt_directory("busy-dir")).err() == .Some(expected_directory_error("/lab/busy-dir"))
+        assert (try attempt_directory("changed")).err() == .Some(expected_directory_error("/lab/changed"))
+        if std.path.host_flavor() is .Posix {
+            assert std.sys.Fs.read_text("/lab/busy-dir/other")? == "keep"
+            assert std.sys.Fs.read_text("/lab/changed")? == "keep"
+        } else {
+            assert std.sys.Fs.list("/lab")?.is_empty()
+        }
     }
 }
 

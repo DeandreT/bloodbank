@@ -149,11 +149,14 @@ priv fn publishable(p: Path, dest: str) needs { std.sys.Fs } fails { std.sys.IoE
     verify(p.name, p.id)?
 }
 
-/// Publish by rename. A failed rename leaves the cleanup obligation unchanged.
+/// Publish the current name in place or rename to a distinct destination.
 pub fn Path.persist(mut p: Path, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     publishable(p, dest)?
-    std.sys.Fs.rename(p.name, dest)?
-    p.name = dest.clone()
+    if p.name != dest {
+        reject_alias(std.path.OsPath.from_str(dest), p.id)?
+        std.sys.Fs.rename(p.name, dest)?
+        p.name = dest.clone()
+    }
     p.state = .Published
 }
 
@@ -165,6 +168,7 @@ pub fn Path.persist_new(mut p: Path, dest: str) -> Option<std.sys.IoError>
     std.sys.Fs.link_os(std.path.OsPath.from_str(p.name), std.path.OsPath.from_str(dest))?
     // Linking commits publication. Only the source cleanup can be retried.
     p.state = .Linked
+    verify(p.name, p.id) catch { e => return .Some(e) }
     std.sys.Fs.remove(p.name) catch { e => return .Some(e) }
     p.name = dest.clone()
     p.state = .Published

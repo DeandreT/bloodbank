@@ -154,10 +154,49 @@ it subtracts elapsed time and rounds the remaining wait up to milliseconds.
 An expired deadline gets one zero-time probe. If that probe is interrupted,
 `EINTR` reaches the caller. Other errors propagate immediately.
 
+## Gather writes and scatter reads
+
+For a header and payload that already live in separate buffers, pass their
+borrowed slices directly to `writev`. To fill a split receive buffer, pass
+`readv` the storage and a list of half-open ranges in transfer order:
+
+```blood
+pub fn send_record(fd: std.os.BorrowedFd, header: [u8], payload: [u8]) -> u64
+    needs { intima.Unix } fails { std.os.Errno } {
+    intima.writev(fd, [header, payload])?
+}
+
+pub fn receive_wrap(fd: std.os.BorrowedFd, mut ring: [u8]) -> u64
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let spans: [intima.ReadSpan; 2] = [
+        intima.ReadSpan { start: 6, end: 8 },
+        intima.ReadSpan { start: 0, end: 3 },
+    ]
+    intima.readv(fd, mut ring, spans)?
+}
+```
+
+With an eight-byte buffer, a three-byte read fills positions 6, 7 and 0.
+Both calls borrow the descriptor on Linux and macOS and retry only `EINTR`.
+Advance by the returned count across entries, including a partial last entry.
+`EAGAIN` leaves the request pending for the caller. An empty transfer returns
+zero without I/O. With positive capacity, zero on a regular file or byte
+stream means EOF. As with `write`, a broken pipe can raise SIGPIPE.
+
+Both calls accept up to `MAX_VECTORS` (16) entries including empty ones.
+Supply `intima.Unix` for `writev`. It lends each slice to one native
+gather operation without copying payloads or retaining pointers.
+`readv` uses `std.os.Libc` and supports up to
+`MAX_SCATTER_BYTES` (64 KiB) in total. It reads a single span directly;
+for multiple spans it reads once into a buffer of the requested size and
+copies only the received prefix. Too many entries, reversed, overlapping
+or out-of-bounds read ranges, and excessive lengths fail with `EINVAL`
+before I/O. Empty ranges may coincide with other ranges.
+
 ## Native access
 
 Target 64-bit Linux or macOS with a C11 compiler and system headers. The
-package builds `native.c` for capacity, poll sets and Linux affinity.
+package builds `native.c` for capacity, poll sets, gather writes and Linux affinity.
 `walk_at`, `open_path_at`, `capacity`, poll sets, `duplicate`, `identity`, `limits`, `thread_id`
 and `yield_now` fail with `ENOSYS` outside these operating systems. `fifo_at`,
 `affinity`, `rename_noreplace_at`, `exchange_at` and `pipe` fail with `ENOSYS`
@@ -192,7 +231,7 @@ The application declares `ffi: Ffi {}` because it provides `std.os.Libc`
 for descriptor operations. `allow_ffi` authorizes Intima’s native code.
 Supply `intima.Unix` for `identity`,
 `limits`, `thread_id`, `yield_now`, `fifo_at`, `rename_noreplace_at`,
-`exchange_at`, `pipe`, `capacity`, `affinity` and poll sets.
+`exchange_at`, `pipe`, `capacity`, `affinity`, `writev` and poll sets.
 
 ```blood
 pub fn descriptor_budget() -> intima.Limits needs { intima.Unix } fails { std.os.Errno } {
@@ -234,7 +273,7 @@ set -e
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/intima"
-cp fs.blood io.blood unix.blood native.c "$work/intima/"
+cp fs.blood io.blood unix.blood vector.blood native.c "$work/intima/"
 sed '/^[[:space:]]*toolchain:/d' package.blood > "$work/intima/package.blood"
 cp -R examples/publication "$work/publication"
 echo 'Workspace { toolchain: "0.0.27", members: ["intima", "publication"] }' > "$work/workspace.blood"
