@@ -1,7 +1,7 @@
 # Serum
 
 Serum maps decoded message identifiers to ordinary delivery metadata.
-It uses Blood 0.0.26 with no dependencies or host capabilities.
+It uses Blood 0.0.27 with no dependencies or host capabilities.
 
 ## Map decoded fields
 

@@ -57,6 +57,27 @@ test "XML declarations require the initial position, UTF-8 and ordered fields" {
     assert d.len() == 2
 }
 
+test "a misplaced XML declaration keeps its complete source span" {
+    let s = "<r>雪<?xml version='1.0'?></r>"
+    let .Some(e) = rejection(s, Options {}) else { assert false; return }
+    assert e.fault == Fault.Declaration
+    assert e.span.start == 6 && s[e.span.start..e.span.end] == "<?xml version='1.0'?>"
+}
+
+test "reserved XML targets keep declaration diagnostics" {
+    assert rejected(" <?xml version='1.0'?><r/>", .Declaration)
+    assert rejected("<?XmL version='1.0'?><r/>", .Declaration)
+    assert rejected("<?xml?><r/>", .Declaration)
+    assert rejected("<?XML ", .Declaration)
+}
+
+test "ordinary instruction names and malformed targets stay distinct from declarations" {
+    assert rejected("<?1xml?><r/>", .Syntax)
+    assert rejected("<?xml!?> <r/>", .Syntax)
+    let d = parse("\u{feff}<?xml version='1.0'?><?xml-stylesheet href='x'?><r/>")?
+    assert d.root_element().named("", "r")
+}
+
 test "empty subsets and unused element declarations remain bounded" {
     let opts = Options { allow_dtd: true, max_entities: 1 }
     for s in ["<!DOCTYPE r []><r/>", "<!DOCTYPE r [<!ELEMENT unused EMPTY>]><r/>", "<!DOCTYPE r [<!ELEMENT r ANY>]><r/>", "<!DOCTYPE r [<!ELEMENT r (#PCDATA)>]><r/>"] {

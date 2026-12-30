@@ -1,6 +1,6 @@
 # bloodfilm
 
-Blood 0.0.26 error reports. Keep an owned cause, add context at each operation
+Blood 0.0.27 error reports. Keep an owned cause, add context at each operation
 and choose how much to show at the boundary. The package uses only `std` and
 requires no host capabilities.
 
@@ -167,7 +167,7 @@ priv fn check_retry(outer: u64, root: u64, expected: bool) fails { NotFound } {
 }
 ```
 
-Run the complete example from the repository root with Blood 0.0.26.
+Run the complete example from the repository root with Blood 0.0.27.
 It installs the checked-out commit into a temporary package and tests
 success, 502/429, 503/403 and 403/503.
 
@@ -180,7 +180,7 @@ cp examples/bloodfilm/retry_tests.blood "$work/"
 cat > "$work/package.blood" <<EOF
 Package {
     name: "retry"
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     src: "."
     caps: []
     deps: [Dep { name: "bloodfilm", source: .Git { url: "file://$(git rev-parse --path-format=absolute --git-common-dir)", rev: "$(git rev-parse HEAD)", path: "libraries/bloodfilm" }, caps: [] }]
@@ -339,7 +339,7 @@ which fields may appear in output.
 labels. Notes and stack text appear in `diagnostic()` and `structure()`.
 Treat both as potentially sensitive.
 
-Blood 0.0.26 has no public stack collector in `std`. Supply one with
+Blood 0.0.27 has no public stack collector in `std`. Supply one with
 `r.capture() { host_trace() }`, returning `Option<str>`. `None` leaves the
 report eligible for a later attempt. The first successful capture wins.
 `backtrace()` borrows the stored option. `r.capture_if(enabled) { host_trace() }`

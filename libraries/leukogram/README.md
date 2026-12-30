@@ -1,7 +1,7 @@
 # Leukogram
 
 Leukogram merges test selections and checks unordered results against the
-selected names. It uses Blood 0.0.26 and the standard library, with no host
+selected names. It uses Blood 0.0.27 and the standard library, with no host
 capabilities.
 
 ## Combine two selections

@@ -11,7 +11,7 @@ the counter skips the Info span (`filtered == 1`) and checks the Error
 event's target in `emit`. `delivery.emitted` means the event reached that
 method, even if the counter ignored it.
 
-Run with Bash and Blood 0.0.26 from the repository root:
+Run with Bash and Blood 0.0.27 from the repository root:
 
 ```bash
 (

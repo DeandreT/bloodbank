@@ -137,6 +137,7 @@ priv fn refusal(move endpoints: Endpoints) -> tls.Error
         tls.Error.Alert { .. } => fail UnexpectedFlight {}
         tls.Error.Truncated { .. } => fail UnexpectedFlight {}
         tls.Error.Io { .. } => fail UnexpectedFlight {}
+        tls.Error.Disabled => fail UnexpectedFlight {}
         _ => ?
     }
     let Pair { left, right } = pair

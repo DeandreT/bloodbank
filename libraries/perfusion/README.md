@@ -1,7 +1,7 @@
 # Perfusion
 
 Perfusion coordinates scoped Blood tasks, deadlines, channels and streaming I/O.
-It uses the Blood **0.0.26** standard library. Applications choose the service
+It uses the Blood **0.0.27** standard library. Applications choose the service
 providers at their entry points. No external package or background singleton is
 required.
 
@@ -13,7 +13,7 @@ on both the application and the direct dependency:
 ```blood
 Package {
     name: "sample"
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     caps: [.Clock, .Fs, .Net, .Process, .Scheduler, .Stdio]
     deps: [
         Dep {
@@ -70,7 +70,7 @@ Use [`with_group`](../../examples/perfusion/completions/README.md) with a
 positive capacity and a concurrent `std.tasks.PoolTasks` provider. Job
 inputs must implement both `std.Portable` and `std.Storable`. The group
 starts one scoped worker per slot. Implement `GroupWorker.run_job` and
-`GroupController.collect` on the same shareable handler. Blood 0.0.26 trait
+`GroupController.collect` on the same shareable handler. Blood 0.0.27 trait
 methods cannot declare service requirements. `collect` runs on the caller
 with exclusive access to the group. Each job returns a `Result`;
 the group delivers successes and failures in publication order. Keep an

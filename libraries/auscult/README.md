@@ -1,14 +1,14 @@
 # auscult
 
 Route Blood `std.Log` events and spans to independently filtered human and JSON
-outputs. Requires Blood 0.0.26 and its standard library.
+outputs. Requires Blood 0.0.27 and its standard library.
 
 Use this standalone `package.blood` for the console example:
 
 ```blood
 Package {
     name: "hangar"
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     src: "."
     caps: [.Clock, .Env, .Stdio]
     deps: [

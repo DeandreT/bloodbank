@@ -1,6 +1,6 @@
 # hematocrit
 
-Compress and decode raw DEFLATE, zlib and gzip in Blood 0.0.26. The library
+Compress and decode raw DEFLATE, zlib and gzip in Blood 0.0.27. The library
 works on byte slices and appends to caller-owned vectors. It needs no host
 services. Levels range from `0` (stored) through `FAST` (1),
 `DEFAULT_LEVEL` (6) and `BEST` (9).

@@ -1,6 +1,6 @@
 # Parse a UUID from a URN and network bytes
 
-Run [the example](urn_tests.blood) from the repository root with Blood 0.0.26.
+Run [the example](urn_tests.blood) from the repository root with Blood 0.0.27.
 It stages the four Antigen source files that define identifiers, text, fields
 and the nonzero constraint. Both packages and the dependency grant use
 `caps: []`. The example needs no generator, clock or random source.
@@ -16,7 +16,7 @@ and the nonzero constraint. Both packages and the dependency grant use
     done
     cp examples/urn/urn_tests.blood "$work/urn/"
     cd "$work"
-    echo 'Workspace { toolchain: "0.0.26", members: ["antigen", "urn"] }' > workspace.blood
+    echo 'Workspace { toolchain: "0.0.27", members: ["antigen", "urn"] }' > workspace.blood
     echo 'Package { name: "antigen", src: ".", caps: [] }' > antigen/package.blood
     cat > urn/package.blood <<'EOF'
 Package {

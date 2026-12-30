@@ -107,7 +107,20 @@ priv fn step(mut scanner: xml.Scanner, s: str, base: u64) -> xml.Step fails { Er
     try {
         scanner.next()?
     } catch {
-        xml.Error.Malformed { at, .. } => fail syntax_error(s, base + at),
+        xml.Error.Malformed { at, fault } => {
+            // A reserved PI target can fail before the scanner emits the declaration.
+            if fault == xml.Fault.InvalidPi && at == scanner.offset() + 2 {
+                let bytes = scanner.buffer()
+                if at + 3 < bytes.len() && std.bytes.eq_ignore_ascii_case(bytes[at..at + 3], 0, 3, "xml") &&
+                    (space(bytes[at + 3]) || bytes[at + 3] == '?') {
+                    let start = base + at - 2
+                    let end = base + at + 3
+                    if (try s[end..base + bytes.len()].find("?>")) is .Ok(close) { end += close + 2 }
+                    fail problem(s, .Declaration, start, end)
+                }
+            }
+            fail syntax_error(s, base + at)
+        },
         xml.Error.Truncated { at } => fail problem(s, .Unclosed, base + at, base + at),
         xml.Error.TooLarge { at, .. } => fail problem(s, .Limit, base + at, base + at),
         xml.Error.TooManyAttributes { at, .. } => fail problem(s, .Limit, base + at, base + at),

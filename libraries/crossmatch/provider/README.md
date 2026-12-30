@@ -1,6 +1,6 @@
 # crossmatch.provider
 
-This optional Blood 0.0.26 package uses OpenSSL EVP on Linux. It needs C11,
+This optional Blood 0.0.27 package uses OpenSSL EVP on Linux. It needs C11,
 OpenSSL 3 or newer development headers and a matching `libcrypto` at runtime.
 The bindings are experimental and unaudited. Do not use in production.
 
@@ -32,7 +32,8 @@ Dep {
 ```
 
 For an indirect dependency, grant `allow_ffi: true` on the full `Grant.via`
-path in the application root. The package requests no Blood host capabilities.
+path in the application root. Set `Grant.source` to `.Git` with the URL and
+path above, omitting `rev`. The package requests no Blood host capabilities.
 Its six native operations are private to the package. The C binding and
 OpenSSL run with process privileges, including access to OpenSSL configuration
 and provider modules. Only enable them in a trusted environment.

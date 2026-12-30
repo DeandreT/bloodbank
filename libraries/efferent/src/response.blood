@@ -354,7 +354,7 @@ pub fn Request.send(move r: Request) -> Response needs { http.Client, std.sys.Cl
 
 /// One isolated live pool. Provide http.Client.Live around multiple sends to share it.
 pub fn Request.send_live(move r: Request) -> Response
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, tls.Tls }
     fails { Error } {
     provide { http.Client.Live } { r.send()? }
 }

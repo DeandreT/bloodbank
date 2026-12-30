@@ -1,6 +1,6 @@
 # Ligature
 
-Read and write UTF-8 XML in Blood 0.0.26. Ligature uses the official `xml`
+Read and write UTF-8 XML in Blood 0.0.27. Ligature uses the official `xml`
 scanner. It needs no host services. The application decides how to obtain and
 deliver bytes.
 

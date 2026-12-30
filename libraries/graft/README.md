@@ -1,6 +1,6 @@
 # Graft
 
-Graft composes lazy streams, one-result computations and bounded output queues in Blood 0.0.26. The root package uses the standard library.
+Graft composes lazy streams, one-result computations and bounded output queues in Blood 0.0.27. The root package uses the standard library.
 
 Keep `.Scheduler` in both `caps` lists in your standalone `package.blood`,
 even if you only pull streams:
@@ -8,7 +8,7 @@ even if you only pull streams:
 ```blood
 Package {
     name: "orchard"
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     src: "."
     caps: [.Scheduler]
     deps: [

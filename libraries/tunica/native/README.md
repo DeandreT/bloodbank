@@ -1,6 +1,6 @@
 # tunica.native
 
-Experimental, unaudited, memory-only stream TLS for Blood 0.0.26 on Linux
+Experimental, unaudited, memory-only stream TLS for Blood 0.0.27 on Linux
 with OpenSSL 4. **Do not use in production.** This optional package has its
 own manifest and requires explicit authorization to execute native code.
 

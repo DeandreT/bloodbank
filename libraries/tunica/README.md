@@ -74,11 +74,11 @@ sources or grants to an application.
 
 ## Default package
 
-Use Blood 0.0.26. Run `blood pkg lock` to resolve the release dependency,
+Use Blood 0.0.27. Run `blood pkg lock` to resolve the release dependency,
 then `blood test`. Set `caps: [.Clock, .Fs, .Random]` on the application
 and its `tunica` dependency. If you use `tls` types directly, add `tls` as
 an official dependency with `caps: [.Fs]`. If `tls` is only indirect, put
-`Grant { via: ["tunica", "tls"], caps: [.Fs] }` in the root `grants`.
+`Grant { via: ["tunica", "tls"], source: .Blood, caps: [.Fs] }` in the root `grants`.
 
 ## Configure a client
 

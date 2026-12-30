@@ -1,6 +1,6 @@
 # intima
 
-Unix file, socket and process operations for Blood 0.0.26. The library uses
+Unix file, socket and process operations for Blood 0.0.27. The library uses
 `std.os.Fd` and `std.os.DirFd` as linear owners. A borrowed descriptor stays
 valid for the lifetime of its owner. Kernel failures carry `std.os.Errno`;
 inspect `e.code`, `e.name()` or `e.message()`.
@@ -168,7 +168,7 @@ Use this standalone `package.blood` for the `inspect` example:
 ```blood
 Package {
     name: "example"
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     src: "."
     caps: [.Clock, .Random]
     ffi: Ffi {}
@@ -225,7 +225,7 @@ service or changes to process limits are required.
 
 The [publication test](examples/publication/move_tests.blood) keeps a file open
 across a collision and a retry to the same name. From `libraries/intima/`,
-run it as a separate package with Blood 0.0.26. The temporary workspace
+run it as a separate package with Blood 0.0.27. The temporary workspace
 owns the toolchain pin and uses a copy of the library.
 
 ```sh
@@ -237,7 +237,7 @@ mkdir "$work/intima"
 cp fs.blood io.blood unix.blood native.c "$work/intima/"
 sed '/^[[:space:]]*toolchain:/d' package.blood > "$work/intima/package.blood"
 cp -R examples/publication "$work/publication"
-echo 'Workspace { toolchain: "0.0.26", members: ["intima", "publication"] }' > "$work/workspace.blood"
+echo 'Workspace { toolchain: "0.0.27", members: ["intima", "publication"] }' > "$work/workspace.blood"
 cd "$work"
 blood pkg lock
 blood test --engine native publication/move_tests.blood

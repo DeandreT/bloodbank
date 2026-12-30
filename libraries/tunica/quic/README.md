@@ -4,7 +4,7 @@ An optional native QUIC v1 connection for callers that own packet delivery and t
 
 ## Requirements
 
-Blood 0.0.26, Linux x86-64, C11, ngtcp2 1.26.0 with its `ngtcp2_crypto_ossl` backend, and OpenSSL 4.1.1. Development headers, linker names `ngtcp2_crypto_ossl`, `ngtcp2`, `ssl`, `crypto` and compatible runtime libraries must be available. This folder is its own package. A consumer must explicitly allow FFI on `tunica.quic` and provide `tunica.quic.Native` at its application or test root. There are no Blood host capabilities or exported callbacks. Native code runs with process privileges; providers use their own randomness, configuration and certificate validity clock.
+Blood 0.0.27, Linux x86-64, C11, ngtcp2 1.26.0 with its `ngtcp2_crypto_ossl` backend, and OpenSSL 4.1.1. Development headers, linker names `ngtcp2_crypto_ossl`, `ngtcp2`, `ssl`, `crypto` and compatible runtime libraries must be available. This folder is its own package. A consumer must explicitly allow FFI on `tunica.quic` and provide `tunica.quic.Native` at its application or test root. There are no Blood host capabilities or exported callbacks. Native code runs with process privileges; providers use their own randomness, configuration and certificate validity clock.
 
 ## Identities and policy
 
@@ -40,14 +40,14 @@ Idle timeout is 30 seconds. Certificate, key and root inputs are individually li
 
 ## Stage the standalone native tests
 
-Start in `quic/` with `STAGE` set to the absolute path of an empty directory outside any Blood project. Use an installed Blood 0.0.26 toolchain, matching standard library, Clang 16+ and the providers above. The isolated workspace pins the toolchain, so omit the standalone pin in its staged member. The check package resolves `tunica.quic` by workspace member name.
+Start in `quic/` with `STAGE` set to the absolute path of an empty directory outside any Blood project. Use an installed Blood 0.0.27 toolchain, matching standard library, Clang 16+ and the providers above. The isolated workspace pins the toolchain, so omit the standalone pin in its staged member. The check package resolves `tunica.quic` by workspace member name.
 
 ```bash
 set -eu
 : "${STAGE:?set STAGE to an empty absolute staging directory}"
 mkdir "$STAGE/quic" "$STAGE/checks"
 cp connection.blood native.blood transport.c README.md "$STAGE/quic/"
-sed '/^    toolchain: "0.0.26"$/d' package.blood > "$STAGE/quic/package.blood"
+sed '/^    toolchain: "0.0.27"$/d' package.blood > "$STAGE/quic/package.blood"
 cp checks/package.blood checks/connection_tests.blood checks/fixture.c "$STAGE/checks/"
 cp checks/workspace.blood.in "$STAGE/workspace.blood"
 cd "$STAGE"
