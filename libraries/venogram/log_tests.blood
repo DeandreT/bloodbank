@@ -802,6 +802,57 @@ priv fn inspect_tile(mut turn: u64) -> Result<Option<u64>, Crack> {
     .Err(Crack { code: 41, detail: "pressure limit exceeded during inspection" })
 }
 
+test "a bound log batch rejects a late unknown key and publishes the next batch once" {
+    let probe = Probe.new()
+    defer probe.close()
+    let gate = Switch.new(true)
+    defer gate.close()
+    let adapter = LogAdapter.new(1)
+    defer adapter.close()
+    provide { Context.Local } {
+        let target = PressTarget.new(probe, gate)
+        let task = adapter.bind(move target, site(.Info, "press", "tile"), [
+            field("step", .Unsigned(1)), field("phase", .Text("dry")),
+        ], 0u64)
+        let rejected = try task.record_all([
+            field("step", .Unsigned(2)), field("phase", .Text("heat")),
+            field("step", .Unsigned(3)), field("typo", .Bool(true)),
+        ])
+        if rejected is .Err(e) { assert e.key == "typo" } else { assert false }
+        let empty = try task.record_all([])
+        assert empty.is_ok() && adapter.counts().updated == 0
+        let pending: Option<u64> = task.poll_with { turn, ctx =>
+            turn += 1
+            ctx.event_lazy(site(.Info, "press", "waiting"), .Current) { [] }
+            .None
+        }
+        assert pending.is_none() && Context.current().is_none()
+        let accepted = try task.record_all([
+            field("step", .Unsigned(4)), field("phase", .Text("fire")), field("step", .Unsigned(5)),
+        ])
+        assert accepted.is_ok() && adapter.counts().updated == 1
+        let failed: Result<Option<u64>, Crack> = task.poll_report(site(.Error, "press", "crack"),
+            { (reason: Crack) -> Vec<Field> => [field("code", .Unsigned(reason.code))] }
+        ) { turn, _ctx => inspect_tile(mut turn) }
+        if failed is .Err(e) { assert e.code == 41 } else { assert false }
+        assert Context.current().is_none()
+        let (turns, destination) = task.close_with_target()
+        destination.close()
+        assert turns == 2
+    }
+    let seen = probe.snapshot()
+    assert seen.rows.len() == 4 && seen.ends == 2 && seen.live == 0
+    assert seen.rows[0].find("step") is .Some(.Unsigned(1))
+    assert seen.rows[0].find("phase") is .Some(.Text("dry"))
+    assert seen.rows[1].metadata.name == "waiting"
+    assert seen.rows[2].find("step") is .Some(.Unsigned(5))
+    assert seen.rows[2].find("phase") is .Some(.Text("fire"))
+    assert seen.rows[3].find("code") is .Some(.Unsigned(41))
+    let counts = adapter.counts()
+    assert counts.updated == 1 && counts.emitted == 2 && counts.closed == 1
+    assert counts.entered == 2 && counts.exited == 2 && counts.live == 0
+}
+
 test "a bound failure reports its numeric code under the child before restoring the caller" {
     let kiln = Probe.new()
     defer kiln.close()
