@@ -4,8 +4,9 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import tempfile
+
+from timing import Report, label
 
 
 LIBRARIES = Path("libraries")
@@ -17,7 +18,7 @@ VM_TESTS = {
 }
 
 
-def prepare(root):
+def prepare(root, run):
     lock = root / "package.lock"
     if not lock.exists():
         if any("source: .Blood" in p.read_text() for p in root.glob("package.blood")):
@@ -29,7 +30,7 @@ def prepare(root):
         if not count or re.findall(rf'{field}:\s*"([^"]*)"', original) != [value] * count:
             raise ValueError(f"expected Blood 0.0.27 dependencies in {lock}")
     print("blood pkg fetch", flush=True)
-    subprocess.run(["blood", "pkg", "fetch"], cwd=root, check=True)
+    run("fetch", ["blood", "pkg", "fetch"], cwd=root)
     if lock.read_text() != original:
         raise ValueError(f"fetch changed {lock}")
 
@@ -168,30 +169,33 @@ def stage_workspace(name, source, root):
     (member / "package.blood").write_text(manifest.replace('    toolchain: "0.0.27"\n', ""))
 
 
-def verify(root, work, groups, entry=None, *, lock=False):
-    prepare(root)
+def verify(root, work, groups, run, entry=None, *, lock=False):
+    prepare(root, run)
     env = dict(os.environ, BLOOD_DB=str(work / "store"), BLOOD_OFFLINE="1")
 
-    def blood(*args):
-        print("blood", *args, flush=True)
-        subprocess.run(["blood", *args], cwd=root, env=env, check=True)
+    def blood(phase, *args, engine=None):
+        command = ["blood", *args]
+        if engine:
+            command.extend(["--json", "--slowest", "10000"])
+        print(label(" ".join(map(str, command)), 4096), flush=True)
+        run(phase, command, cwd=root, env=env, engine=engine)
 
     if lock:
-        blood("pkg", "lock")
+        blood("lock", "pkg", "lock")
     # A fresh store needs an accepted snapshot before frozen commands.
-    blood("check")
+    blood("initial check", "check")
     frozen = ("--frozen", "--read-only-store")
-    blood("check", *frozen)
-    blood("lint", *frozen)
+    blood("frozen check", "check", *frozen)
+    blood("lint", "lint", *frozen)
     for engine, targets in groups:
-        blood("test", *frozen, "--engine", engine, *targets)
+        blood(engine, "test", *frozen, "--engine", engine, *targets, engine=engine)
     if entry:
         binary = work / "demo"
-        blood("build", entry, *frozen, "-o", binary)
+        blood("build", "build", entry, *frozen, "-o", binary)
         command = [binary]
         if entry == "trails.main":
             command = ["bash", "--noprofile", "--norc", root / "trails/check.sh", binary]
-        subprocess.run(command, cwd=work, env=env, check=True)
+        run("run", command, cwd=work, env=env)
 
 
 def main():
@@ -216,29 +220,20 @@ def main():
             "aliquot", "buffered/main_tests.blood", "aliquot.buffered.main"
         ),
     }
-    failures = []
-    for path in roots + list(examples):
-        print(f"::group::{path}", flush=True)
-        try:
-            with tempfile.TemporaryDirectory() as directory:
+    with Report() as report:
+        for path in roots + list(examples):
+            with report.package(path) as run, tempfile.TemporaryDirectory() as directory:
                 work = Path(directory)
                 if path in roots:
                     entry = "tetramer.demo.main" if path.name == "tetramer" else None
-                    verify(path, work, test_groups(path), entry)
+                    verify(path, work, test_groups(path), run, entry)
                 else:
                     name, target, entry = examples[path]
                     root = work / "workspace"
                     root.mkdir()
                     stage_workspace(name, path, root)
                     groups = [] if target is None else [("native", [target])]
-                    verify(root, work, groups, entry, lock=path.name == "completions")
-        except (OSError, ValueError, subprocess.CalledProcessError) as error:
-            print(f"::error::{path}: {error}", flush=True)
-            failures.append(str(path))
-        finally:
-            print("::endgroup::", flush=True)
-    if failures:
-        raise SystemExit("Failed: " + ", ".join(failures))
+                    verify(root, work, groups, run, entry, lock=path.name == "completions")
 
 
 if __name__ == "__main__":
