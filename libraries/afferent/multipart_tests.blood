@@ -124,6 +124,16 @@ priv layer InspectUpload(limits: FormLimits, mode: str): StreamHandler needs { S
             }
             if mode == "prefix" {
                 if !std.bytes.eq(bytes.view_of(), b"a\r\n--b7X\r\n--b7-b") { fail .InvalidState }
+            } else if mode == "quoted" {
+                if count == 0 {
+                    if info.name != "file" || (info.filename ?? "") != "a;b.csv" { fail .InvalidState }
+                    if (info.content_type ?? "") != "text/csv" || !std.bytes.eq(bytes.view_of(), b"a,b") {
+                        fail .InvalidState
+                    }
+                } else {
+                    if info.name != "café;name=x" || (info.filename ?? "") != "b;2" { fail .InvalidState }
+                    if info.content_type.is_some() || !std.bytes.eq(bytes.view_of(), b"ok") { fail .InvalidState }
+                }
             } else {
                 if info.name != "file" || bytes.len() != 2 { fail .InvalidState }
                 if count == 0 {
@@ -222,6 +232,48 @@ test "invalid metadata and missing boundary differ from unsupported media" {
     assert boundary is .Err(.Refused(400))
     let (_, media) = upload(sample_form(), 512, "check", FormLimits {}, "text/plain")?
     assert media is .Err(.Refused(415))
+}
+
+test "one byte reads keep quoted semicolons inside names and filenames at the header cap" {
+    let headers = "Content-Disposition: form-data; name=\"file\"; filename=\"a;b.csv\"\r\nContent-Type: text/csv\r\n\r\n"
+    let body = std.bytes.Bytes.new()
+    body.push_str("--b7\r\n${headers}a,b\r\n--b7\r\n")
+    body.push_str("Content-Disposition: form-data; filename=\"b;2\"; name=\"café;name=x\"\r\n\r\nok\r\n--b7--\r\n")
+    let n = body.len()
+    let limits = FormLimits { fields: 2, header_bytes: headers.len(), field_bytes: 3 }
+    let (s, result) = upload(body.clone(), n, "quoted", limits)?
+    assert result.is_ok() && s.at == n
+    assert s.output.to_str()?.ends_with("4\r\ndone\r\n0\r\n\r\n")
+    let (_, over) = upload(move body, n, "quoted", FormLimits { header_bytes: headers.len() - 1 })?
+    assert over is .Err(.Refused(413))
+}
+
+test "quoted separators do not hide duplicate fields or permit malformed parameters" {
+    let invalid: Vec<str> = [
+        "name=\"a;b\"; NAME=c",
+        "name=file; filename=\"a;b.csv\"; Filename=c",
+        "name=file; filename=\"a;b.csv",
+        "name=file; filename=\"a;b.csv\"x",
+        "name=file; filename=\"a\\\";b.csv\"",
+        "name=file; filename=\"a\\;b.csv\"",
+        "name=file; filename=a;b.csv",
+        "name=file; filename=\"a;b.csv\";",
+    ]
+    for params in invalid {
+        let body = std.bytes.Bytes.new()
+        body.push_str("--b7\r\nContent-Disposition: form-data; $params\r\n\r\nx\r\n--b7--")
+        let (s, result) = upload(move body, 512, "check")?
+        assert result is .Err(.Refused(400))
+        assert s.output.to_str()?.starts_with("HTTP/1.1 400 ")
+    }
+}
+
+test "quoted boundaries still reject semicolons and escapes before reading the form" {
+    for boundary in ["\"b;7\"", "\"b\\7\"", "\"b7\"; boundary=b7"] {
+        let (s, result) = upload(sample_form(), 512, "check", FormLimits {}, "multipart/form-data; boundary=$boundary")?
+        assert result is .Err(.Refused(400))
+        assert s.at == 0
+    }
 }
 
 test "a second field cannot be opened until the first is drained" {

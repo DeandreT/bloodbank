@@ -74,6 +74,77 @@ test "HTTP/2 exchanges multipart DATA under a three-byte receive window" {
     assert client.active() == 0
 }
 
+test "HTTP/2 preserves repeated fields across hints, final headers, body and trailers" {
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut tx)
+    let server = http.H2Conn.open(.Server, http.H2Config.streaming(), mut rx)
+    let incoming: u64 = 0
+    let outgoing: u64 = 0
+    let r = Client.new().get("https://pine.invalid/report")?
+    let fields = request_fields(r.wire, http.parse_url(r.wire.url)?)?
+    let id = client.open_stream(move fields, true, mut tx)?
+    assert server.receive_stream(tx.view_of(), mut outgoing, mut rx)?.is_some()
+    server.send_headers(id, [
+        http.H2Field.new(":status", "103"), http.H2Field.new("link", "</a>"),
+        http.H2Field.new("x-id", "hint"), http.H2Field.new("link", "</b>"),
+    ], false, mut rx)?
+    server.send_headers(id, [http.H2Field.new(":status", "103"), http.H2Field.new("link", "</c>")], false, mut rx)?
+    server.send_headers(id, [
+        http.H2Field.new(":status", "200"), http.H2Field.new("x-id", "one"), http.H2Field.new("x-id", "two"),
+    ], false, mut rx)?
+    server.send_data(id, b"ok", false, mut rx)?
+    server.send_trailers(id, [http.H2Field.new("x-id", "last"), http.H2Field.new("x-id", [255u8])], mut rx)?
+
+    let head = pending_h2_head(r.wire)
+    let sections: Vec<H2Section> = []
+    let blocks: Vec<Vec<http.H2Field>> = []
+    let body: Vec<u8> = []
+    let probe = false
+    for step in 0..5 {
+        let .Some(frame) = client.receive_stream(rx.view_of(), mut incoming, mut tx)? else { fail Error.Transport }
+        let .Some(event) = h2_event(.Event(move frame), .Header, mut probe)? else { fail Error.Transport }
+        let remaining = 2 - body.len()
+        let delivery = deliver_h2(r.wire, id, move event, mut head, remaining, { section, fields =>
+            sections.push(section)
+            blocks.push([field.clone() for field in fields])
+            true
+        }) { final_head, bytes =>
+            assert final_head.status == 200
+            body.push_bytes(bytes)
+            true
+        }?
+        if step < 2 {
+            assert delivery is .Continue
+            assert probe && head.status == 0
+        } else if step == 2 {
+            assert delivery is .Final
+            assert !probe && head.status == 200
+            assert sections.len() == 3 && body.is_empty()
+        } else if step == 3 {
+            let .Data { consumed, end_stream } = delivery else { fail Error.Transport }
+            assert consumed == 2 && !end_stream
+            assert sections.len() == 3 && std.bytes.eq(body, b"ok")
+            client.release_stream_capacity(id, consumed, mut tx)?
+        } else {
+            assert delivery is .Done
+            assert sections.len() == 4
+        }
+    }
+    assert sections[0] == .Informational && sections[1] == .Informational
+    assert sections[2] == .Final && sections[3] == .Trailers
+    assert blocks[0].len() == 4 && http.h2_text(blocks[0], ":status")? == "103"
+    assert blocks[0][1].named("link") && std.bytes.eq(blocks[0][1].value, b"</a>")
+    assert blocks[0][2].named("x-id") && blocks[0][3].named("link")
+    assert std.bytes.eq(blocks[0][3].value, b"</b>")
+    assert http.h2_text(blocks[1], "link")? == "</c>"
+    assert http.h2_text(blocks[2], ":status")? == "200"
+    assert blocks[3].len() == 2 && blocks[3][0].named("x-id") && blocks[3][1].named("x-id")
+    assert std.bytes.eq(blocks[3][0].value, b"last") && std.bytes.eq(blocks[3][1].value, [255u8])
+    assert head.status == 200 && head.headers.get_all("x-id").len() == 2
+    assert head.headers.get_all("link").is_empty() && client.active() == 0
+}
+
 test "HTTP/2 reads a buffered refusal after early hints before using renewed credit" {
     let tx = std.bytes.Bytes.new()
     let rx = std.bytes.Bytes.new()
@@ -97,18 +168,61 @@ test "HTTP/2 reads a buffered refusal after early hints before using renewed cre
     let .Some(hint) = client.receive_stream(rx.view_of(), mut incoming, mut tx)? else { fail Error.Transport }
     let first = h2_event(http.H2Poll.Event(move hint), .Idle, mut probe)?
     assert first is .Some(.Informational { .. })
+    let .Some(interim) = move first else { fail Error.Transport }
+    let head = pending_h2_head(r.wire)
+    let sections: Vec<H2Section> = []
+    let pending = deliver_h2(r.wire, id, move interim, mut head, 0, { section, fields =>
+        sections.push(section)
+        fields.len() == 1 && std.bytes.eq(fields[0].value, b"103")
+    }, { _head, _bytes => false })?
+    assert pending is .Continue
+    assert head.status == 0
     assert client.send_credit(id) == 1 && incoming < rx.len()
     let upload = Upload.raw("application/octet-stream")?
     let credit = h2_pull_credit(client.send_credit(id), mut probe)
-    let piece = pull_upload(mut upload, credit) { _ask => .Err(Error.Cancelled) }?
+    let pulls: u64 = 0
+    let piece = pull_upload(mut upload, credit) { _ask =>
+        pulls += 1
+        .Err(Error.Cancelled)
+    }?
     assert probe && piece.is_none()
     let .Some(reply) = client.receive_stream(rx.view_of(), mut incoming, mut tx)? else { fail Error.Transport }
     let last = h2_event(http.H2Poll.Event(move reply), .Idle, mut probe)?
     let .Some(.Headers { stream, headers, end_stream }) = move last else { fail Error.Transport }
     assert stream == id && end_stream && !probe
     assert response_head(r.wire, headers)?.status == 413
+    let terminal = http.H2StreamEvent.Headers { stream, headers: move headers, end_stream }
+    let done = deliver_h2(r.wire, id, move terminal, mut head, 0, { section, fields =>
+        sections.push(section)
+        fields.len() == 1 && std.bytes.eq(fields[0].value, b"413")
+    }, { _head, _bytes => false })?
+    assert done is .Done
+    assert head.status == 413 && pulls == 0
+    assert sections.len() == 2 && sections[0] == .Informational && sections[1] == .Final
     client.cancel(id, mut tx)
     assert client.active() == 0
+}
+
+test "HTTP/2 observer cancellation and response bounds stop delivery" {
+    let r = Client.new().get("https://pine.invalid/limited")?
+    let head = pending_h2_head(r.wire)
+    let hint = http.H2StreamEvent.Informational { stream: 1, headers: [http.H2Field.new(":status", "103")] }
+    let cancelled = try deliver_h2(r.wire, 1, move hint, mut head, 0,
+        { _section, _fields => false }, { _head, _bytes => true })
+    assert cancelled.err() == .Some(Error.Cancelled) && head.status == 0
+    let premature = http.H2StreamEvent.Trailers { stream: 1, trailers: [] }
+    let invalid = try deliver_h2(r.wire, 1, move premature, mut head, 0,
+        { _section, _fields => false }, { _head, _bytes => true })
+    assert invalid.err() == .Some(Error.Transport)
+    head.status = 200
+    let data = http.H2StreamEvent.Data { stream: 1, bytes: [1, 2], end_stream: false }
+    let large = try deliver_h2(r.wire, 1, move data, mut head, 1,
+        { _section, _fields => true }, { _head, _bytes => false })
+    assert large.err() == .Some(Error.TooLarge)
+    let trailers = http.H2StreamEvent.Trailers { stream: 1, trailers: [] }
+    let stopped = try deliver_h2(r.wire, 1, move trailers, mut head, 0,
+        { section, fields => section != .Trailers || !fields.is_empty() }, { _head, _bytes => true })
+    assert stopped.err() == .Some(Error.Cancelled)
 }
 
 test "HTTP/2 attributes the earlier deadline and gives total priority on ties" {

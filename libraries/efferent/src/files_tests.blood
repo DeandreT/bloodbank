@@ -1,0 +1,218 @@
+namespace efferent
+
+priv fn three_files() -> Files fails { Error } {
+    packet_files()?.with_file(Part { name: "last", filename: .Some("third.bin") })?
+}
+
+priv fn read_until_fault(mut pulls: u64, index: u64, ask: u64) -> Result<Chunk, LedgerError> from {} {
+    pulls += 1
+    if ask < 2 { return .Err(.Aborted(1)) }
+    if index == 0 && pulls == 1 { return .Ok(Chunk { data: [0, 255], done: true }) }
+    if index == 1 && pulls == 2 { return .Ok(Chunk { data: [128, 13] }) }
+    if index == 1 && pulls == 3 {
+        return .Err(.CorruptRecord { offset: 2, note: "second file stopped after two bytes", digest: [0, 254, 7] })
+    }
+    .Err(.Aborted(2))
+}
+
+priv fn assert_file_fault<T>(move outcome: Result<T, UploadError<LedgerError>>, pulls: u64) {
+    assert pulls == 3
+    assert is_corrupt(move outcome, 2, "second file stopped after two bytes", [0, 254, 7])
+}
+
+test "loopback files preserve a second file failure and send the buffered parts only once" {
+    provide { std.sys.Clock.Fixed } {
+        let local = Client.new().loopback(.Post, "http://127.0.0.1/files")?
+        let files = three_files()?
+        let pulls: u64 = 0
+        let writes: u64 = 0
+        let body = std.bytes.Bytes.new()
+        let decoder = http.ChunkedDecoder.new()
+        let outcome = local.try_exchange_files<LedgerError>(move files, false, { index, ask =>
+            read_until_fault(mut pulls, index, ask)
+        }, { phase, frame =>
+            assert phase == .Write
+            writes += 1
+            if writes > 1 {
+                let used = decoder.feed(frame, mut body) ?? 0
+                assert used == frame.len()
+            }
+            .Ok(.None)
+        }) { _head, _bytes => false }
+        assert_file_fault(move outcome, pulls)
+        assert writes == 5
+        let header = b"--twig\r\nContent-Disposition: form-data; name=\"item\"; filename=\"leaf.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        let expected: Vec<u8> = []
+        expected.push_bytes(header)
+        expected.push_bytes([0, 255])
+        expected.push_bytes(b"\r\n--twig\r\nContent-Disposition: form-data; name=\"item\"\r\nContent-Type: text/plain\r\n\r\nmid\r\n")
+        expected.push_bytes(header)
+        expected.push_bytes([128, 13])
+        assert std.bytes.eq(body.view_of(), expected)
+    }
+}
+
+test "typed files distinguish a producer Multipart error from a split delimiter" {
+    provide { std.sys.Clock.Fixed } {
+        for i in 0..2 {
+            let local = Client.new().loopback(.Post, "http://127.0.0.1/files")?
+            let files = three_files()?
+            let pulls: u64 = 0
+            let outcome = local.try_exchange_files<Error>(move files, false, { index, _ask =>
+                pulls += 1
+                assert index == 0
+                if pulls == 1 { .Ok(Chunk { data: std.bytes.of_str("--tw") }) }
+                else if i == 0 { .Err(Error.Multipart) }
+                else { .Ok(Chunk { data: std.bytes.of_str("ig"), done: true }) }
+            }, { _phase, _frame => .Ok(.None) }) { _head, _bytes => true }
+            assert pulls == 2
+            if i == 0 { assert is_producer_error(move outcome, Error.Multipart) }
+            else { assert is_client(move outcome, Error.Multipart) }
+        }
+    }
+}
+
+priv fn stub_files(
+    issuer: http.TlsMintCap, state: view std.sync.Mutex<TlsState>,
+    move request: Request, move files: Files, mut pulls: u64,
+) -> Result<Exchange, UploadError<LedgerError>> from {} needs { std.sys.Clock } {
+    provide { StubTls(issuer, state) } {
+        let stream = http.TlsStream.mint(issuer, 1u32, 1u32)
+        request.try_exchange_files<LedgerError>(move stream, move files, true, { index, ask =>
+            read_until_fault(mut pulls, index, ask)
+        }) { _head, _bytes => false }
+    }
+}
+
+test "TLS file exchange closes once after a second file fault or a preflight refusal" {
+    provide { std.sys.Clock.Fixed } {
+        let issuer = http.TlsIssuer.next()
+        for i in 0..2 {
+            let cap: u64 = if i == 0 { 4096 } else { 1 }
+            let request = Client.new(Policy { max_upload_bytes: cap }).post("https://cedar.invalid/files")?
+            let files = three_files()?
+            let state = std.sync.Mutex.new(TlsState { gate_reply: std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n") })
+            let pulls: u64 = 0
+            let outcome = stub_files(issuer, state, move request, move files, mut pulls)
+            let log = state.into_inner()
+            assert log.closes == 1
+            if i == 0 {
+                assert_file_fault(move outcome, pulls)
+                assert log.frames == 5
+                assert std.bytes.ends_with(log.sent, b"2\r\n\x80\r\r\n")
+            } else {
+                assert is_client(move outcome, Error.TooLarge)
+                assert pulls == 0 && log.frames == 0
+            }
+        }
+    }
+}
+
+test "HTTP/2 files reject oversized framing before connecting or pulling" {
+    provide { H2TestEnv, std.sys.Dns.Memory, http.DnsLookup, std.sys.TlsRoots.Test, tls.Disabled } {
+        let request = h2_request(1)?
+        let files = three_files()?
+        let pulls: u64 = 0
+        let outcome = request.try_upload_files_h2<LedgerError>(move files, { index, ask =>
+            read_until_fault(mut pulls, index, ask)
+        }) { _head, _bytes => false }
+        assert pulls == 0 && is_client(move outcome, Error.TooLarge)
+    }
+}
+
+priv fn synced_files(writes: std.sync.Channel<u64>, resume: std.sync.Channel<bool>) -> H2Run<LedgerError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { Error } {
+    let request = h2_request(4096)?
+    let files = three_files()?
+    let pulls: u64 = 0
+    let bodies: u64 = 0
+    let outcome = provide { SyncOutbound(writes, resume) } {
+        request.try_upload_files_h2<LedgerError>(move files, { index, ask =>
+            read_until_fault(mut pulls, index, ask)
+        }) { _head, _bytes =>
+            bodies += 1
+            true
+        }
+    }
+    H2Run<LedgerError> { outcome: move outcome, pulls, bodies }
+}
+
+test "HTTP/2 resets after the second file fails without replay or a third pull" {
+    provide {
+        H2TestEnv, std.sys.Dns.Memory, http.DnsLookup, std.sys.TlsRoots.Test, tls.Unaudited, std.tasks.PoolTasks,
+    } {
+        std.sim.Env.seed(4109)
+        std.sim.ClockCtrl.set_wall_base(1_000_000_000)
+        std.sim.ClockCtrl.set_step(1000)
+        // The listener and the client share only the simulated network.
+        std.sys.DnsTable.set("cedar.test", ["93.184.216.34"])
+        let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x5db8d822), 24443)
+        let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let writes = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move writes)
+        let resume = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move resume)
+        let files = three_files()?
+        let expected = files.offsets[1] + 4
+        let peer = open_h2_peer(.ObserveReset)?
+        scope {
+            let client: std.tasks.Task<H2Run<LedgerError>, Error> = fork {
+                defer writes.close()
+                synced_files(writes, resume)?
+            }
+            let served = try {
+                serve_h2(mut peer, listener, writes, resume)?
+                true
+            } catch {
+                tls.Error.Protocol { .. } | tls.Error.Alert { .. } | tls.Error.Cert { .. }
+                | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => false,
+                std.sys.IoError { .. } | http.H2Error { .. } | NotFound { .. } | std.Malformed { .. } => false,
+            }
+            let H2Peer { tls: connection, ready, received, ended, reset_code, .. } = move peer
+            match move connection {
+                .Waiting { hs } => { let _ = hs.abort() },
+                .Open { session } => session.abort(),
+                .Gone => (),
+            }
+            resume.close()
+            let joined = std.tasks.Task.join(move client)
+            let run = match move joined {
+                .Ok(value) => move value,
+                .Err(err) => fail err,
+            }
+            let H2Run { outcome, pulls, bodies } = move run
+            assert_file_fault(move outcome, pulls)
+            assert served && ready && bodies == 0
+            assert received == expected && !ended && reset_code == .Some(8)
+        }
+    }
+}
+
+test "file uploads wait for HTTP/2 credit and preserve the error through a stopped pull" {
+    let files = three_files()?
+    let expected = files.offsets[1] + 4
+    let (upload, cursor) = prepare_files(move files, 4096)?
+    let pulls: u64 = 0
+    let sent: u64 = 0
+    for i in 0..6 {
+        let credit: i64 = if i == 2 { 0 } else { 1024 }
+        let flow = try pull_flow<UploadError<LedgerError>>(mut upload, credit) { ask =>
+            try_file_piece<LedgerError>(mut cursor, ask) { index, size =>
+                read_until_fault(mut pulls, index, size)
+            }
+        }
+        let result = file_result(upload_result(move flow))
+        if i == 5 {
+            assert sent == expected
+            assert_file_fault(move result, pulls)
+        } else {
+            let .Ok(chunk) = move result else { fail Error.Transport }
+            if chunk is .Some(piece) {
+                assert i != 2 && !piece.done
+                sent += piece.data.len()
+            } else { assert i == 2 && pulls == 1 }
+        }
+    }
+}

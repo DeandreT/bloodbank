@@ -102,12 +102,26 @@ priv fn finish_form(mut cursor: FormCursor, mut flow: Transfer) needs { StreamWi
     cursor.complete = true
 }
 
+// Only an unquoted semicolon separates parameters. form_parameter still
+// validates each value and rejects escapes and embedded quotes.
+priv fn disposition_end(value: str, start: u64) -> u64 {
+    let quoted = false
+    for i in start..value.len() {
+        let b = value.byte(i)
+        if b == '"' { quoted = !quoted }
+        if b == ';' && !quoted { return i }
+    }
+    value.len()
+}
+
 priv fn disposition(value: str) -> FieldInfo fails { StreamError } {
-    let parts = value.split(";")
-    if !std.text.eq_ignore_ascii_case(parts[0].trim(), "form-data") { fail .Refused(400) }
+    let kind = value.split_once(";") catch { _ => fail .Refused(400) }
+    if !std.text.eq_ignore_ascii_case(kind.before.trim(), "form-data") { fail .Refused(400) }
     let info = FieldInfo { name: "" }
-    for i in 1..parts.len() {
-        let pair = parts[i].split_once("=") catch { _ => fail .Refused(400) }
+    let start = kind.before.len() + 1
+    loop {
+        let end = disposition_end(value, start)
+        let pair = value[start..end].split_once("=") catch { _ => fail .Refused(400) }
         let key = std.text.ascii_lower_str(pair.before.trim())
         let text = form_parameter(pair.after)?
         if key == "name" && info.name.is_empty() && !text.is_empty() {
@@ -117,6 +131,8 @@ priv fn disposition(value: str) -> FieldInfo fails { StreamError } {
         } else {
             fail .Refused(400)
         }
+        if end == value.len() { break }
+        start = end + 1
     }
     if info.name.is_empty() { fail .Refused(400) }
     move info

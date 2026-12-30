@@ -45,17 +45,7 @@ priv fn prepare_files(move files: Files, maximum: u64) -> (Upload, FileCursor) f
     (move upload, move cursor)
 }
 
-priv fn file_piece(mut cursor: FileCursor, ask: u64, next: (u64, u64) -> Result<Chunk, Error>)
-    -> Chunk fails { Error } {
-    let last = cursor.index == cursor.offsets.len()
-    let end = if last { cursor.fixed.len() } else { cursor.offsets[cursor.index] }
-    if cursor.at < end {
-        return upload_piece(cursor.fixed[0..end], mut cursor.at, ask, last)
-    }
-    let piece = match next(cursor.index, ask) {
-        .Ok(value) => move value,
-        .Err(err) => fail err,
-    }
+priv fn accept_file_piece(mut cursor: FileCursor, ask: u64, move piece: Chunk) -> Chunk fails { Error } {
     if piece.data.len() > ask || piece.data.len() > cursor.remaining { fail .TooLarge }
     if piece.data.is_empty() && !piece.done { fail .Transport }
     check_boundary(mut cursor.tail, cursor.delimiter, piece.data)?
@@ -73,32 +63,122 @@ priv fn file_piece(mut cursor: FileCursor, ask: u64, next: (u64, u64) -> Result<
     piece
 }
 
+priv fn try_file_piece<E>(
+    mut cursor: FileCursor, ask: u64, next: (u64, u64) -> Result<Chunk, E> from {},
+) -> Result<Chunk, UploadError<E>> from {} {
+    let last = cursor.index == cursor.offsets.len()
+    let end = if last { cursor.fixed.len() } else { cursor.offsets[cursor.index] }
+    if cursor.at < end {
+        return .Ok(upload_piece(cursor.fixed[0..end], mut cursor.at, ask, last))
+    }
+    let piece = match move next(cursor.index, ask) {
+        .Ok(value) => move value,
+        .Err(err) => return .Err(.Producer(move err)),
+    }
+    let checked = accept_file_piece(mut cursor, ask, move piece) catch {
+        err => return .Err(.Client(err)),
+    }
+    .Ok(move checked)
+}
+
+// The transport sees one source. Its stop may be a MIME refusal or a file error.
+priv fn file_result<T, E>(move outcome: Result<T, UploadError<UploadError<E>>>) -> Result<T, UploadError<E>> {
+    match move outcome {
+        .Ok(value) => .Ok(move value),
+        .Err(.Client(err)) => .Err(.Client(err)),
+        .Err(.Producer(reason)) => .Err(move reason),
+    }
+}
+
+priv fn file_error(reason: UploadError<Error>) -> Error {
+    match reason {
+        .Client(err) | .Producer(err) => err,
+    }
+}
+
+priv fn file_piece(mut cursor: FileCursor, ask: u64, next: (u64, u64) -> Result<Chunk, Error>)
+    -> Chunk fails { Error } {
+    let result = try_file_piece<Error>(mut cursor, ask) { index, credit => owned_pull(next(index, credit)) }
+    match move result {
+        .Ok(piece) => move piece,
+        .Err(reason) => fail file_error(reason),
+    }
+}
+
+/// Pull each file by zero-based index. A producer error stops the exchange immediately.
+pub fn Loopback.try_exchange_files<E>(
+    move local: Loopback, move files: Files, expect_continue: bool,
+    next: (u64, u64) -> Result<Chunk, E> from {},
+    io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>, consume: (Head, [u8]) -> bool,
+) -> Result<Exchange, UploadError<E>> from {} needs { std.sys.Clock } {
+    let Loopback { request } = move local
+    let (upload, cursor) = prepare_files(move files, request.policy.max_upload_bytes) catch {
+        err => return .Err(.Client(err)),
+    }
+    let gate = if expect_continue { continue_gate(std.sys.Clock.now(), request.wire.timeout) } else { ContinueGate {} }
+    let flow = try paired_h1_flow<UploadError<E>>(move request, move upload, gate, { => std.sys.Clock.now() }, { ask =>
+        try_file_piece(mut cursor, ask, next)
+    }, io, consume)
+    file_result(upload_result(move flow))
+}
+
 pub fn Loopback.exchange_files(
     move local: Loopback, move files: Files, expect_continue: bool,
     next: (u64, u64) -> Result<Chunk, Error>,
     io: (Phase, [u8]) -> Result<Option<Vec<u8>>, Error>, consume: (Head, [u8]) -> bool,
 ) -> Exchange needs { std.sys.Clock } fails { Error } {
-    let Loopback { request } = move local
-    let (upload, cursor) = prepare_files(move files, request.policy.max_upload_bytes)?
-    let gate = if expect_continue { continue_gate(std.sys.Clock.now(), request.wire.timeout) } else { ContinueGate {} }
-    paired_h1(move request, move upload, gate, { => std.sys.Clock.now() }, { ask =>
-        try file_piece(mut cursor, ask, next)
-    }, io, consume)?
+    let result = local.try_exchange_files<Error>(move files, expect_continue, { index, ask =>
+        owned_pull(next(index, ask))
+    }, io, consume)
+    match move result {
+        .Ok(exchange) => move exchange,
+        .Err(reason) => fail file_error(reason),
+    }
+}
+
+/// Consume and close the authenticated stream, including on a framing or producer failure.
+pub fn Request.try_exchange_files<E>(
+    move r: Request, move stream: http.TlsStream, move files: Files, expect_continue: bool,
+    next: (u64, u64) -> Result<Chunk, E> from {}, consume: (Head, [u8]) -> bool,
+) -> Result<Exchange, UploadError<E>> from {} needs { http.Tls, std.sys.Clock } {
+    let (upload, cursor) = prepare_files(move files, r.policy.max_upload_bytes) catch {
+        err => {
+            http.Tls.close(move stream)
+            return .Err(.Client(err))
+        },
+    }
+    let flow = try tls_exchange_flow<UploadError<E>>(move r, move stream, move upload, expect_continue, { ask =>
+        try_file_piece(mut cursor, ask, next)
+    }, consume)
+    file_result(upload_result(move flow))
 }
 
 pub fn Request.exchange_files(
     move r: Request, move stream: http.TlsStream, move files: Files, expect_continue: bool,
     next: (u64, u64) -> Result<Chunk, Error>, consume: (Head, [u8]) -> bool,
 ) -> Exchange needs { http.Tls, std.sys.Clock } fails { Error } {
-    let (upload, cursor) = prepare_files(move files, r.policy.max_upload_bytes) catch {
-        err => {
-            http.Tls.close(move stream)
-            fail err
-        },
+    let result = r.try_exchange_files<Error>(move stream, move files, expect_continue, { index, ask =>
+        owned_pull(next(index, ask))
+    }, consume)
+    match move result {
+        .Ok(exchange) => move exchange,
+        .Err(reason) => fail file_error(reason),
     }
-    tls_exchange(move r, move stream, move upload, expect_continue, { ask =>
-        try file_piece(mut cursor, ask, next)
-    }, consume)?
+}
+
+/// Stop the HTTP/2 upload on the first failed pull and return its owned error.
+pub fn Request.try_upload_files_h2<E>(
+    move r: Request, move files: Files,
+    next: (u64, u64) -> Result<Chunk, E> from {}, consume: (Head, [u8]) -> bool,
+) -> Result<Head, UploadError<E>> from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let (upload, cursor) = prepare_files(move files, r.policy.max_upload_bytes) catch {
+        err => return .Err(.Client(err)),
+    }
+    let result = r.try_upload_h2<UploadError<E>>(move upload, { ask =>
+        try_file_piece(mut cursor, ask, next)
+    }, consume)
+    file_result(move result)
 }
 
 pub fn Request.upload_files_h2(
@@ -106,6 +186,11 @@ pub fn Request.upload_files_h2(
     next: (u64, u64) -> Result<Chunk, Error>, consume: (Head, [u8]) -> bool,
 ) -> Head needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
     fails { Error } {
-    let (upload, cursor) = prepare_files(move files, r.policy.max_upload_bytes)?
-    r.upload_h2(move upload, { ask => try file_piece(mut cursor, ask, next) }, consume)?
+    let result = r.try_upload_files_h2<Error>(move files, { index, ask =>
+        owned_pull(next(index, ask))
+    }, consume)
+    match move result {
+        .Ok(head) => move head,
+        .Err(reason) => fail file_error(reason),
+    }
 }
