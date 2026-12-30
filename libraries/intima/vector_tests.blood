@@ -1,0 +1,137 @@
+namespace intima
+
+@target(os: "linux", os: "macos")
+test "gather and scatter preserve order, guards and a short final span" {
+    provide { Unix, std.os.Libc } {
+        let (reader, writer) = socket_pair(.No)?
+        defer std.os.close_quiet(move reader)
+        let dst: [u8; 8] = [255; 8]
+        let spans: [ReadSpan; 3] = [
+            ReadSpan { start: 6, end: 7 },
+            ReadSpan { start: 2, end: 2 },
+            ReadSpan { start: 1, end: 3 },
+        ]
+        {
+            defer std.os.close_quiet(move writer)
+            let src: [u8; 4] = [97, 98, 99, 100]
+            assert writev(writer.borrow(), [src[0..2], src[2..2], src[2..4]])? == 4
+            assert readv(reader.borrow(), mut dst, spans)? == 3
+            assert dst[6] == 97 && dst[1] == 98 && dst[2] == 99
+            let tail: [ReadSpan; 2] = [ReadSpan { start: 3, end: 6 }, ReadSpan { start: 7, end: 8 }]
+            assert readv(reader.borrow(), mut dst, tail)? == 1
+            let idle = try readv(reader.borrow(), mut dst, spans)
+            assert idle is .Err(e) && e.code == std.os.EAGAIN
+        }
+        assert readv(reader.borrow(), mut dst, spans)? == 0
+        assert dst[0] == 255 && dst[1] == 98 && dst[2] == 99 && dst[3] == 100
+        assert dst[4] == 255 && dst[5] == 255 && dst[6] == 97 && dst[7] == 255
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "bad scatter ranges leave queued data and destination intact" {
+    provide { std.os.Libc } {
+        let (reader, writer) = socket_pair(.No)?
+        defer std.os.close_quiet(move reader)
+        defer std.os.close_quiet(move writer)
+        assert write(writer.borrow(), "q")? == 1
+        let dst: [u8; 4] = [42; 4]
+        let first = ReadSpan { start: 1, end: 3 }
+        let invalid_spans: [ReadSpan; 4] = [
+            ReadSpan { start: 0, end: 2 },
+            ReadSpan { start: 2, end: 4 },
+            ReadSpan { start: 3, end: 2 },
+            ReadSpan { start: 4, end: std.u64.MAX },
+        ]
+        for bad in invalid_spans {
+            let result = try readv(reader.borrow(), mut dst, [first, bad])
+            assert result is .Err(e) && e.code == std.os.EINVAL
+        }
+        assert readv(reader.borrow(), mut dst, [ReadSpan { start: 4, end: 4 }])? == 0
+        for byte in dst { assert byte == 42 }
+        assert readv(reader.borrow(), mut dst, [first])? == 1
+        assert dst[0] == 42 && dst[1] == 113 && dst[2] == 42 && dst[3] == 42
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "vector counts include empty entries and stop at sixteen" {
+    provide { Unix, std.os.Libc } {
+        let (reader, writer) = socket_pair(.No)?
+        defer std.os.close_quiet(move reader)
+        defer std.os.close_quiet(move writer)
+        let src: [u8; 1] = [71]
+        let parts: [[u8]; 17] = [src[0..1]; 17]
+        let empty = ReadSpan { start: 0, end: 0 }
+        let spans: [ReadSpan; 17] = [empty; 17]
+        let dst: [u8; 16] = [0; 16]
+        assert writev(writer.borrow(), parts[0..0])? == 0
+        assert writev(writer.borrow(), [src[0..0]])? == 0
+        assert readv(reader.borrow(), mut dst, spans[0..0])? == 0
+        let too_many = try writev(writer.borrow(), parts)
+        assert too_many is .Err(e) && e.code == std.os.EINVAL
+        let idle = try read(reader.borrow(), mut dst)
+        assert idle is .Err(e) && e.code == std.os.EAGAIN
+        assert writev(writer.borrow(), parts[0..16])? == 16
+        let rejected = try readv(reader.borrow(), mut dst, spans)
+        assert rejected is .Err(e) && e.code == std.os.EINVAL
+        for i in 0..16 { spans[i] = ReadSpan { start: i, end: i + 1 } }
+        assert readv(reader.borrow(), mut dst, spans[0..16])? == 16
+        for byte in dst { assert byte == 71 }
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "all sixteen gather slots preserve their own address and length" {
+    provide { Unix, std.os.Libc } {
+        let (reader, writer) = socket_pair(.No)?
+        defer std.os.close_quiet(move reader)
+        defer std.os.close_quiet(move writer)
+        let src = std.bytes.of_str("aBBcDDeFFgHHiJJkLLmNNoPP")
+        let data = src.view_of()
+        let parts: [[u8]; 16] = [
+            data[0..1], data[1..3], data[3..4], data[4..6],
+            data[6..7], data[7..9], data[9..10], data[10..12],
+            data[12..13], data[13..15], data[15..16], data[16..18],
+            data[18..19], data[19..21], data[21..22], data[22..24],
+        ]
+        assert writev(writer.borrow(), parts)? == 24
+        let dst = [0u8; 24]
+        assert read(reader.borrow(), mut dst)? == 24
+        assert std.bytes.eq(dst, data)
+    }
+}
+
+test "scatter byte limit applies to the sum of disjoint destinations" {
+    let limit = MAX_SCATTER_BYTES
+    let first = ReadSpan { start: 0, end: 1 }
+    let rest = ReadSpan { start: 1, end: limit }
+    assert scatter_size(limit, [rest, first])? == limit
+    let extra = ReadSpan { start: limit, end: limit + 1 }
+    let result = try scatter_size(limit + 1, [rest, first, extra])
+    assert result is .Err(e) && e.code == std.os.EINVAL
+}
+
+@target(os: "linux")
+test "nonblocking gather reports a short write and leaves the suffix to the caller" {
+    provide { Unix, std.os.Libc } {
+        let (reader, writer) = pipe(.No)?
+        defer std.os.close_quiet(move reader)
+        defer std.os.close_quiet(move writer)
+        // F_GETPIPE_SZ reports the actual capacity of this empty pipe.
+        let capacity = std.os.Libc.fcntl(writer.borrow().raw_fd(), 1032, 0)?.to_u64()
+        let bytes: Vec<u8> = Vec.filled(capacity, 11)
+        let tail: [u8; 1] = [12]
+        let n = writev(writer.borrow(), [bytes.view_of(), tail[0..1]])?
+        assert n == capacity
+        let full = try writev(writer.borrow(), [tail[0..1]])
+        assert full is .Err(e) && e.code == std.os.EAGAIN
+        let buf: Vec<u8> = Vec.filled(capacity, 0)
+        assert read(reader.borrow(), mut buf.items.slice_mut(0, capacity))? == capacity
+        for byte in buf { assert byte == 11 }
+        assert writev(writer.borrow(), [tail[0..1]])? == 1
+        let last: [u8; 1] = [0]
+        assert read(reader.borrow(), mut last)? == 1
+        assert last[0] == 12
+    }
+}

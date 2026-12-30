@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/statvfs.h>
+#include <sys/uio.h>
 #ifdef __linux__
 #include <sched.h>
 #endif
@@ -42,6 +43,30 @@ int intima_poll(struct pollfd *entries, size_t count, int timeout_ms) {
         return -1;
     }
     return poll(entries, (nfds_t)count, timeout_ms);
+}
+
+// Each input is borrowed for this call only. POSIX uses void * for iov_base
+// because readv shares this layout; writev only reads the payloads.
+int64_t intima_writev(int32_t fd, int32_t count,
+    const uint8_t *a, size_t na, const uint8_t *b, size_t nb,
+    const uint8_t *c, size_t nc, const uint8_t *d, size_t nd,
+    const uint8_t *e, size_t ne, const uint8_t *f, size_t nf,
+    const uint8_t *g, size_t ng, const uint8_t *h, size_t nh,
+    const uint8_t *i, size_t ni, const uint8_t *j, size_t nj,
+    const uint8_t *k, size_t nk, const uint8_t *l, size_t nl,
+    const uint8_t *m, size_t nm, const uint8_t *n, size_t nn,
+    const uint8_t *o, size_t no, const uint8_t *p, size_t np) {
+    const struct iovec parts[] = {
+        {(void *)a, na}, {(void *)b, nb}, {(void *)c, nc}, {(void *)d, nd},
+        {(void *)e, ne}, {(void *)f, nf}, {(void *)g, ng}, {(void *)h, nh},
+        {(void *)i, ni}, {(void *)j, nj}, {(void *)k, nk}, {(void *)l, nl},
+        {(void *)m, nm}, {(void *)n, nn}, {(void *)o, no}, {(void *)p, np},
+    };
+    if (count < 1 || (size_t)count > sizeof(parts) / sizeof(parts[0])) {
+        errno = EINVAL;
+        return -1;
+    }
+    return writev(fd, parts, count);
 }
 
 #ifdef __linux__

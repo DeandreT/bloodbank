@@ -1,0 +1,79 @@
+namespace intima
+
+/// Empty entries count toward the limit in both directions.
+pub const MAX_VECTORS: u64 = 16
+
+/// Maximum aggregate destination length for one scatter read.
+pub const MAX_SCATTER_BYTES: u64 = 65536
+
+/// A half-open range [start, end) in the caller's destination buffer.
+@derive(Copy)
+pub struct ReadSpan { pub start: u64, pub end: u64 }
+
+/// Gather in order without copying payloads. A short count can end inside any part.
+pub fn writev(fd: std.os.BorrowedFd, parts: [[u8]]) -> u64
+    needs { Unix } fails { std.os.Errno } {
+    match std.os.target() {
+        .Linux | .MacOs => {},
+        _ => fail std.os.Errno { code: std.os.ENOSYS },
+    }
+    if parts.len() > MAX_VECTORS { fail invalid() }
+    let empty: [u8] = b""
+    let slots: [[u8]; 16] = [empty; 16]
+    let total: u64 = 0
+    for i in 0..parts.len() {
+        let size = parts[i].len()
+        if size > std.i64.MAX.to_u64() - total { fail invalid() }
+        slots[i] = parts[i]
+        total += size
+    }
+    if total == 0 { return 0 }
+    loop {
+        match try gather_once(fd, parts.len().to_i32(), slots) {
+            .Ok(n) => return n.to_u64(),
+            .Err(e) => if e.code != std.os.EINTR { fail e },
+        }
+    }
+}
+
+// Validate the entire plan before consuming any bytes from the descriptor.
+priv fn scatter_size(size: u64, spans: [ReadSpan]) -> u64 fails { std.os.Errno } {
+    if spans.len() > MAX_VECTORS { fail invalid() }
+    let total: u64 = 0
+    for i in 0..spans.len() {
+        let span = spans[i]
+        if span.start > span.end || span.end > size { fail invalid() }
+        if span.start == span.end { continue }
+        for j in 0..i {
+            let prior = spans[j]
+            if prior.start < prior.end && span.start < prior.end && prior.start < span.end {
+                fail invalid()
+            }
+        }
+        let len = span.end - span.start
+        if len > MAX_SCATTER_BYTES - total { fail invalid() }
+        total += len
+    }
+    total
+}
+
+/// Read once, filling disjoint ranges in list order. Only the returned prefix changes.
+pub fn readv(fd: std.os.BorrowedFd, mut dst: [u8], spans: [ReadSpan]) -> u64
+    needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let total = scatter_size(dst.len(), spans)?
+    if total == 0 { return 0 }
+    if spans.len() == 1 {
+        return read(fd, mut dst[spans[0].start..spans[0].end])?
+    }
+    let scratch: Vec<u8> = Vec.filled(total, 0)
+    let n = read(fd, mut scratch.items.slice_mut(0, total))?
+    let at: u64 = 0
+    for span in spans {
+        if at == n { break }
+        let count = std.num.min(n - at, span.end - span.start)
+        for i in 0..count { dst[span.start + i] = scratch[at + i] }
+        at += count
+    }
+    n
+}

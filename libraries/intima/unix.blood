@@ -15,6 +15,12 @@ pub shareable extern service Unix {
     priv fn capacity(fd: i32, mut counts: [u64]) -> i32 fails { std.os.Errno } = "intima_capacity";
     @target(os: "linux", os: "macos")
     priv fn poll_set(mut entries: [std.os.PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno } = "intima_poll";
+    @target(os: "linux", os: "macos")
+    priv fn gather(
+        fd: i32, count: i32,
+        a: [u8], b: [u8], c: [u8], d: [u8], e: [u8], f: [u8], g: [u8], h: [u8],
+        i: [u8], j: [u8], k: [u8], l: [u8], m: [u8], n: [u8], o: [u8], p: [u8],
+    ) -> i64 fails { std.os.Errno } = "intima_writev";
     @target(os: "linux")
     priv fn affinity(mut mask: [u8]) -> i32 fails { std.os.Errno } = "intima_affinity";
     @target(os: "linux", os: "macos")
@@ -33,6 +39,15 @@ pub shareable extern service Unix {
     priv fn renameat2(
         src: i32, old: std.ffi.CStr, dst: i32, new_name: std.ffi.CStr, flags: u32,
     ) -> i32 fails { std.os.Errno } = "renameat2";
+}
+
+// Lend each byte slice separately. The native call builds the vector on its stack.
+priv fn gather_once(fd: std.os.BorrowedFd, count: i32, parts: [[u8]; 16]) -> i64
+    needs { Unix } fails { std.os.Errno } {
+    Unix.gather(fd.raw_fd(), count,
+        parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6], parts[7],
+        parts[8], parts[9], parts[10], parts[11], parts[12], parts[13], parts[14], parts[15],
+    )?
 }
 
 /// Counts for the entire filesystem, all free space, and space available to this caller.

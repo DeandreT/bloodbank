@@ -21,7 +21,19 @@ pub fn Options.directory_with_os(o: Options, parent: std.path.OsPath,
             e => fail e,
         }
         if made {
-            let id = directory_id(name)?
+            let id = directory_id(name) catch {
+                e => {
+                    // In the stable private parent, remove only an empty directory.
+                    // A failed lookup alone cannot establish the current entry kind.
+                    if (try std.sys.Fs.stat_os(name)) is .Ok(st) {
+                        if st.kind is .Dir {
+                            // A rollback failure must not replace the acquisition error.
+                            std.sys.Fs.remove_os(name) catch { _ => fail e }
+                        }
+                    }
+                    fail e
+                },
+            }
             return OsDirectory { name: move name, id, cleanup: o.cleanup }
         }
     }
