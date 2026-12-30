@@ -40,7 +40,9 @@ def test_groups(root):
     name = root.name
     if name == "carmine":
         # The desktop integration and nested host packages need separate setups.
-        yield "native", ["host_tests.blood", "storage_tests.blood", "windowless_tests.blood"]
+        yield "native", [
+            "host_tests.blood", "navigation_tests.blood", "storage_tests.blood", "windowless_tests.blood"
+        ]
         return
     if name in {"apheresis", "chimerism", "leukogram", "pulsus", "rouleaux", "serum"}:
         yield "native", []

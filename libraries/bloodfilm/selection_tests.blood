@@ -1,0 +1,62 @@
+namespace bloodfilm
+
+priv struct Revision {
+    priv number: u64,
+    priv active: bool,
+    priv payload: Vec<u8>,
+}
+
+test "retiring the newest matching revision exposes the previous match after a miss" (seed: u64, mut t: std.Tape) {
+    let payload = t.bytes(48)
+    let report = Report.new(Revision { number: 0, active: true, payload: payload.clone() })
+    let newest: u64 = 0
+    let previous: u64 = 0
+    let count = t.uint_span(1, 12)
+    for i in 0..count {
+        let number = i + 1
+        let active = i == 0 || t.pick(2) == 1
+        if active {
+            previous = newest
+            newest = number
+        }
+        report = report.context("revision").typed_context(Revision {
+            number, active, payload: payload.clone(),
+        })
+    }
+    let annotated = report.attach("stage", "review")
+    let missing = annotated.extract { item => item.number > count }
+    let saved = missing.err().get()?
+    assert saved.len() == 1 + 2 * count
+    assert saved.attachments().len() == 1 && saved.attachments()[0].depth == 2 * count
+    let found = saved.find_typed { item => item.active }.get()?
+    assert found.number == newest
+    let changed = saved.visit_mut({ item, depth =>
+        assert depth == 2 * item.number
+        item.active
+    }) { mut item =>
+        assert item.number == newest
+        item.active = false
+    }
+    assert changed
+    let projected: Option<u64> = saved.project { item =>
+        if item.active { .Some(item.number) } else { .None }
+    }
+    assert projected == .Some(previous)
+    let selected = saved.extract { item => item.active }.ok().get()?
+    assert selected.number == previous && selected.payload == payload
+}
+
+test "a text context cannot satisfy a typed recovery after the only matching slot changes" {
+    let report = Report.new("draft").typed_context("final").context("final")
+    let changed = report.visit_mut({ item, _depth => item == "final" }) { mut item =>
+        item = "archived"
+    }
+    assert changed
+    let miss: Result<u64, Report<str>> = report.recover { item =>
+        if item == "final" { .Some(1) } else { .None }
+    }
+    let saved = miss.err().get()?
+    assert saved.chain() == ["final", "archived", "draft"]
+    let root = saved.extract { item => item == "draft" }
+    assert root.ok().get()? == "draft"
+}

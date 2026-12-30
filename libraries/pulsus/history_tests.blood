@@ -1,0 +1,55 @@
+namespace pulsus
+
+test "accepted increments survive rejected samples and generation changes" (seed: u64, mut t: std.Tape) {
+    let base = Sample { timestamp: 1, generation: 0, heartbeat: 1, publications: 1 }
+    let stream = Observer.new(base)
+    for i in 0..12 {
+        let time = base.timestamp + 1 + t.pick(8)
+        let generation = 1 - base.generation
+        let reset = Sample {
+            timestamp: time, generation, heartbeat: 1 + t.pick(16), publications: 1 + t.pick(16)
+        }
+        // A new generation cannot bypass time ordering.
+        let stale = Sample { timestamp: base.timestamp - t.pick(2), ..reset }
+        assert (try stream.observe(stale)) is .Err(.UnorderedTime)
+
+        // Both failures propose the same timestamp as the next valid sample.
+        let beat = Sample {
+            timestamp: time, heartbeat: base.heartbeat - 1, publications: t.pick(32), ..base
+        }
+        assert (try stream.observe(beat)) is .Err(.HeartbeatRegressed)
+        let count = Sample {
+            timestamp: time, heartbeat: base.heartbeat + 1, publications: base.publications - 1, ..base
+        }
+        assert (try stream.observe(count)) is .Err(.PublicationsRegressed)
+
+        if i % 4 == 3 || t.pick(3) == 0 {
+            assert stream.observe(reset)? is .Unknown
+            base = reset
+        }
+        // Construct the next sample from the desired increments, independently
+        // of the pairwise comparison used by the observer.
+        let beats = t.pick(16)
+        let publications = t.pick(16)
+        let next = Sample {
+            timestamp: if base.timestamp == time { time + 1 } else { time },
+            heartbeat: base.heartbeat + beats,
+            publications: base.publications + publications,
+            ..base
+        }
+        assert stream.observe(next)? == Progress.Delta { heartbeat: beats, publications }
+        base = next
+    }
+}
+
+test "a refused final tick can still establish a new generation" {
+    let last = std.u64.MAX
+    let base = Sample { timestamp: last - 1, generation: last, heartbeat: last, publications: last }
+    let stream = Observer.new(base)
+    let restart = Sample { timestamp: last, generation: 0, heartbeat: 0, publications: 0 }
+    let both = Sample { generation: last, ..restart }
+    assert (try stream.observe(both)) is .Err(.HeartbeatRegressed)
+    assert stream.observe(restart)? is .Unknown
+    assert (try stream.observe(base)) is .Err(.UnorderedTime)
+    assert (try stream.observe(both)) is .Err(.UnorderedTime)
+}

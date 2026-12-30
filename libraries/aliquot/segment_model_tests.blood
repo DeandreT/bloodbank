@@ -1,0 +1,76 @@
+namespace aliquot
+
+priv fn check_short_copy(result: Result<(), Error>, size: u64, left: u64) {
+    if result is .Err(.Short { requested, available }) {
+        assert requested == size && available == left
+    } else {
+        assert false
+    }
+}
+
+test "chained and borrowed reads follow a flat byte position through failed exact copies" (seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(32)
+    let cut = t.uint_span(0, raw.len())
+    let last = t.uint_span(cut, raw.len())
+    let cursor = Cursor.chain(raw.view_range(0, cut), raw.view_range(cut, raw.len()))
+    let parts: Vec<Vec<u8>> = [raw.slice(0, cut), [], raw.slice(cut, last), raw.slice(last, raw.len())]
+    let runs = Runs.new(parts)?
+    let at: u64 = 0
+    let pos: u64 = 0
+    for _ in 0..12 {
+        let left = raw.len() - pos
+        let first_end = if pos < cut { cut } else { raw.len() }
+        assert std.bytes.eq(cursor.chunk(), raw.view_range(pos, first_end))
+        assert std.bytes.eq(cursor.second_chunk(), raw.view_range(first_end, raw.len()))
+        let size = t.uint_span(0, 9)
+        let a: [u8; 10] = [0xa5; 10]
+        let b: [u8; 10] = [0xa5; 10]
+        let n = std.num.min(size, left)
+        if t.pick(2) == 0 {
+            let exact = try cursor.copy_to_slice(mut a[..size])
+            let segmented = try runs.copy_to_slice(mut at, mut b[..size])
+            if size > left {
+                check_short_copy(exact, size, left)
+                check_short_copy(segmented, size, left)
+                n = 0
+            } else {
+                assert exact.is_ok() && segmented.is_ok()
+            }
+        } else {
+            assert cursor.read(mut a[..size]) == n
+            assert runs.read(mut at, mut b[..size])? == n
+        }
+        assert std.bytes.eq(a, b)
+        assert std.bytes.eq(a[..n], raw.view_range(pos, pos + n))
+        for i in n..10 { assert a[i] == 0xa5 }
+        pos += n
+        assert cursor.position() == pos && at == pos
+        assert cursor.remaining() == raw.len() - pos && runs.remaining(at)? == raw.len() - pos
+    }
+}
+
+test "a retained cross-segment field survives failed reads and immediate scratch reuse" {
+    let scratch = Buffer.copy_from("!ab")
+    let cursor = Cursor.chain(scratch.view_of(), "cd?")
+    cursor.advance(1)?
+    let short = try cursor.copy_to_frozen(6)
+    assert short is .Err(.Short { requested: 6, available: 5 })
+    assert cursor.position() == 1
+    let packet = cursor.copy_to_frozen(4)?
+    let parent = packet.retain()
+    let .Some(field) = parent.slice(1, 3) else {
+        Retained.release(move parent)
+        assert false
+        return
+    }
+    Retained.release(move parent)
+    defer Retained.release(move field)
+    scratch.clear()
+    scratch.put_slice("XYZ")?
+    let dst: [u8; 3] = [42; 3]
+    assert (try field.copy_to_slice(mut dst)) is .Err(.Short { requested: 3, available: 2 })
+    assert std.bytes.eq(dst, "***")
+    field.copy_to_slice(mut dst[..2])?
+    assert std.bytes.eq(dst, "bc*")
+    assert cursor.get_u8()? == '?' && cursor.remaining() == 0
+}

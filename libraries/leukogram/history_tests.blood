@@ -1,0 +1,82 @@
+namespace leukogram
+
+// Count each exact name independently, without sorting observations.
+priv fn count_outcomes(names: Vec<str>, rows: Vec<Outcome>, universe: Vec<str>) -> Report {
+    let result = Report {
+        passed: [], failed: [], skipped: [], missing: [], duplicates: [], unexpected: []
+    }
+    for name in names {
+        let states = [row.status for row in rows if row.name == name]
+        if states.is_empty() { result.missing.push(name.clone()) }
+        if states.len() == 1 {
+            match states[0] {
+                .Pass => result.passed.push(name.clone()),
+                .Fail => result.failed.push(name.clone()),
+                .Skip => result.skipped.push(name.clone()),
+            }
+        }
+    }
+    // The generator's alphabet is already in ascending order.
+    for name in universe {
+        let count: u64 = 0
+        for row in rows {
+            if row.name == name { count += 1 }
+        }
+        if count > 1 { result.duplicates.push(name.clone()) }
+        if count > 0 && !names.contains(name) { result.unexpected.push(name.clone()) }
+    }
+    result
+}
+
+test "ordered selection and every report prefix agree with exact membership" (seed: u64, mut t: std.Tape) {
+    let universe: Vec<str> = ["", "a", "a/x", "b/x", "c", "x", "z/x"]
+    let left: Vec<str> = []
+    let right: Vec<str> = []
+    // Reserve the last name for results outside both selections.
+    let n = universe.len() - 1
+    let start = t.pick(n)
+    for i in 0..n {
+        if t.pick(2) == 1 { left.push(universe[(start + i) % n].clone()) }
+        if t.pick(2) == 1 { right.push(universe[n - 1 - i].clone()) }
+    }
+    let plan = merge(left, right)?
+    let names = left.clone()
+    for name in right {
+        if !names.contains(name) { names.push(name.clone()) }
+    }
+    assert plan.names == names
+    assert plan.overlap == [name.clone() for name in left if right.contains(name)]
+
+    let rows: Vec<Outcome> = []
+    let statuses: [Status; 3] = [.Pass, .Fail, .Skip]
+    for _ in 0..12 {
+        let id = t.pick(universe.len())
+        let status = statuses[t.pick(3)]
+        rows.push(Outcome { name: universe[id].clone(), status })
+        let report = reconcile(names, rows)?
+        let model = count_outcomes(names, rows, universe)
+        assert report == model
+        let credited = model.passed.len() + model.failed.len() + model.skipped.len()
+        let complete = credited == names.len() && credited == rows.len()
+        assert report.complete() == complete
+        assert report.all_passed() == (complete && !names.is_empty() && model.passed.len() == names.len())
+    }
+}
+
+test "a repeat revokes earlier credit even as more results arrive" {
+    let names: Vec<str> = ["north/x", "south/x"]
+    let rows = [Outcome { name: name.clone(), status: .Pass } for name in names]
+    assert reconcile(names, rows)?.all_passed()
+    rows.push(Outcome { name: "south/x", status: .Skip })
+    let revised = reconcile(names, rows)?
+    assert revised.passed == ["north/x"] && revised.skipped.is_empty()
+    assert revised.duplicates == ["south/x"] && revised.missing.is_empty()
+    assert !revised.complete() && !revised.all_passed()
+    rows.push(Outcome { name: "east/x", status: .Pass })
+    rows.push(Outcome { name: "east/x", status: .Pass })
+    let final_report = reconcile(names, rows)?
+    assert final_report.passed == revised.passed
+    assert final_report.duplicates == ["east/x", "south/x"]
+    assert final_report.unexpected == ["east/x"]
+    assert !final_report.complete() && !final_report.all_passed()
+}

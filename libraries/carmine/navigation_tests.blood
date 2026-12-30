@@ -1,0 +1,87 @@
+namespace carmine
+
+priv struct Picker {
+    selected: u64
+    activations: u64 = 0
+}
+
+priv fn open_picker(f: Frame) -> Result<Picker, Error> {
+    .Ok(Picker { selected: f.storage.value<u64>("selected") ?? 0 })
+}
+
+impl App<u64> for Picker {
+    fn update(mut p: Picker, event: Event<u64>, mut f: Frame) {
+        if event is .Message(id) {
+            p.selected = id
+            p.activations += 1
+        }
+        if event is .Save { f.storage.put_value("selected", p.selected) }
+    }
+
+    fn draw(_p: Picker, _f: Frame, mut v: ui.View<Event<u64>>) {
+        v.col("pages", ui.Box {}) { mut v =>
+            v.button("first", "Index", .Message(1))
+            v.button("second", "Notes", .Message(2))
+        }
+    }
+}
+
+impl ChildView<u64> for Picker {
+    fn draw_child(_p: Picker, _f: Frame, mut v: ui.View<Event<u64>>) {
+        v.button("first", "Preview", .Message(3))
+    }
+}
+
+test "tab navigation stays local to each pane and a saved choice does not move keyboard focus" {
+    let opts = Options { title: "Picker", platform: .Headless }
+    let h = start<Picker, u64>(opts.clone(), Storage.new(), 0, open_picker)?
+    assert h.frame.show_child_saved("preview", "Preview", 320.0, 180.0)
+    let r = Windowless.open(move h)?
+    assert r.step(0, .Tick)
+    assert r.step(1, .Input(.Key { key: .Tab }))
+    assert r.step(2, .Input(.Key { key: .Tab }))
+    assert r.host.state.activations == 0
+    assert r.step(3, .Focus(.Child))
+    assert r.step(4, .Input(.Key { key: .Tab }))
+    assert r.step(5, .Input(.Key { key: .Enter }))
+    assert r.host.state.selected == 3 && r.host.state.activations == 1
+    r.host.frame.child.hide()
+    assert r.step(6, .Tick)
+    assert r.focused() == .Parent
+    assert r.step(7, .Input(.Key { key: .Enter }))
+    assert r.host.state.selected == 2 && r.host.state.activations == 2
+    assert !r.step(8, .Close(.Parent))
+
+    let saved = r.host.frame.storage.clone()
+    let next = start<Picker, u64>(move opts, move saved, 10, open_picker)?
+    assert next.state.selected == 2 && next.state.activations == 0
+    let fresh_picker = Windowless.open(move next)?
+    assert fresh_picker.step(10, .Tick)
+    assert fresh_picker.step(11, .Input(.Key { key: .Tab }))
+    assert fresh_picker.step(12, .Input(.Key { key: .Enter }))
+    assert fresh_picker.host.state.selected == 1 && fresh_picker.host.state.activations == 1
+    assert !fresh_picker.step(13, .Close(.Parent))
+}
+
+test "manual save shifts the next checkpoint and final save captures the last choice" (seed: u64, mut t: std.Tape) {
+    let interval = t.uint_span(2, 1000)
+    let manual = t.uint_span(1, interval - 1)
+    let due = manual + interval
+    let first = t.pick(1000)
+    let opts = Options { title: "Picker", platform: .Headless, save_interval_ns: interval }
+    let h = start<Picker, u64>(move opts, Storage.new(), 0, open_picker)?
+    assert h.tick(0)
+    assert h.dispatch(manual, .Message(first))
+    h.save()
+    assert h.frame.deadline() == .Some(due)
+    assert h.dispatch(interval, .Message(first + 1))
+    assert !h.tick(due - 1)
+    assert h.frame.saves == 1 && h.frame.storage.value<u64>("selected")? == first
+    assert !h.tick(due)
+    assert h.frame.saves == 2 && h.frame.storage.value<u64>("selected")? == first + 1
+    assert h.frame.deadline() == .Some(due + interval)
+    assert h.dispatch(due, .Message(first + 2))
+    h.finish()
+    assert h.frame.saves == 3 && h.frame.storage.value<u64>("selected")? == first + 2
+    assert h.frame.deadline().is_none()
+}
