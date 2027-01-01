@@ -75,6 +75,15 @@ load between readers of a trusted key. Start a producer only for `Start`.
 The caller runs workers and delivers completions. Publish accepted results
 on the application thread with the queue or cache's `frame` method.
 
+Use `queue.cancel(id)` to discard a ticket and any staged reply. To also
+stop its producer, replace `queue.cancel_worker(id, token)` with
+`queue.cancel_worker(id) { token.cancel() }` inside the caller's
+`std.tasks.Tasks` scope. This keeps your scheduler's cancellation hooks.
+With a dedicated `std.tasks.CancelSource`, you can instead call
+`queue.cancel_worker(id) { source.cancel() }` without a scheduler.
+The queue calls the closure once, synchronously after removal. A foreign
+or spent ticket returns `false` without calling it.
+
 ## Drive a frame
 
 1. Create a `WindowHost` with `app.windows()`. `open` reserves a `WindowId`

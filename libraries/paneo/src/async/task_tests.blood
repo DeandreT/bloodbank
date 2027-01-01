@@ -40,9 +40,12 @@ test "cooperative cancellation signals only the producer for an active ticket" {
         let id = queue.start(model.weak())
         let source = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move source)
-        assert !other.cancel_worker(id, source.token())
+        let token = source.token()
+        let wrong_queue = other.cancel_worker(id) { token.cancel() }
+        assert !wrong_queue
         assert !source.is_cancelled()
-        assert queue.cancel_worker(id, source.token())
+        let accepted = queue.cancel_worker(id) { token.cancel() }
+        assert accepted
         assert source.is_cancelled()
         assert !queue.complete(id, 7) && !queue.cancel(id)
     }
