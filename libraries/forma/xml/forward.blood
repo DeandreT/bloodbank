@@ -1,0 +1,120 @@
+namespace forma.xml
+
+/// A failing call accepted no bytes. Report any partial success first.
+@derive(Copy, Eq, Show)
+pub struct WriteError {
+    pub code: u64
+}
+
+pub trait ByteSink {
+    fn write_some(mut sink: Self, bytes: [u8]) -> u64 fails { WriteError }
+}
+
+/// The source position and total accepted for this element. All bytes of a
+/// decoded reference point to its opening ampersand.
+@derive(Copy, Eq, Show)
+pub struct ForwardError {
+    pub code: u64
+    pub at: u64
+    pub accepted: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ForwardStep {
+    NeedMore
+    Blocked
+    Done { start: u64, end: u64 }
+}
+
+priv struct ForwardState {
+    priv active: bool = false
+    priv depth: u64 = 0
+    priv start: u64 = 0
+    priv accepted: u64 = 0
+    priv pending: str = ""
+    priv sent: u64 = 0
+    priv decoded: bool = false
+    priv source: u64 = 0
+    priv reference: bool = false
+}
+
+/// Acknowledged bytes in the current or most recent transfer.
+pub fn Reader.forwarded(r: Reader) -> u64 { r.forwarding.accepted }
+
+priv fn send_pending<S: ByteSink>(mut state: ForwardState, mut sink: S) -> bool fails { ForwardError, Error } {
+    let bytes: [u8] = state.pending
+    while state.sent < bytes.len {
+        let at = if state.reference { state.source } else { state.source + state.sent }
+        let n = ByteSink.write_some(mut sink, bytes[state.sent..bytes.len]) catch {
+            WriteError { code } => fail ForwardError {
+                code, at, accepted: state.accepted,
+            }
+        }
+        if n == 0 { return false }
+        if n > bytes.len - state.sent {
+            fail Error { at, fault: .InvalidEvent }
+        }
+        state.sent += n
+        state.accepted += n
+    }
+    state.pending = ""
+    state.sent = 0
+    true
+}
+
+/// Start immediately after a Start event. Repeated calls resume pending
+/// bytes before pulling another event. Done excludes both enclosing tags.
+pub fn Reader.forward_inner<S: ByteSink>(mut r: Reader, mut sink: S) -> ForwardStep fails { Error, ForwardError } {
+    forward_element(mut r, mut sink, false)?
+}
+
+/// Forward descendant character data immediately after Start. Resume with
+/// the same method and sink until Done. The returned range indexes input.
+pub fn Reader.forward_text<S: ByteSink>(mut r: Reader, mut sink: S) -> ForwardStep fails { Error, ForwardError } {
+    forward_element(mut r, mut sink, true)?
+}
+
+priv fn forward_element<S: ByteSink>(mut r: Reader, mut sink: S, decoded: bool) -> ForwardStep fails { Error, ForwardError } {
+    if r.failed { fail Error { at: r.offset(), fault: .Closed } }
+    if !r.forwarding.active {
+        if !r.can_forward { fail Error { at: r.offset(), fault: .InvalidEvent } }
+        r.can_forward = false
+        r.forwarding = ForwardState { active: true, depth: r.depth(), start: r.offset(), decoded }
+    } else if r.forwarding.decoded != decoded {
+        fail Error { at: r.offset(), fault: .InvalidEvent }
+    }
+    loop {
+        if !r.forwarding.pending.is_empty() {
+            let sent = send_pending(mut r.forwarding, mut sink) catch {
+                Error { at, fault } => {
+                    r.failed = true
+                    fail Error { at, fault }
+                },
+                _ => ?
+            }
+            if !sent { return .Blocked }
+        }
+        let step = checked_pull(mut r)?
+        match move step {
+            .NeedMore => return .NeedMore
+            .Eof => fail Error { at: r.offset(), fault: .Unclosed }
+            .Item { event } => {
+                if event.kind == Kind.End && r.depth() < r.forwarding.depth {
+                    r.forwarding.active = false
+                    return .Done { start: r.forwarding.start, end: event.start }
+                }
+                r.forwarding.source = event.start
+                if decoded {
+                    if event.kind != Kind.Text && event.kind != Kind.Cdata &&
+                        event.kind != Kind.Reference && event.kind != Kind.GeneralRef { continue }
+                    // CDATA content follows the nine-byte opening delimiter.
+                    if event.kind == Kind.Cdata { r.forwarding.source += 9 }
+                    r.forwarding.reference = event.kind == Kind.Reference
+                    r.forwarding.pending = event.value
+                } else {
+                    r.forwarding.pending = event.raw
+                }
+            }
+        }
+    }
+}

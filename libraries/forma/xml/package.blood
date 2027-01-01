@@ -1,0 +1,9 @@
+Package {
+    name: "forma.xml"
+    toolchain: "0.0.27"
+    deps: [Dep { name: "xml", source: .Blood }]
+    batches: [
+        Batch { name: "events", include: ["*.blood"], exclude: ["*_tests.blood", "*/*.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["*_tests.blood"], exclude: ["*/*.blood"] }
+    ]
+}

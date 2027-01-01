@@ -1,0 +1,15 @@
+namespace paneo.app.glx
+
+priv fn probe() needs { Native } fails { Error } {
+    let d = Display.open(320, 180, .AssignedXvfb)?
+    d.close()
+}
+
+test "a missing display fails before any application can start and releases ownership" {
+    provide { Native } {
+        let first = try probe()
+        assert first is .Err(.NoDisplay)
+        let again = try probe()
+        assert again is .Err(.NoDisplay)
+    }
+}

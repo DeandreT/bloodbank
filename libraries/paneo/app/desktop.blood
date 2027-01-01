@@ -1,0 +1,67 @@
+namespace paneo.app
+
+/// Supply an open native runner for embedding, font registration or offscreen turns.
+/// Caller owns the runner and closes it even if opening the window fails.
+pub fn next<S: App<M> + std.Storable, M: std.Clone + std.Storable>(
+    mut runner: ui.app.Runner<ui.app.Main, Event<M>>, mut h: Host<S, M>,
+) -> bool needs { ui.WindowHost } fails { Error } {
+    if h.frame.options.platform == .Web { fail .WrongPlatform }
+    if h.frame.is_closed() { return false }
+    let saves = h.frame.saves
+    if h.tick(ui.WindowHost.now_ns()) { runner.invalidate_all() }
+    if h.frame.is_closed() { return false }
+    if runner.open_count() == 0 || saves != h.frame.saves { runner.wake_now() }
+    let live = runner.next(
+        mut h,
+        { host, mut shell =>
+            shell.window_with(ui.app.MAIN, host.frame.options.title, host.frame.options.viewport)
+            shell.on_close(.Close)
+            shell.on_change { info => Event<M>.Window(info) }
+            if host.frame.deadline() is .Some(at) {
+                shell.at("carmine", at, .Wake)
+            }
+        },
+        { _id, host, mut v => host.paint(mut v) },
+        { mut host, move event, mut cmds =>
+            let _ = host.dispatch(ui.WindowHost.now_ns(), event)
+            if host.frame.is_closed() { cmds.quit() }
+        },
+    )
+    if runner.has_open_error(ui.app.MAIN) {
+        h.finish()
+        fail .OpenWindow
+    }
+    if !live { h.finish() }
+    live && !h.frame.is_closed()
+}
+
+/// Own the desktop loop, retaining final application state for the caller.
+pub fn run<S: App<M> + std.Storable, M: std.Clone + std.Storable>(
+    mut h: Host<S, M>,
+) needs { ui.WindowHost } fails { Error } {
+    if h.frame.options.platform != .Desktop { fail .WrongPlatform }
+    let runner = ui.app.Runner.open<ui.app.Main, Event<M>>()
+    defer runner.close()
+    while next(mut runner, mut h)? {}
+}
+
+/// Load before creation, publish each completed save, and close on every return.
+pub fn run_file<S: App<M> + std.Storable, M: std.Clone + std.Storable>(
+    path: str, move options: Options, create: Frame -> Result<S, Error> from {},
+) -> Host<S, M> needs { ui.WindowHost, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if options.platform != .Desktop { fail .WrongPlatform }
+    let h = start_file<S, M>(path, move options, ui.WindowHost.now_ns(), create)?
+    let runner = ui.app.Runner.open<ui.app.Main, Event<M>>()
+    defer runner.close()
+    errdefer h.finish()
+    let flushed: u64 = 0
+    loop {
+        let live = next(mut runner, mut h)?
+        if h.frame.saves != flushed {
+            h.frame.storage.flush(path)?
+            flushed = h.frame.saves
+        }
+        if !live { break }
+    }
+    move h
+}

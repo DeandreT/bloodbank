@@ -1,0 +1,125 @@
+namespace forma.xml
+
+/// Immutable event sequence with matching element indices. Retains prolog,
+/// mixed content, and epilog. Child indices are valid only in this document.
+pub struct Document {
+    priv events: Vec<Event> = []
+    priv ends: Vec<u64> = []
+    priv root_index: u64 = 0
+    priv opts: Options
+}
+
+pub fn Document.root(d: Document) -> u64 { d.root_index }
+pub fn Document.len(d: Document) -> u64 { d.events.len() }
+pub fn Document.event(d: Document, index: u64) -> Option<Event> { d.events.get_cloned(index) }
+
+priv fn element_end(d: Document, index: u64) -> u64 fails { Error } {
+    if index >= d.len() { fail Error { at: index, fault: .InvalidEvent } }
+    if d.events[index].kind != Kind.Start && d.events[index].kind != Kind.Empty {
+        fail Error { at: d.events[index].start, fault: .InvalidEvent }
+    }
+    d.ends[index]
+}
+
+/// Immediate element children in document order, including repeated names.
+pub fn Document.children(d: Document, index: u64) -> Vec<u64> fails { Error } {
+    let end = element_end(d, index)?
+    let result: Vec<u64> = []
+    let i = index + 1
+    while i < end {
+        if d.events[i].kind == Kind.Start || d.events[i].kind == Kind.Empty {
+            result.push(i)
+        }
+        i = d.ends[i] + 1
+    }
+    result
+}
+
+/// Concatenate decoded character data from this element and its descendants.
+pub fn Document.text(d: Document, index: u64) -> str fails { Error } {
+    let end = element_end(d, index)?
+    let result = ""
+    let i = index + 1
+    while i < end {
+        let k = d.events[i].kind
+        if k == Kind.Text || k == Kind.Reference || k == Kind.GeneralRef || k == Kind.Cdata {
+            result.push(d.events[i].value)
+        }
+        i += 1
+    }
+    result
+}
+
+pub fn Document.inner_xml(d: Document, index: u64) -> str fails { Error } {
+    let end = element_end(d, index)?
+    let result = ""
+    let i = index + 1
+    while i < end {
+        result.push(d.events[i].raw)
+        i += 1
+    }
+    result
+}
+
+/// Build an index without recursion. Count attributes and resolved URI bytes
+/// too: a small declaration can be referenced by many subsequent names.
+pub fn deserialize(s: str, opts: Options = Options {}) -> Document fails { Error } {
+    if opts.fragment { fail Error { at: 0, fault: .InvalidEvent } }
+    let reader = Reader.from_str(s, opts)?
+    let d = Document { opts }
+    let stack: Vec<u64> = []
+    let slots: u64 = 0
+    let uri_bytes: u64 = 0
+    loop {
+        let step = reader.next()?
+        match move step {
+            .NeedMore => fail Error { at: reader.offset(), fault: .Incomplete }
+            .Eof => return d
+            .Item { event } => {
+                let index = d.events.len()
+                slots += 1 + event.attributes.len()
+                uri_bytes += event.name.uri.len()
+                for attr in event.attributes { uri_bytes += attr.name.uri.len() }
+                if slots > 65_536 || uri_bytes > 16_777_216 {
+                    fail Error { at: event.start, fault: .Limit }
+                }
+                d.ends.push(index)
+                if event.kind == Kind.Start || event.kind == Kind.Empty {
+                    if stack.is_empty() { d.root_index = index }
+                    if event.kind == Kind.Start { stack.push(index) }
+                } else if event.kind == Kind.End {
+                    let begin = stack.pop() catch {
+                        NotFound { .. } => fail Error { at: event.start, fault: .MismatchedEnd }
+                    }
+                    d.ends[begin] = index
+                }
+                d.events.push(move event)
+            }
+        }
+    }
+}
+
+pub fn serialize(d: Document) -> str fails { Error } {
+    let w = Writer.new(d.opts)
+    for e in d.events { w.write(e)? }
+    Writer.finish(move w)?
+}
+
+/// Map an application value to one element. Nested codecs can use the same
+/// writer and pass child indices to from_element without reparsing fragments.
+pub trait Codec {
+    fn to_element(value: Self, mut writer: Writer) fails { Error }
+    fn from_element(doc: Document, index: u64) -> Self from {} fails { Error }
+}
+
+pub fn encode<T: Codec>(value: T, opts: Options = Options {}) -> str fails { Error } {
+    let writer = Writer.new(opts)
+    Codec.to_element(value, mut writer)?
+    Writer.finish(move writer)?
+}
+
+pub fn decode<T: Codec>(s: str, opts: Options = Options {}) -> T fails { Error } {
+    let doc = deserialize(s, opts)?
+    let value: T = Codec.from_element(doc, doc.root())?
+    value
+}

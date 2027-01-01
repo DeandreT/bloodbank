@@ -38,7 +38,7 @@ def prepare(root, run):
 def test_groups(root):
     # Only these packages split their test files between engines or hosts.
     name = root.name
-    if name == "carmine":
+    if name == "carmine" or root == LIBRARIES / "paneo/app":
         # The desktop integration and nested host packages need separate setups.
         yield "native", [
             "host_tests.blood", "navigation_tests.blood", "storage_tests.blood", "windowless_tests.blood"
@@ -221,10 +221,25 @@ def verify(root, work, groups, run, entry=None, *, lock=False):
         run("run", command, cwd=work, env=env)
 
 
-def main():
-    roots = sorted(p for p in LIBRARIES.iterdir() if p.is_dir())
+def library_roots():
+    roots = sorted(p for p in LIBRARIES.iterdir() if p.is_dir() and (
+        (p / "package.blood").is_file() or (p / "workspace.blood").is_file()
+    ))
     if len(roots) < 34:
         raise ValueError("incomplete library checkout")
+    for name in ("forma.xml", "paneo.app", "paneo.app.glx"):
+        path = LIBRARIES.joinpath(*name.split("."))
+        manifest = (path / "package.blood").read_text()
+        if not re.search(rf'Package\s*\{{\s*name:\s*"{re.escape(name)}"', manifest):
+            raise ValueError(f"expected {name} in {path}")
+        # GLX needs separate native headers and an isolated display environment.
+        if name != "paneo.app.glx":
+            roots.append(path)
+    return roots
+
+
+def main():
+    roots = library_roots()
     if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
         # Ubuntu's hosted image includes the OpenSSL development headers.
         roots.append(LIBRARIES / "crossmatch/provider")
